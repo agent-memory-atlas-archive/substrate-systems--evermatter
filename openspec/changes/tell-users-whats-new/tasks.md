@@ -16,7 +16,7 @@
 
 ## 3. Cell
 
-- [x] 3.1 `bootstrap(profile="compact", section="whats_new")`.
+- [x] 3.1 `read_instructions(profile="compact", section="whats_new")`.
   - Evidence: `src/exomem/release_notes.py` `payload()`, which answers `{"whats_new": {"version", "releases", "notes_available"}}`, behind `bootstrap_core.WHATS_NEW_SECTION`; `tests/test_whats_new.py` covers the section from one file read, through the cell over MCP, and with no file, bad JSON, an unknown schema and an unreadable release (empty `releases`, `notes_available` false), and with a valid empty file (`notes_available` true).
 - [x] 3.2 Per-app last-told version in cell state and the `update_notice` tool-result field on cloud cells.
   - Evidence: `release_notes.update_notice` and `command_surface.with_update_notice`; the per-app version lives in `.app-update-notices.json` in the vault's state directory (outside the vault, on the cell's data volume), registered in `reserved_paths` as rebuildable state, with its atomic-replace temp name. `tests/test_whats_new.py` drives a cloud cell over MCP: first call no field, upgrade with notes gives the field once, a new app and a call without an app id get none, the record survives a restart, an upgrade without notes moves the version silently, a refused write gives no field and a later call recovers, a rollback repeats nothing, an image without a notes file moves no record and the next image with notes tells what that image hid, and a personal service never carries the field. Removing the relay call fails the first and third cases.
@@ -25,7 +25,8 @@
 
 - [x] 4.1 On a real Cloud cell after a rollout that carries a note: Home shows the note and one tool reply carries the line; the next reply does not.
   - Evidence: on 2026-11-26 a Cloud cell rolled from v0.201.0 to v0.207.0 in its upgrade window (pod restarted 22:28Z; the v0.207.0 image build logged "Wrote 4 release(s) with notes"). The owner reloaded Home: the footer read v0.207.0 and the What's new section listed the notes. In a chat app already connected to that cell, the first reply mentioned what's new once and the next reply did not.
-- [ ] 4.2 A release with no note shows nothing new on Home and adds no line.
+- [x] 4.2 A release with no note shows nothing new on Home and adds no line.
+  - Evidence: The release generator test in `tests/test_user_notes.py` omits a tag with no note. The MCP integration test in `tests/test_whats_new.py` advances the app's recorded version and emits no `update_notice`. Substrate's `cloud-home-whats-new.test.ts` filters out a release without notes. All three cases passed locally on 28 November 2026.
 
 ## 5. Note titles
 

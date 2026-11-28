@@ -2,7 +2,7 @@
 
 ### Requirement: The cell serves its release notes
 
-`bootstrap(profile="compact", section="whats_new")` SHALL return `whats_new` with the running `version`, `releases` from the image's notes file, newest first, each with `notes`, the note sentences, and `items`, the same notes in the same order as `{title, text}` objects (`title` is null for a note without one), and `notes_available`, which is `false` when the notes file is missing or unusable and `true` otherwise. It SHALL read no vault content and SHALL answer from memory after the first read.
+`read_instructions(profile="compact", section="whats_new")` SHALL return `whats_new` with the running `version`, `releases` from the image's notes file, and `notes_available`. Releases SHALL be newest first. Each release SHALL list the same notes in order as sentences in `notes` and `{title, text}` objects in `items`, with null for a missing title. `notes_available` SHALL be true only when the file is usable. The cell SHALL read no vault content and answer from memory after its first read.
 
 #### Scenario: Home reads the notes
 

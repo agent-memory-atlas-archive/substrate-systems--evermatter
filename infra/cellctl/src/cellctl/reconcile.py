@@ -260,7 +260,8 @@ def _read_link_acquisition_column_reservations() -> dict[str, str]:
 
 _LINK_ACQUISITION_COLUMN_RESERVATIONS = _read_link_acquisition_column_reservations()
 LINK_ACQUISITION_COLUMNS = frozenset(_LINK_ACQUISITION_COLUMN_RESERVATIONS)
-LINK_ACQUISITION_ROUTES = frozenset({"direct-http", "page-capture", "feed-list", "link-only"})
+LINK_ACQUISITION_ROUTES = frozenset(
+    {"direct-http", "page-capture", "feed-list", "link-only", "captions-vendor"})
 #: The states an override maps a route or host to, as `acquisition_policy._OVERRIDE_STATES` closes them.
 _LINK_ACQUISITION_OVERRIDE_STATES = frozenset({"off", "link-only"})
 
@@ -3178,6 +3179,10 @@ async def _broker_alerts(
     firing = await asyncio.to_thread(alerts.acquire_saturation, scrapes)
     if firing is not None:
         await _deliver_alert(cluster, cluster_config, memory, alerts.ACQUIRE_SATURATED_ALERT, firing, now)
+    # transcribe-youtube-links-on-cloud D6: the captions vendor's monthly allowance spent, on the same scrape.
+    quota = await asyncio.to_thread(alerts.captions_quota_spent, scrapes)
+    if quota is not None:
+        await _deliver_alert(cluster, cluster_config, memory, alerts.CAPTIONS_QUOTA_ALERT, quota, now)
 
 
 async def _backup_age_alert(

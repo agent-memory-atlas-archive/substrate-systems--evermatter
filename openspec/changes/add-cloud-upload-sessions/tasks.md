@@ -13,8 +13,8 @@
 
 ## 3. Gateway (Substrate)
 
-- [ ] 3.1 Serve the session routes, with the session capsule, the composite secret, the proofs, the relative `Location`, both header spellings, the re-key reply, streaming parts, a 65 MiB declared-body refusal and a 60-second part idle bound. Verify: Substrate tests refuse another session's id, another cell and a revoked login before contacting the cell.
-- [ ] 3.2 Give session traffic its own in-flight pool, counted per tenant, and rate bucket, with `Retry-After` on a busy answer. Verify: a full upload pool leaves MCP calls admitted.
+- [x] 3.1 Serve the session routes, with the session capsule, the composite secret, the proofs, the relative `Location`, both header spellings, the re-key reply, streaming parts, a 65 MiB declared-body refusal and a 60-second part idle bound. Verify: Substrate tests refuse another session's id, another cell and a revoked login before contacting the cell.
+- [x] 3.2 Give session traffic its own in-flight pool, counted per tenant, and rate bucket, with `Retry-After` on a busy answer. Verify: a full upload pool leaves MCP calls admitted.
 
 ## 4. Platform
 

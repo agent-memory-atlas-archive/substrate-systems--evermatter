@@ -16,11 +16,11 @@ The connector ceiling already gives every read path one content floor that appli
 - **The kernel enforces the view before ranking.** The view joins the connector ceiling, so every read path applies it before ranking, counting and release. The view also binds the owner and a vault with no connector configuration.
 - **Outside pages are absent.** A read under a view answers as the same read of the vault without the pages outside the view. An outside path refuses as a missing path.
 - **Writes stay inside the view.** A view only narrows writes. A write under a view must be one that the caller could make without the view, and its page must lie in the view scope.
-- **Other operations refuse under a view.** The view is declared per door operation. Only reads and the typed note writes accept it. `govern_memory`, `maintain_memory`, `capture_source` and every other `manage_memory` operation refuse with `READ_VIEW_UNSUPPORTED`.
+- **Other operations refuse under a view.** The view is declared per door operation. A write accepts it only when it applies both write checks and has its sample in the differential run. Today the typed note writes qualify. `govern_memory`, `maintain_memory`, `capture_source` and every other operation refuse with `READ_VIEW_UNSUPPORTED`.
 - **Echo and discovery.** Each reply under a view carries the view in the result `_meta`. The service contract lists the `read_views` feature and the kinds that the cell serves.
 - **A narrow view reads only its own vectors.** On a `service-v1` cell, a search with a small admitted set reads only the admitted vector rows. It reads them by primary key.
 - **Default-off and soft-fail.** Nothing changes until the owner declares a serving scope. A read narrows only when a caller sends the key. A refused view never falls back to a full read. To roll back, a caller stops sending the key. The capability runs no model.
-- **The declaration has effects for every caller.** On a vault with no governance policy, the declared scope makes the policy non-empty. Non-owner connectors then become restricted writers. An older release cannot compile the scope field, so the withdrawal runbook removes the scope before a cell is withdrawn below this release.
+- **The declaration has effects for every caller.** On a vault with no governance policy, the declared scope makes the policy non-empty. Non-owner connectors then become restricted writers. An older release cannot compile the scope field. So a declaring cell records an optional state compatibility ID, and an older release refuses to start that cell. Cells that declare no scope keep no floor.
 - Add a user note.
 
 Not in this change:
@@ -44,6 +44,7 @@ Not in this change:
 - `embedding_index.py`: the narrow vector read.
 - `cell_identity.py`: the feature and the served kinds in the service contract.
 - `cli_ops.py`: four refusal codes.
-- `docs/runbooks/cloud-platform-deploy.md`: one withdrawal step.
+- `state_migration.py`: one optional state compatibility ID, recorded with the first serving scope and dropped with the last.
+- `docs/runbooks/cloud-platform-deploy.md`: the new floor in the state-floor list.
 - Tests: the store visibility parity harness gains a view arm through the MCP door.
-- Cost: admission tests one scope membership per page. The result is memoized per request and by policy fingerprint (`governance/membership.py:1-9`). The change adds no stored state, index or migration.
+- Cost: admission tests one scope membership per page. The result is memoized per request and by policy fingerprint (`governance/membership.py:1-9`). The change adds no index or migration. Its only stored state is the compatibility ID.

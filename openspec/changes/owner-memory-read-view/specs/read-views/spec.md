@@ -59,7 +59,7 @@ A read under a kind that no scope serves SHALL refuse with `READ_VIEW_UNDECLARED
 
 ### Requirement: An operation that does not accept a view refuses under one
 
-Each door operation and typed tool SHALL declare `read_views` on its own, not through its grouped command. An operation SHALL accept the key only when it declares the feature. Under a view, any other operation SHALL refuse with `READ_VIEW_UNSUPPORTED`, before the leaf runs. On the write side, only `create_note`, `edit_note` and `supersede_note` SHALL accept a view. `govern_memory`, `maintain_memory` and `capture_source` SHALL NOT.
+Each door operation and typed tool SHALL declare `read_views` on its own, not through its grouped command. An operation SHALL accept the key only when it declares the feature. Under a view, any other operation SHALL refuse with `READ_VIEW_UNSUPPORTED`, before the leaf runs. A write SHALL declare it only when it applies both write checks and has a write sample in the differential run. `govern_memory`, `maintain_memory` and `capture_source` SHALL NOT declare it.
 
 #### Scenario: A policy change under a view
 
@@ -72,6 +72,12 @@ Each door operation and typed tool SHALL declare `read_views` on its own, not th
 - **WHEN** a caller sends a `manage_memory` file move under `owner_memory`
 - **THEN** the service refuses with `READ_VIEW_UNSUPPORTED`
 - **AND** no file moves
+
+#### Scenario: A write declares the feature without its sample
+
+- **WHEN** a write operation declares `read_views`
+- **AND** the differential run holds no write sample for it
+- **THEN** the run fails before any comparison
 
 #### Scenario: Maintenance and capture under a view
 
@@ -221,6 +227,21 @@ A named bound limits the size of a narrow admitted set. On a `service-v1` cell w
 - **WHEN** a caller searches under `owner_memory` on a `service-v1` cell whose view scope holds fewer pages than the bound
 - **THEN** the vector lane reads only the rows of admitted pages
 - **AND** the hits equal the hits of a full scan with the same admitted set
+
+### Requirement: A declared view records a state floor
+
+A policy commit that leaves a `serves_view` scope SHALL record the optional state compatibility ID `read-views-v1` before it commits. A commit that leaves no such scope SHALL drop the ID after it commits. A vault that never declared a scope SHALL carry no ID.
+
+#### Scenario: The first serving scope
+
+- **WHEN** the owner commits a policy with the first `serves_view` scope
+- **THEN** the state manifest records `read-views-v1`
+- **AND** a release that does not know the ID refuses to start the vault
+
+#### Scenario: The last serving scope is removed
+
+- **WHEN** the owner commits a policy with no `serves_view` scope left
+- **THEN** the state manifest no longer records `read-views-v1`
 
 ### Requirement: A view read equals the read of the vault without its outside pages
 

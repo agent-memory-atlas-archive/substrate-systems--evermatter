@@ -30,7 +30,7 @@ The governance kernel already states the rule that this change extends (`openspe
 - The member view. The member comes only from a gateway-verified subject assertion (`add-service-cell-contract` D7, design.md:225-246). It ships as the read side of that change's Stage 3 (design.md:364), with two subjects added to the test of D10 below.
 - The public-knowledge view. Its eligibility must be positive, so a misfiled page never becomes public.
 - A view field on REST or on the service profile's typed operations. Stage 1 of `add-service-cell-contract` adds it there.
-- A tool schema change, a host setting, stored state, an index or a migration.
+- A tool schema change, a host setting, an index or a migration. The only new stored state is one optional state compatibility ID (D11).
 
 ## Decisions
 
@@ -42,11 +42,12 @@ An unknown kind, a reserved kind or a value that is not a non-empty string refus
 
 An operation accepts a view only when it declares the `read_views` feature (D8). The declaration is per door operation, not per grouped command. `inspect_memory` and `manage_memory` each carry many operations, named `<area>.<action>` (`public_surface.py:1-11, 38, 62-69`). The wrapper refuses the key on any other operation with `READ_VIEW_UNSUPPORTED`, before the leaf runs.
 
-- Reads: each typed read tool, `recall_context` and each `inspect_memory` operation that has its D10 sample declare the feature.
-- Writes: only the typed note writes `create_note`, `edit_note` and `supersede_note` declare it. A later door operation for guarded note writes declares it when it ships.
-- Every other `manage_memory` operation refuses under a view. So do `govern_memory`, `maintain_memory` and `capture_source`, through their typed tools or their door operations.
+- A read declares the feature when it has its D10 sample. This covers each typed read tool, `recall_context` and the `inspect_memory` operations.
+- A write declares the feature only when it applies both D6 checks and has its D10 write sample. Today `create_note`, `edit_note` and `supersede_note` qualify.
+- The guarded unit door operations of issue #3970 qualify under the same rule when they ship. They need no change to this design.
+- `govern_memory`, `maintain_memory` and `capture_source` change policy, maintain the vault or capture Sources, so no view check applies. They refuse under a view.
 
-A new operation refuses under a view until its author declares the feature and adds its D10 sample.
+Every other operation refuses under a view until its author declares the feature, applies the checks and adds the sample.
 
 Today only `mcp_idempotency_key` reads request metadata, and it reads only its own key (`command_surface.py:1398-1404`). A release before this change therefore ignores the view key and answers a full owner read. D8 gives the caller the means to detect that.
 
@@ -156,7 +157,21 @@ The view arm differs in three ways:
 2. Its fixture holds owner-memory notes, compiled notes, captured Sources with passages and structured collection rows. Some collection rows lie outside the view. Relations, supersession and links cross the view boundary. Each outside page and row carries a unique canary in its title, body, tags and slug.
 3. Its arguments are hostile. They include outside canaries as queries, outside paths, unit refs, `relation_of` values, anchors and tags of outside pages. They also include a continuation token minted without the view.
 
+Each write operation that declares `read_views` has a write sample in the same run. The sample sends the write under the view with an outside target and with a result outside the scope. It checks the D6 refusals, and that the outside-target refusal equals a missing target's refusal. A declared write without a sample fails the run, as a read does.
+
 Equality with the reduced vault proves that outside pages were never ranked. It fails when outside pages move corpus statistics, graph features or counts. As for any filtering caller, the only allowed differences are the kernel's named effects and exceptions (`openspec/specs/governance-kernel/spec.md:1294`).
+
+### D11. A declared view records a state floor
+
+An older release does not know `serves_view`. Its policy compile refuses the field with `unknown_field` (`governance/policy.py:222-232`). A cold start then serves the blocked floor (`:973-978, 1252-1263`). The declaration therefore records one optional state compatibility ID, `read-views-v1`, beside the existing ones (`state_migration.py:45-66`).
+
+1. The policy commit (`governance/tool.py:4971`) records the ID through `_record_optional` before it commits a policy with a `serves_view` scope (`state_migration.py:512-531`).
+2. The policy commit drops the ID after it commits a policy with no `serves_view` scope left.
+3. The ID joins the closed optional catalog and the runtime's supported list (`state_migration.py:62-66, 266-277`).
+
+The order follows the vault-store activation (`state_migration.py:436-439`). A crash between the record and the commit leaves the ID without a scope. That keeps the floor only, and the next policy commit drops the ID. The commit runs in a serving process, so it passes a lock timeout, as the held-upload cancellation does (`state_migration.py:497-509`). A vault without complete state refuses the declaration, because `_record_optional` requires complete state (`:366-379`).
+
+An older release reads the ID as unknown. Its service start refuses the vault before any policy compile (`state_migration.py:292-312`, `service_manager.py:1793-1800`). So a withdrawal below this release fails readiness on a declaring cell. cellctl restores the cell from its restore point, and the rollout pauses (`docs/runbooks/cloud-platform-deploy.md:1085-1096`). Only a cell that declares a serving scope gets this floor. Every other cell withdraws as before, so the release needs no fleet barrier.
 
 ## Risks / Trade-offs
 
@@ -165,7 +180,7 @@ Equality with the reduced vault proves that outside pages were never ranked. It 
 - A memory note filed outside the scope is invisible to the view: a miss, not a leak. → D6 keeps writes under the view inside the scope.
 - A release before this change ignores the key and answers a full read. → The caller requires the feature and checks the echo (D8).
 - The declared scope makes an empty policy non-empty for every caller. → Migration step 2 and the user note state the effects.
-- A release before this change cannot compile a policy that names `serves_view`. → The withdrawal runbook removes the scope first (Migration Plan).
+- A release before this change cannot compile a policy that names `serves_view`. → The declaration records a state floor (D11). An older release refuses to start on that cell, and cellctl restores it.
 - Under a view, shared derived items with an outside contributor are withheld. A recall under a view can carry less context. → Accepted: a partial derived item would leak outside content.
 - Admission adds one membership test per page. → It is memoized per request and by policy fingerprint.
 
@@ -177,7 +192,7 @@ Equality with the reduced vault proves that outside pages were never ranked. It 
 
 Rollback of the caller: the caller stops sending the key. No stored data changes.
 
-Rollback of the release: an older release does not know `serves_view`. It refuses the policy compile with `unknown_field` (`governance/policy.py:222-232`). A running process keeps its last good policy. A cold start serves the blocked floor, which refuses every governed read (`governance/policy.py:973-978, 1252-1263`). The release itself is not one-way: a rollback or a restore undoes it (`CONTRIBUTING.md:94-98`). The hazard is the owner's declaration. So the withdrawal runbook gains one step: remove the `serves_view` scope, with this release, before a cell is withdrawn below it (`docs/runbooks/cloud-platform-deploy.md:1085`).
+Rollback of the release: an older release does not know `serves_view`. It refuses the policy compile with `unknown_field` (`governance/policy.py:222-232`). A running process keeps its last good policy. A cold start serves the blocked floor, which refuses every governed read (`governance/policy.py:973-978, 1252-1263`). D11 prevents that: a declaring cell records a state floor, so an older release refuses to start it, and cellctl restores the cell. To withdraw such a cell below this release, the owner first removes the last `serves_view` scope with this release. That commit drops the floor. The runbook lists the floor beside the others (`docs/runbooks/cloud-platform-deploy.md:1085-1096`).
 
 ## Open Questions
 

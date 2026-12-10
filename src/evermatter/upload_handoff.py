@@ -1121,6 +1121,9 @@ def _session_steps(
          # Only 401, 404 or 410 drop the kept files: 404 and 410 say the upload is gone, and a 401 refuses the kept
          # secret itself (the Cloud gateway answers it for a dead capsule or login), so it can never work again.
          # Every other answer keeps them, because a live upload's secret cannot be recovered once its file is gone.
+         # Only the statuses that HTTP defines as "try later" (RFC 9110, RFC 6585), and the 409 of a session that is
+         # busy or committing, say to run the line again. Any other refusal repeats on every rerun, so it names a
+         # new handoff run from another directory, where no kept upload stands in its way.
          "shell": (f"({reader}umask 077; d={store}; f={kept}; "
                    'mkdir -p "$d" && chmod 700 "$d" && { [ -f "$d/.gitignore" ] || echo \'*\' > "$d/.gitignore"; } '
                    "|| exit 1; "
@@ -1131,8 +1134,11 @@ def _session_steps(
                    'o=$(printf %s "$r" | h upload-offset); n=$(printf %s "$r" | h upload-length); '
                    f'case "$c" in 2??) if [ -n "$o" ] && [ "$o" = "$n" ]; then echo {shlex.quote(ALL_SENT)}; '
                    f"else echo {shlex.quote(ALREADY_OPEN)}; fi; exit 0;; 401|404|410) ;; "
-                   "*) echo \"The server cannot say yet whether the upload open here is still open (HTTP $c): "
-                   "run this line again in a minute.\" >&2; exit 1;; esac; fi; "
+                   "408|409|423|425|429|5??) echo \"The server cannot say yet whether the upload open here is still "
+                   "open (HTTP $c): run this line again in a minute.\" >&2; exit 1;; "
+                   "*) echo \"The server refuses the upload open here (HTTP $c), and running this line again gets "
+                   "the same answer: ask upload_files for a new handoff and run its lines from another directory.\" "
+                   ">&2; exit 1;; esac; fi; "
                    'rm -f "$f" "$f.h"; fi; '
                    f"b=$(curl -sS {headers_only} -D \"$f.new\" -X POST -H \"Authorization: Bearer <token>\" "
                    f"{tus} -H 'Upload-Length: {size}' "

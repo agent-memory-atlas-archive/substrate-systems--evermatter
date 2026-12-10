@@ -1381,8 +1381,11 @@ def prepare_upload(
                 **({"hold": True} if resumable_hold else {}),
                 **({"destination": saved_to} if saved_to is not None else {}),
             }
+            # An older send of this file that the open will supersede counts as free room, or its retry never gets a ticket.
+            replaces = upload_sessions.supersedes(binding, expected, check_target, forecast=True)
             try:
-                await asyncio.to_thread(upload_sessions.require_commit_room, vault_root, size_bytes, check_target)
+                await asyncio.to_thread(
+                    upload_sessions.require_commit_room, vault_root, size_bytes, check_target, replaces=replaces)
             except upload_sessions.SessionError as error:
                 raise ValueError(f"{error.code}: {error.reason}") from None
         # A ticket the send would be refused for gets no ticket: the disk floor, then the hold quota.

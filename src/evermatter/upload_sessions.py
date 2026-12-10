@@ -709,11 +709,13 @@ def create(
     max_bytes: int,
     source_handoff: dict[str, Any] | None = None,
     recover_open: bool = False,
+    supersede: bool = False,
 ) -> tuple[Session, str]:
     """Open a session for `length` bytes and return it with its secret.
 
     `target` is what the commit needs (destination, filename, flags); the route
-    has validated it.
+    has validated it. With `supersede`, the open first retires every older session
+    that `supersedes` matches, so its slot and room come back before they are counted.
     """
     if length < 0:
         raise SessionError("INVALID_UPLOAD", "`Upload-Length` must be a non-negative integer", 400)
@@ -729,18 +731,80 @@ def create(
             if source_handoff is not None:
                 store = _store(vault_root, delegated=True)
                 private_state.sync_directory(store.parent)
+            if supersede:
+                # Inside the create lock, so no other open counts the slots and room in between.
+                _retire_superseded(vault_root, supersedes(binding, sha256, target))
             return _create_locked(vault_root, store, binding, length, sha256, target, source_handoff, recover_open)
     except Timeout as exc:
         raise SessionError("UPLOAD_SESSION_BUSY", "another upload session is being opened", 409) from exc
 
 
-def _open_sessions(vault_root: Path, now: float, *, binding: str | None = None) -> tuple[int, int]:
-    """Count `binding`'s live sessions, and sum the bytes every receiving session has still to send.
+def supersedes(binding: str, sha256: str, target: dict[str, Any], *, forecast: bool = False) -> Callable[[dict], bool]:
+    """Match the older sessions that a new session for this binding, digest and target retires.
 
-    Those unsent bytes are already promised to the vault's volume, so every room check subtracts them.
+    The same login sending the same file to the same place again has given up its older send, which a sandbox
+    reset or a lost session file leaves holding its declared length and a slot until it expires. Only a session
+    still receiving parts is retired: one with every byte is verifying or saving them. A `forecast` runs at ticket
+    issue, before the open names its whole target: there the target's own fields decide, and the open checks again.
+    """
+    # The record keeps its target as JSON, so compare it with the same form of the new one.
+    wanted = json.loads(json.dumps(target))
+
+    def matches(record: dict) -> bool:
+        held = record.get("target")
+        if (record.get("state") != RECEIVING or record.get("binding") != binding
+                or record.get("sha256") != sha256 or not isinstance(held, dict)):
+            return False
+        if forecast:
+            return all(held.get(key) == value for key, value in wanted.items())
+        return held == wanted
+
+    return matches
+
+
+def _retire_superseded(vault_root: Path, replaces: Callable[[dict], bool]) -> None:
+    """Retire every live session that `replaces` matches, with its bytes, slot and commit credit."""
+    from .cli_ops import OpError
+
+    retired = []
+    for existing_store in _existing_stores(vault_root):
+        for meta in existing_store.glob("*.json"):
+            record = _read_record_at(existing_store, meta.stem)
+            if not record or _expired(record, _now()) or not replaces(record):
+                continue
+            try:
+                with _session_lock(existing_store, record["id"]):
+                    # Re-read under the lock: a part may have completed it since the scan.
+                    current = _read_record_at(existing_store, record["id"])
+                    if current is None or _expired(current, _now()) or not replaces(current):
+                        continue
+                    _drop(existing_store, current["id"], vault_root)
+            except Timeout:
+                # A part is being written to it now, so its sender is still there: that session stays.
+                continue
+            except (OpError, OSError, sqlite3.Error):
+                # The new open goes on and counts what remains; expiry retires the older session as before.
+                log.warning("a superseded upload session could not be retired", exc_info=True)
+                continue
+            retired.append(current)
+    for record in retired:
+        _end_ticket_arrival(record, vault_root, state="failed", code="UPLOAD_SESSION_SUPERSEDED",
+                            reason="a newer upload of the same file to the same place replaced this one, "
+                                   "so nothing was kept from it")
+
+
+def _open_sessions(
+    vault_root: Path, now: float, *, binding: str | None = None, replaces: Callable[[dict], bool] | None = None,
+) -> tuple[int, int, int]:
+    """Count `binding`'s live sessions, sum the bytes every receiving session has still to send, and the reclaimable.
+
+    Those unsent bytes are already promised to the vault's volume, so every room check subtracts them. A session
+    that `replaces` matches is one the new open will retire: it takes no slot and promises no bytes, and the bytes
+    it has received come back as free bytes, which the last figure sums.
     """
     live = 0
     unsent = 0
+    reclaimed = 0
     # The legacy flat directory stays readable by previous workers. Delegated
     # receipts live outside this scan, and cleanup stays outside the create lock.
     for existing_store in _existing_stores(vault_root):
@@ -748,12 +812,15 @@ def _open_sessions(vault_root: Path, now: float, *, binding: str | None = None) 
             record = _read_record_at(existing_store, meta.stem)
             if not record or record.get("state") not in _LIVE or _expired(record, now):
                 continue
+            existing = Session(existing_store, record)
+            if replaces is not None and replaces(record):
+                reclaimed += _part_size(existing.part)
+                continue
             if binding is not None and record.get("binding") == binding:
                 live += 1
             if record.get("state") == RECEIVING:
-                existing = Session(existing_store, record)
                 unsent += max(int(record.get("length") or 0) - existing.offset(), 0)
-    return live, unsent
+    return live, unsent, reclaimed
 
 
 def _bound_session_id(ticket_sha256: str) -> str:
@@ -765,7 +832,7 @@ def _create_locked(
     source_handoff: dict[str, Any] | None, recover_open: bool,
 ) -> tuple[Session, str]:
     now = _now()
-    live, reserved = _open_sessions(vault_root, now, binding=binding)
+    live, reserved, _ = _open_sessions(vault_root, now, binding=binding)
     if live >= MAX_LIVE_PER_BINDING:
         raise SessionError(
             "UPLOAD_SESSION_QUOTA",
@@ -924,7 +991,9 @@ def _vault_upload_room(vault_root: Path, *, reserve: bool = False):
         raise SessionError(error.code, error.message, 503, retry_headers(error)) from error
 
 
-def require_commit_room(vault_root: Path, length: int, target: dict[str, Any]) -> None:
+def require_commit_room(
+    vault_root: Path, length: int, target: dict[str, Any], *, replaces: Callable[[dict], bool] | None = None,
+) -> None:
     """Before a Cloud session ticket is spent, fence the peak its commit reserves (add-cloud-upload-sessions D6).
 
     `reserve_commit` charges `allocated(length) * copies` at commit; the same peak is required
@@ -937,14 +1006,15 @@ def require_commit_room(vault_root: Path, length: int, target: dict[str, Any]) -
     A held session's file reaches the vault through a save that copies it at least twice and checks no
     room on a Cloud cell: the save that redeems the hold, or the save on arrival of a destination. A
     session without a hold, such as a Source that commits itself, copies only its commit's stages.
+    `replaces` matches the older sessions that this one's open retires, whose room counts as free.
     """
     if not media_capacity.managed_allocations(vault_root):
         copies = commit_copy_count(vault_root, target)
         if target.get("hold"):
             # A hold's save spools the file to TMPDIR (the vault's volume on a cell), then copies that into a stage.
             copies = max(2, copies)
-        _, unsent = _open_sessions(vault_root, _now())
-        room = shutil.disk_usage(vault_root).free - unsent
+        _, unsent, reclaimed = _open_sessions(vault_root, _now(), replaces=replaces)
+        room = shutil.disk_usage(vault_root).free + reclaimed - unsent
         if length * (copies + 1) > room:
             largest = max(room, 0) // (copies + 1)
             raise SessionError(

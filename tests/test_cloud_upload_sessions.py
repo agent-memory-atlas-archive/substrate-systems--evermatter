@@ -377,16 +377,16 @@ def test_held_handles_keep_the_broker_cap_when_sessions_are_off(plain_cell):
         fetch_budget().validate_content_length(FetchBudget().max_file_bytes + 1)
 
 
-def _open_request(token):
-    """The session open that a client sends through the gateway for `DATA` with this ticket."""
+def _open_request(token, data=DATA, filename="recording.bin"):
+    """The session open that a client sends through the gateway for `data` with this ticket."""
     return {
         "Authorization": f"Bearer {token}",
         "Tus-Resumable": upload_sessions.TUS_VERSION,
-        "Upload-Length": str(len(DATA)),
+        "Upload-Length": str(len(data)),
         "Upload-Metadata": ",".join(
             f"{field} {base64.b64encode(value.encode()).decode()}"
-            for field, value in (("filename", "recording.bin"),
-                                 ("sha256", hashlib.sha256(DATA).hexdigest()))),
+            for field, value in (("filename", filename),
+                                 ("sha256", hashlib.sha256(data).hexdigest()))),
     }
 
 
@@ -673,7 +673,9 @@ def test_a_session_that_fits_alone_is_refused_beside_an_open_sessions_unsent_byt
     key, app, vault = session_cell
     free = _vault_free_bytes(monkeypatch, vault)
     first = _run(app, lambda client: _prepare(client, key, len(DATA), lane="evidence", hold=None))
-    second = _run(app, lambda client: _prepare(client, key, len(DATA), lane="evidence", hold=None))
+    # Another file name: the same file sent to the same place again would supersede the first session instead.
+    second = _run(app, lambda client: _prepare(
+        client, key, len(DATA), lane="evidence", hold=None, filename="other.bin"))
     with httpx.Client(transport=_SessionGateway(key, app)) as client:
         opened = client.post(SESSIONS_URL, headers=_open_request(first["token"]))
     assert opened.status_code == 201, opened.text
@@ -681,6 +683,52 @@ def test_a_session_that_fits_alone_is_refused_beside_an_open_sessions_unsent_byt
     # The second held file needs its parts and its save's two copies, which fit alone; the first's unsent parts take the rest.
     free["bytes"] = 4 * len(DATA) - 1
     with httpx.Client(transport=_SessionGateway(key, app)) as client:
-        created = client.post(SESSIONS_URL, headers=_open_request(second["token"]))
+        created = client.post(SESSIONS_URL, headers=_open_request(second["token"], filename="other.bin"))
     assert created.status_code == 507, created.text
     assert created.json()["code"] == "UPLOAD_SESSION_NO_SPACE"
+
+
+def test_a_second_open_of_the_same_file_supersedes_the_older_receiving_session(session_cell, monkeypatch):
+    """Catches an abandoned send that keeps its slot and room for a day, so the retry of that file is refused."""
+    from evermatter import state_paths
+
+    key, app, vault = session_cell
+    free = _vault_free_bytes(monkeypatch, vault)
+    gateway_base = UPLOAD_URL.removesuffix("/upload")
+    other_data = os.urandom(len(DATA))
+
+    def opened(data=DATA, filename="recording.bin"):
+        descriptor = _run(app, lambda client: _prepare(
+            client, key, len(data), lane="evidence", hold=None, filename=filename,
+            expected_sha256=hashlib.sha256(data).hexdigest()))
+        assert "token" in descriptor, descriptor
+        with httpx.Client(transport=_SessionGateway(key, app)) as client:
+            created = client.post(SESSIONS_URL, headers=_open_request(descriptor["token"], data, filename))
+        assert created.status_code == 201, created.text
+        return created.headers["location"], created.headers[upload_sessions.SECRET_HEADER]
+
+    def head(session):
+        location, secret = session
+        with httpx.Client(transport=_SessionGateway(key, app)) as client:
+            return client.head(gateway_base + location, headers={
+                "Tus-Resumable": upload_sessions.TUS_VERSION, upload_sessions.SECRET_HEADER: secret}).status_code
+
+    abandoned = opened()
+    # The abandoned send got its first part in before its sandbox reset.
+    with httpx.Client(transport=_SessionGateway(key, app)) as client:
+        sent = client.patch(gateway_base + abandoned[0], content=DATA[:1024], headers={
+            "Tus-Resumable": upload_sessions.TUS_VERSION, "Upload-Offset": "0",
+            "Content-Type": "application/offset+octet-stream", upload_sessions.SECRET_HEADER: abandoned[1]})
+    assert sent.status_code == 204, sent.text
+    # The binding's other three slots: the same file under another name, and another file under the same name.
+    kept = [opened(filename="other.bin"), opened(data=other_data), opened(filename="third.bin")]
+
+    # Room for the retry's parts and its save's two copies beside the three kept sessions' unsent parts,
+    # but not beside the abandoned session's unsent parts as well; and every slot of the binding is taken.
+    free["bytes"] = 3 * len(DATA) + 3 * len(DATA)
+    retried = opened()
+
+    abandoned_id = abandoned[0].removeprefix(upload_sessions.SESSIONS_PATH + "/")
+    assert head(abandoned) == 404
+    assert not list(state_paths.vault_state_dir(vault).rglob(f"{abandoned_id}.part"))
+    assert [head(session) for session in [*kept, retried]] == [200, 200, 200, 200]

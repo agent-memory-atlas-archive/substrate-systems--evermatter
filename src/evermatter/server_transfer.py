@@ -2203,12 +2203,15 @@ async def _serve_session_create(
     session_max_bytes: int,
     precheck_commit_room: bool,
     bound_ticket: bool = False,
+    supersede_older: bool = False,
 ) -> Response:
     """POST /upload/sessions after the caller's credential or proof check (add-cloud-upload-sessions).
 
-    `precheck_commit_room` is the Cloud gate (D6): `claim_upload` spends the ticket, so the
-    commit-peak room check runs inside `admit`, before that spend. A personal server keeps its
-    late checks, which already settle a spent ticket's status.
+    `precheck_commit_room` is the Cloud gate (D6): `claim_upload` spends the ticket, so the commit-peak
+    room check runs inside `admit`, before that spend; a personal server keeps its late checks, which
+    already settle a spent ticket's status. With `supersede_older`, a Cloud cell's open retires an older
+    receiving session of the same binding, digest and target, whose room that check counts as free; a
+    personal server keeps every open session until it expires.
     """
     declared = _header_count(request.headers.get("upload-length", ""))
     metadata = _tus_metadata(request.headers.get("upload-metadata", ""))
@@ -2385,7 +2388,9 @@ async def _serve_session_create(
         if (answer := await _room_refused(vault_root, declared)) is not None:
             raise _AllowanceSessionError(answer)
         if precheck_commit_room:
-            await run_in_threadpool(upload_sessions.require_commit_room, vault_root, declared, target)
+            await run_in_threadpool(
+                upload_sessions.require_commit_room, vault_root, declared, target,
+                replaces=upload_sessions.supersedes(ticket_record["binding"], sha256, target))
 
     async def refused(code: str, reason: str, status: int, *, before_record: bool = False,
                       **headers: str) -> JSONResponse:
@@ -2445,6 +2450,7 @@ async def _serve_session_create(
             max_bytes=session_max_bytes,
             source_handoff=ticket["source_handoff"] if ticket is not None else None,
             recover_open=bound_ticket,
+            supersede=supersede_older,
         )
     except preserve_module.PreserveError as exc:
         return await refused(exc.code, exc.reason, 400)
@@ -2644,6 +2650,7 @@ def register_cloud_upload_session_routes(mcp_app: FastMCP, *, vault_root: Path) 
             return await _serve_session_create(
                 vault_root, request, token=ticket, delegated=True, lane=None,
                 credential_binding=None, session_max_bytes=session_max_bytes, precheck_commit_room=True,
+                supersede_older=True,
             )
 
     @mcp_app.custom_route(

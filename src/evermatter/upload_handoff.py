@@ -1047,9 +1047,13 @@ ALREADY_OPEN = "An upload of this file is already open here: run the send line t
 ALL_SENT = "That upload already has all its bytes: run the check line."
 
 
+SESSION_REFUSAL_HEADER = "Exomem-Upload-Refusal"
+SESSION_AUTHORITY_ENDED = "UPLOAD_SESSION_AUTHORITY_ENDED"
+
+
 def _session_steps(
     endpoint: str, *, lane: str, size: int, digest: str, filename: str | None, last: str, arrival: str,
-    end_states: str = "", destination: dict | None = None, hold: bool = False,
+    end_states: str = "", destination: dict | None = None, hold: bool = False, cloud: bool = False,
 ) -> list[dict]:
     """The curl steps that send a file in parts through an upload session, for a client with only a shell.
 
@@ -1099,6 +1103,20 @@ def _session_steps(
     stop = "{ printf '%s\\n' \"$r\" >&2; exit 1; }"
     arrival = f" {arrival}" if arrival else ""
     end_states = f" {end_states}" if end_states else ""
+    keep_open = ('echo "The server cannot say yet whether the upload open here is still open (HTTP $c): '
+                 'run this line again in a minute." >&2; exit 1')
+    closed = "401|404|410) ;; "
+    if cloud:
+        # A gateway that cannot reach the session might still answer 401 or 404.
+        # Only its explicit refusal proves that a kept Cloud secret cannot work again.
+        legacy, renamed = (name.lower() for name in wire_headers.spellings(SESSION_REFUSAL_HEADER))
+        ended = SESSION_AUTHORITY_ENDED
+        closed = (
+            f'401) a=$(printf %s "$r" | h {legacy}); b=$(printf %s "$r" | h {renamed}); '
+            f'case "$a:$b" in {ended}:|:{ended}|{ended}:{ended}) ;; *) {keep_open};; esac;; '
+            # A bare 404 or 410 may be the gateway's, not the session's: retry rather than name a new handoff.
+            f"404|410) {keep_open};; "
+        )
     fill = "Replace <token> with this reply's `token`" + (" and <file> with the file's path" if filename is None else "")
     if lane in upload_tokens.UPLOAD_LANES:
         # The lanes that `evermatter attach` sends; it refuses an import ticket.
@@ -1119,8 +1137,8 @@ def _session_steps(
                   f"refusal leaves it unspent, so fix what its `reason` names and open again.{arrival}{instead}"),
          # A rerun after an interruption resumes: while the kept upload still answers, the line spends no token.
          # Only 401, 404 or 410 drop the kept files: 404 and 410 say the upload is gone, and a 401 refuses the kept
-         # secret itself (the Cloud gateway answers it for a dead capsule or login), so it can never work again.
-         # Every other answer keeps them, because a live upload's secret cannot be recovered once its file is gone.
+         # secret itself, so it can never work again. On Cloud only a 401 with the gateway's own authority-ended
+         # marker drops them; a bare 401, 404 or 410 may be the gateway's. Every other answer keeps them, because a live upload's secret cannot be recovered once its file is gone.
          # Only the statuses that HTTP defines as "try later" (RFC 9110, RFC 6585), and the 409 of a session that is
          # busy or committing, say to run the line again. Any other refusal repeats on every rerun, so it names a
          # new handoff run from another directory, where no kept upload stands in its way.
@@ -1133,9 +1151,8 @@ def _session_steps(
                    "c=$(printf '%s\\n' \"$r\" | tail -n 1); "
                    'o=$(printf %s "$r" | h upload-offset); n=$(printf %s "$r" | h upload-length); '
                    f'case "$c" in 2??) if [ -n "$o" ] && [ "$o" = "$n" ]; then echo {shlex.quote(ALL_SENT)}; '
-                   f"else echo {shlex.quote(ALREADY_OPEN)}; fi; exit 0;; 401|404|410) ;; "
-                   "408|409|423|425|429|5??) echo \"The server cannot say yet whether the upload open here is still "
-                   "open (HTTP $c): run this line again in a minute.\" >&2; exit 1;; "
+                   f"else echo {shlex.quote(ALREADY_OPEN)}; fi; exit 0;; {closed}"
+                   f"408|409|423|425|429|5??) {keep_open};; "
                    "*) echo \"The server refuses the upload open here (HTTP $c), and running this line again gets "
                    "the same answer: ask upload_files for a new handoff and run its lines from another directory.\" "
                    ">&2; exit 1;; esac; fi; "
@@ -1433,7 +1450,7 @@ def prepare_upload(
                 arrival = "The server keeps the Source as its last part arrives."
             steps = _session_steps(endpoint, lane=lane, size=size_bytes, digest=expected, filename=filename, last=last,
                                    arrival=arrival, end_states=_STATUS_ENDINGS if saved_to is not None else "",
-                                   destination=saved_to, hold=resumable_hold)
+                                   destination=saved_to, hold=resumable_hold, cloud=route is not None)
             if lane == held_uploads.IMPORT_LANE:
                 steps.append(_import_steps(token, endpoint)[1])
             elif resumable_hold and saved_to is None:

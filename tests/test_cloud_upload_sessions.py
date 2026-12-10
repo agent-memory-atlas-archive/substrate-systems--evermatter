@@ -239,6 +239,10 @@ def test_paths_headers_prefixes_and_ids_equal_the_contract():
     assert contract["paths"]["create"] == upload_sessions.SESSIONS_PATH
     assert contract["paths"]["session"] == upload_sessions.SESSIONS_PATH + "/{id}"
     assert contract["headers"]["session_secret"] == upload_sessions.SECRET_HEADER
+    ended = contract["session_authority_ended"]
+    assert ended["status"] == 401
+    assert ended["header"] == upload_handoff.SESSION_REFUSAL_HEADER
+    assert ended["code"] == upload_handoff.SESSION_AUTHORITY_ENDED
     assert (contract["headers"]["origin_proof"], contract["headers"]["route_capsule"], contract["headers"]["cell_ticket"]) == (
         cloud_origin.ORIGIN_HEADER, cloud_origin.ROUTE_HEADER, cloud_origin.TICKET_HEADER)
     assert [(envelope["envelope_prefix"], envelope["ticket_prefix"]) for envelope in contract["envelopes"]] == [
@@ -648,7 +652,7 @@ class _GatewayListener(BaseHTTPRequestHandler):
                     reason="the reply's steps are POSIX shell lines that run curl")
 def test_the_served_lines_carry_the_composite_secret_through_the_gateway_to_committed(
         session_cell, tmp_path, monkeypatch):
-    """Catches served lines that break on the gateway's long composite secret or on its two header spellings."""
+    """Catches a transient gateway refusal losing the only copy of the session secret."""
     key, app, _ = session_cell
     original = tmp_path / "recording.bin"
     original.write_bytes(DATA)
@@ -657,17 +661,30 @@ def test_the_served_lines_carry_the_composite_secret_through_the_gateway_to_comm
     monkeypatch.chdir(shell)
     descriptor = _run(app, lambda client: _prepare(client, key, len(DATA)))
     steps = {step["step"]: step for step in descriptor["next"]}
-    listener = type("Listener", (_GatewayListener,), {"gateway": _SessionGateway(key, app, spellings=("legacy", "renamed"))})
+    gateway = _SessionGateway(key, app, spellings=("legacy", "renamed"))
+    forward = gateway.handle_request
+    head_refusal = None
+
+    def handle(request):
+        if head_refusal is not None and request.method == "HEAD":
+            status, headers = head_refusal
+            return httpx.Response(status, headers=headers)
+        return forward(request)
+
+    monkeypatch.setattr(gateway, "handle_request", handle)
+    listener = type("Listener", (_GatewayListener,), {"gateway": gateway})
     server_ = ThreadingHTTPServer(("127.0.0.1", 0), listener)
     thread = threading.Thread(target=server_.serve_forever, daemon=True)
     thread.start()
     base = "http://{}:{}".format(*server_.server_address)
 
-    def run(line, **values):
+    def run(line, *, exit_code=0, **values):
         line = line.replace(UPLOAD_URL.removesuffix("/upload"), base)
         for name, value in values.items():
             line = line.replace(f"<{name}>", value)
-        return subprocess.run(["sh", "-c", line], capture_output=True, text=True, timeout=120, check=True).stdout
+        result = subprocess.run(["sh", "-c", line], capture_output=True, text=True, timeout=120)
+        assert result.returncode == exit_code, (result.stdout, result.stderr)
+        return result.stdout
 
     try:
         opened = run(steps["open"]["shell"], token=descriptor["token"])
@@ -675,6 +692,18 @@ def test_the_served_lines_carry_the_composite_secret_through_the_gateway_to_comm
         [header] = (shell / ".evermatter-upload").glob("*.h")
         # The composite secret: the session capsule as hex, a colon, then the cell secret.
         assert len(header.read_text().split(": ", 1)[1].strip()) > 1000
+        location = header.with_suffix("")
+        kept = (location.read_bytes(), header.read_bytes())
+        for head_refusal in (
+            (401, {}),
+            (404, {}),
+            (401, {"Exomem-Upload-Refusal": "UPLOAD_SESSION_AUTHORITY_ENDED",
+                   "Evermatter-Upload-Refusal": "conflicting-value"}),
+        ):
+            run(steps["open"]["shell"], token=descriptor["token"], exit_code=1)
+            assert (location.read_bytes(), header.read_bytes()) == kept, head_refusal
+            assert len(gateway.cell_tickets) == 1, head_refusal
+        head_refusal = None
         sent = run(steps["send"]["shell"], file=str(original))
         assert sent.strip() == f"sent {len(DATA)} of {len(DATA)} bytes"
         deadline = time.monotonic() + 60

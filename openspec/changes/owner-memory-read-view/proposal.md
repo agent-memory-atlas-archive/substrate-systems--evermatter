@@ -15,10 +15,12 @@ The connector ceiling already gives every read path one content floor that appli
 - **Membership is policy data.** One governance scope declares `serves_view: owner_memory`. Its selectors decide which pages the view admits. A read under a view that no scope serves refuses with `READ_VIEW_UNDECLARED`.
 - **The kernel enforces the view before ranking.** The view joins the connector ceiling, so every read path applies it before ranking, counting and release. The view also binds the owner and a vault with no connector configuration.
 - **Outside pages are absent.** A read under a view answers as the same read of the vault without the pages outside the view. An outside path refuses as a missing path.
-- **Writes stay inside the view.** A write under a view creates or changes only pages of the view's scope. Other writes refuse.
+- **Writes stay inside the view.** A view only narrows writes. A write under a view must be one that the caller could make without the view, and its page must lie in the view scope.
+- **Other commands refuse under a view.** `govern_memory`, `maintain_memory` and `capture_source` refuse with `READ_VIEW_UNSUPPORTED`.
 - **Echo and discovery.** Each reply under a view carries the view in the result `_meta`. The service contract lists the `read_views` feature and the kinds that the cell serves.
 - **A narrow view reads only its own vectors.** On a `service-v1` cell, a search with a small admitted set reads only the admitted vector rows. It reads them by primary key.
 - **Default-off and soft-fail.** Nothing changes until a caller sends the key. A refused view never falls back to a full read. To roll back, a caller stops sending the key. The capability runs no model.
+- **The declaration has effects for every caller.** On a vault with no governance policy, the declared scope makes the policy non-empty. Non-owner connectors then become restricted writers. An older release cannot compile the scope field, so an upgrade barrier stops an automated rollback.
 - Add a user note.
 
 Not in this change:
@@ -41,6 +43,7 @@ Not in this change:
 - Read leaves that release, walk or point at pages: no new seam. Each one already reads the ceiling. The audit covers every owner fast path.
 - `embedding_index.py`: the narrow vector read.
 - `cell_identity.py`: the feature and the served kinds in the service contract.
-- `cli_ops.py`: three refusal codes.
+- `cli_ops.py`: four refusal codes.
+- `infra/contracts/upgrade-barriers-v1.json`: one one-way `cell` entry.
 - Tests: the store visibility parity harness gains a view arm through the MCP door.
 - Cost: admission tests one scope membership per page. The result is memoized per request and by policy fingerprint (`governance/membership.py:1-9`). The change adds no stored state, index or migration.

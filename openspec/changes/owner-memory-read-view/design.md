@@ -40,6 +40,8 @@ The MCP wrapper opens the per-call `request_scope` (`command_surface.py:1119-114
 
 An unknown kind, a reserved kind or a value that is not a non-empty string refuses with `READ_VIEW_UNKNOWN` before the leaf runs.
 
+A command accepts a view only when its declaration lists the `read_views` feature (D8). The wrapper refuses the key on any other command with `READ_VIEW_UNSUPPORTED`, before the leaf runs. The read commands and the note writes of D6 declare the feature. `govern_memory`, `maintain_memory` and `capture_source` do not, so they refuse under a view. A new command refuses under a view until its author declares the feature and adds its D10 sample.
+
 Today only `mcp_idempotency_key` reads request metadata, and it reads only its own key (`command_surface.py:1398-1404`). A release before this change therefore ignores the view key and answers a full owner read. D8 gives the caller the means to detect that.
 
 ### D2. A metadata key, not a tool argument
@@ -60,22 +62,38 @@ A scope gains one optional field, `serves_view`, beside the closed scope fields 
 
 C4: the view kinds are protocol tokens that the service contract fixes, like the service feature names (`cell_identity.py:52`). They are not a content category set, so they do not belong in a vocabulary registry. What a vault counts as owner memory is data: the scope's selectors.
 
-### D4. The view joins the connector ceiling
+### D4. The view joins the connector ceiling through one accessor
 
-Today the ceiling is a set of denied scopes. `permits_scopes(denied, scopes)` admits a scope set that shares no denied scope (`governance/connector_boundary.py:560-562`).
+Today the ceiling is a set of denied scopes. `permits_scopes(denied, scopes)` admits a scope set that shares no denied scope (`governance/connector_boundary.py:560-562`). Each reader builds that set itself: it calls `snapshot(root, compiled)` and then `denied_scopes(who)`.
 
-The ceiling becomes one value that holds the denied scopes and, under a view, the required view scope:
+The ceiling becomes one value that holds the denied scopes and, under a view, the required view scope. One accessor in `connector_boundary` returns it for a principal. `denied_scopes` becomes private to that accessor, so a new reader cannot build a ceiling without the view.
 
 1. `permits_scopes` also requires the view scope in the page's scope set.
 2. `_ceiling_gate` admits on an empty ceiling only when no view is bound (`:463-468`).
 3. `unrestricted` and `release_view` return false under a view, also when no connector configuration exists (`:305-308, 341-346`). `egress.unrestricted_content_access` follows (`governance/egress.py:2214-2217`).
 4. `cache_identity`, `ceiling_identity` and `admission_identity` include the view (`:301-338`). Every verdict and result cache keyed on them splits by view.
 
+At `da992393af`, these readers build a ceiling and move to the accessor:
+
+- inside `connector_boundary`: the identities (`:321, 338`), `unrestricted` (`:344`), `decide_scopes` (`:365-381`), `permits` (`:420`), `permits_filter` (`:446`), `_scope_sets_filter` (`:492`) and `write_ceiling` (`:615`);
+- structured collection rows, through `decide_scopes` (`collection_store/governance.py:1999-2012, 3287`);
+- `governance/egress.py:3161-3162` and `:10349-10359`;
+- `vocabulary_auxiliaries.py:424-425`.
+
+Three more readers test only whether a connector configuration exists: `state_migration.py:877` and `vault_portability.py:1196, 1261`. They serve maintenance and portability commands, which refuse under a view (D1).
+
 In store mode, `release_basis` takes `filtering` from `restricted_release_filter` and `denied` from `admission_identity` (`governance/egress.py:9604-9668`). `scope_set_level` calls `permits_scopes` (`:9733-9741`). The admitted view fills `LEVEL_FULL` for a caller that does not filter (`governance/admitted_view.py:150-155`), and its kept cuts key on the view's values (`:71-76`). With the ceiling value above, a caller under a view filters, so the store path needs no separate branch. In file mode, `file_mode_restricted_caller` reads `unrestricted` and `unrestricted_content_access` (`governance/egress.py:9815-9831`), so it routes a view caller to the restricted path.
 
 The implementer audits every owner fast path that decides disclosure. At `da992393af`, `git grep` finds 36 references to `unrestricted_content_access` in 18 files, and 28 lines in 20 files that compare an audience with `OWNER_AUDIENCE`.
 
+A caller under a view is a filtering caller, the owner included. In store mode it therefore takes the effects that the kernel names for a filtering caller (`openspec/specs/governance-kernel/spec.md:1294`). Two matter to a service caller:
+
+- A page with a pending derivation is absent until the pass derives it (`:1322-1336`). A note that the caller has just written can be absent from its next search.
+- A whole-vault maintenance mode receives the owner-only refusal (`:1352`). D1 already refuses maintenance under a view.
+
 ### D5. Enforcement on each read path
+
+Owner memory alone would need only `find`'s `admit_path`, because the owner may read every page without a view. The floor still covers every path. It is built for the member and public-knowledge views that come next, where one missed path leaks.
 
 | Path | Where the view applies, before ranking or release |
 |---|---|
@@ -83,29 +101,34 @@ The implementer audits every owner fast path that decides disclosure. At `da9923
 | `search_memory`, `ask_memory` | `caller_admission`, then `admitted_paths`, before the lanes and the corpus statistics (`find.py:765-786, 1677-1689`). The vector `_top_admitted` (`embedding_index.py:1137`), the unit lane (`:3880-3910`) and relation filters with `keep=admit_path` (`find.py:2269`). |
 | Passage search | Refuses under any view with `PASSAGE_AUTHORITY_REQUIRED`, because it requires whole-namespace authority (`passage_evidence.py:506-517`). |
 | `recall_context`, `activate_context` | `activation.py:82`, `context_views.py:315`, `context_pack.py:1367`. A shared derived item, such as a map, a profile, a brief or a `user_summary` count, is served only when every contributing page is admitted. |
+| Structured collection rows | `_scopes_decision` through `decide_scopes` (`collection_store/governance.py:1999-2012`). |
 | Walks: `browse_memory`, `viewer_map`, `connect_memory`, listings | `release_walk_filter` and the cut release filter (`governance/egress.py:9297`, `list_directory.py:194`, `overview.py:137, 454`). Counts cover the admitted walk only. |
 | Pointers | The reference gate (`governance/egress.py:9277`) strips links, relation targets, `superseded_by`, citations and sources that name outside pages. A rank feature that reads another page reads admitted pages only, or stays off under a view. |
 | Continuations | The token binds its view. The context-view binding digest includes it (`context_views.py:318`), and so do the encode and the check (`record_formats.py:4247-4376`). A token under another view, or under none, refuses as an invalid token. |
 
-### D6. Writes under a view stay in the view scope
+### D6. A view only narrows writes
 
-`write_ceiling` returns no ceiling for an owner with no connector restriction (`governance/connector_boundary.py:600-625`). Under a view it returns a ceiling whose writable scope is the view scope, intersected with the connector's writable scopes when a connector entry exists.
+A view never admits a write that the same caller could not make without the view. Under a view, a write must pass two checks:
 
-Today a restricted writer creates only in a capture folder (`_target_admitted`, `:664-667`). Under a view, a create is also admitted when the proposed page belongs to the view scope. A write whose resulting page falls outside the view scope refuses with `READ_VIEW_WRITE_OUTSIDE`. The kernel decides it from the proposed page alone. A target that exists outside the view keeps the existing answer, `WRITE_REFUSED: target is unavailable` (`cli_ops.py:304-307`), so a write never reveals an outside page.
+1. The write ceiling that the caller has without the view admits it. For an owner with no connector restriction, `write_ceiling` returns none (`governance/connector_boundary.py:600-625`), so the owner passes. A restricted writer still creates only in a capture folder (`_target_admitted`, `:664-667`).
+2. The resulting page belongs to the view scope. The kernel decides it from the proposed page alone.
+
+A write that passes the first check and fails the second refuses with `READ_VIEW_WRITE_OUTSIDE`. A write that fails the first check keeps its existing refusal. A target that exists outside the view keeps the existing answer, `WRITE_REFUSED: target is unavailable` (`cli_ops.py:304-307`), so a write never reveals an outside page.
 
 ### D7. Refusal codes
 
-The three codes go through the one status map (`cli_ops.http_status_for`, `cli_ops.py:628-638`) and the coded-refusal path (`public_refusal`, `cli_ops.py:600-613`). Each takes the default status, 400.
+The four codes go through the one status map (`cli_ops.http_status_for`, `cli_ops.py:628-638`) and the coded-refusal path (`public_refusal`, `cli_ops.py:600-613`). Each takes the default status, 400.
 
 - `READ_VIEW_UNKNOWN`: the value is not a served kind.
 - `READ_VIEW_UNDECLARED`: no scope serves the kind. The cell never answers an empty result instead, because a caller cannot tell an empty view from an undeclared one.
 - `READ_VIEW_WRITE_OUTSIDE`: see D6.
+- `READ_VIEW_UNSUPPORTED`: the command does not declare `read_views` (D1).
 
 ### D8. The reply echoes the view, and discovery lists the kinds
 
 Each successful reply under a view carries `io.exomem/read_view` in the result `_meta`. Result `_meta` keeps every tool output schema unchanged. The page budget reserves its bytes, as it reserves the SDK's server stamp (`record_page.py:60-72`).
 
-The service contract builds its features from command declarations (`cell_identity.py:45-59`, key at `capabilities.py:16`). The read commands declare the feature `read_views`. The contract adds a `read_views` list of the kinds that the release serves.
+The service contract builds its features from command declarations (`cell_identity.py:45-59`, key at `capabilities.py:16`). The read commands and the note writes of D6 declare the feature `read_views`. The contract adds a `read_views` list of the kinds that the release serves.
 
 A caller that needs a view requires the feature when it opens a session. It treats a reply without the matching echo as unconfirmed and does not use it. This guards against a release that ignores the key (D1).
 
@@ -122,10 +145,10 @@ The test extends the store visibility parity harness. It reuses the registry inv
 The view arm differs in three ways:
 
 1. It calls a started server through an MCP client session, with the key in the request metadata. `tests/test_membench_tool_selection_canonical.py:467-509` shows the session pattern.
-2. Its fixture holds owner-memory notes, compiled notes and captured Sources with passages. Relations, supersession and links cross the view boundary. Each outside page carries a unique canary in its title, body, tags and slug.
+2. Its fixture holds owner-memory notes, compiled notes, captured Sources with passages and structured collection rows. Some collection rows lie outside the view. Relations, supersession and links cross the view boundary. Each outside page and row carries a unique canary in its title, body, tags and slug.
 3. Its arguments are hostile. They include outside canaries as queries, outside paths, unit refs, `relation_of` values, anchors and tags of outside pages. They also include a continuation token minted without the view.
 
-Equality with the reduced vault proves that outside pages were never ranked. It fails when outside pages move corpus statistics, graph features or counts.
+Equality with the reduced vault proves that outside pages were never ranked. It fails when outside pages move corpus statistics, graph features or counts. As for any filtering caller, the only allowed differences are the kernel's named effects and exceptions (`openspec/specs/governance-kernel/spec.md:1294`).
 
 ## Risks / Trade-offs
 
@@ -133,16 +156,20 @@ Equality with the reduced vault proves that outside pages were never ranked. It 
 - With no connector configuration, `unrestricted` returns true today. → D4 makes the view independent of a connector snapshot.
 - A memory note filed outside the scope is invisible to the view: a miss, not a leak. → D6 keeps writes under the view inside the scope.
 - A release before this change ignores the key and answers a full read. → The caller requires the feature and checks the echo (D8).
+- The declared scope makes an empty policy non-empty for every caller. → Migration step 2 and the user note state the effects.
+- A release before this change cannot compile a policy that names `serves_view`. → An upgrade barrier stops an automated rollback across it (Migration Plan).
 - Under a view, shared derived items with an outside contributor are withheld. A recall under a view can carry less context. → Accepted: a partial derived item would leak outside content.
 - Admission adds one membership test per page. → It is memoized per request and by policy fingerprint.
 
 ## Migration Plan
 
 1. Release the change. A call without the key behaves as before.
-2. The owner declares one scope with `serves_view: owner_memory` through `govern_memory` propose and commit.
+2. The owner declares one scope with `serves_view: owner_memory` through `govern_memory` propose and commit. On a vault with no governance policy, this scope makes the policy non-empty for every caller. The `empty` fast paths stop (`governance/policy.py:356-358`). A caller that does not resolve is refused (`collection_store/governance.py:1981-1982`). A non-owner connector becomes a restricted writer, which creates only in a capture folder (`governance/connector_boundary.py:600-616`).
 3. The service caller requires the `read_views` feature, sends the key, and checks the echo.
 
-Rollback: the caller stops sending the key. No stored data changes.
+Rollback of the caller: the caller stops sending the key. No stored data changes.
+
+Rollback of the release: an older release does not know `serves_view`. It refuses the policy compile with `unknown_field` (`governance/policy.py:222-232`). A running process keeps its last good policy. A cold start serves the blocked floor, which refuses every governed read (`governance/policy.py:973-978, 1252-1263`). The change therefore adds a one-way `cell` entry to `infra/contracts/upgrade-barriers-v1.json`, as `CONTRIBUTING.md:90-102` requires. The release automation then never rolls a cell back across it (`infra/cellctl/src/cellctl/barriers.py:80-87`). To roll back by hand, the owner first removes the scope with this release.
 
 ## Open Questions
 

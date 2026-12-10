@@ -41,6 +41,12 @@ The owner-memory view SHALL admit a page only when two conditions hold. The page
 - **WHEN** the owner commits a policy edit that adds a folder to the view scope's paths
 - **THEN** the next read under `owner_memory` admits the pages of that folder
 
+#### Scenario: The declared scope makes an empty policy non-empty
+
+- **WHEN** the owner declares the view scope on a vault that had no governance policy
+- **AND** a non-owner connector then creates a page outside a capture folder
+- **THEN** the service refuses the create, as for any restricted writer
+
 ### Requirement: A view that no scope serves refuses
 
 A read under a kind that no scope serves SHALL refuse with `READ_VIEW_UNDECLARED`. The service SHALL NOT answer it with an empty result, because a caller cannot tell an empty view from an undeclared one.
@@ -51,9 +57,25 @@ A read under a kind that no scope serves SHALL refuse with `READ_VIEW_UNDECLARED
 - **AND** a caller sends `search_memory` under `owner_memory`
 - **THEN** the service refuses with `READ_VIEW_UNDECLARED`
 
+### Requirement: A command that does not accept a view refuses under one
+
+A command SHALL accept the key only when its declaration lists the `read_views` feature. Under a view, any other command SHALL refuse with `READ_VIEW_UNSUPPORTED`, before the leaf runs. `govern_memory`, `maintain_memory` and `capture_source` SHALL NOT accept a view.
+
+#### Scenario: A policy change under a view
+
+- **WHEN** a caller sends `govern_memory` with `io.exomem/read_view` set to `owner_memory`
+- **THEN** the service refuses with `READ_VIEW_UNSUPPORTED`
+- **AND** the policy does not change
+
+#### Scenario: Maintenance and capture under a view
+
+- **WHEN** a caller sends `maintain_memory` or `capture_source` under `owner_memory`
+- **THEN** the service refuses with `READ_VIEW_UNSUPPORTED`
+- **AND** the leaf does not run
+
 ### Requirement: A view narrows every caller, the owner included
 
-A view SHALL narrow every caller, the owner included. No owner fast path, unrestricted check, empty connector ceiling or missing connector configuration SHALL release, rank or count a page outside the view. Under a view, the admitted pages SHALL be the pages that both the view and the caller's other floors admit.
+A view SHALL narrow every caller, the owner included. No owner fast path, unrestricted check, empty connector ceiling or missing connector configuration SHALL release, rank or count a page outside the view. Under a view, the admitted pages SHALL be the pages that both the view and the caller's other floors admit. Every reader that builds a connector ceiling SHALL build it through one accessor that carries the view.
 
 #### Scenario: The owner with no connector configuration
 
@@ -66,6 +88,22 @@ A view SHALL narrow every caller, the owner included. No owner fast path, unrest
 - **WHEN** a caller whose connector entry denies a scope calls a read under `owner_memory`
 - **AND** a page belongs to both the view scope and the denied scope
 - **THEN** the read does not admit that page
+
+#### Scenario: A structured collection row outside the view
+
+- **WHEN** the owner reads a structured collection under `owner_memory`
+- **AND** a row of the collection lies outside the view scope
+- **THEN** the reply holds no trace of that row
+
+### Requirement: In store mode a caller under a view is a filtering caller
+
+In store mode, a caller under a view SHALL be a filtering caller, the owner included. It SHALL take every effect and exception that the kernel names for one.
+
+#### Scenario: A just-written note waits for its derivation
+
+- **WHEN** in store mode the owner creates a note in the view scope under `owner_memory`
+- **AND** the note's derivation is still pending
+- **THEN** a search under `owner_memory` does not return the note until the pass derives it
 
 ### Requirement: Search and recall rank only admitted pages
 
@@ -130,12 +168,18 @@ Every verdict cache and result cache that keys on the caller's ceiling or admiss
 
 ### Requirement: Writes under a view stay inside the view scope
 
-Under a view, the view scope SHALL be the only writable scope. A create SHALL be admitted when the proposed page belongs to the view scope. A write whose resulting page would fall outside the view scope SHALL refuse with `READ_VIEW_WRITE_OUTSIDE`, decided from the proposed page alone. A write to an existing page outside the view SHALL refuse with the answer for an unavailable target.
+A view SHALL only narrow writes. Under a view, a write SHALL pass two checks. The caller could make it without the view. Its resulting page belongs to the view scope. A write that only the view scope check refuses SHALL refuse with `READ_VIEW_WRITE_OUTSIDE`, decided from the proposed page alone. A write that the caller could not make without the view SHALL keep its existing refusal. A write to an existing page outside the view SHALL refuse with the answer for an unavailable target.
 
 #### Scenario: A create inside the view scope
 
 - **WHEN** a caller creates a note in a folder that the view scope selects, under `owner_memory`
 - **THEN** the note is created
+
+#### Scenario: A view does not widen a restricted writer
+
+- **WHEN** a non-owner connector, which creates only in a capture folder, creates a note in the view scope under `owner_memory`
+- **AND** the note's folder is not a capture folder
+- **THEN** the service refuses the create with the connector's existing refusal
 
 #### Scenario: An edit moves a page out of the view
 
@@ -174,19 +218,20 @@ A named bound limits the size of a narrow admitted set. On a `service-v1` cell w
 
 ### Requirement: A view read equals the read of the vault without its outside pages
 
-Every registered read-only command SHALL answer under a view as the same command answers on the same vault with every outside page removed. A run driven by the command registry, on a running server, through the MCP door, SHALL prove it. A new read-only command SHALL join the run without a change to the test.
+Every registered read-only command SHALL answer under a view as the same command answers on the same vault with every outside page and row removed. A run driven by the command registry, on a running server, through the MCP door, SHALL prove it. A new read-only command SHALL join the run without a change to the test.
 
 #### Scenario: The differential run
 
-- **WHEN** the run builds a FULL vault with owner-memory notes, compiled notes and captured Sources with passages
+- **WHEN** the run builds a FULL vault with owner-memory notes, compiled notes, captured Sources with passages and structured collection rows
 - **AND** relations, supersession and links in FULL cross the view boundary
 - **AND** each outside page carries a unique canary in its title, body, tags and slug
-- **AND** the run builds TWIN, which is FULL minus every outside page
+- **AND** the run builds TWIN, which is FULL minus every outside page and collection row
 - **AND** the run calls each registered read-only command on FULL under `owner_memory`, through the MCP door
 - **AND** the arguments are hostile: outside canaries as queries, outside paths, unit refs, `relation_of` values, anchors and tags of outside pages
 - **AND** one argument set sends a continuation token minted without the view
 - **THEN** no outside canary, path, ref or hash appears in any serialized reply
 - **AND** each reply equals the same call's reply on TWIN under `owner_memory`, without call ids and timestamps
+- **AND** the only differences are the effects and exceptions that the kernel names for a filtering caller
 - **AND** the two replies hold the same items, order, scores, counts and pointers
 - **AND** each reply echoes `owner_memory`
 - **AND** the refusal for an outside path equals the refusal for a missing path

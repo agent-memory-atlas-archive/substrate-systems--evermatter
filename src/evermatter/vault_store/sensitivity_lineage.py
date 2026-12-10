@@ -24,7 +24,7 @@ import json
 import logging
 import sqlite3
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -1988,17 +1988,17 @@ def _row_seeds(conn: sqlite3.Connection, owed_rows: list[int], rules: ClaimRules
         ))
     if reverse_rows:
         # A new symmetric claim can give its target a class before the reverse edge reaches the graph.
+        reverse: set[str] = set()
         try:
-            values_by_version = typed_storage.version_values_batch(conn, reverse_rows)
+            with closing(typed_storage.iter_version_values(conn, reverse_rows)) as versions:
+                for key, values in versions:
+                    for link in reverse_rows[key]:
+                        for target in link.values(values):
+                            reverse.update(claim_keys(target))
+                    if len(reverse) > OVERLAY_ITEMS:
+                        return None
         except (typed_storage.TypedStorageError, ValueError):
             return None
-        reverse: set[str] = set()
-        for key, fields in reverse_rows.items():
-            for link in fields:
-                for target in link.values(values_by_version[key]):
-                    reverse.update(claim_keys(target))
-            if len(reverse) > OVERLAY_ITEMS:
-                return None
         seeds.update(_resolve(conn, reverse, limit=OVERLAY_ITEMS + 1))
     return seeds
 

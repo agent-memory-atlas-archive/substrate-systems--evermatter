@@ -536,6 +536,25 @@ def test_a_source_ticket_that_names_no_file_is_issued(session_cell, monkeypatch)
     assert any(step["step"] == "open" for step in descriptor["next"]), descriptor
 
 
+def test_a_nameless_source_ticket_on_a_cell_without_shared_originals_needs_twice_its_size(session_cell, monkeypatch):
+    """Catches a nameless Source ticket fenced as pooled on a cell that keeps no shared originals,
+    so a file that fits twice over is refused for a third copy its commit never makes."""
+    from evermatter import original_pool
+
+    key, app, vault = session_cell
+    assert not original_pool.enabled(vault)
+    free = _vault_free_bytes(monkeypatch, vault)
+    arguments = {"lane": "source", "size_bytes": len(DATA), "expected_sha256": hashlib.sha256(DATA).hexdigest()}
+
+    free["bytes"] = 2 * len(DATA)
+    issued = _run(app, lambda client: _tool(client, "upload_files", arguments, _mcp(key)))
+    free["bytes"] = 2 * len(DATA) - 1
+    refused = _run(app, lambda client: _tool(client, "upload_files", arguments, _mcp(key)))
+
+    assert "token" in issued, issued
+    assert "token" not in refused and "UPLOAD_SESSION_NO_SPACE" in json.dumps(refused), refused
+
+
 def test_a_session_open_reads_its_ticket_under_the_renamed_spelling(session_cell):
     """Catches a create that reads only the `x-exomem-` ticket header, so a gateway on the new spelling is refused."""
     key, app, _ = session_cell

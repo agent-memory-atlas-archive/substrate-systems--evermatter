@@ -57,15 +57,21 @@ A read under a kind that no scope serves SHALL refuse with `READ_VIEW_UNDECLARED
 - **AND** a caller sends `search_memory` under `owner_memory`
 - **THEN** the service refuses with `READ_VIEW_UNDECLARED`
 
-### Requirement: A command that does not accept a view refuses under one
+### Requirement: An operation that does not accept a view refuses under one
 
-A command SHALL accept the key only when its declaration lists the `read_views` feature. Under a view, any other command SHALL refuse with `READ_VIEW_UNSUPPORTED`, before the leaf runs. `govern_memory`, `maintain_memory` and `capture_source` SHALL NOT accept a view.
+Each door operation and typed tool SHALL declare `read_views` on its own, not through its grouped command. An operation SHALL accept the key only when it declares the feature. Under a view, any other operation SHALL refuse with `READ_VIEW_UNSUPPORTED`, before the leaf runs. On the write side, only `create_note`, `edit_note` and `supersede_note` SHALL accept a view. `govern_memory`, `maintain_memory` and `capture_source` SHALL NOT.
 
 #### Scenario: A policy change under a view
 
 - **WHEN** a caller sends `govern_memory` with `io.exomem/read_view` set to `owner_memory`
 - **THEN** the service refuses with `READ_VIEW_UNSUPPORTED`
 - **AND** the policy does not change
+
+#### Scenario: Another write operation under a view
+
+- **WHEN** a caller sends a `manage_memory` file move under `owner_memory`
+- **THEN** the service refuses with `READ_VIEW_UNSUPPORTED`
+- **AND** no file moves
 
 #### Scenario: Maintenance and capture under a view
 

@@ -40,7 +40,13 @@ The MCP wrapper opens the per-call `request_scope` (`command_surface.py:1119-114
 
 An unknown kind, a reserved kind or a value that is not a non-empty string refuses with `READ_VIEW_UNKNOWN` before the leaf runs.
 
-A command accepts a view only when its declaration lists the `read_views` feature (D8). The wrapper refuses the key on any other command with `READ_VIEW_UNSUPPORTED`, before the leaf runs. The read commands and the note writes of D6 declare the feature. `govern_memory`, `maintain_memory` and `capture_source` do not, so they refuse under a view. A new command refuses under a view until its author declares the feature and adds its D10 sample.
+An operation accepts a view only when it declares the `read_views` feature (D8). The declaration is per door operation, not per grouped command. `inspect_memory` and `manage_memory` each carry many operations, named `<area>.<action>` (`public_surface.py:1-11, 38, 62-69`). The wrapper refuses the key on any other operation with `READ_VIEW_UNSUPPORTED`, before the leaf runs.
+
+- Reads: each typed read tool, `recall_context` and each `inspect_memory` operation that has its D10 sample declare the feature.
+- Writes: only the typed note writes `create_note`, `edit_note` and `supersede_note` declare it. A later door operation for guarded note writes declares it when it ships.
+- Every other `manage_memory` operation refuses under a view. So do `govern_memory`, `maintain_memory` and `capture_source`, through their typed tools or their door operations.
+
+A new operation refuses under a view until its author declares the feature and adds its D10 sample.
 
 Today only `mcp_idempotency_key` reads request metadata, and it reads only its own key (`command_surface.py:1398-1404`). A release before this change therefore ignores the view key and answers a full owner read. D8 gives the caller the means to detect that.
 
@@ -72,6 +78,8 @@ The ceiling becomes one value that holds the denied scopes and, under a view, th
 2. `_ceiling_gate` admits on an empty ceiling only when no view is bound (`:463-468`).
 3. `unrestricted` and `release_view` return false under a view, also when no connector configuration exists (`:305-308, 341-346`). `egress.unrestricted_content_access` follows (`governance/egress.py:2214-2217`).
 4. `cache_identity`, `ceiling_identity` and `admission_identity` include the view (`:301-338`). Every verdict and result cache keyed on them splits by view.
+
+`write_ceiling` reads the accessor without the view, because D6's first check is the caller's write ceiling without the view. D6's second check applies the view scope.
 
 At `da992393af`, these readers build a ceiling and move to the accessor:
 
@@ -128,7 +136,7 @@ The four codes go through the one status map (`cli_ops.http_status_for`, `cli_op
 
 Each successful reply under a view carries `io.exomem/read_view` in the result `_meta`. Result `_meta` keeps every tool output schema unchanged. The page budget reserves its bytes, as it reserves the SDK's server stamp (`record_page.py:60-72`).
 
-The service contract builds its features from command declarations (`cell_identity.py:45-59`, key at `capabilities.py:16`). The read commands and the note writes of D6 declare the feature `read_views`. The contract adds a `read_views` list of the kinds that the release serves.
+The service contract builds its features from command declarations (`cell_identity.py:45-59`, key at `capabilities.py:16`). The operations that D1 names declare the feature `read_views`. The contract adds a `read_views` list of the kinds that the release serves.
 
 A caller that needs a view requires the feature when it opens a session. It treats a reply without the matching echo as unconfirmed and does not use it. This guards against a release that ignores the key (D1).
 
@@ -157,7 +165,7 @@ Equality with the reduced vault proves that outside pages were never ranked. It 
 - A memory note filed outside the scope is invisible to the view: a miss, not a leak. → D6 keeps writes under the view inside the scope.
 - A release before this change ignores the key and answers a full read. → The caller requires the feature and checks the echo (D8).
 - The declared scope makes an empty policy non-empty for every caller. → Migration step 2 and the user note state the effects.
-- A release before this change cannot compile a policy that names `serves_view`. → An upgrade barrier stops an automated rollback across it (Migration Plan).
+- A release before this change cannot compile a policy that names `serves_view`. → The withdrawal runbook removes the scope first (Migration Plan).
 - Under a view, shared derived items with an outside contributor are withheld. A recall under a view can carry less context. → Accepted: a partial derived item would leak outside content.
 - Admission adds one membership test per page. → It is memoized per request and by policy fingerprint.
 
@@ -169,7 +177,7 @@ Equality with the reduced vault proves that outside pages were never ranked. It 
 
 Rollback of the caller: the caller stops sending the key. No stored data changes.
 
-Rollback of the release: an older release does not know `serves_view`. It refuses the policy compile with `unknown_field` (`governance/policy.py:222-232`). A running process keeps its last good policy. A cold start serves the blocked floor, which refuses every governed read (`governance/policy.py:973-978, 1252-1263`). The change therefore adds a one-way `cell` entry to `infra/contracts/upgrade-barriers-v1.json`, as `CONTRIBUTING.md:90-102` requires. The release automation then never rolls a cell back across it (`infra/cellctl/src/cellctl/barriers.py:80-87`). To roll back by hand, the owner first removes the scope with this release.
+Rollback of the release: an older release does not know `serves_view`. It refuses the policy compile with `unknown_field` (`governance/policy.py:222-232`). A running process keeps its last good policy. A cold start serves the blocked floor, which refuses every governed read (`governance/policy.py:973-978, 1252-1263`). The release itself is not one-way: a rollback or a restore undoes it (`CONTRIBUTING.md:94-98`). The hazard is the owner's declaration. So the withdrawal runbook gains one step: remove the `serves_view` scope, with this release, before a cell is withdrawn below it (`docs/runbooks/cloud-platform-deploy.md:1085`).
 
 ## Open Questions
 

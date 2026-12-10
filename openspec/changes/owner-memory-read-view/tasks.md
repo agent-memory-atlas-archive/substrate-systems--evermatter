@@ -7,9 +7,9 @@
 ## 2. Binding, refusals and discovery
 
 - [ ] 2.1 Read and check the key in the MCP wrapper. Bind it with `with_read_view` in the request scope, and refuse `READ_VIEW_UNKNOWN` before the leaf runs. Verify: the malformed-value and reserved-kind scenarios, and a call without the key.
-- [ ] 2.4 Refuse `READ_VIEW_UNSUPPORTED` in the wrapper for a command that does not declare `read_views`. Verify: the `govern_memory`, `maintain_memory` and `capture_source` scenarios.
+- [ ] 2.4 Refuse `READ_VIEW_UNSUPPORTED` in the wrapper for an operation that does not declare `read_views`. Verify: the `govern_memory`, `maintain_memory`, `capture_source` and other `manage_memory` operation scenarios.
 - [ ] 2.2 Refuse `READ_VIEW_UNDECLARED` when no scope serves the kind. Verify: the undeclared scenario returns the refusal, not an empty result.
-- [ ] 2.3 Echo the view in the result `_meta`, and reserve its bytes in the page budget. Declare the `read_views` feature on the read commands, and add the served kinds to the service contract. Verify: a contract test and an echo test.
+- [ ] 2.3 Echo the view in the result `_meta`, and reserve its bytes in the page budget. Declare the `read_views` feature per door operation, on the operations that design D1 names, and add the served kinds to the service contract. Verify: a contract test, an echo test, and a test that lists every `manage_memory` operation that declares it.
 
 ## 3. Read paths
 
@@ -21,7 +21,7 @@
 
 ## 4. Writes
 
-- [ ] 4.1 Return a write ceiling under a view, with the view scope as the writable scope. Admit a create whose proposed page belongs to the view scope. Refuse `READ_VIEW_WRITE_OUTSIDE` for a result outside it. Verify: the three write scenarios, and that an outside target refuses as a missing one.
+- [ ] 4.1 Under a view, decide each write with two checks (design D6). First, apply the caller's write ceiling without the view, with its existing refusals. Second, refuse `READ_VIEW_WRITE_OUTSIDE` when the resulting page leaves the view scope. Verify: the write scenarios, including the restricted writer, and that an outside target refuses as a missing one.
 
 ## 5. Narrow vector read
 
@@ -36,6 +36,6 @@
 ## 7. Delivery
 
 - [ ] 7.1 Add the user note under `user-notes/`. State that the declared scope makes an empty policy non-empty for every caller, with its effects (design Migration Plan step 2). State that a note written under the view can wait for its derivation.
-- [ ] 7.4 Add the one-way `cell` entry for this change's first release to `infra/contracts/upgrade-barriers-v1.json`, with its runbook line. Verify: the barrier tests pass.
+- [ ] 7.4 Add one step to `docs/runbooks/cloud-platform-deploy.md`, beside "Never withdraw below a cell's state floor". The step removes the `serves_view` scope before a cell is withdrawn below this release.
 - [ ] 7.2 Run the full test suite and `openspec validate owner-memory-read-view --strict`.
 - [ ] 7.3 After release, confirm on a disposable cell that a service caller sees the `read_views` feature and the echo. Do not archive this change before it.

@@ -2,7 +2,7 @@
 name: evermatter-defrag
 description: 'Reconcile duplicate, stale or conflicting memory in Evermatter while keeping history: merge, supersede or leave alone. Use when the user asks to defrag, reconcile or deduplicate notes, or asks what is stale or contradictory on a topic.'
 metadata:
-  skill_contract: a73f36563919a6102f41935ef9f054b9e824237263da23b05360fdc5ca07528c
+  skill_contract: 9d299a40f131af1e2d721fa46303834df3b86ca094c2e24b342c0a664f0bfb3a
   version: "0.2.0"
 ---
 
@@ -11,7 +11,7 @@ metadata:
 This workflow builds on the `evermatter` skill. Its rules apply here and are not
 repeated. If that skill is not loaded, load it; a client that cannot load it calls
 `read_instructions(profile="compact")` for the portable rules. Before the first
-compiled-note write of the session, read [the authoring contract](references/semantic-authoring.md);
+compiled-note write of the session, read [the authoring contract](../evermatter/references/semantic-authoring.md);
 the same file sits in the `evermatter` skill's folder, and `read_instructions(section="authoring")` serves it too.
 Each call's fields are in the tool's description and in `read_instructions(topic=<tool or operation>)`.
 

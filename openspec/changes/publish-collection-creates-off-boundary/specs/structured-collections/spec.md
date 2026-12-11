@@ -2,7 +2,7 @@
 
 ### Requirement: A routine collection create keeps the admitted tenure
 
-A routine collection create SHALL keep the vault's admitted store tenure. A create is routine when its intent kind is `create`, the coordinator fence is enrolled, the intent records the marker that it expects, it supersedes no store, and it runs in the admitted store instance. A first enrolment, a create that supersedes a store, and a create in a new store instance or lineage SHALL keep the token-bound bootstrap state until initial publication is durable.
+This narrows the bootstrap sentence of "Collection store snapshots are consistent and portable", which holds checkout until initial publication is durable. A routine collection create SHALL keep the admitted tenure. A create is routine when its intent kind is `create`, the fence is enrolled, the intent records its expected marker, it supersedes no store, and it runs in the admitted store instance. Every other create SHALL keep the bootstrap state.
 
 #### Scenario: A routine create leaves the tenure admitted
 
@@ -16,17 +16,30 @@ A routine collection create SHALL keep the vault's admitted store tenure. A crea
 
 ### Requirement: Only the pending collection waits for its create
 
-While a routine create is pending, a request for the new collection SHALL refuse with `COLLECTION_STORE_BUSY` and say that its publication is finishing. Every other collection write and page write SHALL commit, and reads SHALL go on. Another create SHALL refuse with `COLLECTION_STORE_BUSY` before it writes. A served import, an export and a migration SHALL refuse with their pending-operation codes before they write. No view file of the new collection SHALL exist.
+While a routine create is pending, other collection writes, page writes and reads, title lookups included, SHALL go on. A request for the new collection SHALL refuse with the code of what it waits for: `COLLECTION_STORE_BUSY` while a copy can finish, `COLLECTION_STORE_PUBLICATION_HELD` with the owner's step while kept entries hold publication, or the failed cutover's own code. Another create, a served import, an export and a migration SHALL refuse before they write.
 
-#### Scenario: Other writes commit while a create publishes
+#### Scenario: Other writes and reads go on while a create publishes
 
 - **WHEN** a routine create is pending and its replica copy runs
 - **THEN** an append to an existing collection and a page save each commit
+- **AND** a title lookup that resolves a record of an existing collection answers
 - **AND** a request for the new collection refuses with `COLLECTION_STORE_BUSY`, and no view file of it exists
+
+#### Scenario: Kept entries make the new collection wait for the owner
+
+- **WHEN** kept workspace entries hold publication while a routine create is pending
+- **THEN** a request for the new collection refuses with `COLLECTION_STORE_PUBLICATION_HELD` and names the entries that the owner must delete
+- **AND** other writes go on
+
+#### Scenario: A failed cutover names its cause
+
+- **WHEN** the cutover fails because the marker changed under the create
+- **THEN** a request for the new collection refuses with `COLLECTION_STORE_MARKER_CONFLICT`, and the service logs the failure
+- **AND** the cutover goes on once the marker is the create's expected marker again
 
 #### Scenario: A second create waits for the first
 
-- **WHEN** a create request arrives while a routine create is pending
+- **WHEN** a create request with a different idempotency key arrives while a routine create is pending
 - **THEN** it refuses with `COLLECTION_STORE_BUSY` before it writes, and the first create's intent is unchanged
 
 #### Scenario: Another collection operation waits for the create
@@ -42,42 +55,55 @@ While a routine create is pending, a request for the new collection SHALL refuse
 
 ### Requirement: A create's replica copy runs outside the vault boundary
 
-The create request SHALL make at most one publication attempt under the vault boundary, bounded by its request deadline. After that attempt, the coalesced publisher SHALL copy the replica outside the vault boundary and off the store thread, and SHALL start without waiting for its coalescing interval. The store thread SHALL check whether the published replica covers the create without the vault boundary, with a constant number of indexed reads.
+A create request SHALL make at most one publication attempt under the vault boundary, and its whole hold SHALL stay below the vault's mutation timeout. After it, the coalesced publisher SHALL copy outside the boundary and off the store thread, and SHALL start at once. A replay of a pending create SHALL make no publication attempt: it SHALL cut over when the replica covers the create, and otherwise answer pending at once.
 
 #### Scenario: A large store's create answers pending
 
-- **WHEN** a routine create's attempt under the vault boundary cannot publish a covering replica within the request deadline
+- **WHEN** a routine create's attempt under the vault boundary cannot publish a covering replica within its deadline
 - **THEN** the create answers `pending`, and the coalesced publisher starts its next copy at once
+- **AND** the answer says that the create is committed and that the caller need not send it again
 
 #### Scenario: A small store still finishes in its own request
 
-- **WHEN** a routine create's attempt under the vault boundary publishes a covering replica within the request deadline
+- **WHEN** a routine create's attempt under the vault boundary publishes a covering replica within its deadline
 - **THEN** the request cuts over and answers that the collection is created
 
-#### Scenario: A replica that does not cover the create leaves the marker unchanged
+#### Scenario: A resent create does not hold the vault
 
-- **WHEN** the installed replica's head is before the create's transaction
-- **THEN** the store thread leaves the marker without the new collection and takes no vault boundary
-- **AND** a later covering publication lets the cutover go on
+- **WHEN** a caller resends a pending create with the same idempotency key while its copy runs
+- **THEN** the replay answers `pending` without a publication attempt, and writes to other collections do not wait for it
+
+#### Scenario: A resent create finishes a covered create
+
+- **WHEN** a caller resends a pending create after a covering replica is installed
+- **THEN** the replay cuts over and answers that the collection is created
 
 ### Requirement: The marker names a new collection only at a covering replica
 
-The marker SHALL name a routinely created collection only when the published head is in the live chain and at or after the create's transaction, the published lease epoch and intent digest match the live store, and the installed replica's bytes hash to the recorded digest. The cutover SHALL hold the vault boundary only for indexed reads, one hash of the installed replica, the marker replacement and the intent cleanup. It SHALL NOT copy the store or walk the chain from genesis.
+The marker SHALL name a routinely created collection only when all of these hold: the published head is in the live chain and at or after the create's transaction; the published epoch and intent digest match the live store; no publication is past its staging phase; and the installed replica hashes to the recorded digest. The store thread SHALL check the recorded facts before it takes the boundary. A cutover SHALL NOT copy the store, walk the chain from genesis, stop a copy or record divergence.
 
 #### Scenario: The marker waits for a covering replica
 
 - **WHEN** the coalesced publisher installs a replica whose head is at or after the create's transaction, with the current lease epoch and intent digest
-- **THEN** the store thread cuts over: the marker names the new collection, its views are published and its intent is cleared
+- **THEN** the store thread cuts over: the marker names the new collection and the intent is cleared
 - **AND** at the moment of the marker replacement, the installed replica contains the create's transaction
+- **AND** the store thread's view pass then publishes the new collection's views
 
-#### Scenario: A replica with stale bookkeeping does not cover the create
+#### Scenario: A replica that does not cover the create leaves the marker unchanged
 
-- **WHEN** the installed replica's lease epoch, intent digest or bytes do not match the live store's record
-- **THEN** the cutover leaves the marker unchanged and the create stays pending
+- **WHEN** the installed replica's head is before the create's transaction, or its lease epoch or intent digest differs from the live store's
+- **THEN** the store thread leaves the marker without the new collection and takes no vault boundary
+- **AND** a later covering publication lets the cutover go on
+
+#### Scenario: A cutover does not disturb a copy in flight
+
+- **WHEN** a covering replica is installed, a later write commits, and the next coalesced copy is in flight when the store thread cuts over
+- **THEN** the cutover finishes or waits for its next check without stopping that copy
+- **AND** no divergence is recorded
 
 ### Requirement: A pending create recovers from each crash point
 
-A crash at any step of a routine create SHALL leave a marker that lacks the new collection, or an installed replica that carries it. A restart on the same host SHALL re-admit the tenure and finish the create. An adopter on another host SHALL finish the create or refuse it with a pending code.
+This narrows the bootstrap sentence of "Collection store snapshots are consistent and portable" for a restart. A crash at any step of a routine create SHALL leave a marker that lacks the new collection, or an installed replica that carries it. A same-host restart SHALL re-admit the tenure before the create finishes. An adopter or a restore SHALL finish the create when the marker is the intent's expected or target marker. Otherwise it SHALL refuse with a pending code.
 
 #### Scenario: A crash before a covering copy
 
@@ -96,7 +122,7 @@ A crash at any step of a routine create SHALL leave a marker that lacks the new 
 
 - **WHEN** the service stops after a covering replica is installed and before the marker names the new collection
 - **THEN** a restart on the same host re-admits the tenure and the store thread cuts over
-- **AND** an adopter on another host refuses with `COLLECTION_STORE_SYNC_PENDING`, because the replica carries an unfinished create
+- **AND** an adopter or a restore whose marker is the intent's expected marker adopts the replica and finishes the create
 
 #### Scenario: A crash during the marker replacement
 
@@ -108,22 +134,27 @@ A crash at any step of a routine create SHALL leave a marker that lacks the new 
 
 - **WHEN** the service stops after the marker names the new collection and before the intent is cleared
 - **THEN** the installed replica carries the new collection and the intent
-- **AND** recovery sees that the marker admitted the collection, clears the intent and publishes the views
+- **AND** recovery sees that the marker admitted the collection and clears the intent
 - **AND** an adopter whose marker is the intent's target adopts and clears the intent
+
+#### Scenario: A replica with an unrelated marker still refuses
+
+- **WHEN** an adopter or a restore finds a replica that carries a pending create, and the marker is neither the intent's expected marker nor its target
+- **THEN** it refuses with `COLLECTION_STORE_SYNC_PENDING`
 
 #### Scenario: A lost lease during the create
 
 - **WHEN** the lease is lost while a routine create is pending
-- **THEN** the copy stops, its stage stays for the next owner's recovery to prove, and the marker is unchanged
+- **THEN** the copy stops at its next check once lease renewal clears the token, its stage stays for the next owner's recovery to prove, and the marker is unchanged
 - **AND** the next owner finishes or refuses the create by the scenarios above
 
 ### Requirement: The coalesced replica copy ends only on a named event
 
-The coalesced publisher SHALL NOT stop a replica copy at a fixed deadline of seconds. A copy SHALL end only when it publishes, the lease is lost, the service stops or the token changes, an orderly publication in the same process needs the vault alone, or a runaway ceiling of minutes passes. The code SHALL name the ceiling with the reason for its value. A failed attempt SHALL NOT lengthen the next attempt's limit.
+The coalesced publisher SHALL NOT stop a copy at a fixed deadline of seconds. A copy SHALL end when it publishes, when lease renewal clears the token, when the service stops, when an orderly publication needs the vault alone, or at a runaway ceiling of minutes that the code names with the basis for its value. Every step of the copy, the private verification copy included, SHALL check for cancellation. A failed attempt SHALL NOT lengthen the next attempt's limit.
 
 #### Scenario: A large store publishes on a loaded host
 
-- **WHEN** a full copy of the store takes longer than the request deadline but less than the runaway ceiling
+- **WHEN** a full copy of the store takes longer than the request's deadline but less than the runaway ceiling
 - **THEN** the coalesced publisher installs the replica
 - **AND** writes commit during the copy, apart from the brief witnessed steps under the vault boundary
 
@@ -132,23 +163,53 @@ The coalesced publisher SHALL NOT stop a replica copy at a fixed deadline of sec
 - **WHEN** an orderly publication in the same process waits for the vault alone while the coalesced publisher copies
 - **THEN** the outside copy stops and retires its stage, and the orderly publication runs
 
-### Requirement: Stopped replica copies leave no kept workspace
+#### Scenario: A stop ends the private verification copy
 
-A stopped coalesced copy SHALL retire its own stage while the coordinator confirms the lease. Repeated stopped copies SHALL NOT leave workspace entries that hold publication.
+- **WHEN** the service stops while the publisher makes its private verification copy
+- **THEN** that copy stops at its next check, without waiting for its deadline
+
+### Requirement: A long replica copy does not close the reader gate
+
+While the coalesced publisher's snapshot is the oldest snapshot that holds write-ahead log frames, the store thread SHALL NOT attempt a truncating checkpoint, so a long copy never closes the reader gate to new reads. Passive checkpoints SHALL go on.
+
+#### Scenario: Reads go on while a long copy holds its snapshot
+
+- **WHEN** the write-ahead log passes its size limit while the coalesced publisher's copy holds the oldest snapshot
+- **THEN** new reads take their snapshots without a refusal, and the store thread copies frames passively
+- **AND** a truncating checkpoint runs after the copy ends
+
+### Requirement: An empty stage does not hold publication
+
+This narrows the scenario "Interrupted replica publication is recoverable" of "Collection store snapshots are consistent and portable". A publication that holds the lease MAY remove a workspace's only entry when that entry is the stage that the workspace's own token names, and it is a regular file of zero bytes with one link. Such a workspace SHALL NOT count as kept. Repeated stopped copies SHALL NOT leave workspaces that hold publication.
+
+#### Scenario: A rolled-back stage is retired
+
+- **WHEN** a copy stops before it writes and leaves its workspace with only its own empty stage
+- **THEN** the next publication removes the stage and the workspace, and the workspace does not count towards the hold
 
 #### Scenario: Repeated stopped copies leave no kept workspace
 
 - **WHEN** several coalesced copies stop part way through their fill while the lease holds
 - **THEN** no workspace entry remains that holds publication, and the next copy starts
 
-### Requirement: A same-instance re-admission does not wait for its replica copy
+#### Scenario: A stage with content stays for the owner
 
-When a same-instance re-admission's replica copy does not finish, the takeover SHALL confirm the lease for its token and then admit the tenure, as it admits a held publication. It SHALL mark the coalesced publisher due. An adoption, a continuation of a foreign lineage and a new store instance SHALL still wait for durable publication. So SHALL a replica that lacks an import original, a diverged replica and lost custody.
+- **WHEN** a workspace holds a stage with bytes that no proof covers, or more than one entry
+- **THEN** the stage stays in place and counts as kept, as before
+
+### Requirement: A same-instance re-admission does not wait for a copy that runs out of time
+
+This narrows the bootstrap sentence of "Collection store snapshots are consistent and portable" for a same-instance re-admission. When its copy stops at its time limit or is cancelled, the takeover SHALL confirm the lease, admit the tenure as it does for a held publication, and mark the publisher due. Any other copy failure, an adoption, a foreign lineage, a new instance, a missing import original, divergence and lost custody SHALL still wait for durable publication.
 
 #### Scenario: A restart re-admits while the copy runs
 
-- **WHEN** the service restarts in the same store instance and the replica copy does not finish within the admission's attempt
+- **WHEN** the service restarts in the same store instance and the replica copy reaches the admission attempt's time limit
 - **THEN** the tenure is admitted, writes commit, and the coalesced publisher completes the copy later
+
+#### Scenario: A copy that fails for another reason still waits
+
+- **WHEN** a same-instance re-admission's copy fails with a file system error
+- **THEN** the re-admission refuses with `COLLECTION_STORE_FLUSH_PENDING`
 
 #### Scenario: A new tenure still waits for publication
 
@@ -157,5 +218,5 @@ When a same-instance re-admission's replica copy does not finish, the takeover S
 
 #### Scenario: A replica that lacks an import original still waits
 
-- **WHEN** a same-instance re-admission's copy does not finish and the installed replica lacks an import original that the live store holds
+- **WHEN** a same-instance re-admission's copy stops at its time limit and the installed replica lacks an import original that the live store holds
 - **THEN** the re-admission refuses until publication carries that original

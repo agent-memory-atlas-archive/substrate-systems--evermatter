@@ -6,13 +6,24 @@ The current code path, verified against `main`:
 
 - `admission.create_new` and `admission.resume_local` hold `manager.consistency_guard`, the vault boundary, across `_resume_locked`.
 - `_resume_locked` calls `_publish_current_epoch`. That function sets `deadline = time.monotonic() + 30` and runs the orderly `replica.publish_replica` under the boundary, which `_alone` serialises against any concurrent copy.
-- A durable create intent withdraws admission in two places: the `finally` of `create_new` and the start of `_resume_locked` set `runtime._admitted_token = None`. `reporting_ready` then fails, every checkout falls to the takeover path, and `_routed_store` refuses with "a collection create is still publishing".
+- A durable create intent withdraws admission in two places: the `finally` of `create_new` and the start of `_resume_locked` set `runtime._admitted_token = None`. `reporting_ready` then fails, so every store request, a resent create included, refuses at its checkout. `_routed_store` refuses with "a collection create is still publishing".
 - `StoreServer._create_tick` runs on the store thread and calls `resume_local` again one idle interval after each `pending` result.
-- The coalesced publisher, `runtime._Publisher.tick`, calls `manager._publish_collection_store(token, deadline=now + 30, ...)`. That call reaches `replica.publish_replica_concurrently`, which copies a pinned snapshot outside the boundary and holds the boundary only for two brief witnessed steps. The deadline still stops the outside copy after 30 s. `tick` runs only while `reporting_ready(token)` holds, so it never runs while a create has withdrawn admission.
-- `_install_marker` requires `chain.verify_store_chain(writer.connection) == current`, the head that the publication reached. The function recomputes every head from genesis. `_resume_locked`, `_recover_create` and `_publish_current_epoch` each run the same walk under the boundary.
-- `_settle`, for a same-instance re-admission (action `admit`), admits when publication is `held` and the replica lacks no import original. It refuses `retry_pending` as `COLLECTION_STORE_FLUSH_PENDING`.
+- The coalesced publisher, `runtime._Publisher.tick`, calls `manager._publish_collection_store(token, deadline=now + 30, ...)`. That call reaches `replica.publish_replica_concurrently`. It copies a pinned snapshot outside the boundary and holds the boundary only for brief witnessed steps. The deadline still stops the outside copy after 30 s. `tick` runs only while `reporting_ready(token)` holds.
+- When a concurrent publication resolves its ready phase, `replica._Publisher.resolve` renames the installed replica aside and hashes it outside the boundary. For that time, the installed replica name is absent. `settle_installed` records divergence when it finds the name absent.
+- The cutover (`_install_marker`, then `_upgrade_marker`, view publication and the intent cleanup) runs `chain.verify_store_chain`, which recomputes every head from genesis. It also runs `_require_create_file_ownership`, which discovers every declared manifest, and a coordinator fence read. `_upgrade_marker` can scan the projection rows through `authority.require_projection_ownership`.
+- `ownership._canonical` refuses as unavailable for any pending create when the caller passes a `check`. Title lookup (`title_lookup`) and the governed SQL title refresh pass one. Without a `check`, the proof only removes the intent's participants from the admitted set.
+- `_settle`, for a same-instance re-admission (action `admit`), admits when publication is `held` and the replica lacks no import original. It refuses `retry_pending` as `COLLECTION_STORE_FLUSH_PENDING`. `replica._outcome` maps a deadline, a cancellation, a file system error, unknown workspace contents and an identity change all to `retry_pending`.
+- `takeover.replica_adoptability` refuses `COLLECTION_STORE_SYNC_PENDING` for a replica that carries a create intent whose target is not the current marker. Takeover and offline archive validation share it.
+- A truncating checkpoint closes the reader gate for up to one read lifetime. While an older snapshot holds frames, the truncation cannot finish, and the store thread retries it after one read lifetime and a back-off.
 
-The urgent stopgap on a separate fix retires a workspace whose only entry is its own empty stage. It also refuses a create before it writes while kept entries hold publication, names the owner's step while such a hold stands, and backs off a pending create's resume with a wait that doubles up to a cap. This change keeps the first three behaviours and replaces the growing wait on the routine create path.
+The urgent stopgap on a separate fix makes four changes:
+
+- It retires a workspace whose only entry is its own empty stage.
+- It refuses a create before it writes while kept entries hold publication, and names the owner's step while such a hold stands.
+- It backs off a pending create's resume with a wait that doubles up to a cap.
+- It grows the deadline of each later resume under the boundary up to a cap of minutes.
+
+This change keeps the first two and removes the last two from the routine create path.
 
 ## Goals and non-goals
 
@@ -21,8 +32,8 @@ Goals:
 - While a routine create is pending, only its own collection waits. Other writes commit and reads go on.
 - The outside copy finishes on a loaded host, however long the copy takes below a runaway ceiling.
 - The marker never names a collection that the installed replica lacks.
-- The cutover holds the vault boundary for a constant number of indexed reads and one hash of the installed replica.
-- A same-instance re-admission never waits on a copy that cannot finish.
+- The cutover holds the vault boundary for checks that copy nothing, below the vault's mutation timeout.
+- A same-instance re-admission never waits on a copy that only ran out of time.
 
 Non-goals:
 
@@ -36,15 +47,22 @@ The requirement that this change narrows is "Collection store snapshots are cons
 
 1. Edit the active change. Rejected: its requirement and design would describe behaviour that has not shipped, so it could no longer close on its shipped evidence.
 2. Put a MODIFIED block of that requirement in this change. Rejected: the block must copy the whole requirement, about a hundred lines of text and scenarios that the active change still edits. This change could also archive only after that change archives, so a task-complete change would wait as archive debt.
-3. Put ADDED requirements in this change. Chosen.
+3. Put ADDED requirements in this change, each naming the text that it narrows. Chosen.
 
-The ADDED requirements read together with the existing text in either archive order. The bootstrap sentence opens with "Before admission" and ends at "initial publication". A routine create runs inside a tenure that is already admitted, so it never enters that state. The sentence keeps its full force for the cases that attach a runtime: a first enrolment, a supersede, and a new store instance or lineage. The same requirement's scenario "Interrupted replica publication is recoverable" already admits a same-instance re-admission while kept entries hold the replica. This change extends that exception to a copy that does not finish. Each new requirement names the cases that it covers and the cases that keep the bootstrap state.
+Four ADDED requirements narrow existing text, and each one names the requirement and the sentence or scenario that it narrows:
+
+- "A routine collection create keeps the admitted tenure" narrows the bootstrap sentence for a routine create.
+- "A pending create recovers from each crash point" narrows it for a same-host restart. A restart is before admission for its new token.
+- "A same-instance re-admission does not wait for a copy that runs out of time" narrows it for a re-admission whose copy only ran out of time.
+- "An empty stage does not hold publication" narrows the scenario "Interrupted replica publication is recoverable". That scenario keeps every stage that no proof covers.
+
+When both changes are archived, the canonical spec holds the general rule and its named exceptions side by side. The other ADDED requirements state new behaviour that no existing sentence covers.
 
 The design of the active change records the earlier dark create tranche as a numbered sequence (§16 A5). For a routine create, this design replaces three of its steps:
 
 - Step 2: the token-bound bootstrap state no longer gates a routine create, because its tenure stays admitted (D1).
-- Step 4: "publish through the current validated head" becomes one orderly attempt, then the coalesced publisher outside the boundary (D2, D3).
-- Step 5: "recheck ... current head" becomes the covering-head check (D5).
+- Step 4: "publish through the current validated head" becomes one short orderly attempt, then the coalesced publisher outside the boundary (D2, D3).
+- Step 5: "recheck ... current head" becomes the covering-head check (D4, D5).
 
 The record stays as written, because it describes the earlier checkpoint.
 
@@ -56,85 +74,132 @@ Found while placing the delta: the active change `add-collection-query-engine` c
 
 A create is routine when its intent kind is `create`, the coordinator fence is enrolled, the intent has an `expected_marker`, it has no `supersedes`, and the store instance equals the instance that the tenure admitted.
 
-For a routine create, `create_new` and `_resume_locked` no longer clear `_admitted_token`. Under the boundary, the request commits the collection and its intent as before. It then runs the existing preparation checks: `_recover_create`, `_verify_acquisition`, the compatibility descriptor, the SQLite-only floor and `_require_create_file_ownership`. The tenure's head reporting and renewal go on, because they ran before the create and nothing about them changed.
+For a routine create, `create_new` and `_resume_locked` no longer clear `_admitted_token`. Under the boundary, the request commits the collection and its intent as before. It then runs the existing preparation checks: `_recover_create`, `_verify_acquisition`, the compatibility descriptor, the SQLite-only floor and `_require_create_file_ownership`. The tenure's head reporting and renewal go on.
 
 A non-routine create keeps today's path. It clears admission and publishes before its marker.
 
-### D2. The request keeps one orderly attempt
+### D2. The request makes one short attempt, and a replay makes none
 
-After its preparation, the request makes one call to `_publish_current_epoch`, under the boundary, with its 30 s deadline. If that attempt publishes a head that covers the create, the request cuts over (D5) and answers that the collection is created. Otherwise it answers `pending` and tells the coalesced publisher to make its next attempt now. It does not wait for the coalescing interval.
+After its preparation, the request makes one call to `_publish_current_epoch` under the boundary. Its deadline leaves the request's whole hold below the vault's mutation timeout, so a write that waits for the boundary does not refuse with `MUTATION_BUSY`. The drill picks the value. If that attempt publishes a head that covers the create, the request cuts over (D5). Otherwise it answers `pending` and marks the coalesced publisher due now.
 
-The served request runs on the store thread. Waiting there for the outside copy would stall every queued store request, as the boundary does. One bounded attempt keeps a create on a small store finishing in its own request.
+The attempt keeps a create on a small store finishing in its own request. On a large store, it costs at most that short hold, once for each create. Waiting on the store thread for the outside copy instead would stall every queued store request.
+
+A replay of a pending routine create makes no publication attempt. Agents resend a create after a `pending` answer, and with the tenure admitted each resend reaches `create_new`. The replay reads coverage as D4 does. It cuts over when the replica covers the create, and otherwise answers `pending` at once.
+
+The `pending` answer says that the create is committed and that the caller need not send it again. It names what the new collection waits for (D6).
 
 ### D3. The outside copy has a runaway ceiling, not a 30 s deadline
 
-`_Publisher.tick` passes a named ceiling of minutes in place of `now + 30`. A one-line comment says that the ceiling stops only a runaway copy, and that a short deadline never lets a large store publish on a loaded host. The copy already stops on these events:
+`_Publisher.tick` passes a named ceiling, `PUBLISH_CEILING_SECONDS = 30 * 60`, in place of `now + 30`. A comment gives its basis: the ceiling ends a stuck copy, not a slow one, so it sits far above the copy time of a production-sized store under load. The drill checks that margin. The ceiling also bounds how long one copy's snapshot holds write-ahead log frames.
 
-- a lost lease (its `lease` callback);
+The copy already stops on these events:
+
+- a lost lease, at its next check once lease renewal clears the token (`validate_fencing_token`);
 - a service stop or a token change (`cancelled`);
 - an orderly publication in the same process that needs the vault alone (`_Serial.waiters`).
 
-A copy that stops must retire its own stage while the coordinator confirms the lease. After a lost lease, the stage stays for the next owner, whose recovery proves and retires it. A copy that stops before it writes can leave an empty stage, and the stopgap's empty-stage retirement removes it. With the ceiling in place, a stopped copy becomes the common case on a loaded host, so T3 proves that repeated stops leave no kept workspace. The deadline does not double after a failure. The publisher's existing pause between failed attempts stays.
+The private verification copy (`_private_copy_metadata`) passes only a deadline to `held_fs.copy` today. It also takes the cancellation check, so a stop or an orderly waiter ends it without waiting for the ceiling.
+
+A copy that stops must retire its own stage while the coordinator confirms the lease. After a lost lease, the stage stays for the next owner, whose recovery proves and retires it. A copy that stops before it writes can leave an empty stage. The stopgap's empty-stage retirement removes it, and this change states that rule as a requirement. With the ceiling in place, a stopped copy becomes the common case on a loaded host, so T3 proves that repeated stops leave no kept workspace. The limit does not grow after a failure. The publisher's existing pause between failed attempts stays.
+
+While the publisher's snapshot is the oldest one that holds frames, the store thread does not attempt a truncating checkpoint. Such an attempt cannot finish while the snapshot holds, and each retry closes the reader gate to new reads for up to one read lifetime. Passive checkpoints go on. The checkpoint record already names whose snapshot is the oldest.
 
 This change builds on the stopgap's empty-stage retirement and its refusal before a create writes. If either has not merged when implementation starts, the implementation carries it.
 
-### D4. The store thread checks coverage with indexed reads
+### D4. The store thread checks coverage before it takes the boundary
 
-For a routine create, `_create_tick` reads the published head from `store_meta` and the commit sequence of the create's transaction, through the head reader. It holds no boundary. It calls the cutover only when the published head's sequence is at or after the create's. Otherwise it returns after the idle interval. A copy that is still running is not a failure, so nothing backs off.
+For a routine create, `_create_tick` reads these facts from `store_meta` and `txns` through the head reader, without the boundary:
 
-A failed cutover backs off at the retry interval. Examples are a marker conflict, lost custody or a fence change. A non-routine create keeps its orderly resume and the stopgap's capped back-off, because each of its resumes still holds the vault boundary.
+- the published head, its lease epoch and its intent digest;
+- the pending publication record, if any, and its phase;
+- the commit sequence of the create's transaction.
+
+It calls the cutover only when all of these hold:
+
+- the published head's sequence is at or after the create's;
+- the published epoch and intent digest match the live store;
+- no publication is recorded, or the recorded one is still in its staging phase.
+
+Otherwise it returns after the idle interval. A copy that is still running is not a failure, so nothing backs off. A publication in its ready phase can rename the installed replica aside outside the boundary, so the cutover never runs then.
+
+After a restart, the installed replica can cover the create at the previous lease epoch. D4 then waits for the publisher's next copy, which publishes again because the epoch changed. It never takes the boundary to find the mismatch.
+
+A failed cutover logs its cause and checks again after the retry interval. Examples are a marker conflict, lost custody or a fence change. The new collection's requests refuse with the failure's own code until then (D6). A non-routine create keeps its orderly resume and the stopgap's capped back-off, because each of its resumes still holds the vault boundary.
 
 ### D5. The cutover checks a covering head, not the live head
 
 Under the boundary, the routine cutover checks these conditions:
 
 1. The token, the fence binding and the marker preimage are as `_install_marker` checks them today.
-2. The published head is in the live chain. `admission.holds_head` checks it with one indexed read of `txns`.
-3. The published head's sequence is at or after the create transaction's sequence.
-4. The published bookkeeping is current: its lease epoch and intent digest match the live store (`replica._published_metadata_current`).
-5. The installed replica's bytes hash to the recorded digest (`settle_installed`).
+2. The facts of D4 still hold. The publisher records its ready phase only inside a witnessed boundary step, so no publication can enter that phase while the cutover holds the boundary.
+3. The published head is in the live chain. `admission.holds_head` checks it with one indexed read of `txns`.
+4. The installed replica's bytes hash to the recorded digest. The cutover hashes the installed name directly. It does not call `settle_installed`, which records divergence for an absent name.
+5. `_require_create_file_ownership` still proves that the new collection's namespace is separate from every declared manifest.
 
-The cutover then installs the marker, publishes the new collection's views and clears the intent in one transaction, as today. It replaces each `verify_store_chain` walk with lookups of the two heads that it relies on: the published head and the create's transaction. This tenure verified the chain at admission, and only its own writer has appended to the chain since then.
+When a check fails, the cutover leaves everything unchanged and D4 checks again later. It never stops or waits for a copy, and it never records divergence. A foreign replica is still found by the publisher's next check-then-swap, which records the divergence as it does today.
+
+The cutover then replaces the marker file. After that, it clears the intent in one store transaction. It replaces each `verify_store_chain` walk with lookups of the two heads that it relies on: the published head and the create's transaction. This tenure verified the chain at admission, and only its own writer has appended to the chain since then.
+
+The cutover no longer publishes the new collection's views. `authority.projection_eligible` admits them once the marker names the collection, and the store thread's view pass publishes them.
+
+The hold copies nothing. It still includes one coordinator fence read, one hash of the installed replica, the manifest discovery of the ownership check, the marker replacement, and the projection ownership scan of `_upgrade_marker` when the marker's ownership changed. The hash grows with the store, and the discovery and scan grow with the declared collections and their rows. The drill measures each part against the mutation timeout.
 
 ### D6. Only the new collection waits
 
-While a routine create is pending:
+While a routine create is pending, a request for the new collection refuses with the code of what it waits for:
 
-- A request for the new collection refuses with `COLLECTION_STORE_BUSY`, and the refusal says that the collection's publication is finishing. With the tenure admitted, `preview.selected_writer` would otherwise refuse that request as `COLLECTION_STORE_UNAVAILABLE`, which hides the reason. It refuses as it does for a served import's finish, with a create's text.
-- Another create refuses with `COLLECTION_STORE_BUSY` before it writes. The store holds one intent at a time. Today a different request gets the non-retryable `COLLECTION_STORE_CREATE_CONFLICT`.
+- `COLLECTION_STORE_BUSY` while a copy can still finish. The text says that the collection's publication is finishing.
+- `COLLECTION_STORE_PUBLICATION_HELD` while kept entries hold publication (`replica.standing_hold`). The text names the entries that the owner must delete, as the stopgap's text does. No retry finishes the create before that.
+- The failed cutover's own code, such as `COLLECTION_STORE_MARKER_CONFLICT`, after a cutover failed. The text says what changed.
+
+With the tenure admitted, `preview.selected_writer` would otherwise refuse that request as `COLLECTION_STORE_UNAVAILABLE`, which hides the reason. It refuses as it does for a served import's finish, with the create's code and text.
+
+The other operations behave as follows:
+
+- Another create, with a different idempotency key, refuses with `COLLECTION_STORE_BUSY` before it writes. The store holds one intent at a time. Today it gets the non-retryable `COLLECTION_STORE_CREATE_CONFLICT`.
 - A served import apply, an export and a migration refuse before they write, through their existing pending-intent checks.
 - The owner's narrowing rollback keeps its existing pending-create path. It rechecks the create's fence and marker binding, then disables the slice. The create tick does not resume while the slice is disabled, so the create waits until the owner enables the slice again.
-- No view of the new collection appears before the marker names it. Today the cutover publishes those views after the marker. With the tenure admitted, the store thread's view pass keeps running during the create, so it must skip each collection whose create is pending. T1 checks that no view file exists.
-
-The served create's `collection_publication_pending` warning says that only requests for this collection refuse, and that other reads and writes go on.
+- A title lookup and the governed SQL title refresh go on. `ownership._canonical` with a `check` removes the intent's participants from the admitted set, as the path without a `check` does. It still refuses for a migration or an export intent.
+- No view of the new collection appears before the marker names it. This already holds: `authority.projection_eligible` admits a view only for an admitted collection, and the proof removes a pending create's participants. T1 asserts it, and no new code is needed.
 
 ### D7. A restart with a routine create pending re-admits the tenure
 
-`_routed_store` no longer refuses a same-instance takeover because a routine create is pending. The re-admission admits every collection except the new one, and the store thread finishes the create (D4, D5). A pending non-routine create keeps today's refusal until it finishes.
+`_routed_store` runs before `takeover.decide`, so it cannot know the takeover's action. For a served routine create whose intent status is `pending` or `marker_admitted`, it no longer refuses. After `takeover.decide`, a takeover whose action is not `admit` refuses as `_routed_store` does today. A same-instance re-admission admits every collection except the new one, and the store thread finishes the create (D4, D5). A pending non-routine create keeps today's refusal.
 
-### D8. A same-instance re-admission admits when its copy does not finish
+### D8. A same-instance re-admission admits when its copy only ran out of time
 
-In `_settle`, for action `admit` only, a `retry_pending` publication admits as `held` does. Under the report lock it calls `session.require(token)` and `record_admission`. It keeps the existing guard: a replica that lacks an import original refuses. It then marks the publisher due now. The live store runs ahead of the replica, as it does between coalesced publications.
+`PublicationResult` records whether an attempt stopped at its time limit or was cancelled. The places that raise for the deadline and for a cancellation set it; `_settle` never matches the reason text. In `_settle`, for action `admit` only, such a `retry_pending` result admits as `held` does. Under the report lock it calls `session.require(token)` and `record_admission`. It keeps the existing guard: a replica that lacks an import original refuses. It then marks the publisher due now. The live store runs ahead of the replica, as it does between coalesced publications.
 
 These outcomes keep their refusals:
 
+- any other `retry_pending` cause, such as a file system error, unknown workspace contents or an identity change, because it can point at a fault that a later copy will not fix;
 - `adopt` and `continue`, because the replica must carry a new tenure's lineage;
 - `diverged` and `custody_unverified`;
 - a lost lease, through `session.require(token)`.
+
+### D9. An adopter or a restore finishes a routine create
+
+Under D1, every coalesced publication made while a create is pending carries the create's intent. Today `takeover.replica_adoptability` refuses such a replica unless the marker is the intent's target, and the owner has no step that clears it. So a restore from such a replica would refuse until the original host finished the create.
+
+An adopter or a restore therefore also accepts a replica that carries a routine create's intent when the current marker is the intent's expected marker. It adopts the replica and finishes the create as the store thread does (D4, D5). The replica carries the create's transaction, because the intent and the collection commit together. A replica whose intent names neither the current marker as expected nor as target still refuses with `COLLECTION_STORE_SYNC_PENDING`.
+
+### D10. The empty-stage rule becomes a requirement
+
+The stopgap lets a lease-holding publication remove a workspace whose only entry is the stage that its own token names: a regular file of zero bytes with one link and no SQLite companion. SQLite's rollback of a stage leaves such a file, and its content can never prove whose copy it was. No spec text covers this rule, and the scenario "Interrupted replica publication is recoverable" keeps every stage that no proof covers. This change adds the rule as the requirement "An empty stage does not hold publication", which names the scenario that it narrows.
 
 ## Crash table
 
 The invariant: the marker names the new collection only after the installed replica covers it. Each crash point therefore leaves one of two states. In the first, the marker lacks the collection. In the second, the replica carries it.
 
-| Crash point | Marker | Installed replica | Same-host restart | Adopter on another host |
+| Crash point | Marker | Installed replica | Same-host restart | Adopter or restore |
 | --- | --- | --- | --- | --- |
-| After the create commits, before a covering copy | lacks it | lacks it | re-admits the tenure (D7), the publisher copies, the tick cuts over | refuses `COLLECTION_STORE_SYNC_PENDING` while the recorded head is past the replica; otherwise adopts a replica and a marker that both lack it, the A9 publish window |
+| After the create commits, before any copy that includes it | lacks it | lacks it | re-admits the tenure (D7), the publisher copies, the store thread cuts over | refuses `COLLECTION_STORE_SYNC_PENDING` while the recorded head is past the replica; otherwise adopts a replica and a marker that both lack it, the A9 publish window |
 | During the outside copy | lacks it | the previous replica | as above; the partial stage is retired or proved as D3 says | as above |
-| After a covering replica is installed, before the marker | lacks it | carries it and the intent | re-admits; the tick sees coverage and cuts over | refuses `COLLECTION_STORE_SYNC_PENDING`: the replica carries an unfinished create |
-| During the marker replacement | lacks it or names it, never absent | carries it | goes on from the marker that it finds | refuses, or adopts and finishes |
-| After the marker, before the intent cleanup | names it | carries it and the intent | recovery sees the marker admitted, clears the intent and publishes the views | adopts, because the intent's target is the marker, and clears the intent |
+| After a replica that carries the create is installed, before the marker | lacks it | carries it and the intent | re-admits; the store thread waits for a copy at the new epoch, then cuts over | adopts, because the marker is the intent's expected marker, and finishes the create (D9) |
+| During the marker replacement | lacks it or names it, never absent | carries it | goes on from the marker that it finds | adopts and finishes, by either rule |
+| After the marker, before the intent cleanup | names it | carries it and the intent | recovery sees the marker admitted and clears the intent | adopts, because the intent's target is the marker, and clears the intent |
 
-The collection store GA uses one hosting node (§0 of `move-structured-collections-to-sqlite`), so the adopter column records behaviour that the existing checks already give.
+The collection store GA uses one hosting node (§0 of `move-structured-collections-to-sqlite`). The adopter column applies to a restore on that node and to a later multi-host scope.
 
 ## Alternatives rejected
 
@@ -143,6 +208,7 @@ The collection store GA uses one hosting node (§0 of `move-structured-collectio
 - **Grow the orderly deadline.** A longer or doubling deadline makes each hold longer, so every write waits through it. No fixed value fits a host whose load keeps rising.
 - **Skip publication on a single host.** The replica is the vault's restore and adoption copy, so a marker that names a collection that the replica lacks breaks restore.
 - **Delta replica.** A replica of changes only needs a new format, recovery protocol and verification path. The replica must stay one consistent SQLite file.
+- **Admit a re-admission on every `retry_pending`.** That also admits after a full disk or an I/O error, and acknowledged writes would pile up behind a replica that no retry can fix.
 
 ## Deferred
 
@@ -151,20 +217,31 @@ The collection store GA uses one hosting node (§0 of `move-structured-collectio
 
 ## Debt reported, not changed
 
-- The request path still walks the chain from genesis several times under the boundary (`_resume_locked`, `_recover_create`, `_publish_current_epoch`). This change removes the walks from the cutover only.
+- The create request still walks the chain from genesis several times under the boundary (`_resume_locked`, `_recover_create`, `_publish_current_epoch`). This change removes the walks from the cutover only. D2's bound on the request's whole hold depends on them, so the drill records their share.
 
 ## Proof plan
 
-The workflow that this change alters is a served create on a store whose copy cannot finish within the request's deadline. The highest-level check is T1.
+The workflow that this change alters is a served create on a store whose copy cannot finish within the request's attempt. The highest-level check is T1.
 
-- **T1.** A service test holds the outside copy's fill on an event. An append to an existing collection and a page save commit while the create is pending. A request for the new collection refuses with `COLLECTION_STORE_BUSY`, and no view file of it exists. After the test releases the event, the create finishes and the marker names the new collection. A spy on the marker replacement checks that the installed replica already contains the create's transaction at that moment.
-- **T2.** A restart while the create is pending and the copy is slow. The re-admission admits the tenure, a write to another collection commits before the copy finishes, and the store thread finishes the create. This test also proves D8.
-- **T3.** Repeated cancels in the middle of the fill leave no kept workspace. One cancel comes from an orderly waiter and one from a stop.
-- **T4.** A new tenure whose copy does not finish still refuses with `COLLECTION_STORE_FLUSH_PENDING`. This catches an admission rule that widens from `admit` to `adopt` or `continue`, which would admit a lineage that the replica lacks.
-- **Drill.** On a disposable store of production size, under host load, measure the cutover's hold under the vault boundary and compare it with one hash of the installed replica. Also record the request's orderly attempt and the stop flush. The numbers stay in private evidence. The public record states only whether the cutover's hold stayed within one replica hash and a constant number of reads.
+- **T1.** A service test holds the outside copy's fill on an event while a routine create is pending. An append to an existing collection and a page save commit, and a title lookup of a record in an existing collection answers. A request for the new collection refuses with `COLLECTION_STORE_BUSY`, and no view file of it exists. The test releases the event, and the publisher installs a covering replica. The test then commits another write and holds the next copy's fill, so that copy is in flight when the store thread cuts over. The marker names the new collection, and no divergence is recorded. A spy on the marker replacement checks that the installed replica already contains the create's transaction at that moment.
+- **T2.** A restart while the create is pending and the copy is slow. The re-admission's copy reaches its time limit and the tenure is admitted. A write to another collection commits before the copy finishes, and the store thread finishes the create. This test proves D7 and D8.
+- **T3.** Repeated stops in the middle of the fill leave no kept workspace. One stop comes from an orderly waiter, one from a service stop, and one during the private verification copy.
+- **T4.** Two refusals stay: an adoption whose copy does not finish, and a same-instance re-admission whose copy fails with an injected file system error. Each refuses with `COLLECTION_STORE_FLUSH_PENDING`. This catches an admission rule that widens past the time limit or past `admit`.
+- **T5.** A resend of a pending create while its copy is held answers `pending` without a publication attempt, and an append to another collection commits meanwhile. A resend after a covering publication cuts over.
+- **T6.** An adoption from a replica that carries a routine create's intent, with the marker at the intent's expected marker, finishes the create. With an unrelated marker it refuses with `COLLECTION_STORE_SYNC_PENDING`.
+- **T7.** While the publisher's copy holds the oldest snapshot and the write-ahead log passes its limit, new reads take snapshots without a refusal, and no truncating checkpoint runs.
+- **Drill.** On a disposable store of production size, under host load, run a routine create. Measure:
+  - the request's whole hold under the vault boundary, with the share of its chain walks and its attempt;
+  - the cutover's hold, with the share of its fence read, replica hash, manifest discovery and projection scan;
+  - the outside copy's time against the ceiling, and the write-ahead log's growth during it;
+  - read latency during the copy;
+  - the stop flush's hold.
+
+  The numbers stay in private evidence. The public record states only whether the request's hold and the cutover's hold stayed below the mutation timeout, and whether the copy finished well within the ceiling.
 
 ## Risks
 
-- **A long-running outside copy holds one snapshot open.** The write-ahead log then grows until the copy ends. The ceiling bounds that time, and the copy stops at a lost lease or a stop. The drill measures that growth.
-- **The cutover's hash grows with the store.** It reads the store but copies nothing, and the drill measures it. If it is too long, the next step is to trust the swap's own verified digest while the installed file's identity and version are unchanged.
-- **Kept entries hold publication.** No copy can then cover the create, so the new collection waits until the owner deletes the entries. The stopgap's refusal before a create writes and its owner-step text cover this case. Other writes go on.
+- **A long outside copy holds one snapshot open.** The write-ahead log then grows until the copy ends, and the store thread defers truncation (D3). The ceiling bounds that time, and the copy stops at a lost lease or a stop. The drill measures the growth and the read latency.
+- **A host that serves several vaults adds up the growth.** Each vault's copy holds its own snapshot, so their write-ahead logs grow together on one disk. The ceiling bounds each one. If the drill shows that the sum matters, a follow-up limits concurrent copies on one host.
+- **The cutover's hold grows with the store and its declarations.** It copies nothing, but it hashes the replica, discovers manifests and can scan projection rows. If the drill shows a hold near the mutation timeout, the next steps are to trust the swap's verified digest while the installed file's identity and version are unchanged, and to move the ownership proofs before the boundary with a recheck of their inputs under it.
+- **Kept entries hold publication.** No copy can then cover the create, so the new collection refuses with `COLLECTION_STORE_PUBLICATION_HELD` until the owner deletes the entries. Other writes go on.

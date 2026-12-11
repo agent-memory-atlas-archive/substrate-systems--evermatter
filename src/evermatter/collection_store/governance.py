@@ -424,6 +424,18 @@ class _StaleQueryHistoryProjection(collections.CollectionError):
     """Authentic query metadata needs a fresh read; direct callers keep the existing refusal."""
 
 
+class RowsUnproven(collections.CollectionError):
+    """A write's collection is refused only by rows whose sensitivity lineage the store has yet to prove.
+
+    It keeps the content-free refusal for every caller that reads it as one, such as the projection sweep; the
+    writer gives its caller the retry outcome instead, since the row tick proves the rows (design D4).
+    """
+
+    def __init__(self, waits_on: str) -> None:
+        super().__init__("COLLECTION_NOT_FOUND", "collection was not found")
+        self.waits_on = waits_on
+
+
 @dataclass(frozen=True, slots=True)
 class _InspectionState:
     manifest: CanonicalSubject
@@ -1980,13 +1992,13 @@ class OperationAuthorization:
             targets = None
         return self._finish_held_decision(decision, targets, session=session, mutation=mutation)
 
-    def _base_decision(self, subject, *, session=True, mutation=None):
+    def _base_decision(self, subject, *, session=True, mutation=None, lineage=True):
         if subject.basis.domain == "held" and isinstance(subject.row_id, str):
             connection.track_release_held(self.conn, subject.collection_id, subject.row_id)
         if subject.basis.quarantined and not (raw_protection.is_owner(self.who)
                                                and raw_protection.has_unrestricted_access(self.root, self.who)):
             return Decision(0)
-        return self._subject_decision(subject, session=session, mutation=mutation)
+        return self._subject_decision(subject, session=session, mutation=mutation, lineage=lineage)
 
     def _finish_held_decision(self, decision, targets, *, session=True, mutation=None, check=None):
         if targets is None:
@@ -2059,14 +2071,15 @@ class OperationAuthorization:
             decisions[identity] = decision, proved and before == self.undecided
         return decisions
 
-    def _subject_decision(self, subject: CanonicalSubject, *, session=True, mutation: bool | None = None) -> Decision:
+    def _subject_decision(self, subject: CanonicalSubject, *, session=True, mutation: bool | None = None,
+                          lineage=True) -> Decision:
         basis = subject.basis
         path = basis.subject.path
         mutation = self.mutation if mutation is None else mutation
         if self.failed or self.policy.blocked or (not self.who.resolved and not self.policy.empty) or self.access_blocked:
             return Decision(0)
         active = self.grants.get(basis.identity, ()) if session else ()
-        if basis.domain == "row" and self.include_sensitivity and not self._lineage_serves(subject):
+        if lineage and basis.domain == "row" and self.include_sensitivity and not self._lineage_serves(subject):
             return Decision(0)
         try:
             inputs = path_inputs(self, subject, path, mutation=mutation)
@@ -2113,6 +2126,28 @@ class OperationAuthorization:
         if self._lineage is None:
             self._lineage = sensitivity_lineage.gate(self.conn, self.root)
         return self._lineage
+
+    def _refuse_rows(self, cid, state, overlay, refused) -> None:
+        """Refuse a write that rows of `cid` refuse: as `RowsUnproven` when each of them waits only for its lineage
+        proof in a store that keeps lineage, else with the content-free refusal."""
+        from ..vault_store import sensitivity_lineage
+
+        if (refused and self.mutation and self.include_sensitivity
+                and sensitivity_lineage.owner_tables_present(self.conn)
+                and all(self._waits_for_lineage(self._subject(cid, state, overlay, identity)) for identity in refused)):
+            raise RowsUnproven(self._lineage_gate().overlay.unsettled or "its rows wait for their lineage proof")
+        self.refuse()
+
+    def _waits_for_lineage(self, subject) -> bool:
+        """Whether only a pending lineage proof refuses the row: the store has yet to prove its classes, or a pending
+        change may grow them, and the row passes as an unclassified one. A proven unreadable class never waits."""
+        if subject is None or subject.basis.domain != "row":
+            return False
+        if subject.basis.subject.sensitivity is not None and self._lineage_serves(subject):
+            return False
+        unclassified = replace(subject.basis.subject, sensitivity=())
+        subject = replace(subject, basis=replace(subject.basis, subject=unclassified))
+        return self._base_decision(subject, session=False, lineage=False).level >= 6
 
     def _scopes_decision(self, basis, scope_ids, *, mutation=False, capture=None, key=None,
                          granted=None) -> Decision:
@@ -2762,22 +2797,31 @@ class OperationAuthorization:
             try:
                 state, denied, overlay, _manifest, _decision = self._release_selection(cid)
                 count = len(denied)
+                refused = set(denied)  # the rows that `count` counts, for the cause of a refusal
                 for identity, subject in overlay.items():
                     count -= identity in denied
+                    refused.discard(identity)
                     if subject is not None and self.decision(subject, session=False).level < 6:
                         count += 1
+                        refused.add(identity)
                 # Session authority is fresh and can alter only its named subjects.
                 for identity in self.grants:
                     subject = self._subject(cid, state, overlay, identity)
                     if subject is None or subject.row_id is None:
                         continue
                     subject = _bound(subject, self.logical_vault_id)
-                    count += ((self.decision(subject).level < 6)
-                              - (self.decision(subject, session=False).level < 6))
+                    granted, base = self.decision(subject).level < 6, self.decision(subject, session=False).level < 6
+                    count += granted - base
+                    if granted and not base:
+                        refused.add(identity)
+                    elif base and not granted:
+                        refused.discard(identity)
                 if count:
                     # A row's refusal never names its cause, so it shows nothing of a row this caller may not read.
-                    self.refuse()
+                    self._refuse_rows(cid, state, overlay, refused)
                 return ()
+            except RowsUnproven:
+                raise
             except collections.CollectionError as error:
                 if error.code == CONNECTOR_LIMITED:  # The manifest, which `_release_selection` withholds.
                     raise

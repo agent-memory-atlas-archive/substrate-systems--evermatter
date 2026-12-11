@@ -139,6 +139,23 @@ def _refuse_view_stamp(manifest, values):
         )
 
 
+def _rows_wait_for_lineage(error: governance.RowsUnproven):
+    """The retry outcome of a write that only rows waiting for their lineage proof refuse (design D4)."""
+    return connection.busy(
+        f"the store is still deciding which rows of this collection inherit a sensitivity class ({error.waits_on}); "
+        "send the same write again in a moment"
+    )
+
+
+@contextmanager
+def _retry_while_rows_wait_for_lineage():
+    # Here, not in `require_collection`: the projection sweep reads the same refusal as one collection's to skip.
+    try:
+        yield
+    except governance.RowsUnproven as error:
+        raise _rows_wait_for_lineage(error) from None
+
+
 # One statement, so a test that emulates an earlier schema can swap in that schema's column list.
 INSERT_COLLECTION = (
     "INSERT INTO collections (collection_id, type_name, type_version, manifest_path, source_path, layout, "
@@ -292,9 +309,11 @@ class CollectionWriter:
                 raise connection.CollectionStoreError(
                     "COLLECTION_STORE_DIVERGED", "foreign view input was preserved; business mutation was refused"
                 )
-        except BaseException:
+        except BaseException as error:
             if batch is not None and not batch.committed:
                 batch.rollback()
+            if isinstance(error, governance.RowsUnproven):
+                raise _rows_wait_for_lineage(error) from None
             raise
         finally:
             self._publication = None
@@ -366,7 +385,7 @@ class CollectionWriter:
     ):
         """The collection row, manifest and declared type; `action` is the writer action that asked, for a refusal's advice."""
         row = self._collection_row(selector, facade_profile=facade_profile)
-        with self._authorization() as operation:
+        with self._authorization() as operation, _retry_while_rows_wait_for_lineage():
             operation.require_collection(row["collection_id"], complete=operation.mutation)
         manifest, declared = self._collection_manifest(row)
         profile = facade_profile or (self._facade_profile if operation.mutation else None)

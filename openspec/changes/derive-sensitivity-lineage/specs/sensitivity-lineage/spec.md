@@ -54,12 +54,17 @@ A claim SHALL name every stored item that answers to one of its lookup keys: the
 
 ### Requirement: A removed item's classes stay under its retired names
 
-When a stored item that holds a class is removed, the store SHALL record its names and classes as retired names in durable store data. No pass SHALL rebuild or prune retired names. A store-mode rollback SHALL keep them and export them with the audit trail, and a new migration SHALL restore them.
+When a stored item that holds a class is removed, the store SHALL keep its classes in durable store data under each of its names, as retired names, and under each name that its reverse claims named, as retired claims. An item that answers to the name of a retired claim SHALL hold its classes. No pass SHALL rebuild or prune them. A store-mode rollback SHALL keep them and export them with the audit trail, and a new migration SHALL restore them.
 
 #### Scenario: A removed source keeps classifying its citer
 
 - **WHEN** the owner removes a page labelled `health` that a note cites
 - **THEN** the note keeps `health`, also after an owner pass, and after a store-mode rollback and a new migration
+
+#### Scenario: A removed page keeps classifying the page that its own claim named
+
+- **WHEN** the owner deletes a page labelled `health` that names another page through a symmetric inheriting relation or a reverse-bound field
+- **THEN** the named page keeps `health` after the recheck and an owner pass, and a later page that takes its name holds `health`
 
 ### Requirement: Lineage follows every change
 
@@ -77,16 +82,26 @@ A page derivation SHALL update the lineage of each page it derives, refreshes or
 
 ### Requirement: Restricted row writes check derived lineage
 
-Under a class policy, the store SHALL check a restricted row write against derived lineage before publication. In that transaction, the store MAY settle debt when the pending row count fits the bulk write limit and each row needs at most one new row version and one manifest revision. The background tick SHALL settle older debt.
+Under a class policy, the store SHALL check a restricted row write against derived lineage before publication. In that transaction, it MAY settle its collection's row debt when that collection's pending rows fit the bulk write limit and each needs at most one new row version and one manifest revision. The background tick SHALL settle other debt. When only unproven rows stop the write, the store SHALL refuse it with the retry outcome and say what it waits on.
 
 #### Scenario: A fenced writer saves an unclassified Records row
 
-- **WHEN** a restricted caller appends a row in an allowed collection and the pending row count fits the bulk write limit
+- **WHEN** a restricted caller appends a row in an allowed collection and that collection's pending row count fits the bulk write limit
 - **THEN** the store derives the row's lineage in the item transaction and commits if the updated release check admits the collection
+
+#### Scenario: Another collection's backlog
+
+- **WHEN** a restricted caller appends a row while the pending rows of another collection exceed the bulk write limit
+- **THEN** the store derives the new row's lineage in the item transaction, and the write commits
+
+#### Scenario: The collection's own rows wait for lineage
+
+- **WHEN** a restricted caller writes to a collection whose rows wait for a lineage proof that the write cannot settle
+- **THEN** the write refuses with the retryable outcome, and the same write sent after the row tick commits
 
 ### Requirement: A lost class is proven before it releases
 
-A class that an item loses SHALL stay until a recheck on the store thread proves that no own holder or retired name supports it. Support SHALL be proven only by reachability from an own holder or a retired name, so a cycle with neither SHALL lose the class whole.
+A class that an item loses SHALL stay until a recheck on the store thread proves that no own holder, retired name or retired claim supports it. Support SHALL be proven only by reachability from an own holder, a retired name or a retired claim, so a cycle with none of them SHALL lose the class whole.
 
 #### Scenario: Two pages joined by a symmetric relation lose their only label
 
@@ -145,6 +160,11 @@ Under a class policy, a filtering read SHALL refuse with the retry outcome and s
 
 - **WHEN** a caller reads a citer of a newly created row whose lineage debt has not settled
 - **THEN** the overlay withholds the citer until derivation proves its classes
+
+#### Scenario: Many pages wait for derivation
+
+- **WHEN** a burst of saves leaves many pages waiting for derivation
+- **THEN** the number of statements that a filtering read runs for its overlay does not grow with the number of pending pages
 
 ### Requirement: A read that shows an earlier version of a row decides on its history classes
 

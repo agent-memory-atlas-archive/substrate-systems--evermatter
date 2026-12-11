@@ -49,7 +49,9 @@ TABLES = (
     "sensitivity_items", "sensitivity_support", "sensitivity_names", "sensitivity_claims", "sensitivity_edges",
     "sensitivity_work",
 )
-#: Durable store data outside the owner object: no pass rebuilds it, and a rollback keeps it.
+#: Durable store data outside the owner object: no pass rebuilds it, and a rollback keeps it. A row keeps a removed
+#: item's class under a name it answered to (`reverse` 0, a retired name) or a name its reverse claim named (`reverse` 1,
+#: a retired claim).
 RETIRED = "sensitivity_retired"
 #: Database triggers mark the pages, Records rows and binaries that need a new lineage proof.
 OWED = "sensitivity_owed"
@@ -88,7 +90,8 @@ def create_outside_tables(conn: sqlite3.Connection, *, temp: bool = False) -> No
     conn.execute(f"""CREATE {table} IF NOT EXISTS {RETIRED}(
         lookup_key TEXT NOT NULL,
         class TEXT NOT NULL,
-        PRIMARY KEY(lookup_key, class)
+        reverse INTEGER NOT NULL DEFAULT 0 CHECK(reverse IN (0, 1)),
+        PRIMARY KEY(lookup_key, class, reverse)
     ) STRICT, WITHOUT ROWID""")
     conn.execute(f"""CREATE {table} IF NOT EXISTS {OWED}(
         key TEXT PRIMARY KEY,
@@ -303,43 +306,51 @@ def frontmatter_claims(rules: ClaimRules, frontmatter: Mapping[str, Any]) -> Cla
 def stored_relation_claims(conn: sqlite3.Connection, rules: ClaimRules, path: str) -> Claims:
     """The claims of the page's authored body relations, read from the graph rows that its derivation wrote,
     and of the typed relationships that the store holds for its units."""
+    return _stored_relation_claims(conn, rules, (path,))[path]
+
+
+def _stored_relation_claims(conn: sqlite3.Connection, rules: ClaimRules, paths: Iterable[str]) -> dict[str, Claims]:
+    """`stored_relation_claims` of each page in `paths`, in statements whose number does not grow with them."""
     from .. import epistemic_graph
     from ..governance import trusted_views
 
-    claims: Claims = {}
-    own_key = epistemic_graph.page_file_key(path)
+    found: dict[str, Claims] = {path: {} for path in paths}
+    wanted = json.dumps(sorted(found))
+    own_keys = {path: epistemic_graph.page_file_key(path) for path in found}
     # The request overlay reads these on a guarded snapshot, which only its trusted views may read.
     edges = trusted_views.source(conn, "graph_edges")
     # The metadata, not the `raw_target` column: a store before the owner pass lacks the column, which copies it.
-    for src_key, dst_key, relation, raw_relation, raw_target, dst_page_key in conn.execute(
-        "SELECT src_key, dst_key, relation_type, raw_relation, json_extract(metadata, '$.raw_target'), dst_page_key "
-        f"FROM {edges} WHERE source_path = ? AND origin != 'frontmatter'",
-        (path,),
+    for path, src_key, dst_key, relation, raw_relation, raw_target, dst_page_key in conn.execute(
+        "SELECT source_path, src_key, dst_key, relation_type, raw_relation, json_extract(metadata, '$.raw_target'), "
+        f"dst_page_key FROM {edges} WHERE source_path IN (SELECT value FROM json_each(?)) AND origin != 'frontmatter'",
+        (wanted,),
     ):
         named = relation or raw_relation
         if not rules.inherits(named):
             continue
+        own_key = own_keys[path]
         if not raw_target and dst_page_key == own_key:
             # An edge into the page with no authored target is its own structure, such as a semantic block
             # derived from it: no claim on another item.
             continue
         reverse = dst_key == own_key and src_key != own_key
-        _claim(claims, raw_target or dst_page_key, reverse=reverse, both=rules.symmetric(named))
+        _claim(found[path], raw_target or dst_page_key, reverse=reverse, both=rules.symmetric(named))
     has_units = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'store_relationships'"
     ).fetchone()
     if has_units:
         units = trusted_views.source(conn, "store_unit_ids")
-        for relation, target in conn.execute(
-            f"SELECT r.relation_type, COALESCE(dst.parent_path, r.target_page_path) FROM {units} src "
+        for path, relation, target in conn.execute(
+            f"SELECT src.parent_path, r.relation_type, COALESCE(dst.parent_path, r.target_page_path) FROM {units} src "
             f"JOIN {trusted_views.source(conn, 'store_relationships')} r "
             "ON r.source_unit_id = src.id AND r.retired_revision IS NULL "
-            f"LEFT JOIN {units} dst ON dst.id = r.target_unit_id WHERE src.parent_path = ?",
-            (path,),
+            f"LEFT JOIN {units} dst ON dst.id = r.target_unit_id "
+            "WHERE src.parent_path IN (SELECT value FROM json_each(?))",
+            (wanted,),
         ):
             if target and rules.inherits(relation):
-                _claim(claims, target, both=rules.symmetric(relation))
-    return claims
+                _claim(found[path], target, both=rules.symmetric(relation))
+    return found
 
 
 def parent_claims(path: str, frontmatter: Mapping[str, Any]) -> Claims:
@@ -438,11 +449,13 @@ def _cite(batch: _Batch, citer: int, target: int, stater: int, key: str) -> None
         _grow(batch, citer, missing)
 
 
-def _retired_classes(tx: sqlite3.Connection, keys: Iterable[str]) -> set[str]:
+def _retired_classes(tx: sqlite3.Connection, keys: Iterable[str], *, claims: bool = False) -> set[str]:
+    """The classes retired under `keys`: as names that a claim on them takes, or with `claims`, as retired claims that
+    an item answering to them takes."""
     return {
         row[0] for row in tx.execute(
-            f"SELECT DISTINCT class FROM {RETIRED} WHERE lookup_key IN (SELECT value FROM json_each(?))",
-            (json.dumps(sorted(keys)),),
+            f"SELECT DISTINCT class FROM {RETIRED} WHERE lookup_key IN (SELECT value FROM json_each(?)) AND reverse = ?",
+            (json.dumps(sorted(keys)), int(claims)),
         )
     }
 
@@ -518,6 +531,15 @@ def _set_names(batch: _Batch, item: int, names: set[str]) -> None:
     if not new:
         return
     tx.executemany("INSERT INTO sensitivity_names(lookup_key, item_id) VALUES (?, ?)", [(key, item) for key in new])
+    # A removed item's reverse claim on the name names this item too, so it takes the classes retired with that claim.
+    retired = _retired_classes(tx, new, claims=True) - _classes(tx, item)
+    if retired:
+        tx.executemany(
+            f"INSERT OR IGNORE INTO sensitivity_support(item_id, class, basis) VALUES (?, ?, '{CITED}')",
+            [(item, cls) for cls in retired],
+        )
+        batch.changed.add(item)
+        _grow(batch, item, retired)
     # Claims that other items stated before this item took the name now resolve to it as well.
     for stater, key, reverse in tx.execute(
         "SELECT stater, lookup_key, reverse FROM sensitivity_claims WHERE lookup_key IN "
@@ -571,7 +593,8 @@ def _set_claims(batch: _Batch, item: int, claims: Claims) -> None:
 
 
 def _remove(batch: _Batch, key: str) -> None:
-    """Forget the item at `key`: its names keep its classes as retired names, and its citers are rechecked."""
+    """Forget the item at `key`: its names and its reverse claims keep its classes as retired names and retired claims,
+    and its citers are rechecked."""
     tx = batch.tx
     row = tx.execute("SELECT item_id FROM sensitivity_items WHERE key = ?", (key,)).fetchone()
     if row is None:
@@ -581,8 +604,14 @@ def _remove(batch: _Batch, key: str) -> None:
     classes = _classes(tx, item) - {sensitivity_classes.UNKNOWN}
     if classes:
         tx.execute(
-            f"INSERT OR IGNORE INTO {RETIRED}(lookup_key, class) SELECT n.lookup_key, c.value "
+            f"INSERT OR IGNORE INTO {RETIRED}(lookup_key, class, reverse) SELECT n.lookup_key, c.value, 0 "
             "FROM sensitivity_names n, json_each(?2) c WHERE n.item_id = ?1",
+            (item, json.dumps(sorted(classes))),
+        )
+        # A reverse claim made whatever answers to its name a citer of this item: the removal must not release it.
+        tx.execute(
+            f"INSERT OR IGNORE INTO {RETIRED}(lookup_key, class, reverse) SELECT k.lookup_key, c.value, 1 "
+            "FROM sensitivity_claims k, json_each(?2) c WHERE k.stater = ?1 AND k.reverse = 1",
             (item, json.dumps(sorted(classes))),
         )
     _drop_edges(batch, "target = ?1 OR citer = ?1 OR stater = ?1", (item,))
@@ -1051,6 +1080,13 @@ def prove_owed_rows(tx: sqlite3.Connection, root: Path, collection_id: str, limi
     if not owner_tables_present(tx):
         return
     owed = row_debt(tx, limit + 1)
+    if len(owed) > limit:
+        # Only this collection's debt counts: a backlog elsewhere must not hold its writes back (design D4).
+        owed = [row[0] for row in tx.execute(
+            f"SELECT r.row_id FROM item_rows r WHERE r.collection_id = ? "
+            f"AND EXISTS(SELECT 1 FROM {OWED} o WHERE o.key = '{ROW_KEY}' || r.row_id) LIMIT ?",
+            (collection_id, limit + 1),
+        )]
     if not owed or len(owed) > limit:
         return  # The store thread handles a backlog outside the write's budget.
     rows = [row[0] for row in tx.execute(
@@ -1122,8 +1158,9 @@ def recheck(tx: sqlite3.Connection, limit: int) -> int:
     """Run up to `limit` rechecks, each over the cone of the class that reaches its item; how many ran.
 
     The cone is the item and its transitive citers that hold the class. Inside it, a holder keeps the class
-    when it is reachable along edges from an `own` holder, from a retired name it claims, or from a holder
-    outside the cone. The rest lose it, so a cycle with no such support loses the class whole.
+    when it is reachable along edges from an `own` holder, from a retired name it claims, from a retired claim
+    on a name it answers to, or from a holder outside the cone. The rest lose it, so a cycle with no such
+    support loses the class whole.
     """
     if not owner_tables_present(tx):
         return 0
@@ -1151,12 +1188,15 @@ def _recheck_one(batch: _Batch, item: int, cls: str) -> None:
         "SELECT id, 0 FROM cone",
         (item, cls),
     )
-    # Seeds: an own holder, a holder that claims a retired name of the class, a citer of a holder outside the cone.
+    # Seeds: an own holder, a holder that claims a retired name of the class, a holder that a retired claim of the
+    # class names, a citer of a holder outside the cone.
     tx.execute(
         "UPDATE temp.sensitivity_cone SET kept = 1 WHERE "
         f"EXISTS (SELECT 1 FROM sensitivity_support s WHERE s.item_id = id AND s.class = ?1 AND s.basis = '{OWN}') "
         f"OR EXISTS (SELECT 1 FROM sensitivity_claims c JOIN {RETIRED} r ON r.lookup_key = c.lookup_key "
-        "WHERE c.stater = id AND c.reverse = 0 AND r.class = ?1) "
+        "WHERE c.stater = id AND c.reverse = 0 AND r.reverse = 0 AND r.class = ?1) "
+        f"OR EXISTS (SELECT 1 FROM sensitivity_names n JOIN {RETIRED} r ON r.lookup_key = n.lookup_key "
+        "WHERE n.item_id = id AND r.reverse = 1 AND r.class = ?1) "
         "OR EXISTS (SELECT 1 FROM sensitivity_edges e JOIN sensitivity_support s ON s.item_id = e.target "
         "AND s.class = ?1 WHERE e.citer = id AND e.target NOT IN (SELECT id FROM temp.sensitivity_cone))",
         (cls,),
@@ -1238,13 +1278,16 @@ def stamp(conn: sqlite3.Connection, key: str) -> str:
     return "0" if row is None else row[0]
 
 
-def retired_rows(conn: sqlite3.Connection) -> list[dict[str, str]]:
-    """Every retired name and class, for the export that a rollback writes beside the audit trail."""
+def retired_rows(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Every retired name and retired claim with its class, for the export that a rollback writes beside the audit
+    trail."""
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (RETIRED,)).fetchone() is None:
         return []
     return [
-        {"lookup_key": key, "class": cls}
-        for key, cls in conn.execute(f"SELECT lookup_key, class FROM {RETIRED} ORDER BY lookup_key, class")
+        {"lookup_key": key, "class": cls, "reverse": reverse}
+        for key, cls, reverse in conn.execute(
+            f"SELECT lookup_key, class, reverse FROM {RETIRED} ORDER BY lookup_key, class, reverse",
+        )
     ]
 
 
@@ -1534,7 +1577,7 @@ _NAMES_NOTHING = (
     "SELECT c.stater, c.target FROM sensitivity_claims c JOIN sensitivity_items i ON i.item_id = c.stater "
     f"WHERE i.key < '{BINARY_KEY}' OR i.key >= '{BINARY_KEY[:-1]}0' GROUP BY c.stater, c.reverse, c.target "
     "HAVING NOT MAX(EXISTS(SELECT 1 FROM sensitivity_names n WHERE n.lookup_key = c.lookup_key) "
-    f"OR EXISTS(SELECT 1 FROM {RETIRED} r WHERE r.lookup_key = c.lookup_key))"
+    f"OR EXISTS(SELECT 1 FROM {RETIRED} r WHERE r.lookup_key = c.lookup_key AND r.reverse = 0))"
 )
 
 
@@ -1549,7 +1592,7 @@ def figures(conn: sqlite3.Connection) -> dict[str, Any]:
     if not owner_tables_present(conn):
         return {"state": "absent"}
     reason = unsettled(conn, None)
-    own_unknown, cited_unknown, rows, binaries, pages, rechecks, retired, nothing = conn.execute(
+    own_unknown, cited_unknown, rows, binaries, pages, rechecks, retired, retired_claims, nothing = conn.execute(
         f"SELECT (SELECT COUNT(*) FROM sensitivity_support WHERE class = ?1 AND basis = '{OWN}'), "
         f"(SELECT COUNT(*) FROM sensitivity_support s WHERE class = ?1 AND basis = '{CITED}' AND NOT EXISTS("
         f"SELECT 1 FROM sensitivity_support o WHERE o.item_id = s.item_id AND o.class = ?1 AND o.basis = '{OWN}')), "
@@ -1557,7 +1600,8 @@ def figures(conn: sqlite3.Connection) -> dict[str, Any]:
         f"(SELECT COUNT(*) FROM {OWED} WHERE key >= '{BINARY_KEY}' AND key < '{BINARY_KEY[:-1]}0'), "
         f"(SELECT COUNT(*) FROM {OWED} WHERE key < '/' OR key >= '0'), "
         "(SELECT COUNT(*) FROM sensitivity_work), "
-        f"(SELECT COUNT(DISTINCT lookup_key) FROM {RETIRED}), "
+        f"(SELECT COUNT(DISTINCT lookup_key) FROM {RETIRED} WHERE reverse = 0), "
+        f"(SELECT COUNT(DISTINCT lookup_key) FROM {RETIRED} WHERE reverse = 1), "
         f"(SELECT COUNT(*) FROM ({_NAMES_NOTHING}))",
         (sensitivity_classes.UNKNOWN,),
     ).fetchone()
@@ -1572,6 +1616,8 @@ def figures(conn: sqlite3.Connection) -> dict[str, Any]:
         "pages_from_older_build": pages,
         "rechecks_pending": rechecks,
         "retired_names": retired,
+        # Names that a removed item's reverse claims named; whatever answers to one keeps the item's classes.
+        "retired_claims": retired_claims,
         "claims_naming_nothing": nothing,
     }
 
@@ -1619,7 +1665,9 @@ def compare_with_fresh(root: Path, limit: int = 20) -> dict[str, Any]:
         # The two store tables outside lineage that a derivation writes; it reads no value back from either.
         conn.execute("CREATE TEMP TABLE store_meta(key TEXT PRIMARY KEY, value TEXT)")
         conn.execute("CREATE TEMP TABLE scope_set_queue(path TEXT PRIMARY KEY)")
-        conn.execute(f"INSERT INTO temp.{RETIRED}(lookup_key, class) SELECT lookup_key, class FROM main.{RETIRED}")
+        conn.execute(
+            f"INSERT INTO temp.{RETIRED}(lookup_key, class, reverse) SELECT lookup_key, class, reverse FROM main.{RETIRED}",
+        )
         rebuild(conn, root)
         while rows := row_debt(conn, TICK_ITEMS):
             derive_rows(conn, root, rows)
@@ -1692,11 +1740,17 @@ def _witness(conn: sqlite3.Connection, item: int, cls: str) -> dict[str, str]:
         return {"because": "cites", "detail": _item_label(conn, cited[0])}
     retired = conn.execute(
         f"SELECT c.target FROM sensitivity_claims c JOIN {RETIRED} r ON r.lookup_key = c.lookup_key AND r.class = ? "
-        "WHERE c.stater = ? AND c.reverse = 0 ORDER BY c.target LIMIT 1",
+        "WHERE c.stater = ? AND c.reverse = 0 AND r.reverse = 0 ORDER BY c.target LIMIT 1",
         (cls, item),
     ).fetchone()
     if retired is not None:
         return {"because": "retired_name", "detail": f"it cites {retired[0]}, the name of a removed item that held it"}
+    if conn.execute(
+        f"SELECT 1 FROM sensitivity_names n JOIN {RETIRED} r ON r.lookup_key = n.lookup_key AND r.class = ? "
+        "WHERE n.item_id = ? AND r.reverse = 1 LIMIT 1",
+        (cls, item),
+    ).fetchone():
+        return {"because": "retired_claim", "detail": "a removed item that held it named this page in a claim"}
     # A class whose last witness was removed stays until its recheck runs (question 2).
     return {"because": "recheck_pending", "detail": "its source was removed; the next recheck lifts it"}
 
@@ -1856,89 +1910,143 @@ def _resolve(conn: sqlite3.Connection, keys: Iterable[str], *, limit: int = -1) 
     )}
 
 
-def _held_classes(conn: sqlite3.Connection, items: Iterable[int]) -> set[str]:
-    return {row[0] for row in conn.execute(
-        "SELECT DISTINCT class FROM sensitivity_support WHERE item_id IN (SELECT value FROM json_each(?))",
-        (json.dumps(sorted(set(items))),),
-    )}
-
-
-def _growth_seeds(
-    conn: sqlite3.Connection, rules: ClaimRules, held: frozenset[str], path: str, parsed: _Pending,
-    linked: set[str], *, other_pages_pending: bool, rows_pending: bool,
+def _pending_seeds(
+    conn: sqlite3.Connection, rules: ClaimRules, held: frozenset[str], pending: Mapping[str, _Pending],
+    linked: set[str], *, rows_pending: bool,
 ) -> set[int]:
-    """The items that a pending page's bytes could give a class to, beyond what its stored lineage holds.
+    """The items that pending pages' bytes could give a class to, beyond what their stored lineage holds.
 
     A page can grow when its bytes add an own class, a claim on a classified item or a name that a stored claim
-    uses. Its own item is already unproven (its content differs), so the seeds are the items that would inherit.
-    The lookup keys of its body links go to `linked` when it holds a class, for the files that it embeds.
+    or a retired claim uses. Its own item is already unproven (its content differs), so the seeds are the items
+    that would inherit. The lookup keys of its body links go to `linked` when it holds a class, for the files
+    that it embeds. Each step reads every pending page in one statement: a burst of saves must not multiply the
+    statements of every filtering read.
     """
     from .. import epistemic_graph, memory_refs
 
-    frontmatter, relations = parsed.frontmatter, parsed.relations
-    row = conn.execute("SELECT item_id FROM sensitivity_items WHERE key = ?", (path,)).fetchone()
-    item = None if row is None else row[0]
-    stored = _held_classes(conn, () if item is None else (item,))
-    claims = stored_relation_claims(conn, rules, path)
-    if frontmatter is not None:
-        claims.update(frontmatter_claims(rules, frontmatter))
-        claims.update(parent_claims(path, frontmatter))
-    for relation, target in relations:
-        if rules.inherits(relation):
-            _claim(claims, target, both=rules.symmetric(relation))
-    title = frontmatter.get("title") if frontmatter is not None else None
-    identity = memory_refs.read_identity(frontmatter).id if frontmatter is not None else None
-    names = {PATH_KEY + path} | page_names(path, str(title) if isinstance(title, str) else None, identity, ())
-    if item is not None:
-        names -= {row[0] for row in conn.execute("SELECT lookup_key FROM sensitivity_names WHERE item_id = ?", (item,))}
-    named = json.dumps(sorted(names))
-    forward_keys = {key for key, reverse in claims if not reverse}
-    may_inherit_pending = False
-    if other_pages_pending or rows_pending:
-        existing = set(conn.execute("SELECT lookup_key, reverse FROM sensitivity_claims WHERE stater = ?", (item,)))
-        # A body edit keeps its existing edges. The overlay reaches it if one of those edges can grow.
-        may_inherit_pending = bool(names or claims.keys() - existing)
-    would = set(own_classes(frontmatter, held)) | _retired_classes(conn, forward_keys)
-    would |= _held_classes(conn, _resolve(conn, forward_keys))
-    if names:
-        # A new name can make the pending page cite an existing stater through that stater's reverse claim.
-        would.update(row[0] for row in conn.execute(
-            "SELECT DISTINCT s.class FROM sensitivity_claims c JOIN sensitivity_support s ON s.item_id = c.stater "
-            "WHERE c.reverse = 1 AND c.lookup_key IN (SELECT value FROM json_each(?))", (named,),
-        ))
-    holds = would | stored
-    link_names = {key for target in parsed.links for key in epistemic_graph.dependency_lookup_keys(target)}
-    seeds = _new_binary_owners(conn, item, link_names)
-    if item is not None and (may_inherit_pending or not would <= stored):
-        seeds.add(item)  # its transitive citers inherit the added classes
-    if not holds and not may_inherit_pending:
-        return seeds
-    linked |= link_names
-    # A reverse claim makes its target a citer of this page, and a name this page newly answers to makes each
-    # stored claim on that name a citation of it.
-    targets = _resolve(conn, (key for key, reverse in claims if reverse))
-    if item is not None:
-        targets -= {row[0] for row in conn.execute("SELECT citer FROM sensitivity_edges WHERE target = ?", (item,))}
-    seeds |= targets
-    if names:
-        seeds |= {row[0] for row in conn.execute(
-            "SELECT DISTINCT stater FROM sensitivity_claims WHERE reverse = 0 AND lookup_key IN "
-            "(SELECT value FROM json_each(?))", (named,),
-        )}
-    return seeds
-
-
-def _new_binary_owners(conn: sqlite3.Connection, page_item: int | None, names: set[str]) -> set[int]:
-    if not names:
+    paths = sorted(pending)
+    if not paths:
         return set()
-    # A new owner may itself inherit from other pending writes. Keep an existing edge in the normal closure.
-    return {item for (item,) in conn.execute(
-        "SELECT DISTINCT i.item_id FROM json_each(?1) k CROSS JOIN sensitivity_names n ON n.lookup_key = k.value "
-        "JOIN sensitivity_items i ON i.item_id = n.item_id "
-        f"WHERE i.key >= '{BINARY_KEY}' AND i.key < '{BINARY_KEY[:-1]}0' "
-        "AND NOT EXISTS(SELECT 1 FROM sensitivity_edges e WHERE e.citer = i.item_id AND e.target = ?2) LIMIT ?3",
-        (json.dumps(sorted(names)), page_item, OVERLAY_ITEMS + 1),
-    )}
+    items: dict[str, int] = dict(conn.execute(
+        "SELECT p.value, i.item_id FROM json_each(?) p JOIN sensitivity_items i ON i.key = p.value",
+        (json.dumps(paths),),
+    ))
+    known = json.dumps(sorted(items.values()))
+    stored: dict[int, set[str]] = {item: set() for item in items.values()}
+    names_held: dict[int, set[str]] = {item: set() for item in items.values()}
+    existing: dict[int, set[tuple[str, int]]] = {item: set() for item in items.values()}
+    # Pending inputs can give each other classes through edges the store has yet to derive.
+    others = len(paths) > 1 or rows_pending
+    if items:
+        for item, cls in conn.execute(
+            "SELECT DISTINCT item_id, class FROM sensitivity_support WHERE item_id IN (SELECT value FROM json_each(?))",
+            (known,),
+        ):
+            stored[item].add(cls)
+        for item, key in conn.execute(
+            "SELECT item_id, lookup_key FROM sensitivity_names WHERE item_id IN (SELECT value FROM json_each(?))",
+            (known,),
+        ):
+            names_held[item].add(key)
+        if others:
+            for item, key, reverse in conn.execute(
+                "SELECT stater, lookup_key, reverse FROM sensitivity_claims "
+                "WHERE stater IN (SELECT value FROM json_each(?))",
+                (known,),
+            ):
+                existing[item].add((key, reverse))
+    stated = _stored_relation_claims(conn, rules, paths)
+    names_of: dict[str, set[str]] = {}
+    for path in paths:
+        frontmatter, claims = pending[path].frontmatter, stated[path]
+        if frontmatter is not None:
+            claims.update(frontmatter_claims(rules, frontmatter))
+            claims.update(parent_claims(path, frontmatter))
+        for relation, target in pending[path].relations:
+            if rules.inherits(relation):
+                _claim(claims, target, both=rules.symmetric(relation))
+        title = frontmatter.get("title") if frontmatter is not None else None
+        identity = memory_refs.read_identity(frontmatter).id if frontmatter is not None else None
+        names = {PATH_KEY + path} | page_names(path, str(title) if isinstance(title, str) else None, identity, ())
+        names_of[path] = names - names_held.get(items.get(path), set())
+    forward = {path: {key for key, reverse in stated[path] if not reverse} for path in paths}
+    every_forward: set[str] = set().union(*forward.values())
+    every_name: set[str] = set().union(*names_of.values())
+    retired: dict[tuple[str, int], set[str]] = {}
+    for key, cls, reverse in conn.execute(
+        f"SELECT lookup_key, class, reverse FROM {RETIRED} WHERE lookup_key IN (SELECT value FROM json_each(?))",
+        (json.dumps(sorted(every_forward | every_name)),),
+    ):
+        retired.setdefault((key, reverse), set()).add(cls)
+    by_name: dict[str, set[str]] = {}
+    if every_forward:
+        for key, cls in conn.execute(
+            "SELECT DISTINCT n.lookup_key, s.class FROM sensitivity_names n "
+            "JOIN sensitivity_support s ON s.item_id = n.item_id WHERE n.lookup_key IN (SELECT value FROM json_each(?))",
+            (json.dumps(sorted(every_forward)),),
+        ):
+            by_name.setdefault(key, set()).add(cls)
+    by_reverse: dict[str, set[str]] = {}
+    if every_name:
+        # A new name can make the pending page cite an existing stater through that stater's reverse claim.
+        for key, cls in conn.execute(
+            "SELECT DISTINCT c.lookup_key, s.class FROM sensitivity_claims c "
+            "JOIN sensitivity_support s ON s.item_id = c.stater "
+            "WHERE c.reverse = 1 AND c.lookup_key IN (SELECT value FROM json_each(?))",
+            (json.dumps(sorted(every_name)),),
+        ):
+            by_reverse.setdefault(key, set()).add(cls)
+    seeds: set[int] = set()
+    owners: list[tuple[int | None, str]] = []
+    targets: list[tuple[int | None, str]] = []
+    stating: set[str] = set()
+    for path in paths:
+        item, claims, names = items.get(path), stated[path], names_of[path]
+        # A body edit keeps its existing edges. The overlay reaches it if one of those edges can grow.
+        may_inherit_pending = others and bool(names or claims.keys() - existing.get(item, set()))
+        would = set(own_classes(pending[path].frontmatter, held))
+        for key in forward[path]:
+            would |= retired.get((key, 0), set()) | by_name.get(key, set())
+        for key in names:
+            would |= retired.get((key, 1), set()) | by_reverse.get(key, set())
+        before = stored.get(item, set())
+        link_names = {key for target in pending[path].links for key in epistemic_graph.dependency_lookup_keys(target)}
+        owners.extend((item, key) for key in link_names)
+        if item is not None and (may_inherit_pending or not would <= before):
+            seeds.add(item)  # its transitive citers inherit the added classes
+        if not (would | before) and not may_inherit_pending:
+            continue
+        linked |= link_names
+        targets.extend((item, key) for key, reverse in claims if reverse)
+        stating |= names
+    if owners:
+        # A new owner may itself inherit from other pending writes. Keep an existing edge in the normal closure.
+        seeds.update(item for (item,) in conn.execute(
+            "SELECT DISTINCT i.item_id FROM json_each(?1) p "
+            "CROSS JOIN sensitivity_names n ON n.lookup_key = json_extract(p.value, '$[1]') "
+            "JOIN sensitivity_items i ON i.item_id = n.item_id "
+            f"WHERE i.key >= '{BINARY_KEY}' AND i.key < '{BINARY_KEY[:-1]}0' AND NOT EXISTS("
+            "SELECT 1 FROM sensitivity_edges e WHERE e.citer = i.item_id AND e.target = json_extract(p.value, '$[0]')) "
+            "LIMIT ?2",
+            (json.dumps(owners), OVERLAY_ITEMS + 1),
+        ))
+    if targets:
+        # A reverse claim makes its target a citer of this page.
+        seeds.update(item for (item,) in conn.execute(
+            "SELECT DISTINCT n.item_id FROM json_each(?1) p "
+            "CROSS JOIN sensitivity_names n ON n.lookup_key = json_extract(p.value, '$[1]') WHERE NOT EXISTS("
+            "SELECT 1 FROM sensitivity_edges e WHERE e.citer = n.item_id AND e.target = json_extract(p.value, '$[0]')) "
+            "LIMIT ?2",
+            (json.dumps(targets), OVERLAY_ITEMS + 1),
+        ))
+    if stating:
+        # A name this page newly answers to makes each stored claim on that name a citation of it.
+        seeds.update(item for (item,) in conn.execute(
+            "SELECT DISTINCT stater FROM sensitivity_claims WHERE reverse = 0 AND lookup_key IN "
+            "(SELECT value FROM json_each(?)) LIMIT ?",
+            (json.dumps(sorted(stating)), OVERLAY_ITEMS + 1),
+        ))
+    return seeds
 
 
 def _citers(conn: sqlite3.Connection, seeds: set[int], limit: int) -> list[str]:
@@ -2064,11 +2172,7 @@ def overlay(conn: sqlite3.Connection, root: Path) -> Overlay:
     linked: set[str] = set()
     pending = {path: parsed for path, parsed in derivation.underived_parsed(conn, None, _PARSE_KIND, _overlay_parse).items()
                if parsed is not None}
-    # Pending inputs can give each other classes through edges the store has yet to derive.
-    other_pages_pending = len(pending) > 1
-    for path, parsed in pending.items():
-        seeds |= _growth_seeds(conn, rules, held, path, parsed, linked,
-                              other_pages_pending=other_pages_pending, rows_pending=bool(owed_rows))
+    seeds |= _pending_seeds(conn, rules, held, pending, linked, rows_pending=bool(owed_rows))
     keys = _citers(conn, seeds, OVERLAY_ITEMS + 1)
     if len(keys) > OVERLAY_ITEMS:
         return Overlay("a recent change reaches more items than one read can check", frozenset())

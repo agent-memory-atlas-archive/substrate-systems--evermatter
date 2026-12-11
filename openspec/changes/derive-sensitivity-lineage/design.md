@@ -32,11 +32,11 @@ One owner object, owner version 14, holds the derived tables. Only the store thr
 - `sensitivity_edges(citer, target, stater, lookup_key)`: resolved claims. An edge records the claim that made it, so a stater's re-derivation and a lost name each remove only their own edges.
 - `sensitivity_work(kind, item_id, class)`: pending rechecks.
 
-Two tables sit outside the owner object. `sensitivity_retired(lookup_key, class)` is durable store data: no pass rebuilds it, and a store-mode rollback keeps it and exports it with the audit trail. `sensitivity_owed(key, cited)` holds debt rows that database triggers on `page_admission` and `item_rows` write, so any build that changes an item leaves the debt, including a build without lineage.
+Two tables sit outside the owner object. `sensitivity_retired(lookup_key, class, reverse)` is durable store data: no pass rebuilds it, and a store-mode rollback keeps it and exports it with the audit trail. It holds the classes that a removed item held, in two kinds of row. A retired name (`reverse` 0) keeps them under each name that the item answered to. A retired claim (`reverse` 1) keeps them under each name that the item's reverse claims named. `sensitivity_owed(key, cited)` holds debt rows that database triggers on `page_admission` and `item_rows` write, so any build that changes an item leaves the debt, including a build without lineage.
 
 `store_meta` holds a pages stamp, one rows stamp per collection, the claim-rules digest and a readiness mark.
 
-Lineage holds every registered class, whatever the policy, so a simulate under a prospective policy is exact and a new class scope needs no build.
+Lineage holds every registered class, whatever the policy, so a simulate under a prospective policy is exact and a new class scope needs no build. The store keeps lineage in every store vault, with or without a class scope. A lineage that the store built only when a class scope first appears could not recover the retired names of labelled pages deleted before then, so that scope would release their citers.
 
 Alternatives: a read-time class view composed at every deciding route (rejected: about 30 composition sites and frontmatter citations that graph edges do not resolve); labels copied into page bytes at write time (rejected: a label added later cannot reach existing citers).
 
@@ -44,9 +44,13 @@ Alternatives: a read-time class view composed at every deciding route (rejected:
 
 One function reads an item's claims from declared relations. A claim matches the graph's path, stem and title keys, identities, canonical references, prior paths, and retired names. The store drops an edge to the citing item itself. Other items that match the same name still contribute their classes.
 
+A reverse claim makes every item that answers to its name a citer of the item that states it. That claim outlives its stater as a retired claim. An item that answers to the claimed name keeps the removed item's classes, and a later item that takes the name inherits them, as a claim on a retired name does.
+
 ### D3. Growth is synchronous; a removal is proven lazily
 
-The page step updates lineage in the derivation transaction after the graph rows. Each new class reaches every transitive citer in one recursive statement. Removing an own label keeps its class as provisional cited support and queues a recheck. The store thread rechecks reachability from an own holder or a retired name and removes unsupported classes. Every committed snapshot keeps each target's classes on all its citers.
+The page step updates lineage in the derivation transaction after the graph rows. Each new class reaches every transitive citer in one recursive statement. Removing an own label keeps its class as provisional cited support and queues a recheck. The store thread rechecks reachability from an own holder, a retired name that the item claims, or a retired claim on a name that the item answers to, and removes unsupported classes. Every committed snapshot keeps each target's classes on all its citers.
+
+A removal never releases an item that held a class through a claim that the removed item stated. Before the store drops the removed item's edges, it writes the item's names and its reverse claims, each with the item's classes, to `sensitivity_retired`. The recheck of each former citer then seeds from those rows.
 
 Alternatives: three sliced phases with a `suspect` mark (rejected: one transaction per recheck is simpler, and a hub's cone fits in one transaction under the store thread's slice); growth over a budget across ticks (rejected: it adds an unsettled state on every hub label for no measured gain; the drill decides whether a budget returns).
 
@@ -54,7 +58,9 @@ Alternatives: three sliced phases with a `suspect` mark (rejected: one transacti
 
 A trigger records each row write's debt in the item transaction. The store thread settles pending rows in its background tick. The history companion keeps former row classes, claims, and collection floors. A rebuild recovers the floors from immutable manifest versions, beginning with the row's creation transaction. A floor that changed between row versions still protects its history.
 
-Under a class policy, a restricted writer can settle the collection's row debt in its item transaction. The store first checks the row debt queue against the bulk write limit. It derives rows at most one row version and one manifest revision past their last proof, and then repeats the release check. Other rows wait for the background tick and remain withheld while unproven. These checks bound the versions examined. The store-load drill measures the cost of graph propagation.
+Under a class policy, a restricted writer can settle its own collection's row debt in its item transaction. The store counts only that collection's owed rows against the bulk write limit, so a backlog in another collection never stops the write. It derives rows at most one row version and one manifest revision past their last proof, and then repeats the release check. A collection with more owed rows than the limit, and a row further behind its proof, wait for the background tick and stay withheld while unproven. These checks bound the versions examined. The store-load drill measures the cost of graph propagation.
+
+The release check at the start of a write reads the collection's rows as the store last proved them. The check before commit also reads the rows that the write settled. When only rows whose lineage the store has yet to prove stop either check, the write refuses with the retryable `COLLECTION_STORE_BUSY` outcome. Its message says that the write waits for the store to prove those rows, and the same write sent again commits once the row tick proves them. So a row that the owner just wrote makes a restricted write to its collection retry until the tick proves it. A row that its proven classes or any other input withhold keeps the content-free `COLLECTION_NOT_FOUND` refusal. A vault without lineage tables never takes the retryable outcome, because no tick would prove its rows.
 
 ### D5. The kernel withholds what it cannot prove
 
@@ -68,7 +74,7 @@ The transaction that changes an item's effective classes adds the page's path an
 
 ### D7. Unsettled lineage refuses, and a write's reply withholds
 
-A filtering read under a class policy refuses with the retry outcome when page derivation debt remains, the readiness mark is absent, the claim-rules digest differs, or the request overlay exceeds its bound. The overlay follows stored and retired names. It also checks recently written row identities and view names before their edges exist. Pending changes widen the overlay when they could add a class, claim or name. Body edits that keep those facts use the existing edges.
+A filtering read under a class policy refuses with the retry outcome when page derivation debt remains, the readiness mark is absent, the claim-rules digest differs, or the request overlay exceeds its bound. The overlay follows stored and retired names. It also checks recently written row identities and view names before their edges exist. Pending changes widen the overlay when they could add a class, claim or name. Body edits that keep those facts use the existing edges. The overlay reads every pending page together, so the number of statements that it runs does not grow with the number of pending pages.
 
 ### D8. Only the owner removes a class label under a class policy
 
@@ -76,13 +82,17 @@ The write boundary compares the stored own classes with the proposed bytes and r
 
 ## Risks / Trade-offs
 
+The hosted store-load drill (task 6.2) decides the first three choices below. It runs before store mode becomes the default for new vaults and before a Cloud canary takes store mode.
+
 - The store-load drill measures store-thread and item-transaction costs. If page writes exceed the run-to-run spread, move page lineage to the background tick and withhold pages until it runs.
 - The class-hub drill must measure restricted row publications with the canonical `governed-write-hold` instrument. Accept only with at least the bar's minimum sample count and a p99 within the bar. If the in-transaction row proof causes a breach, move its graph propagation to the background tick. The item transaction must still prove the affected row from pinned inputs or refuse publication.
 - If row triggers exceed the Records spread, record one debt entry per transaction and resolve it through `audit_effects`. If filtering refusals exceed 1% in the contended cell, narrow the overlay to affected item and class pairs.
 - Name-based resolution over-restricts where names collide. It cannot under-restrict.
-- A vault rebuilt from Markdown alone loses retired names, and file mode keeps no lineage.
+- A vault rebuilt from Markdown alone loses retired names and retired claims, and file mode keeps no lineage.
 - History over-restricts: a row that ever cited a classified source keeps its earlier versions restricted.
+- A removal retires every class that the item holds at that moment, provisional ones included. Suppose the owner removes a page's label and deletes the page before the recheck runs. Its retired names and retired claims then keep the class for good. Only the deferred owner operation that drops a retired name could lift it. This fails closed.
+- The overlay decodes the stored values of each owed row in a collection that declares a symmetric inheriting link field, up to its bound of 2,048 rows per filtering read. The drill decides whether a row write should record its claim changes for the overlay instead.
 
 ## Migration Plan
 
-The owner version bump runs the owner pass once per store vault, queues a debt row for every Records row and sets the readiness mark when both drain. Behaviour changes only when an owner adds a class scope. Undo: the owner removes the class scope. After a code revert, the older build reads `sensitivity` as an unknown selector field and blocks the policy; its derivations leave debt rows that a roll-forward clears.
+The owner version bump runs the owner pass once per store vault. The pass derives every page and binary, queues a debt row for every Records row, and sets the readiness mark at once, while every row still owes its proof. Until the store thread drains that debt, a vault with more than 2,048 owed rows refuses each filtering read under a class policy with the retry outcome ("more saved rows wait for lineage than one read can check"). A vault with fewer withholds each owed row from filtering callers until the row tick derives it. Behaviour changes only when an owner adds a class scope. Undo: the owner removes the class scope. After a code revert, the older build reads `sensitivity` as an unknown selector field and blocks the policy; its derivations leave debt rows that a roll-forward clears.

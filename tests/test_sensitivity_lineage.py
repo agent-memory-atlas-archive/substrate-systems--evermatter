@@ -205,6 +205,35 @@ def test_a_moved_or_deleted_source_keeps_classifying_its_citer(stored, writer): 
     assert withheld_from_external(stored, [SUMMARY, CLINIC]) == {SUMMARY}
 
 
+@pytest.mark.parametrize(
+    ("claim", "labelled"),
+    [
+        ("a symmetric body relation",
+         note("title: Clinic Visit\ntype: note\nsensitivity: [health]\n", "## Relations\n\n- duplicates [[Visit Twin]]\n")),
+        ("a reverse-bound field",
+         note('title: Clinic Visit\ntype: note\nsensitivity: [health]\nsuperseded_by: ["[[Visit Twin]]"]\n')),
+    ],
+)
+def test_a_deleted_page_keeps_classifying_the_page_that_its_own_claim_named(stored, writer, claim, labelled):  # noqa: F811
+    """Defect: deleting a labelled page releases the page that its `duplicates` line or `superseded_by` field named,
+    though that page still discloses the deleted page's content."""
+    restrict_external(stored, HEALTH)
+    commit(writer, {CLINIC: labelled, TWIN: note("title: Visit Twin\ntype: note\n"), OPEN: note("title: Harbour Walk\ntype: note\n")})
+    assert classes(stored, TWIN) == ("health",), claim
+
+    write.commit(writer, write.StoreChange(write.Origin.GOVERNED, "delete the original", deletes=(write.PageDelete(CLINIC),)))
+    settle_lineage(stored, writer)
+    assert classes(stored, TWIN) == ("health",), claim
+    assert withheld_from_external(stored, [TWIN, OPEN]) == {TWIN}
+
+    # The deleted page's claim still names whatever answers to the twin's name, as a citer's claim on a retired name does.
+    write.commit(writer, write.StoreChange(write.Origin.GOVERNED, "delete the twin", deletes=(write.PageDelete(TWIN),)))
+    commit(writer, {TWIN: note("title: Visit Twin\ntype: note\n", "A rewritten twin.\n")})
+    settle_lineage(stored, writer)
+    assert withheld_from_external(stored, [TWIN, OPEN]) == {TWIN}
+    reads_as_fresh(stored)
+
+
 def test_a_remigrated_store_keeps_the_class_of_a_deleted_source(stored, tmp_path):  # noqa: F811
     from test_vault_store_migration import rollback_apply
 
@@ -465,6 +494,32 @@ def test_a_pending_name_resolves_a_classified_reverse_claim_and_withholds_its_ci
     commit(writer, {SUMMARY: note("title: Next Appointment\ntype: note\n")})
 
     assert withheld_from_external(stored, [SUMMARY, TWIN, OPEN]) == {SUMMARY, TWIN}
+
+
+def test_a_filtering_read_checks_pending_pages_in_statements_that_do_not_grow_with_them(stored, writer, monkeypatch):  # noqa: F811
+    """Defect: each page that waits for derivation costs every filtering read its own statements, so a burst of
+    saves slows each restricted read until the store derives them."""
+    restrict_external(stored, HEALTH)
+    walks = [f"Knowledge Base/Notes/Walk {n}.md" for n in range(8)]
+    commit(writer, {CLINIC: LABELLED, **{path: note(f"title: Walk {n}\ntype: note\n") for n, path in enumerate(walks)}})
+    monkeypatch.setattr(derivation, "committed", lambda *_arguments: None)
+
+    def overlay_statements(pending):
+        # Each pending page cites the labelled page and the next walk, so each could pass a class along.
+        commit(writer, {path: note(
+            f'title: Walk {n}\ntype: note\nsources: ["[[Clinic Visit]]", "[[Walk {(n + 1) % pending}]]"]\n',
+        ) for n, path in enumerate(walks[:pending])})
+        with closing(connection.open_reader(connection.store_path(stored), governed=False)) as reader:
+            reader.execute("BEGIN")
+            sensitivity_lineage.overlay(reader, stored)  # the registries load once per process
+            ran = []
+            reader.set_trace_callback(ran.append)
+            found = sensitivity_lineage.overlay(reader, stored)
+            reader.set_trace_callback(None)
+        assert found.unsettled is None and set(walks[:pending]) <= found.withheld
+        return len(ran)
+
+    assert overlay_statements(2) == overlay_statements(8)
 
 
 def test_a_file_holds_the_classes_of_its_page_and_of_the_pages_that_embed_it(stored, writer):  # noqa: F811
@@ -849,4 +904,60 @@ def test_a_fenced_records_writer_writes_a_row_that_holds_no_class(served, writer
     with request_scope(recorder):
         appended = writer.append_record(CID, item={"title": "Harbour follow-up"}, item_key=FOLLOW_UP, why="capture")
 
+    assert appended["outcome"] == "committed"
+
+
+def test_a_fenced_records_writer_is_not_held_back_by_another_collections_backlog(served, writer, tmp_path, monkeypatch):  # noqa: F811
+    """Defect: rows that wait for lineage in another collection refuse a fenced writer's new row as "collection was
+    not found", because the write counted the whole vault's backlog against its own proof budget."""
+    from granted_writer import grant_writer
+    from test_collection_store_writer import CID, OTHER
+
+    from evermatter.collection_store import writer as collection_writer
+    from evermatter.governance.principal import OWNER_AUDIENCE
+
+    restrict_external(served, HEALTH)
+    recorder = grant_writer(served, tmp_path, monkeypatch, writable_paths=["Records/**"],
+                            capture_paths=["Knowledge Base/Records/Inbox"], protected=[SCOPE_ID],
+                            assign_public_vocabulary=True)(OWNER_AUDIENCE)
+    settle_lineage(served, writer)
+    # A budget of one row makes the owner's two new rows in another collection a backlog past it.
+    monkeypatch.setattr(collection_writer, "BULK_UPSERT_MAX_ROWS", 1)
+    with request_scope(OWNER):
+        for item_key, title in (("44444444-4444-4444-8444-444444444444", "Tide table"),
+                                ("55555555-5555-4555-8555-555555555555", "Ferry timetable")):
+            writer.append_record(OTHER, item={"title": title}, item_key=item_key, why="capture")
+    assert len(sensitivity_lineage.row_debt(writer.connection, limit=3)) == 2
+
+    with request_scope(recorder):
+        appended = writer.append_record(CID, item={"title": "Harbour follow-up"}, item_key=FOLLOW_UP, why="capture")
+
+    assert appended["outcome"] == "committed"
+
+
+def test_a_fenced_records_writer_retries_while_its_collections_rows_wait_for_lineage(served, writer, tmp_path, monkeypatch):  # noqa: F811
+    """Defect: a fenced writer whose collection holds rows that wait for lineage is told the collection does not
+    exist, so it gives up on a write that the same request, sent a moment later, commits."""
+    from granted_writer import grant_writer
+    from test_collection_store_writer import CID
+
+    from evermatter.cli_ops import OpError
+    from evermatter.governance.principal import OWNER_AUDIENCE
+
+    restrict_external(served, HEALTH)
+    recorder = grant_writer(served, tmp_path, monkeypatch, writable_paths=["Records/**"],
+                            capture_paths=["Knowledge Base/Records/Inbox"], protected=[SCOPE_ID],
+                            assign_public_vocabulary=True)(OWNER_AUDIENCE)
+    settle_lineage(served, writer)
+    with request_scope(OWNER):
+        writer.append_record(CID, item={"title": "Tide table"}, item_key="44444444-4444-4444-8444-444444444444",
+                             why="capture")
+
+    with request_scope(recorder), pytest.raises(OpError) as refused:
+        writer.append_record(CID, item={"title": "Harbour follow-up"}, item_key=FOLLOW_UP, why="capture")
+    assert (refused.value.code, refused.value.details["status"]) == ("COLLECTION_STORE_BUSY", "retryable")
+
+    settle_lineage(served, writer)
+    with request_scope(recorder):
+        appended = writer.append_record(CID, item={"title": "Harbour follow-up"}, item_key=FOLLOW_UP, why="capture")
     assert appended["outcome"] == "committed"

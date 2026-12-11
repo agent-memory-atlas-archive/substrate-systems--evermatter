@@ -13,15 +13,16 @@
 ## 3. Stored lineage
 
 - [x] 3.1 Create the owner object, the retired and debt tables, the triggers, the trusted views, the store-guard entries and the rollback registration.
-- [x] 3.2 Build the claims function, names, the page step, the row tick, growth, recheck, retired names, stamps, the claim-rules digest and the readiness mark.
+- [x] 3.2 Build the claims function, names, the page step, the row tick, growth, recheck, retired names and retired claims, stamps, the claim-rules digest and the readiness mark.
 - [x] 3.3 Call the page step from the derivation and the row tick from the store thread.
-  - The fenced Records append proves its pending lineage in the write transaction, then repeats the release check.
+  - The fenced Records append proves its collection's pending lineage in the write transaction, then repeats the release check.
+  - While only rows that wait for their lineage proof stop the write, the write refuses with the retry outcome.
 
 ## 4. Reads
 
 - [x] 4.1 Add the lineage reader, its prefetch calls and the kernel extension, with the placement tests and explicit empty tuples.
 - [x] 4.2 Extend the facts batch, the stored scope sets and the stale route.
-- [x] 4.3 Add the request overlay, the unsettled state and the read-door refusal.
+- [x] 4.3 Add the request overlay, the unsettled state and the read-door refusal. The overlay reads all pending pages in a fixed number of statements.
 - [x] 4.4 Add the stamps to the cache keys.
 - [x] 4.5 Wire Records rows, the history companion on both history routes, and binaries.
 - [x] 4.6 The owner's rename link repair under a class scope: renaming a page that a class withholds writes its new name into no page that a restricted reader reads (moved from `make-vault-store-canonical` 11.2).

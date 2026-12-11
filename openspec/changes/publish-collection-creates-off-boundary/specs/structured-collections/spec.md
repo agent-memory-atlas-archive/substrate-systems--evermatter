@@ -245,3 +245,29 @@ This narrows the bootstrap sentence of "Collection store snapshots are consisten
 
 - **WHEN** a same-instance re-admission's copy stops at its time limit and the installed replica lacks an import original that the live store holds
 - **THEN** the re-admission refuses until publication carries that original
+
+### Requirement: A new collection's first row commits with its create
+
+When `add_record` with `new_collection` creates a collection that the collection store serves, the create SHALL commit the row in its own transaction. The call SHALL answer one outcome for the collection and the row: created, `pending` or refused. A `pending` answer SHALL say that both are committed and need not be sent again. The create's request hash SHALL cover the row. A restart, a crash, an adoption and a restore SHALL keep the row with the collection.
+
+#### Scenario: A pending create keeps its first row
+
+- **WHEN** `add_record` with `new_collection` creates a store collection, and the create answers `pending`
+- **THEN** the row is committed in the create's transaction, and the call reports the collection and the row as committed
+- **AND** after the cutover, a read of the new collection returns the row once
+
+#### Scenario: A refused row leaves no collection
+
+- **WHEN** the row fails a check that the append makes inside the create's transaction
+- **THEN** neither the collection nor the row commits, and the call refuses with the row's code
+
+#### Scenario: A restart or an adoption keeps the row
+
+- **WHEN** the service restarts, or another host adopts the store, while the create is pending
+- **THEN** the replica that finishes the create carries the row, and the finished collection holds it
+
+#### Scenario: A resent call adds no second row
+
+- **WHEN** the same call is sent again while the create is pending, or after its cutover
+- **THEN** it answers the first call's outcome, and the collection holds the row once
+- **AND** a resend with the same request identity and a different row refuses with `IDEMPOTENCY_KEY_REUSED`

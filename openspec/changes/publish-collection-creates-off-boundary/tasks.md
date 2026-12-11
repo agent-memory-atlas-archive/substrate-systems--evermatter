@@ -33,6 +33,10 @@ Write each step's test first where the step changes logic that branches.
       Verify: T6 passes.
 - [ ] 2.13 Carry the stopgap's empty-stage retirement and its refusal before a create writes, if they have not merged.
       Verify: T3 and the stopgap's own tests pass.
+- [ ] 2.14 Let the writer's create take an optional first row. Append it in the create's own SQLite transaction, through the append's checks and transaction record, under the call's own identity. Make the create's request hash cover the row.
+      Verify: T8 passes.
+- [ ] 2.15 Make `_append_creating` pass the row to a store collection's create and answer the create's outcome for both. On `pending`, append nothing and say that both are committed. Keep create then append for a Markdown collection.
+      Verify: T8 passes.
 
 ## 3. Prove the change
 
@@ -54,6 +58,8 @@ Write each step's test first where the step changes logic that branches.
       Verify: `test_a_long_copy_does_not_close_the_reader_gate` passes.
 - [ ] 3.9 Add a user note.
       Verify: the `User note decision` check passes.
+- [ ] 3.10 T8: on the direct route and the queued intake route, make `add_record` with `new_collection` answer `pending` on a store collection. The row commits with the create, and the call reports both committed. Restart the service before the cutover, and in a second case adopt the store; the finished collection holds the row once. A resend while pending and after the cutover adds no second row, and a resend with a different row refuses with `IDEMPOTENCY_KEY_REUSED`. A row that fails a check inside the create's transaction leaves no collection.
+      Verify: `test_a_pending_create_keeps_its_first_row` passes.
 
 ## 4. Remove the stopgap's growing wait and deadline
 

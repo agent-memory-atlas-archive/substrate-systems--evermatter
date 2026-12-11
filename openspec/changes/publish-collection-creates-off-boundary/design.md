@@ -205,6 +205,24 @@ The adoption's admission publication must be durable before admission, as for ev
 
 The stopgap lets a lease-holding publication remove a workspace whose only entry is the stage that its own token names: a regular file of zero bytes with one link and no SQLite companion. SQLite's rollback of a stage leaves such a file, and its content can never prove whose copy it was. No spec text covers this rule, and the scenario "Interrupted replica publication is recoverable" keeps every stage that no proof covers. This change adds the rule as the requirement "An empty stage does not hold publication", which names the scenario that it narrows.
 
+### D11. A new collection's first row commits with its create
+
+`record_memory._append_creating` serves `add_record` with `new_collection`. It runs the automatic create, then a separate append in the same request. Under D2 a large store's create answers `pending`, and under D6 the append to the new collection then refuses. The create has already committed, so the writer lease reports the call as committed, and the row is lost.
+
+So the create carries the row:
+
+- `_append_creating` passes the row (item, body and `effective_at`) to the create of a store collection.
+- The writer's create appends the row in the create's own SQLite transaction, through the append's checks and its own transaction record.
+- The create keeps its derived request identity, and its request hash covers the row. The row's transaction record keeps the call's own identity, as the separate append does today.
+- The call answers the create's outcome for both: created with the row's receipt, `pending` with both committed, or refused with neither.
+- On `pending`, `_append_creating` appends nothing.
+
+One SQLite commit holds the create and the row. So every replica that covers the create also carries the row, and the crash table holds for the row with no new intent field. A resent call replays the create. After the cutover, its row replays from the row's own identity, so no second row is written.
+
+A Markdown collection's create never answers `pending`, so it keeps create then append.
+
+Rejected: carry the row in the intent and append it at the cutover through an `on_admit` hook. The row would commit in a later transaction, after the caller has its answer, so a failure then has no caller to tell. The intent would also gain a field that adoption must keep.
+
 ## Crash table
 
 The invariant: the marker names the new collection only after the installed replica covers it. Each crash point therefore leaves one of two states. In the first, the marker lacks the collection. In the second, the replica carries it.
@@ -248,6 +266,7 @@ The workflow that this change alters is a served create on a store whose copy ca
 - **T5.** A resend of a pending create while its copy is held answers `pending` without a publication attempt, and an append to another collection commits meanwhile. A resend after a covering publication cuts over.
 - **T6.** An adoption from a replica that carries a routine create's intent, with the marker at the intent's expected marker, keeps the intent through `_restamp`. After admission, the marker names the new collection and the intent is cleared. With an unrelated marker the adoption refuses with `COLLECTION_STORE_SYNC_PENDING`.
 - **T7.** While the publisher's copy holds its registered pin and the write-ahead log passes its limit, new reads take snapshots without a refusal, and no truncating checkpoint runs.
+- **T8.** On the direct route and the queued intake route, `add_record` with `new_collection` answers `pending` with the row committed in the create's transaction. A restart and an adoption before the cutover each finish the collection with the row once. A resend adds no second row. This catches a create that commits while its row is refused or lost (D11).
 - **Drill.** On a disposable store of production size, under host load, run a routine create. Measure:
   - the request's whole hold under the vault boundary, with the share of its chain walks and its attempt;
   - the cutover's hold, with the share of its fence read, replica hash, manifest discovery and projection scan;

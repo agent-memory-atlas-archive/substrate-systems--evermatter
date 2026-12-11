@@ -37,6 +37,7 @@ Goals:
 - The marker never names a collection that the installed replica lacks.
 - The cutover holds the vault boundary only for checks that copy nothing and walk no chain, and a resent create holds it for indexed reads unless it cuts over.
 - A same-instance re-admission never waits on a copy that only ran out of time.
+- A call that creates a collection from its first row never loses that row and never reports it as saved when it is not.
 
 Non-goals:
 
@@ -157,7 +158,7 @@ While a routine create is pending, a request for the new collection refuses with
 - `COLLECTION_STORE_PUBLICATION_HELD` while kept entries hold publication (`replica.standing_hold`). The text names the entries that the owner must delete, as the stopgap's text does. No retry finishes the create before that.
 - The failed cutover's own code, such as `COLLECTION_STORE_MARKER_CONFLICT`, after a cutover failed. The text says what changed.
 
-With the tenure admitted, `preview.selected_writer` would otherwise refuse that request as `COLLECTION_STORE_UNAVAILABLE`, which hides the reason. It refuses as it does for a served import's finish, with the create's code and text.
+With the tenure admitted, `preview.selected_writer` would otherwise refuse that request as `COLLECTION_STORE_UNAVAILABLE`, which hides the reason. It refuses as it does for a served import's finish, with the create's code and text. Before it refuses, a request whose identity and request hash name a committed transaction of the new collection replays as `pending`, so a resent first row answers as D11 says.
 
 The other operations behave as follows:
 
@@ -207,21 +208,36 @@ The stopgap lets a lease-holding publication remove a workspace whose only entry
 
 ### D11. A new collection's first row commits with its create
 
-`record_memory._append_creating` serves `add_record` with `new_collection`. It runs the automatic create, then a separate append in the same request. Under D2 a large store's create answers `pending`, and under D6 the append to the new collection then refuses. The create has already committed, so the writer lease reports the call as committed, and the row is lost.
+`record_memory._append_creating` serves `add_record` with `new_collection`. It runs the automatic create, then a separate append in the same request.
+
+The defect is live on `main` today. A served create already answers `pending` when its 30 s attempt misses, and `_append_creating` then appends anyway. The withdrawn admission refuses that append after the create committed. The writer lease reports the call as committed, and on the queued intake route `write_intake_kept.commit_answer` settles the save as applied. The row is lost, and the caller is told that it was saved. Under D2 and D6 more creates answer `pending`, so the defect would grow.
+
+The work is split. The stopgap ships the honest answer now: when the append fails after the create committed, the call answers committed with `unapplied` naming the row. The queued route then fails the save as incomplete and keeps its input. This change makes the store route atomic, so the stopgap's answer remains only for the Markdown route.
 
 So the create carries the row:
 
 - `_append_creating` passes the row (item, body and `effective_at`) to the create of a store collection.
-- The writer's create appends the row in the create's own SQLite transaction, through the append's checks and its own transaction record.
-- The create keeps its derived request identity, and its request hash covers the row. The row's transaction record keeps the call's own identity, as the separate append does today.
-- The call answers the create's outcome for both: created with the row's receipt, `pending` with both committed, or refused with neither.
+- The writer's create appends the row in the create's own SQLite transaction, through the append's checks. That one commit holds two chained transactions: the create under its derived identity (`<request id>:create`) with the create's own request hash, and the row under the call's own identity. This is a stored-data surface for review.
+- The row's transaction records the request hash that the writer's plain append computes for the same call once the title resolves: the new collection's manifest path as the selector, and the call's why, hold and the append's defaulted arguments. A resend after the cutover is a plain append, so it then replays instead of refusing.
 - On `pending`, `_append_creating` appends nothing.
 
-One SQLite commit holds the create and the row. So every replica that covers the create also carries the row, and the crash table holds for the row with no new intent field. A resent call replays the create. After the cutover, its row replays from the row's own identity, so no second row is written.
+The call answers one outcome for the collection and the row:
 
-A Markdown collection's create never answers `pending`, so it keeps create then append.
+- Only a refusal before the create's commit refuses, and it refuses with neither.
+- Every outcome after that commit answers for both. A created collection answers with the row's receipt. `pending` says that both are committed and need not be sent again, and it carries the row's receipt: its item key and version. `_prepare_create` answers `unavailable` when its recovery check fails after the commit; the call answers that as `pending`, because the store thread finishes the create from its durable intent. An error that `_resume_locked` or a D1 preparation check raises after the commit reaches the caller as the writer lease's committed answer, which then covers the row too. A resend gets the row's receipt.
 
-Rejected: carry the row in the intent and append it at the cutover through an `on_admit` hook. The row would commit in a later transaction, after the caller has its answer, so a failure then has no caller to tell. The intent would also gain a field that adoption must keep.
+A resend cannot draft the create again. `automatic_collection.minimal_manifest` draws a fresh collection id unless vocabulary v2 supplies a stable one, and the create's request hash covers the manifest text. A second draft under the same identity would therefore refuse with `IDEMPOTENCY_KEY_REUSED`. So a resend is found by its identity:
+
+- Before it drafts, `_append_creating` looks for the call's create under `<request id>:create` with indexed reads. When the store holds it, the call drafts nothing and checks no automatic bound.
+- It compares the row's request hash and the declared natural key with the first call's. When they match, it answers the first call's outcome: `pending` while the create is pending, and the row's receipt after the cutover. When either differs, it refuses with `IDEMPOTENCY_KEY_REUSED`.
+- A create recorded without its row, which only a call before this change can leave, gets its row as a plain append.
+- When the title already resolves to the pending collection, the call is a plain append. Before D6 refuses it, a request whose identity names a committed transaction of that collection with the same request hash replays as `pending`.
+
+One SQLite commit holds the create and the row, so the row shares the collection's fate. Every replica that covers the create carries the row, and the crash table holds for the row with no new intent field. A restore from a replica that predates the create loses both.
+
+A Markdown collection's create never answers `pending`, so it keeps create then append, with the stopgap's answer when the append fails after the create (see Debt).
+
+Rejected: carry the row in the intent and append it at the cutover through an `on_admit` hook. The row would commit in a later transaction, after the caller has its answer, so a failure then has no caller to tell. The intent would also gain a field that adoption must keep. Rejected too: derive the collection id from the request identity so that a resend drafts the same bytes. A resend would still pass the automatic bounds again, which can refuse it after a setting changes, and the id would gain a second derivation beside the vocabulary gate's.
 
 ## Crash table
 
@@ -253,6 +269,7 @@ A same-host restart re-admits as D8 allows: when its copy fails for a reason oth
 
 ## Debt reported, not changed
 
+- The Markdown route of `add_record` with `new_collection` keeps two commits: the collection's file, then the row. An append that fails after the file is created answers committed with `unapplied` naming the row, so no caller is told that the row was saved. A crash between them leaves the collection without its row until the call is sent again. The title then resolves, so the resend appends the row as a plain append.
 - The first create request still walks the chain from genesis several times under the boundary (`_resume_locked`, `_recover_create`, `_publish_current_epoch`), and it runs the manifest discovery of the ownership check. The cutover still hashes the replica and runs that discovery. This change removes the walks from the cutover and the replay only, and bounds only the request's publication attempt. The drill measures the rest.
 
 ## Proof plan
@@ -266,7 +283,14 @@ The workflow that this change alters is a served create on a store whose copy ca
 - **T5.** A resend of a pending create while its copy is held answers `pending` without a publication attempt, and an append to another collection commits meanwhile. A resend after a covering publication cuts over.
 - **T6.** An adoption from a replica that carries a routine create's intent, with the marker at the intent's expected marker, keeps the intent through `_restamp`. After admission, the marker names the new collection and the intent is cleared. With an unrelated marker the adoption refuses with `COLLECTION_STORE_SYNC_PENDING`.
 - **T7.** While the publisher's copy holds its registered pin and the write-ahead log passes its limit, new reads take snapshots without a refusal, and no truncating checkpoint runs.
-- **T8.** On the direct route and the queued intake route, `add_record` with `new_collection` answers `pending` with the row committed in the create's transaction. A restart and an adoption before the cutover each finish the collection with the row once. A resend adds no second row. This catches a create that commits while its row is refused or lost (D11).
+- **T8.** On a vault without vocabulary v2, on the direct route and the queued intake route, `add_record` with `new_collection` answers `pending` with the row committed in the create's transaction. The answer carries the row's item key and version.
+  - A restart and an adoption before the cutover each finish the collection with the row once.
+  - A resend while pending answers `pending`, and a resend after the cutover replays the row through the plain append. Neither adds a second row. A resend with a different row refuses with `IDEMPOTENCY_KEY_REUSED`.
+  - A row that fails a check inside the create's transaction leaves no collection.
+  - An injected failure after the commit, once in the create's recovery check and once in a later preparation check, answers `pending` or committed for both. The queued route does not settle the save as failed with nothing written, and the store thread finishes the collection with the row once.
+  - On the Markdown route, an append that fails after the create answers committed with `unapplied` naming the row, and the queued route fails the save as incomplete with its input kept.
+
+  This catches a create that commits while its row is refused or lost, a resend that cannot replay, and an answer that hides a committed write (D11).
 - **Drill.** On a disposable store of production size, under host load, run a routine create. Measure:
   - the request's whole hold under the vault boundary, with the share of its chain walks and its attempt;
   - the cutover's hold, with the share of its fence read, replica hash, manifest discovery and projection scan;

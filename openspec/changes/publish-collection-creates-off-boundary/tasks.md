@@ -33,10 +33,12 @@ Write each step's test first where the step changes logic that branches.
       Verify: T6 passes.
 - [ ] 2.13 Carry the stopgap's empty-stage retirement and its refusal before a create writes, if they have not merged.
       Verify: T3 and the stopgap's own tests pass.
-- [ ] 2.14 Let the writer's create take an optional first row. Append it in the create's own SQLite transaction, through the append's checks and transaction record, under the call's own identity. Make the create's request hash cover the row.
+- [ ] 2.14 Let the writer's create take an optional first row. Append it in the create's own SQLite transaction, through the append's checks, as a second chained transaction in that commit. Record it under the call's own identity, with the request hash that the plain append computes for the same call once the title resolves. Keep the create's own request hash.
+      Verify: T8 passes, including the resend after the cutover.
+- [ ] 2.15 Make `_append_creating` pass the row to a store collection's create and answer one outcome for both. On `pending`, append nothing, say that both are committed and carry the row's item key and version. Answer `unavailable` and every error after the commit as `pending` or committed for both. Keep create then append for a Markdown collection, with `unapplied` naming a row that its append did not save. Carry that answer from the stopgap if it has not merged.
       Verify: T8 passes.
-- [ ] 2.15 Make `_append_creating` pass the row to a store collection's create and answer the create's outcome for both. On `pending`, append nothing and say that both are committed. Keep create then append for a Markdown collection.
-      Verify: T8 passes.
+- [ ] 2.16 Before `_append_creating` drafts, find the call's create under `<request id>:create` by indexed reads. Compare the row's request hash and natural key, then replay the first outcome or refuse with `IDEMPOTENCY_KEY_REUSED`. Before the refusal of 2.8, replay as `pending` a request for the pending collection whose identity and request hash name a committed transaction.
+      Verify: T8's resends pass on a vault without vocabulary v2.
 
 ## 3. Prove the change
 
@@ -58,8 +60,8 @@ Write each step's test first where the step changes logic that branches.
       Verify: `test_a_long_copy_does_not_close_the_reader_gate` passes.
 - [ ] 3.9 Add a user note.
       Verify: the `User note decision` check passes.
-- [ ] 3.10 T8: on the direct route and the queued intake route, make `add_record` with `new_collection` answer `pending` on a store collection. The row commits with the create, and the call reports both committed. Restart the service before the cutover, and in a second case adopt the store; the finished collection holds the row once. A resend while pending and after the cutover adds no second row, and a resend with a different row refuses with `IDEMPOTENCY_KEY_REUSED`. A row that fails a check inside the create's transaction leaves no collection.
-      Verify: `test_a_pending_create_keeps_its_first_row` passes.
+- [ ] 3.10 T8: on a vault without vocabulary v2, on the direct route and the queued intake route, make `add_record` with `new_collection` answer `pending` on a store collection. The row commits with the create, and the answer reports both committed with the row's item key and version. Restart the service before the cutover, and in a second case adopt the store; the finished collection holds the row once. A resend while pending answers `pending`, a resend after the cutover replays the row through the plain append, and neither adds a second row. A resend with a different row refuses with `IDEMPOTENCY_KEY_REUSED`. A row that fails a check inside the create's transaction leaves no collection. Inject a failure after the commit, once in the create's recovery check and once in a later preparation check: the call answers `pending` or committed for both, and the store thread finishes the collection with the row once. On the Markdown route, an append that fails after the create answers committed with `unapplied` naming the row, and the queued save fails as incomplete with its input kept.
+      Verify: `test_a_pending_create_keeps_its_first_row` and `test_a_failure_after_the_create_commit_answers_for_its_row` pass.
 
 ## 4. Remove the stopgap's growing wait and deadline
 

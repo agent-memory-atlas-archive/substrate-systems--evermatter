@@ -248,12 +248,13 @@ This narrows the bootstrap sentence of "Collection store snapshots are consisten
 
 ### Requirement: A new collection's first row commits with its create
 
-When `add_record` with `new_collection` creates a collection that the collection store serves, the create SHALL commit the row in its own transaction. The call SHALL answer one outcome for the collection and the row: created, `pending` or refused. A `pending` answer SHALL say that both are committed and need not be sent again. The create's request hash SHALL cover the row. A restart, a crash, an adoption and a restore SHALL keep the row with the collection.
+When `add_record` with `new_collection` creates a store collection, the create SHALL commit the row in its own transaction, so the row shares the collection's fate. Only a refusal before that commit SHALL refuse, with neither written. Every later outcome SHALL answer `pending` or committed for both, and `pending` SHALL carry the row's receipt. A resend with the same request identity SHALL answer the first call's outcome. A Markdown create SHALL name a row that it did not save as `unapplied`.
 
 #### Scenario: A pending create keeps its first row
 
 - **WHEN** `add_record` with `new_collection` creates a store collection, and the create answers `pending`
-- **THEN** the row is committed in the create's transaction, and the call reports the collection and the row as committed
+- **THEN** the row is committed in the create's transaction, and the call reports the collection and the row as committed and not to be sent again
+- **AND** the answer carries the row's item key and version
 - **AND** after the cutover, a read of the new collection returns the row once
 
 #### Scenario: A refused row leaves no collection
@@ -261,13 +262,26 @@ When `add_record` with `new_collection` creates a collection that the collection
 - **WHEN** the row fails a check that the append makes inside the create's transaction
 - **THEN** neither the collection nor the row commits, and the call refuses with the row's code
 
-#### Scenario: A restart or an adoption keeps the row
+#### Scenario: A failure after the commit answers for both
+
+- **WHEN** a step after the create's commit fails, such as the create's recovery check or a preparation check
+- **THEN** the call answers `pending` or committed for the collection and the row together, never a refusal that says nothing was written
+- **AND** the store thread finishes the collection with the row
+
+#### Scenario: The row shares the collection's fate
 
 - **WHEN** the service restarts, or another host adopts the store, while the create is pending
-- **THEN** the replica that finishes the create carries the row, and the finished collection holds it
+- **THEN** the replica that finishes the create carries the row, and the finished collection holds it once
+- **AND** a restore from a replica that predates the create holds neither the collection nor the row
 
 #### Scenario: A resent call adds no second row
 
-- **WHEN** the same call is sent again while the create is pending, or after its cutover
-- **THEN** it answers the first call's outcome, and the collection holds the row once
+- **WHEN** the same call is sent again with the same request identity while the create is pending, or after its cutover
+- **THEN** it answers `pending` while the create is pending, and the row's receipt after the cutover, where a plain append serves it
+- **AND** the collection holds the row once
 - **AND** a resend with the same request identity and a different row refuses with `IDEMPOTENCY_KEY_REUSED`
+
+#### Scenario: A Markdown collection names a row that it did not save
+
+- **WHEN** `add_record` with `new_collection` creates a Markdown collection, and the append fails after the create
+- **THEN** the call answers committed with `unapplied` naming the row, so it never reports the row as saved

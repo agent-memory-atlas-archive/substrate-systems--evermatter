@@ -16,7 +16,7 @@ This narrows the bootstrap sentence of "Collection store snapshots are consisten
 
 ### Requirement: Only the pending collection waits for its create
 
-While a routine create is pending, other collection writes, page writes and reads, title lookups included, SHALL go on. A request for the new collection SHALL refuse with the code of what it waits for: `COLLECTION_STORE_BUSY` while a copy can finish, `COLLECTION_STORE_PUBLICATION_HELD` with the owner's step while kept entries hold publication, or the failed cutover's own code. Another create, a served import, an export and a migration SHALL refuse before they write.
+While a routine create is pending, other writes and reads, title lookups included, SHALL go on. Requests for the new collection and another create SHALL refuse with the code of what the create waits for: `COLLECTION_STORE_BUSY` while a copy can finish, `COLLECTION_STORE_PUBLICATION_HELD` with the owner's step while kept entries hold publication, or the failed cutover's code. A served import, an export and a migration SHALL refuse before they write.
 
 #### Scenario: Other writes and reads go on while a create publishes
 
@@ -40,7 +40,8 @@ While a routine create is pending, other collection writes, page writes and read
 #### Scenario: A second create waits for the first
 
 - **WHEN** a create request with a different idempotency key arrives while a routine create is pending
-- **THEN** it refuses with `COLLECTION_STORE_BUSY` before it writes, and the first create's intent is unchanged
+- **THEN** it refuses before it writes, with the code that a request for the pending collection gets at that moment
+- **AND** the first create's intent is unchanged
 
 #### Scenario: Another collection operation waits for the create
 
@@ -55,7 +56,7 @@ While a routine create is pending, other collection writes, page writes and read
 
 ### Requirement: A create's replica copy runs outside the vault boundary
 
-A create request SHALL make at most one publication attempt under the vault boundary, and its whole hold SHALL stay below the vault's mutation timeout. After it, the coalesced publisher SHALL copy outside the boundary and off the store thread, and SHALL start at once. A replay of a pending create SHALL make no publication attempt: it SHALL cut over when the replica covers the create, and otherwise answer pending at once.
+A create request SHALL make at most one publication attempt under the vault boundary. The attempt SHALL end once the vault's mutation timeout has passed since the request took the boundary, and the request SHALL skip it when that time has already passed. After it, the coalesced publisher SHALL copy outside the boundary and off the store thread, and SHALL start at once.
 
 #### Scenario: A large store's create answers pending
 
@@ -68,10 +69,19 @@ A create request SHALL make at most one publication attempt under the vault boun
 - **WHEN** a routine create's attempt under the vault boundary publishes a covering replica within its deadline
 - **THEN** the request cuts over and answers that the collection is created
 
+#### Scenario: A late attempt is skipped
+
+- **WHEN** the mutation timeout has already passed since the create request took the boundary, when its preparation ends
+- **THEN** the request makes no publication attempt and answers `pending`
+
+### Requirement: A resent pending create answers from indexed reads
+
+When a create request carries the idempotency key of a pending routine create, the request SHALL find that intent with indexed reads before any chain walk. It SHALL make no publication attempt. It SHALL cut over when the installed replica covers the create, and otherwise answer `pending` at once.
+
 #### Scenario: A resent create does not hold the vault
 
 - **WHEN** a caller resends a pending create with the same idempotency key while its copy runs
-- **THEN** the replay answers `pending` without a publication attempt, and writes to other collections do not wait for it
+- **THEN** the replay answers `pending` without a publication attempt or a chain walk, and writes to other collections do not wait for it
 
 #### Scenario: A resent create finishes a covered create
 
@@ -103,13 +113,13 @@ The marker SHALL name a routinely created collection only when all of these hold
 
 ### Requirement: A pending create recovers from each crash point
 
-This narrows the bootstrap sentence of "Collection store snapshots are consistent and portable" for a restart. A crash at any step of a routine create SHALL leave a marker that lacks the new collection, or an installed replica that carries it. A same-host restart SHALL re-admit the tenure before the create finishes. An adopter or a restore SHALL finish the create when the marker is the intent's expected or target marker. Otherwise it SHALL refuse with a pending code.
+This narrows the bootstrap sentence of "Collection store snapshots are consistent and portable" for a restart. A crash at any step of a routine create SHALL leave a marker that lacks the new collection, or a replica that carries it. A same-host restart SHALL re-admit the tenure before the create finishes, as the re-admission requirement allows. An adopter or a restore SHALL finish the create when the marker is the intent's expected or target marker, and otherwise refuse.
 
 #### Scenario: A crash before a covering copy
 
 - **WHEN** the service stops after the create's transaction commits and before any replica covers it
 - **THEN** both the marker and the installed replica lack the new collection
-- **AND** a restart on the same host re-admits the tenure, writes to other collections commit, and the store thread finishes the create
+- **AND** a restart on the same host whose copy succeeds or runs out of time re-admits the tenure, writes to other collections commit, and the store thread finishes the create
 - **AND** an adopter on another host refuses with `COLLECTION_STORE_SYNC_PENDING` while the recorded head is past the replica, or else adopts a marker and a replica that both lack the new collection
 
 #### Scenario: A crash during the outside copy
@@ -122,7 +132,7 @@ This narrows the bootstrap sentence of "Collection store snapshots are consisten
 
 - **WHEN** the service stops after a covering replica is installed and before the marker names the new collection
 - **THEN** a restart on the same host re-admits the tenure and the store thread cuts over
-- **AND** an adopter or a restore whose marker is the intent's expected marker adopts the replica and finishes the create
+- **AND** an adopter or a restore whose marker is the intent's expected marker adopts the replica, keeps the intent and finishes the create
 
 #### Scenario: A crash during the marker replacement
 
@@ -148,6 +158,21 @@ This narrows the bootstrap sentence of "Collection store snapshots are consisten
 - **THEN** the copy stops at its next check once lease renewal clears the token, its stage stays for the next owner's recovery to prove, and the marker is unchanged
 - **AND** the next owner finishes or refuses the create by the scenarios above
 
+### Requirement: An adoption keeps a routine create's intent
+
+When an adopter or a restore installs a replica that carries a routine create's intent and the marker is the intent's expected marker, the takeover SHALL keep the intent while it restamps the store. Its admission publication SHALL record the published head, epoch and intent digest again before admission. When the marker is the intent's target, the takeover SHALL clear the intent, as before.
+
+#### Scenario: An adopted store finishes the create
+
+- **WHEN** an adopter installs a replica that carries a routine create's intent, and the marker is the intent's expected marker
+- **THEN** the adopted store still holds the intent after the restamp, and the new collection is not admitted
+- **AND** after admission, the store thread cuts over: the marker names the new collection and the intent is cleared
+
+#### Scenario: An adoption at the target marker clears the intent
+
+- **WHEN** an adopter installs a replica that carries a create's intent, and the marker is the intent's target
+- **THEN** the restamp clears the intent, as before
+
 ### Requirement: The coalesced replica copy ends only on a named event
 
 The coalesced publisher SHALL NOT stop a copy at a fixed deadline of seconds. A copy SHALL end when it publishes, when lease renewal clears the token, when the service stops, when an orderly publication needs the vault alone, or at a runaway ceiling of minutes that the code names with the basis for its value. Every step of the copy, the private verification copy included, SHALL check for cancellation. A failed attempt SHALL NOT lengthen the next attempt's limit.
@@ -170,11 +195,11 @@ The coalesced publisher SHALL NOT stop a copy at a fixed deadline of seconds. A 
 
 ### Requirement: A long replica copy does not close the reader gate
 
-While the coalesced publisher's snapshot is the oldest snapshot that holds write-ahead log frames, the store thread SHALL NOT attempt a truncating checkpoint, so a long copy never closes the reader gate to new reads. Passive checkpoints SHALL go on.
+The coalesced publisher's copy SHALL register its read snapshot as a pinned read under one fixed holder label. While that pin is open, whatever its age, the store thread SHALL NOT attempt a truncating checkpoint, so a long copy never closes the reader gate to new reads. Passive checkpoints SHALL go on.
 
 #### Scenario: Reads go on while a long copy holds its snapshot
 
-- **WHEN** the write-ahead log passes its size limit while the coalesced publisher's copy holds the oldest snapshot
+- **WHEN** the write-ahead log passes its size limit while the coalesced publisher's copy holds its registered pin
 - **THEN** new reads take their snapshots without a refusal, and the store thread copies frames passively
 - **AND** a truncating checkpoint runs after the copy ends
 

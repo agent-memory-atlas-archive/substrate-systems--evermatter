@@ -16,6 +16,8 @@ Give each skill one kind of task. When two kinds of task share most of their ste
 
 The `description` is what the agent reads before it decides to load the skill. Say what the skill does and when it applies, in the words a user would use for that task. Keep it under 1,024 characters: a client cuts a longer one.
 
+Put every kind of task the skill covers in the first sentence. A recall lists only that sentence, cut to the vault's summary length (200 characters by default), and a chat client that loads no skills of its own sees nothing else. A case named only in a later sentence never reaches that client, so the agent there answers without the skill.
+
 ## The core page
 
 Keep the body of `SKILL.md` under 500 lines, the limit the Agent Skills authoring guidance sets. An agent reads the whole core every time it uses the skill, so every line costs every use.

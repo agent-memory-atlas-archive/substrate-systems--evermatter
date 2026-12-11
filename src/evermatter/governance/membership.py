@@ -571,18 +571,28 @@ def evaluate_path_only(
     """
     outcome = _path_only_outcome(
         vault_root, rel_path, policy, proposed_companion=proposed_companion, artifact_copy=artifact_copy,
-        resolve_bytes=resolve_bytes,
+        resolve_bytes=resolve_bytes, include_possible_scopes=include_possible_scopes,
     )
     # A writer's proposed file is new material: a label must not stop it from being kept (`connector_boundary`).
     if not policy.class_scope_ids or proposed_companion is not None:
         return outcome
     from ..vault_store import sensitivity_lineage
 
+    # The scopes the item could hold, when the caller asked for them: None stays None, which callers withhold.
+    possible = outcome.scope_ids if outcome.state == "classified" else outcome.possible_scope_ids
     try:
         lineage = class_scopes(policy, sensitivity_lineage.file_classes(Path(vault_root), rel_path))
     except MembershipUnresolved:
-        return MembershipOutcome("unresolved", outcome.scope_ids | policy.class_scope_ids, _LINEAGE_UNPROVEN)
-    return replace(outcome, scope_ids=outcome.scope_ids | lineage)
+        return MembershipOutcome(
+            "unresolved", outcome.scope_ids | policy.class_scope_ids, _LINEAGE_UNPROVEN,
+            possible_scope_ids=(
+                possible | policy.class_scope_ids if include_possible_scopes and possible is not None else None
+            ),
+        )
+    return replace(
+        outcome, scope_ids=outcome.scope_ids | lineage,
+        possible_scope_ids=None if outcome.possible_scope_ids is None else outcome.possible_scope_ids | lineage,
+    )
 
 
 def _path_only_outcome(
@@ -590,6 +600,7 @@ def _path_only_outcome(
     proposed_companion: companions.BoundCompanion | None = None,
     artifact_copy: reserved_paths.GenericFileCopy | None = None,
     resolve_bytes: bool = True,
+    include_possible_scopes: bool = False,
 ) -> MembershipOutcome:
     """Classify a non-Markdown item's path/ref membership without reading it.
 

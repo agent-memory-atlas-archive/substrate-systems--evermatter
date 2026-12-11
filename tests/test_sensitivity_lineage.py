@@ -961,3 +961,97 @@ def test_a_fenced_records_writer_retries_while_its_collections_rows_wait_for_lin
     with request_scope(recorder):
         appended = writer.append_record(CID, item={"title": "Harbour follow-up"}, item_key=FOLLOW_UP, why="capture")
     assert appended["outcome"] == "committed"
+
+
+def test_a_row_that_its_proven_class_withholds_refuses_a_fenced_writer_alike_while_lineage_is_unsettled(served, writer, tmp_path, monkeypatch):  # noqa: F811
+    """Defect: while a backlog leaves the vault's lineage unsettled, a fenced writer is told to retry a write to a
+    collection that holds a row its proven class withholds, and outside that window the same write is refused as
+    "collection was not found": the difference tells the writer that the collection holds rows it may not read."""
+    from granted_writer import grant_writer
+    from test_collection_store_writer import CID, OTHER
+
+    from evermatter import structured_collections
+    from evermatter.cli_ops import OpError
+    from evermatter.governance.principal import OWNER_AUDIENCE
+
+    scan = "Knowledge Base/Sources/Clinic Scan.md"
+    restrict_external(served, HEALTH)
+    recorder = grant_writer(served, tmp_path, monkeypatch, writable_paths=["Records/**"],
+                            capture_paths=["Knowledge Base/Records/Inbox"], protected=[SCOPE_ID],
+                            assign_public_vocabulary=True)(OWNER_AUDIENCE)
+    commit(writer, {scan: note(f"title: Clinic Scan\ntype: source\nexomem_id: {memory_refs.new_id()}\n{HEALTH}\n")})
+    with request_scope(OWNER):
+        writer.append_record(CID, item={"title": "Clinic follow-up"}, item_key=FOLLOW_UP, sources=(scan,),
+                             why="capture")
+    settle_lineage(served, writer)
+    # With a bound of no rows, one owed row anywhere leaves the vault's lineage unsettled for a filtering caller.
+    monkeypatch.setattr(sensitivity_lineage, "OVERLAY_ITEMS", 0)
+
+    def fenced_append():
+        with request_scope(recorder), pytest.raises((OpError, structured_collections.CollectionError)) as refused:
+            writer.append_record(CID, item={"title": "Harbour follow-up"},
+                                 item_key="66666666-6666-4666-8666-666666666666", why="capture")
+        return refused.value.code
+
+    assert fenced_append() == "COLLECTION_NOT_FOUND"
+    with request_scope(OWNER):
+        writer.append_record(OTHER, item={"title": "Tide table"}, item_key="44444444-4444-4444-8444-444444444444",
+                             why="capture")
+    with closing(connection.open_reader(connection.store_path(served), governed=False)) as reader:
+        reader.execute("BEGIN")
+        assert sensitivity_lineage.overlay(reader, served).unsettled is not None
+
+    assert fenced_append() == "COLLECTION_NOT_FOUND"
+
+
+TIDES = "| Title | Count |\n|-------|------:|\n| High water | 2 |\n| Low water | 2 |\n"
+
+
+def test_a_fenced_import_waits_while_its_collections_rows_wait_for_lineage(served, writer, tmp_path, monkeypatch):  # noqa: F811
+    """Defect: while rows of its collection wait for lineage, a fenced writer's import start is refused as
+    "collection was not found", and its running job pauses as authority_lost ("the login or access ended"), so a job
+    that a later tick could continue waits for a continuation that the person must send."""
+    from granted_writer import grant_writer
+    from test_collection_store_writer import CID
+
+    from evermatter import auth_sessions, commands
+    from evermatter.cli_ops import OpError
+    from evermatter.collection_store import importer
+    from evermatter.governance.principal import OWNER_AUDIENCE
+    from evermatter.record_memory import record_memory
+
+    restrict_external(served, HEALTH)
+    recorder = grant_writer(served, tmp_path, monkeypatch, writable_paths=["Records/**"],
+                            capture_paths=["Knowledge Base/Records/Inbox"], protected=[SCOPE_ID],
+                            assign_public_vocabulary=True)(OWNER_AUDIENCE)
+    # The granted principal has no login of its own; the job's login check is not under test here.
+    monkeypatch.setattr(auth_sessions, "origin_login_state_sync",
+                        lambda _who, *, require_owner=False: auth_sessions.OriginLogin.VALID)
+    with request_scope(OWNER):
+        kept = commands.op_preserve_evidence(served, "harbour", "tides", "tides.md", TIDES)
+    settle_lineage(served, writer)
+    request = {"source_ref": kept["path"], "format": "markdown-table", "mapping": {
+        "table": 0, "fields": {"title": "Title", "count": {"from": "Count", "type": "integer"}}, "on_invalid": "skip",
+        "coverage": {name: {"classification": None} for name in ("Title", "Count")}}}
+
+    def owner_row(item_key, title):
+        with request_scope(OWNER):
+            writer.append_record(CID, item={"title": title}, item_key=item_key, why="capture")
+
+    def ask(**body):
+        with request_scope(recorder):
+            return record_memory(served, "import", collection=CID, import_request=body)
+
+    owner_row("44444444-4444-4444-8444-444444444444", "Tide table")
+    with pytest.raises(OpError) as refused:
+        ask(mode="start", **request)
+    assert (refused.value.code, refused.value.details.get("status")) == ("COLLECTION_STORE_BUSY", "retryable")
+
+    settle_lineage(served, writer)
+    job = ask(mode="start", **request)
+    owner_row("55555555-5555-4555-8555-555555555555", "Ferry timetable")
+    importer.run_jobs(served)
+    paused = ask(mode="status", continuation=job["continuation"])
+    assert (paused["state"], paused["reason"], paused["error"]["code"]) == (
+        "partial", "store_unavailable", "IMPORT_LINEAGE_PENDING")
+    assert "sensitivity class" in paused["message"]

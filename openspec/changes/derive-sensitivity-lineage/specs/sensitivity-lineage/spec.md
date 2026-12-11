@@ -82,7 +82,7 @@ A page derivation SHALL update the lineage of each page it derives, refreshes or
 
 ### Requirement: Restricted row writes check derived lineage
 
-Under a class policy, the store SHALL check a restricted row write against derived lineage before publication. In that transaction, it MAY settle its collection's row debt when that collection's pending rows fit the bulk write limit and each needs at most one new row version and one manifest revision. The background tick SHALL settle other debt. When only unproven rows stop the write, the store SHALL refuse it with the retry outcome and say what it waits on.
+Under a class policy, the store SHALL check a restricted row write against derived lineage before publication. In that transaction, it MAY prove the rows that the write changes when its collection's owed rows fit the bulk write limit and each needs at most one new row version and one manifest revision. The background tick SHALL settle other debt. When only waiting rows stop the write, the store SHALL refuse it with the retry outcome and say what it waits on.
 
 #### Scenario: A fenced writer saves an unclassified Records row
 
@@ -91,8 +91,18 @@ Under a class policy, the store SHALL check a restricted row write against deriv
 
 #### Scenario: Another collection's backlog
 
-- **WHEN** a restricted caller appends a row while the pending rows of another collection exceed the bulk write limit
+- **WHEN** a restricted caller appends a row while another collection's owed rows exceed the bulk write limit and the vault's lineage stays within the overlay's bound
 - **THEN** the store derives the new row's lineage in the item transaction, and the write commits
+
+#### Scenario: A backlog beyond the overlay's bound
+
+- **WHEN** a restricted caller appends a row while the vault's owed rows exceed the overlay's bound
+- **THEN** the write refuses with the retryable outcome until the row tick drains the backlog below the bound
+
+#### Scenario: A proven class withholds a row while lineage is unsettled
+
+- **WHEN** a restricted caller writes to a collection whose row holds a proven class that the caller may not read, while the vault's lineage is unsettled
+- **THEN** the write refuses with the content-free refusal, as it does while lineage is settled
 
 #### Scenario: The collection's own rows wait for lineage
 

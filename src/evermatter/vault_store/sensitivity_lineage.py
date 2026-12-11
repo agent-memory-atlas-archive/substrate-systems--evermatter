@@ -1076,17 +1076,20 @@ def row_debt(conn: sqlite3.Connection, limit: int) -> list[int]:
 
 
 def prove_owed_rows(tx: sqlite3.Connection, root: Path, collection_id: str, limit: int) -> None:
-    """Settle a restricted write's row proofs in its transaction before checking the result."""
+    """Settle a restricted write's row proofs in its transaction before checking the result.
+
+    Only this collection's owed rows count against `limit`, so a backlog elsewhere does not hold its writes back
+    (design D4).
+    """
     if not owner_tables_present(tx):
         return
-    owed = row_debt(tx, limit + 1)
-    if len(owed) > limit:
-        # Only this collection's debt counts: a backlog elsewhere must not hold its writes back (design D4).
-        owed = [row[0] for row in tx.execute(
-            f"SELECT r.row_id FROM item_rows r WHERE r.collection_id = ? "
-            f"AND EXISTS(SELECT 1 FROM {OWED} o WHERE o.key = '{ROW_KEY}' || r.row_id) LIMIT ?",
-            (collection_id, limit + 1),
-        )]
+    # CROSS JOIN keeps the owed keys as the outer loop: debt is drained, while a collection only grows.
+    owed = [row[0] for row in tx.execute(
+        f"SELECT r.row_id FROM {OWED} o CROSS JOIN item_rows r "
+        f"ON r.row_id = CAST(substr(o.key, {len(ROW_KEY) + 1}) AS INTEGER) "
+        f"WHERE o.key >= '{ROW_KEY}' AND o.key < '{ROW_KEY[:-1]}0' AND r.collection_id = ? LIMIT ?",
+        (collection_id, limit + 1),
+    )]
     if not owed or len(owed) > limit:
         return  # The store thread handles a backlog outside the write's budget.
     rows = [row[0] for row in tx.execute(

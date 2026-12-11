@@ -13,10 +13,11 @@ Before each batch, and again inside the batch transaction, it re-resolves that
 principal's authority from a fresh snapshot; a loss rolls the batch back and
 pauses the job as ``partial``/``authority_lost``. The bound login stays valid
 past its first access token (openspec ``import-job-login-grant``): only the end
-of the login ends the job, and a session store that cannot be read pauses it as
-``store_unavailable``, never as a loss. The deadlines are a governance
-authorization session's expiry and, where the service cannot recheck a login
-without a live request, a one-hour window; each pauses the job as ``time_cap``.
+of the login ends the job, and a session store that cannot be read, or collection
+rows that wait for their lineage proof, pause it as ``store_unavailable``, never as
+a loss. The deadlines are a governance authorization session's expiry and, where
+the service cannot recheck a login without a live request, a one-hour window; each
+pauses the job as ``time_cap``.
 Ambient service or owner authority never imports for a job, another principal
 never inherits a job, and a deadline is renewed only by the bound principal's
 explicit continuation. A batch is
@@ -140,10 +141,11 @@ _BOM = b"\xef\xbb\xbf"
 _START = {"row": 0, "byte": 0, "state": {}}
 _RESUMABLE = ("authority_lost", "time_cap")
 _SESSION_STORE = "IMPORT_SESSION_STORE_UNAVAILABLE"
+_LINEAGE_PENDING = "IMPORT_LINEAGE_PENDING"
 _INVALID_VALUE = "IMPORT_VALUE_INVALID"
 # Fixed writer/store protocol refusals a later tick outlives; other batch errors fail the job.
 STORE_STATE = writer_lease.TRANSIENT_WRITER_CODES | frozenset(
-    {takeover.BUSY, takeover.SYNC_PENDING, takeover.DIVERGED, takeover.CUSTODY_LOST, _SESSION_STORE}
+    {takeover.BUSY, takeover.SYNC_PENDING, takeover.DIVERGED, takeover.CUSTODY_LOST, _SESSION_STORE, _LINEAGE_PENDING}
 )
 
 
@@ -463,6 +465,16 @@ class _Unreadable(Exception):
     """
 
     code = _SESSION_STORE
+
+
+class _LineagePending(Exception):
+    """Rows of the job's collection wait for their sensitivity lineage proof; the batch must not commit.
+
+    Like `_Unreadable`, it pauses the job host-locally as ``store_unavailable``, and a later tick retries: the store
+    thread's row tick proves the rows, and nothing shows that the access ended (derive-sensitivity-lineage D4).
+    """
+
+    code = _LINEAGE_PENDING
 
 
 # Request envelope
@@ -2682,7 +2694,9 @@ def _iso(timestamp: int) -> str:
 _WINDOW, _SESSION = "window", "authorization_session"
 
 
-def _message(state: str, reason: str | None, deadline: tuple[int, str] | None) -> str | None:
+def _message(
+    state: str, reason: str | None, deadline: tuple[int, str] | None, blocked: str | None = None
+) -> str | None:
     """What an agent repeats to the person: a running job without a deadline, and each pause the job's own limits cause."""
     if state == "running" and deadline is None:
         return "This import runs until it finishes, while the login that started it stays valid."
@@ -2690,6 +2704,11 @@ def _message(state: str, reason: str | None, deadline: tuple[int, str] | None) -
         return (
             "The login or access that started this import ended. A continuation from a current login "
             "resumes it from the same row."
+        )
+    if reason == "store_unavailable" and blocked == _LINEAGE_PENDING:
+        return (
+            "The store is still deciding which rows of this collection inherit a sensitivity class. "
+            "The import resumes on its own once it has."
         )
     if reason == "store_unavailable":
         return "The store could not be reached just now. The import resumes on its own once it can."
@@ -2766,7 +2785,7 @@ def _status(writer, job: _Job, mode: str, **extra: Any) -> dict[str, Any]:
         position.update(member=checkpoint["member"], member_row=checkpoint["member_row"])
     if "members" in bound:
         exported["members"] = {"selected": len(bound["members"]["sha256"]), **progress["members"]}
-    message = _message(state, reason, deadline)
+    message = _message(state, reason, deadline, blocked)
     total = bound["members"]["bytes"] if "members" in bound else bound["bytes"]
     if deadline:
         limit = {"expires_at": _iso(deadline[0])}
@@ -2875,8 +2894,9 @@ def _grant(writer, job: _Job, operation) -> None:
     expiry does not count), a live (never extended) authorization session, the
     collection's complete-state mutation rule, the bound store and declaration
     (``_holds``) and release of the exact bound source digest. A session store that
-    cannot be read raises ``_Unreadable``, but only after every other check, so a
-    definite loss is never reported as an unreadable store.
+    cannot be read raises ``_Unreadable``, and collection rows that wait for their
+    lineage proof raise ``_LineagePending``, each only after every other check, so a
+    definite loss is never reported as a wait.
     """
     bound = job.binding
     login = auth_sessions.origin_login_state_sync(job.principal())
@@ -2891,8 +2911,11 @@ def _grant(writer, job: _Job, operation) -> None:
         raise _Lost
     if not _owns(operation.who, job):
         raise _Lost
+    pending = False
     try:
         operation.require_collection(job.collection_id, complete=True)
+    except governance.RowsUnproven:
+        pending = True
     except collections.CollectionError as error:
         raise _Lost from error
     if operation.failed or not _holds(
@@ -2904,6 +2927,8 @@ def _grant(writer, job: _Job, operation) -> None:
         raise _Lost
     if login is auth_sessions.OriginLogin.UNREADABLE:
         raise _Unreadable
+    if pending:
+        raise _LineagePending
 
 
 def _authorize(writer, job: _Job, *, prove: bool) -> Source:
@@ -2949,7 +2974,7 @@ def _verdict(writer, job: _Job) -> str:
         proof.guard.recheck(writer.root)
     except (_Lost, vault.PathGuardError):
         return "lost"
-    except _Unreadable:
+    except (_Unreadable, _LineagePending):
         return "unverified"
     except Exception:  # noqa: BLE001 - an unreadable check is reported, not guessed
         log.warning("import job authority check failed", exc_info=True)
@@ -4334,7 +4359,8 @@ def _start(root: Path, writer, collection: str, request: _Request) -> dict[str, 
     with _snapshot(writer):
         operation = writer._fresh_authorization()
         try:
-            operation.require_collection(cid, complete=True)
+            with governance.retry_while_rows_wait_for_lineage():
+                operation.require_collection(cid, complete=True)
             source, sha256, size = resolve_source(root, operation, request.source_ref)
             if request.members is not None:
                 members = _export(root, source.ref, sha256, request.members)
@@ -4477,6 +4503,14 @@ def _continue(root: Path, writer, collection: str, request: _Request) -> dict[st
             "the session store could not be read, so the login behind this import is unverified",
             at="import_request.continuation",
             repair="send the continuation again shortly",
+            retryable=True,
+        )
+    except _LineagePending:
+        _refuse(
+            _LINEAGE_PENDING,
+            "the store is still deciding which rows of this collection inherit a sensitivity class",
+            at="import_request.continuation",
+            repair="send the continuation again in a moment",
             retryable=True,
         )
     with writer._mutation():

@@ -14,7 +14,7 @@ import threading
 import time
 from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
 from itertools import chain, islice, product, zip_longest
@@ -434,6 +434,26 @@ class RowsUnproven(collections.CollectionError):
     def __init__(self, waits_on: str) -> None:
         super().__init__("COLLECTION_NOT_FOUND", "collection was not found")
         self.waits_on = waits_on
+
+    def busy(self):
+        """The retryable outcome that a write's caller gets in place of this refusal (design D4)."""
+        return connection.busy(
+            f"the store is still deciding which rows of this collection inherit a sensitivity class ({self.waits_on}); "
+            "send the same write again in a moment"
+        )
+
+
+@contextmanager
+def retry_while_rows_wait_for_lineage() -> Iterator[None]:
+    """Give a write's caller the retry outcome while only rows that wait for their lineage proof refuse it.
+
+    A write path wraps its own release check in this. `require_collection` keeps the refusal, because the projection
+    sweep reads it as one collection's to skip.
+    """
+    try:
+        yield
+    except RowsUnproven as error:
+        raise error.busy() from None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2140,13 +2160,18 @@ class OperationAuthorization:
 
     def _waits_for_lineage(self, subject) -> bool:
         """Whether only a pending lineage proof refuses the row: the store has yet to prove its classes, or a pending
-        change may grow them, and the row passes as an unclassified one. A proven unreadable class never waits."""
+        change may grow them, and the row passes with the classes it holds now. A proven unreadable class never waits.
+
+        The proven classes stay the floor while a change is pending, since only a recheck shrinks them: a row that a
+        proven class withholds refuses with the content-free outcome inside an unsettled window as outside it.
+        """
         if subject is None or subject.basis.domain != "row":
             return False
-        if subject.basis.subject.sensitivity is not None and self._lineage_serves(subject):
+        proven = subject.basis.subject.sensitivity
+        if proven is not None and (self._lineage_serves(subject) or sensitivity_classes.UNKNOWN in proven):
             return False
-        unclassified = replace(subject.basis.subject, sensitivity=())
-        subject = replace(subject, basis=replace(subject.basis, subject=unclassified))
+        floor = replace(subject.basis.subject, sensitivity=proven or ())
+        subject = replace(subject, basis=replace(subject.basis, subject=floor))
         return self._base_decision(subject, session=False, lineage=False).level >= 6
 
     def _scopes_decision(self, basis, scope_ids, *, mutation=False, capture=None, key=None,
@@ -2817,7 +2842,8 @@ class OperationAuthorization:
                     elif base and not granted:
                         refused.discard(identity)
                 if count:
-                    # A row's refusal never names its cause, so it shows nothing of a row this caller may not read.
+                    # The refusal names no row and no class. Only one whose rows all wait for their lineage proof says
+                    # that much, so the writer can give the retry outcome (design D4).
                     self._refuse_rows(cid, state, overlay, refused)
                 return ()
             except RowsUnproven:

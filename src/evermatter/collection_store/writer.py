@@ -187,9 +187,25 @@ class CollectionWriter:
             self._operation = None
 
     def _precommit(self, manifest):
+        # Bind before the release check: the row proof reads each row's Sources from the bindings, and a later
+        # binding owes the row again, so a check after it (an import batch's settlement) would find it unproven.
+        self._bind_sources(manifest.collection_id)
         if self._publication is not None:
             self._publication.precommits[manifest.collection_id] = manifest
         self._recheck_publication(manifest.collection_id)
+
+    def _bind_sources(self, cid):
+        """Persist the Source bindings that this publication's transactions on ``cid`` planned, each once."""
+        pending = getattr(self._publication, "source_bindings", {})
+        for txn_id, (collection_id, bindings) in tuple(pending.items()):
+            if collection_id != cid:
+                continue
+            del pending[txn_id]
+            keys = tuple(dict.fromkeys(binding.item_key for binding in bindings))
+            row_ids = dict(self.connection.execute(
+                "SELECT item_key,row_id FROM item_rows WHERE collection_id=? "
+                "AND item_key IN (SELECT value FROM json_each(?))", (cid, _json(keys))))
+            version_sources.persist(self, bindings, txn_id=txn_id, row_ids=row_ids)
 
     def _recheck_publication(self, cid):
         from ..governance import egress
@@ -1108,7 +1124,7 @@ class CollectionWriter:
                 ordinal: (current, prior) for ordinal, current, prior in _source_completeness or ()}
             if not hasattr(self._publication, "source_bindings"):
                 self._publication.source_bindings = {}
-            self._publication.source_bindings[txn_id] = _source_bindings
+            self._publication.source_bindings[txn_id] = (manifest.collection_id, _source_bindings)
         if _timeline is not None:
             # The stated facts join the event material, so the hash chain covers them; the marker says so.
             event["timeline"] = timeline.event_member(_timeline)
@@ -1177,13 +1193,7 @@ class CollectionWriter:
         if not valid:
             raise RuntimeError("writer constructed an invalid collection receipt")
         data = {**txn, "receipt_json": _json(receipt)}
-        bindings = getattr(self._publication, "source_bindings", {}).get(txn["txn_id"], ())
-        if bindings:
-            keys = tuple(dict.fromkeys(binding.item_key for binding in bindings))
-            row_ids = dict(self.connection.execute(
-                "SELECT item_key,row_id FROM item_rows WHERE collection_id=? "
-                "AND item_key IN (SELECT value FROM json_each(?))", (txn["collection_id"], _json(keys))))
-            version_sources.persist(self, bindings, txn_id=txn["txn_id"], row_ids=row_ids)
+        self._bind_sources(txn["collection_id"])
         if txn["manifest_version_before"] != txn["manifest_version_after"]:
             from ..vault_store import sensitivity_lineage
 

@@ -1010,11 +1010,13 @@ TIDES = "| Title | Count |\n|-------|------:|\n| High water | 2 |\n| Low water |
 def test_a_fenced_import_waits_while_its_collections_rows_wait_for_lineage(served, writer, tmp_path, monkeypatch):  # noqa: F811
     """Defect: while rows of its collection wait for lineage, a fenced writer's import start is refused as
     "collection was not found", and its running job pauses as authority_lost ("the login or access ended"), so a job
-    that a later tick could continue waits for a continuation that the person must send."""
+    that a later tick could continue waits for a continuation that the person must send. Once the rows are proven,
+    the resumed batch never commits: binding its rows' Sources after their proof owes them again, so the batch's own
+    authority check pauses it for lineage on every tick."""
     from granted_writer import grant_writer
     from test_collection_store_writer import CID
 
-    from evermatter import auth_sessions, commands
+    from evermatter import auth_sessions
     from evermatter.cli_ops import OpError
     from evermatter.collection_store import importer
     from evermatter.governance.principal import OWNER_AUDIENCE
@@ -1027,10 +1029,12 @@ def test_a_fenced_import_waits_while_its_collections_rows_wait_for_lineage(serve
     # The granted principal has no login of its own; the job's login check is not under test here.
     monkeypatch.setattr(auth_sessions, "origin_login_state_sync",
                         lambda _who, *, require_owner=False: auth_sessions.OriginLogin.VALID)
-    with request_scope(OWNER):
-        kept = commands.op_preserve_evidence(served, "harbour", "tides", "tides.md", TIDES)
+    # A Source with an identity: rows read from a file without one have unknown classes, which a fenced writer
+    # may not hold.
+    tides = "Knowledge Base/Sources/Harbour Tides.md"
+    commit(writer, {tides: note(f"title: Harbour Tides\ntype: source\nexomem_id: {memory_refs.new_id()}\n", TIDES)})
     settle_lineage(served, writer)
-    request = {"source_ref": kept["path"], "format": "markdown-table", "mapping": {
+    request = {"source_ref": tides, "format": "markdown-table", "mapping": {
         "table": 0, "fields": {"title": "Title", "count": {"from": "Count", "type": "integer"}}, "on_invalid": "skip",
         "coverage": {name: {"classification": None} for name in ("Title", "Count")}}}
 
@@ -1055,3 +1059,8 @@ def test_a_fenced_import_waits_while_its_collections_rows_wait_for_lineage(serve
     assert (paused["state"], paused["reason"], paused["error"]["code"]) == (
         "partial", "store_unavailable", "IMPORT_LINEAGE_PENDING")
     assert "sensitivity class" in paused["message"]
+
+    settle_lineage(served, writer)
+    importer.run_jobs(served)
+    done = ask(mode="status", continuation=job["continuation"])
+    assert (done["state"], done["rows"]["imported"]) == ("complete", 2)

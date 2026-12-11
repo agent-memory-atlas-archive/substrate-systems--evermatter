@@ -187,7 +187,7 @@ def create_schema(conn: sqlite3.Connection, *, temp: bool = False) -> None:
                 f"CREATE TRIGGER IF NOT EXISTS sensitivity_owed_row_{event.lower()} AFTER {event} ON item_rows "
                 f"BEGIN INSERT INTO {OWED}(key, cited) VALUES ('{ROW_KEY}' || NEW.row_id, {has_citers}) {merge_debt}"
             )
-        # A writer can make a first release check before its transaction binds the current version's Sources.
+        # A binding made after a row's proof owes the row again, so no check reads its lineage without its Sources.
         conn.execute(
             "CREATE TRIGGER IF NOT EXISTS sensitivity_owed_row_source AFTER INSERT ON version_source_bindings "
             f"BEGIN INSERT INTO {OWED}(key, cited) SELECT '{ROW_KEY}' || r.row_id, {has_citers} FROM item_rows r "

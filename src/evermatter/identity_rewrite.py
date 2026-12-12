@@ -242,15 +242,25 @@ def _outside_notes_naming(root: Path, key: str, unreadable: set[str]) -> Iterato
     file that cannot be read is counted in `unreadable`, not listed as a skipped page: the job
     never writes outside the managed root.
     """
+    from .vault_store import mode, ownership
+
+    skip = None
+    if mode.store_mode_for_reads(root):
+        owns_page = ownership.page_classifier()
+
+        # The store supplied the governed bytes. Its projections can be absent or stale.
+        def skip_projection(path: Path) -> bool:
+            return owns_page(vault_module.relative_posix(path, root))
+
+        skip = skip_projection
 
     def report_unreadable(path: Path) -> None:
         unreadable.add(vault_module.relative_posix(path, root))
 
     for path in foreground_priority.yielding_in_bulk(
-        vault_module.walk_vault_md(root, on_unreadable=report_unreadable)
+        vault_module.walk_vault_md(root, skip=skip, on_unreadable=report_unreadable)
     ):
         rel = vault_module.relative_posix(path, root)
-        # Stat governed entries for scan coverage. The governed reader already opened their content.
         if memory_refs.managed_split(rel) is not None:
             continue
         try:

@@ -268,6 +268,7 @@ def _line(value: Any, name: str, *, position: int | None = None, maximum: int | 
     if not text:
         raise _error("EPISODE_INVALID", f"{where} must not be empty")
     refused = next(
+        # nosemgrep: ep-lexical-intent -- Unicode fixes these bidirectional format characters; not a reading of meaning.
         (char for char in text if unicodedata.category(char) == "Cc" or char in _REFUSED_FORMAT_CHARS),
         None,
     )

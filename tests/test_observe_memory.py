@@ -1715,7 +1715,8 @@ def test_an_early_compact_refusal_still_lets_a_malformed_date_win(tmp_path: Path
 def test_an_add_with_an_invalid_canonical_argument_gets_the_commit_refusal_from_the_call_alone(
     tmp_path: Path, invalid: dict,
 ) -> None:
-    """Defect: the busy intake found no refusal in these arguments, queued the add, and the replay refused it."""
+    """Defect: the busy intake found no refusal in these arguments, queued the add, and the
+    replay refused it."""
     page = _write_page(tmp_path)
     before = page.read_bytes()
     arguments = {"operation": "add", "category": "rule", "content": "A rule", **invalid}
@@ -1735,13 +1736,17 @@ def test_an_add_with_an_invalid_canonical_argument_gets_the_commit_refusal_from_
     {"relations": [{"kind": "supports"}]},
     {"as_of": "2026-07-02", "until": "2026-07-01"},
 ], ids=["tag", "category", "relation", "date-order"])
-def test_an_insert_with_an_invalid_canonical_argument_is_refused_at_the_call_as_an_add_is(invalid: dict) -> None:
-    """Defect: an insert writes a new unit as an add does, but the call left its arguments to the replay, so a bad
-    one queued behind a busy boundary. The call reads no vault mode; a valid insert still passes it
-    (`test_vault_store_unit_anchors`)."""
+def test_an_insert_with_an_invalid_canonical_argument_is_refused_at_the_call_as_an_add_is(
+    invalid: dict,
+) -> None:
+    """Defect: an insert writes a new unit as an add does, but the call left its arguments to the
+    replay, so a bad one queued behind a busy boundary. The call reads no vault mode; a valid
+    insert still passes it (`test_vault_store_unit_anchors`)."""
     add = {"operation": "add", "category": "rule", "content": "A rule", **invalid}
 
-    from_the_call = observe_memory.argument_refusal({**add, "operation": "insert", "unit": "first-rule"})
+    from_the_call = observe_memory.argument_refusal(
+        {**add, "operation": "insert", "unit": "first-rule"}
+    )
 
     assert from_the_call is not None
     assert str(from_the_call.leaf_error()) == str(observe_memory.argument_refusal(add).leaf_error())
@@ -1759,8 +1764,9 @@ def test_an_insert_with_an_invalid_canonical_argument_is_refused_at_the_call_as_
 def test_a_stated_kind_or_verdict_no_longer_lets_an_argument_the_commit_refuses_queue(
     tmp_path: Path, stated: dict, invalid: dict,
 ) -> None:
-    """Defect: a call that stated a kind or a verdict skipped the argument checks, so a bad tag, relation or date
-    order queued behind a busy boundary and failed at its replay. The commit refuses each one whatever the kind."""
+    """Defect: a call that stated a kind or a verdict skipped the argument checks, so a bad tag,
+    relation or date order queued behind a busy boundary and failed at its replay. The commit
+    refuses each one whatever the kind."""
     page = _write_page(tmp_path)
     before = page.read_bytes()
     arguments = {"operation": "add", "category": "rule", "content": "A rule", **stated, **invalid}
@@ -1772,11 +1778,15 @@ def test_a_stated_kind_or_verdict_no_longer_lets_an_argument_the_commit_refuses_
     assert page.read_bytes() == before
 
 
-def test_an_add_that_states_a_kind_a_verdict_and_dates_passes_the_call_and_lands(tmp_path: Path) -> None:
-    """Guard: the call refuses only what the commit refuses, so a valid rich add is never refused before it runs."""
+def test_an_add_that_states_a_kind_a_verdict_and_dates_passes_the_call_and_lands(
+    tmp_path: Path,
+) -> None:
+    """Guard: the call refuses only what the commit refuses, so a valid rich add is never refused
+    before it runs."""
     page = _write_page(tmp_path)
-    arguments = {"operation": "add", "kind": "claim", "category": "rule", "content": "The window holds in July",
-                 "verdict": "confirmed", "tags": ["release"], "context": "desktop",
+    arguments = {"operation": "add", "kind": "claim", "category": "rule",
+                 "content": "The window holds in July", "verdict": "confirmed",
+                 "tags": ["release"], "context": "desktop",
                  "as_of": "2026-07-01", "until": "2026-07-31"}
 
     assert observe_memory.argument_refusal(arguments, include_compact=False) is None

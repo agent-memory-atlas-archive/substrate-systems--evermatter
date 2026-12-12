@@ -126,7 +126,10 @@ class ObserveMemoryError(ValueError):
 
 
 def page_refusal(error: edit.EditError) -> ObserveMemoryError:
-    """The refusal an observation gets when `edit.load_editable` refuses its page, such as a page under Sources/."""
+    """The refusal an observation gets when `edit.load_editable` refuses its page.
+
+    An example is a page under Sources/.
+    """
     code = "STALE_PARENT_HASH" if error.code == "STALE_EDIT" else error.code
     return ObserveMemoryError(code, error.reason)
 
@@ -2143,8 +2146,9 @@ def _require_edit_request(
             "INVALID_OBSERVE_INPUT",
             f"validate_only previews a supersede or assess; preview {op} as operation validate",
         )
-    # Unlike the drift guards below, the vault mode gates no later check of an insert, so a call that cannot read
-    # the mode still checks the rest of its arguments; the commit refuses the insert in a file-mode vault first.
+    # Unlike the drift guards below, the vault mode gates no later check of an insert, so a call
+    # that cannot read the mode still checks the rest of its arguments; the commit refuses the
+    # insert in a file-mode vault first.
     if op == "insert" and store_edges is False:
         raise ObserveMemoryError(
             "UNIT_STORE_MODE_REQUIRED", "this operation requires a store-mode vault"
@@ -2278,10 +2282,11 @@ def argument_refusal(
             op, validate_only=bool(arguments.get("validate_only")),
             unit=arguments.get("unit"), unit_ref=arguments.get("unit_ref"),
         ):
-            # A new unit's arguments are canonicalised from the call alone, and the commit refuses each
-            # invalid one whatever the kind or verdict, so the busy intake gives the refusal at once. A
-            # stated kind or verdict that the vault's vocabulary refuses is checked first at the commit,
-            # so the call can name another fault than the commit would; it never refuses a save that lands.
+            # A new unit's arguments are canonicalised from the call alone, and the commit
+            # refuses each invalid one whatever the kind or verdict, so the busy intake gives the
+            # refusal at once. A stated kind or verdict that the vault's vocabulary refuses is
+            # checked first at the commit, so the call can name another fault than the commit
+            # would; it never refuses a save that lands.
             _canonical_arguments(
                 category=arguments.get("category"), tags=arguments.get("tags"),
                 context=arguments.get("context"), relations=arguments.get("relations"),
@@ -2355,12 +2360,12 @@ def refusal_before_page(
     page by memory ref can walk the whole vault. A new unit's kind and governed fields are all in
     the arguments, so the caller refuses before it looks the page up. Only a new unit qualifies,
     from an add or an insert: an update keeps the unit's own kind and form, which only the page
-    knows. Every refusal that `observe_memory` decides from the arguments before this one (category,
-    tags, context, relations, dates and date order) is left to it, so it still wins. A call that also passes relations gets
-    this refusal too, with only the rich-kind exit, because the metadata condemns the compact unit
-    whatever its relations do. A refusal decided by the page (a missing
-    path, an unknown reference, a stale hash, the page's verdict vocabulary, relations the page
-    cannot lift) comes after this one.
+    knows. Every refusal that `observe_memory` decides from the arguments before this one
+    (category, tags, context, relations, dates and date order) is left to it, so it still wins. A
+    call that also passes relations gets this refusal too, with only the rich-kind exit, because
+    the metadata condemns the compact unit whatever its relations do. A refusal decided by the page
+    (a missing path, an unknown reference, a stale hash, the page's verdict vocabulary, relations
+    the page cannot lift) comes after this one.
 
     `page` names the page when it can do so without walking the vault, else None. Only the
     remediation reads the page, to list the rich kinds it admits; a page that `page` cannot name,
@@ -2402,9 +2407,10 @@ def writes_new_unit(
 ) -> bool:
     """Whether the call writes a new unit, as `observe_memory` handles it.
 
-    The operations that write one are `add`, `insert` and, without a unit reference, `validate`, which
-    previews an add. An insert names by `unit` or `unit_ref` the unit it follows, and its write handles it
-    as an add (`_proposal_mode`). An update keeps the unit's own kind and form, which only the page knows.
+    The operations that write one are `add`, `insert` and, without a unit reference, `validate`,
+    which previews an add. An insert names by `unit` or `unit_ref` the unit it follows, and its
+    write handles it as an add (`_proposal_mode`). An update keeps the unit's own kind and form,
+    which only the page knows.
     """
     if validate_only:
         return False
@@ -2471,8 +2477,8 @@ def one_line_refusal(
 
     Only a compact new unit, from an add or an insert, is judged. A rich unit lands at a heading
     level that its page chooses, and a unit with governed fields takes its kind from the page's
-    registry, so those stay with the commit. Every other refusal that the arguments decide is left to the commit too, so a call that
-    this check passes is not necessarily accepted.
+    registry, so those stay with the commit. Every other refusal that the arguments decide is left
+    to the commit too, so a call that this check passes is not necessarily accepted.
     """
     op = str(arguments.get("operation") or "").strip().lower()
     category, content = arguments.get("category"), arguments.get("content")

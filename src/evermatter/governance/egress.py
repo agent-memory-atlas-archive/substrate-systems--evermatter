@@ -4959,9 +4959,11 @@ def guard_working_set(
                 map_block, slice_block, guarded.get("task_context"), guarded.get("next_action"),
             )
 
+    task_block = guarded.get("task_context") or {}
+    # A cited recording's passage is served only to a caller with full source access, as task links are.
     task_connections = any(
-        item.get("links") or item.get("links_omitted") or item.get("links_truncated")
-        for item in (guarded.get("task_context") or {}).get("candidates", ())
+        item.get("links") or item.get("links_omitted") or item.get("links_truncated") or item.get("recording_passage")
+        for item in (*task_block.get("candidates", ()), *(task_block.get("methods") or {}).get("items", ()))
     )
     if profile_order_requires_full_source or task_connections or working_set.packet_has_graph_quotes(guarded):
         # Direct-first profiles, task links and graph quotes require unrestricted source access. If it narrowed
@@ -7480,6 +7482,10 @@ def _postfilter(
     ):
         cleaned.pop("evidence_version", None)
     if command_name == "activate_context" and isinstance(cleaned, dict):
+        if "agenda" in cleaned:
+            # Moved first here so that the `positions` move below leaves it second: the day's commitments are read
+            # right after the person's own stance, ahead of every other block.
+            cleaned = {"agenda": cleaned.pop("agenda"), **cleaned}
         if "positions" in cleaned:
             # The block leads the response. Real-model replays of two incident conversations, on a leading yes/no
             # question that presupposes a default cause: mid-packet, the block was passed over, and last it opened

@@ -104,6 +104,7 @@ from . import foreground_priority as foreground_priority_module
 from . import freshness as freshness_module
 from . import get_page as get_page_module
 from . import held_operation as held_operation_module
+from . import hook_cadence_carrier as hook_cadence_carrier_module
 from . import import_filing as import_filing_module
 from . import import_windows as import_windows_module
 from . import install_info as install_info_module
@@ -7771,6 +7772,10 @@ def op_activate_context(
             try:
                 with ownership.read_scope(vault_root, finalize=True):
                     bounded = working_set_conversation_module.bound(conversation)
+                    if trigger == "user_turn" and turn == "" and conversation is None and not anchor:
+                        packet = hook_cadence_carrier_module.recovery_packet()
+                        if packet is not None:
+                            return packet
                     if bounded.refs:
                         # A title is resolved over the pages this caller may see for the purpose it declares.
                         with principal_module.declared_purpose_scope(purpose):
@@ -7814,8 +7819,24 @@ def op_activate_context(
                         # and a full map cannot starve it. Each reserve sizes itself from the room the
                         # reserves before it leave.
                         later_turns = read_next_action.later_turns_reserve(continuity, requested_chars)
-                        capture_policy = capture_carrier_module.current(
-                            continuity, room=requested_chars - read_next_action.MAX_CHARS - later_turns
+                        # The owner's dated agenda is read before the body, so its room is held back and a full
+                        # map cannot starve it. A caller who is not the owner gets no block and holds back nothing.
+                        from . import agenda as agenda_module
+
+                        with principal_module.declared_purpose_scope(purpose), call_spans_module.span(
+                            "activation.agenda"
+                        ):
+                            agenda_block = agenda_module.prepare(vault_root, requested_chars)
+                        agenda_reserve = agenda_module.reserve(agenda_block)
+                        carrier_room = requested_chars - read_next_action.MAX_CHARS - later_turns - agenda_reserve
+                        capture_policy = capture_carrier_module.current(continuity, room=carrier_room)
+                        # Only the hook's own session fetch is owed this; any other caller gets None.
+                        hook_cadence = hook_cadence_carrier_module.current(
+                            continuity,
+                            room=carrier_room - (capture_policy.reserve if capture_policy else 0),
+                        )
+                        carried_reserve = (capture_policy.reserve if capture_policy else 0) + (
+                            hook_cadence.reserve if hook_cadence else 0
                         )
                         # A ledger the turn touches holds back its own room the same way, so the packet's other
                         # lanes cannot leave a named person's sums no room. Decided under the declared purpose,
@@ -7826,8 +7847,7 @@ def op_activate_context(
                             "activation.subject_records_reserve"
                         ):
                             ledger_reserve = subject_records.reserve(
-                                vault_root, turn, requested_chars - read_next_action.MAX_CHARS - later_turns
-                                - (capture_policy.reserve if capture_policy else 0),
+                                vault_root, turn, carrier_room - carried_reserve,
                             )
                         packet = _op_activate_context_body(
                             vault_root,
@@ -7845,8 +7865,7 @@ def op_activate_context(
                             observation_timings=observation_timings,
                             trigger=trigger,
                             intent_resolution=intent_resolution,
-                            reserved_chars=(capture_policy.reserve if capture_policy else 0) + ledger_reserve
-                            + later_turns,
+                            reserved_chars=agenda_reserve + carried_reserve + ledger_reserve + later_turns,
                             native_skills=vault_skills_module.bounded_native_names(native_skills),
                         )
                         # Spend the reserved move before optional carriers share the public ceiling.
@@ -7854,8 +7873,12 @@ def op_activate_context(
                             packet["budget"]["limit_chars"] = requested_chars
                         read_next_action.attach(packet, trigger=trigger, turn=turn)
                         read_next_action.attach_later_turns(packet, continuity)
+                        # Reserved above, so it fits; a withheld packet carries none of the owner's schedule.
+                        if _abstention_reason(packet) != activation_result_module.WITHHELD:
+                            agenda_module.attach(packet, agenda_block)
                         # Outside the packet cache, like `continuity`: the live disposition is read per request.
                         capture_carrier_module.for_packet(packet, capture_policy)
+                        capture_carrier_module.for_packet(packet, hook_cadence, hook_cadence_carrier_module.PACKET_KEY)
                         # A named page's ledger rides its lead, so a starved task context cannot drop it, and it is
                         # charged into its reserve before any carrier without one, so a full packet cannot either.
                         # The sums are decided under the purpose the request declared, as its citations are.
@@ -10160,6 +10183,55 @@ def validate_fetched_source_admission(arguments: Mapping[str, Any]) -> None:
     _validate_capture_file_digest(arguments["files"], arguments.get("expected_sha256"))
 
 
+#: The stand-in the `upload` declaration validates against; the save's own checks see a declared file.
+_DECLARED_UPLOAD_FILE: dict[str, str] = {"file_id": "declared-upload"}
+
+
+def _upload_declaration(upload: object) -> dict:
+    """The `{path[, filename]}` declaration a save's `upload` field takes, checked at issue.
+
+    The served line runs in the caller's shell, which the server cannot see, so only an absolute path names one
+    file there: `~`, `$` and a relative path would resolve against whatever that shell holds.
+    """
+    from . import held_uploads
+
+    if not isinstance(upload, dict) or not isinstance(upload.get("path"), str) or not upload["path"].strip():
+        raise ValueError("INVALID_UPLOAD: `upload` needs `path`, the file's absolute path")
+    stray = sorted(set(upload) - {"path", "filename"})
+    if stray:
+        raise ValueError(f"INVALID_UPLOAD: `upload` takes no `{stray[0]}`; give `path` and, if needed, `filename`")
+    path = upload["path"]
+    if not path.startswith("/"):
+        raise ValueError("INVALID_UPLOAD: `upload.path` must be absolute, starting with /. Expand ~ or $ "
+                         "yourself and pass the absolute path")
+    if path.splitlines() != [path] or "\0" in path:
+        raise ValueError("INVALID_UPLOAD: `upload.path` must be one line")
+    given = upload.get("filename")
+    if given is not None and not isinstance(given, str):
+        raise ValueError("INVALID_UPLOAD: `upload.filename` must be a file name")
+    filename = path.rsplit("/", 1)[1] if given is None else given
+    if not filename or filename != held_uploads.upload_filename(filename) or filename.splitlines() != [filename]:
+        field = "upload.filename" if given is not None else "upload.path's last segment"
+        raise ValueError(f"INVALID_UPLOAD: `{field}` is not a plain file name without folders or surrounding "
+                         "spaces; give `upload.filename`")
+    return {"path": path, "filename": filename}
+
+
+def _refuse_upload_extras(sent: Mapping[str, Any], *inputs: str) -> None:
+    """Refuse a save's `upload` call that sends a field it cannot take, naming the first one sent.
+
+    `sent` is the save's own arguments (its `locals()`), so the one list `held_uploads.UPLOAD_EXCLUDED_FIELDS` needs
+    no copy here; a field the save does not take reads as unsent. `inputs` names the save's file inputs that `upload`
+    replaces.
+    """
+    from . import held_uploads
+
+    for field in (*inputs, *held_uploads.UPLOAD_EXCLUDED_FIELDS):
+        # An empty list or tuple is a parameter's default, not a field sent.
+        if sent.get(field) not in (None, (), []):
+            raise ValueError(f"INVALID_UPLOAD: `upload` keeps one file on your disk and takes no `{field}`; remove it")
+
+
 def op_capture_source(
     vault_root: Path,
     source_schema: object,
@@ -10190,6 +10262,7 @@ def op_capture_source(
     link: dict[str, Any] | None = None,
     discussion: str | None = None,
     transcriptions: _OptionalClientTranscriptions = (),  # noqa: B006 - read-only
+    upload: dict | None = None,
     fetch_link: bool = False,
 ) -> dict:
     """Save Source text or original files.
@@ -10229,6 +10302,9 @@ def op_capture_source(
         discussion: With files, the vault path of the Evidence page that keeps the post's comments, as `evermatter save`
             files it. The Source records it as its `discussion` pointer.
         transcriptions: With files, {file_id, text} for a file whose text you already hold.
+        upload: Keep one file on your disk in one call: {path[, filename]}, path absolute. The reply's send line
+            moves it once; the file is saved with these arguments as it arrives. Excludes files, content,
+            passages, adoption and transcriptions.
         fetch_link: Derived: url with no content, files or options. Evermatter fetches the link and saves what it finds.
     """
     from . import link_record, source_imports
@@ -10236,14 +10312,20 @@ def op_capture_source(
     if fetch_link:
         from . import link_acquisition
 
-        if (content or "").strip() or files:
+        if (content or "").strip() or files or upload is not None:
             raise ValueError(
-                "INVALID_FETCH_LINK: a link fetch takes url only; remove content and files and send them in a "
+                "INVALID_FETCH_LINK: a link fetch takes url only; remove content, files and upload and send them in a "
                 "separate save_source call")
         return link_acquisition.acquire(
             vault_root, title=title, url=url, source_kind=source_kind or source_type, domain=domain,
             projects=projects, tags=tags, why=why_captured, sensitivity=sensitivity, document_form=document_form)
 
+    if upload is not None:
+        # A reservation is a model object that the ticket store cannot write; a reserved capture sends its own text.
+        _refuse_upload_extras(locals(), "files", "content")
+        upload = _upload_declaration(upload)
+        # The declared file stands in for `files`, so every check below runs as it will at the arrival save.
+        files = (_DECLARED_UPLOAD_FILE,)
     sensitivity = _checked_sensitivity(vault_root, sensitivity)
     link_warnings: list[str] = []
     if link is not None:
@@ -10356,6 +10438,36 @@ def op_capture_source(
         else str(carried["source_type"]) if not named_kind and carried.get("source_type")
         else _resolve_source_kind_argument(vault_root, source_type, source_kind)
     )
+    if upload is not None:
+        from . import document_forms, upload_handoff
+
+        try:
+            safe_name = add_module.source_artifact_name(upload["filename"])
+            if import_key is not None:
+                source_imports.require_single_original(safe_name)
+            # Arrival generates a body from the file. The validated name satisfies the nonempty body check at issue.
+            prepared = add_module.prepare_source_metadata(
+                vault_root, source_schema, content=safe_name, title=title, source_type=kind,
+                domain=domain, url=url, slug=slug,
+            )
+            add_module.capture_classification(vault_root, sensitivity, prepared.kind, plan)
+        except add_module.AddError as error:
+            raise ValueError(f"{error.code}: {error.reason}") from error
+        # Planning checks the supplied form before any bytes move. The arriving save plans it again.
+        document_forms.plan(vault_root, document_form)
+        arguments = {
+            "title": title, "slug": slug, "source_type": kind, "url": url, "tags": tags,
+            "why_captured": why_captured, "domain": domain, "projects": projects,
+            "raw_protection": raw_protection, "expected_sha256": expected_sha256,
+            "document_form": document_form, "custody_only": custody_only,
+            "sensitivity": sensitivity, "link": link, "correction": correction,
+            "import_identity": import_identity,
+        }
+        return upload_handoff.prepare_upload(
+            vault_root, lane="source", expected_sha256=expected_sha256,
+            filename=upload["filename"], path=upload["path"],
+            save={"command": "capture_source",
+                  "arguments": {key: value for key, value in arguments.items() if value is not None}})
     from . import source_result_attribution
 
     out: dict
@@ -10884,13 +10996,14 @@ def op_preserve_artifacts(
     vault_root: Path,
     scope: str,
     category: str,
-    files: _ClientArtifactFiles,
+    files: _ClientArtifactFiles = (),
     adoption: _OptionalArtifactAdoption = None,
     transcriptions: _OptionalClientTranscriptions = (),  # noqa: B006 - read-only
     raw_protection: bool = False,
     archive: Literal["members"] | None = None,
     description: str | None = None,
     sensitivity: Sequence[str] | None = None,
+    upload: dict | None = None,
 ) -> dict:
     """Preserve client file handles as append-only Evidence.
 
@@ -10907,9 +11020,47 @@ def op_preserve_artifacts(
         archive: Keep a held zip as members; path is an import source_ref.
         description: One caption for every file, kept on each new original's page.
         sensitivity: Sensitivity classes for every file, kept on each new original's page; the bytes stay whole.
+        upload: Keep one file on your disk in one call: {path[, filename]}, path absolute. The reply's send line
+            moves it once; the file is saved with these arguments as it arrives. Excludes files, adoption,
+            archive and transcriptions.
     """
     from . import client_artifacts
     from . import due_state as due_state_module
+
+    if upload is None and not files and adoption is None and not transcriptions and archive is None:
+        raise ValueError(
+            "INVALID_PRESERVE: name `files` or `upload` — `files` for a file already in hand, `upload` "
+            "for a file still on your disk")
+    if upload is not None:
+        _refuse_upload_extras(locals(), "files")
+        declaration = _upload_declaration(upload)
+        # The save's own destination checks run at issue, so a refused call never leaves a claim behind.
+        preserve_module = _preserve_module()
+        for field, value in (("scope", scope), ("category", category)):
+            reason = preserve_module.destination_segment_refusal(value, field=field)
+            if reason is not None:
+                raise ValueError(f"INVALID_PRESERVE: {reason}")
+        _content, caption, _text, warnings = preserve_module.redact_capture_text(description=description)
+        checked_sensitivity = _checked_sensitivity(vault_root, sensitivity)
+        if type(raw_protection) is not bool:
+            raise ValueError("INVALID_PRESERVE: raw_protection must be true or false")
+        artifact, _ = preserve_module.evidence_artifact(
+            vault_root, scope=scope, category=category, filename=declaration["filename"], raw_protection=raw_protection,
+        )
+        preserve_module.admit_destination(vault_root, artifact)
+        from . import upload_handoff
+
+        reply = upload_handoff.prepare_upload(
+            vault_root, lane="evidence", expected_sha256=None,
+            filename=declaration["filename"], path=declaration["path"],
+            save={"command": "preserve_artifacts",
+                  "arguments": {"scope": scope, "category": category,
+                                **({"description": caption} if caption else {}),
+                                **({"sensitivity": checked_sensitivity} if checked_sensitivity else {}),
+                                **({"raw_protection": True} if raw_protection else {})}})
+        if warnings:
+            reply["warnings"] = warnings
+        return reply
 
     # One invocation preserves N artifacts. The batch scope is what keeps that
     # one counters block rather than N: see `due_state.batch_scope`.
@@ -17223,7 +17374,8 @@ def busy_intake_applies(command: Command, arguments: Mapping[str, Any]) -> bool:
     passes this check and keeps the busy refusal after it: `writer_lease.replay_origin` gives it
     no replay identity.
     """
-    if not command.busy_intake:
+    if not command.busy_intake or (command.takes_upload and arguments.get("upload") is not None):
+        # An upload-carrying call issues a bearer credential; it writes nothing to queue.
         return False
     from . import operation_entries
 
@@ -17941,6 +18093,7 @@ _PRODUCT_SPEC: tuple[tuple, ...] = (
             "first_run_safe": False,
             "mcp_meta": {"openai/fileParams": ("files",),
                          capabilities_module.SERVICE_CAPABILITIES_META_KEY: ("declared_passages", "capture_attempt_commit")},
+            "takes_upload": True,
         },
     ),
     (
@@ -17996,6 +18149,7 @@ _PRODUCT_SPEC: tuple[tuple, ...] = (
             "actions": ("prove", "save"),
             "first_run_safe": False,
             "mcp_meta": {"openai/fileParams": ("files",)},
+            "takes_upload": True,
         },
     ),
     (
@@ -18509,6 +18663,7 @@ def _build_product_commands() -> tuple[Command, ...]:
                 busy_intake=name in _BUSY_INTAKE_COMMANDS,
                 receipted_intake=registered is not None and any(entry.receipted for entry in registered.entries),
                 sets_any_frontmatter_field=bool(meta.get("sets_any_frontmatter_field", False)),
+                takes_upload=bool(meta.get("takes_upload", False)),
                 prepare_arguments=meta.get("prepare_arguments"),
             )
         )

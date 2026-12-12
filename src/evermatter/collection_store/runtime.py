@@ -2095,7 +2095,7 @@ class StoreServer:
         self._slice_ended = 0.0  # when the store thread last finished a slice of derivation
         self._slice_cut = False  # whether that slice ended at its deadline with intents still due
         self._derived_handle = None  # the writer handle whose derived file the last derived tick reconciled
-        self._derivation_handle = None  # the writer handle whose start made every derivation intent due
+        self._derivation_writer = None  # the writer identity whose start made every derivation intent due
         self._derive_failing = False  # whether the last owed drain raised, so a repeat logs at debug
         self._checkpointed_changes = None  # the writer's change count at the last WAL copy
         self._wal_pending = 0  # the frames that the last WAL copy left, which a reader's snapshot holds
@@ -3647,10 +3647,10 @@ class StoreServer:
             with (self._competing_maintenance("derive", deriving=True), principal.library_scope(),
                   preview_store(self.root, self.runtime) as writer, state_paths.outside_resolution_scope(),
                   policy.outside_request_policy_snapshot()):
-                if self._derivation_handle is not writer.handle:
+                if self._derivation_writer is not writer.handle.writer_identity:
                     with derivation.scope(self.root):
                         derivation.started(self.root, writer)
-                    self._derivation_handle = writer.handle
+                    self._derivation_writer = writer.handle.writer_identity
                 # One bounded stretch: what stays due is owed at once, so the next turn takes a queued
                 # request first and then derives the next stretch.
                 self._slice_cut = False

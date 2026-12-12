@@ -96,10 +96,10 @@ In store mode, the store thread SHALL derive the rows of each path that an inten
 - **AND** no governed write's commit runs that copy
 
 ### Requirement: A drain splits only a revision larger than a slice
-A drain SHALL keep one or two pending paths of a revision together. It MAY split larger revisions only above one full slice's estimated capacity. Otherwise it SHALL start a fresh stretch if needed and take the revision whole. It SHALL keep an upload’s or governed transition’s own revision whole, all revisions through an offline commit’s own, and every revision without a deadline.
+A drain SHALL keep one or two fresh pending paths of a revision together. Failed intents and resumable dependency work SHALL run individually. It MAY split larger revisions only above one full slice's estimated capacity. Otherwise it SHALL start a fresh stretch if needed and take the revision whole. It SHALL keep an upload’s or governed transition’s own revision whole, all revisions through an offline commit’s own, and every revision without a deadline.
 
 #### Scenario: A two-path move is first after a restart or an expensive page
-- **WHEN** the next revision contains only the two paths of one move and the estimate allows only one page
+- **WHEN** the next revision contains only the two fresh paths of one move and the estimate allows only one page
 - **THEN** the store thread derives both paths in one transaction on a fresh turn
 
 #### Scenario: A move also updates a log and links

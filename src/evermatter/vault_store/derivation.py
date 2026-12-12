@@ -26,7 +26,6 @@ import logging
 import math
 import threading
 import time
-import weakref
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
@@ -106,11 +105,6 @@ _UNADVANCED_LOCK = threading.Lock()
 #: Per vault, the monotonic time from which the store thread owes a drain: set by a commit, by a start
 #: and by a drain that left due or retrying intents. A plain dict read, so an idle loop pays nothing.
 _OWED: dict[Path, float] = {}
-#: Per writer handle, the seconds that one page of its last derivation transaction took: the cost by
-#: which a drain with a deadline sizes its next batch (``_batch_limit``). Kept per handle, as the
-#: handle's other host-local state is, so a measure taken on another writer never sizes this one's
-#: batches. A new handle starts with one page unless its revision must stay whole.
-_PAGE_SECONDS: weakref.WeakKeyDictionary[connection.WriterConnection, float] = weakref.WeakKeyDictionary()
 
 
 @contextmanager
@@ -388,7 +382,7 @@ def started(root: Path, writer: CollectionWriter) -> None:
 
     A failed intent runs alone. A restart measures the new writer independently of the previous one.
     """
-    _PAGE_SECONDS.pop(writer.handle, None)
+    writer.handle.derivation_page_seconds = None
     with writer.handle.transaction() as tx:
         tx.execute("UPDATE store_derivation_queue SET retry_at = NULL WHERE retry_at IS NOT NULL")
         waiting = tx.execute("SELECT 1 FROM store_derivation_queue LIMIT 1").fetchone() is not None
@@ -837,7 +831,7 @@ def _batch_limit(writer: CollectionWriter, deadline: float | None) -> int:
 
 
 def _estimated_pages(writer: CollectionWriter, seconds: float) -> int:
-    page = _PAGE_SECONDS.get(writer.handle)
+    page = writer.handle.derivation_page_seconds
     if page is None:
         return 1
     return min(BATCH_PAGES, int(seconds / page)) if page else BATCH_PAGES
@@ -847,7 +841,7 @@ def _measured(writer: CollectionWriter, pages: int, seconds: float, deadline: fl
     """Keep the cost of one page of the transaction that a drain with a deadline just ran, which sizes
     its next batch. A drain without one sizes nothing, so it leaves the measure to the drains that do."""
     if deadline is not None:
-        _PAGE_SECONDS[writer.handle] = seconds / max(pages, 1)
+        writer.handle.derivation_page_seconds = seconds / max(pages, 1)
     _note_long("batch", pages, "pages", seconds)
 
 

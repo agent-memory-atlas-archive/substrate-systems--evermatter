@@ -1013,6 +1013,29 @@ def test_preserve_refuses_preexisting_companion_without_writing_artifact(
     assert exc.value.code == "COMPANION_EXISTS"
     assert not (folder / "collision.bin").exists()
     assert companion.read_text(encoding="utf-8") == "existing companion"
+    # The refusal names the one change that lets a corrected retry land.
+    assert "filename='collision (2).bin'" in exc.value.reason
+
+
+def test_a_companion_that_records_the_same_bytes_says_they_are_already_saved(vault: Path) -> None:
+    """A retry of a save whose page already exists must not be told to rename the file and save it twice."""
+    import hashlib
+
+    data = b"the same bytes"
+    folder = vault / "Knowledge Base" / "Evidence" / "Private" / "files"
+    folder.mkdir(parents=True)
+    (folder / "same.bin.md").write_text(
+        f"---\nbinary_sha256: {hashlib.sha256(data).hexdigest()}\n---\nexisting companion\n", encoding="utf-8"
+    )
+
+    with pytest.raises(preserve_module.PreserveError) as exc:
+        preserve_module.preserve_bytes(
+            vault, scope="Private", category="files", filename="same.bin", data=data, today=TODAY
+        )
+
+    assert exc.value.code == "COMPANION_EXISTS"
+    assert "already holds these exact bytes" in exc.value.reason
+    assert "filename=" not in exc.value.reason
 
 
 def test_preserve_with_text_writes_searchable_sidecar(vault: Path) -> None:

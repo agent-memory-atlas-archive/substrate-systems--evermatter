@@ -1866,6 +1866,32 @@ class OperationAuthorization:
     def include_sensitivity(self) -> bool:
         return bool(self.policy.class_scope_ids)
 
+    @property
+    def withholds_unproven_classes(self) -> bool:
+        """Whether a row whose classes the store cannot prove is withheld from this caller, as `_subject_decision`
+        decides: under a class policy, a caller from whom anything is withheld."""
+        return self.include_sensitivity and egress.caller_restricted(self.root, principal=self.who)
+
+    def require_identified_sources(self, sources: Iterable[Any]) -> None:
+        """Refuse a write whose rows would cite a Source with no memory identity, when this caller may not hold them.
+
+        Such a row's source facts are incomplete, so its classes are unknown and the write would end as the
+        content-free "collection was not found". The caller already holds the file, so this refusal discloses nothing.
+        """
+        from .. import record_source_custody
+
+        if all(record_source_custody.facts(explicit=source).complete for source in sources):
+            return
+        if not self.withholds_unproven_classes:
+            return
+        raise collections.CollectionError(
+            "SOURCE_IDENTITY_REQUIRED",
+            "the source file has no memory identity, so its rows cannot be checked against this caller's "
+            "sensitivity limits; the owner can run this write, or the file can be saved as a Source first",
+            {"at": "source", "repair": "ask the owner to run this write, or save the file as a Source first",
+             "retryable": False},
+        )
+
     def iter_subjects(self, cid, **selection) -> Iterator[CanonicalSubject]:
         return iter_subjects(self.conn, cid, self.logical_vault_id, include_sensitivity=self.include_sensitivity,
                              **selection)

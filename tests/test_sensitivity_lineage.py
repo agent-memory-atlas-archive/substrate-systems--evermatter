@@ -1064,3 +1064,63 @@ def test_a_fenced_import_waits_while_its_collections_rows_wait_for_lineage(serve
     importer.run_jobs(served)
     done = ask(mode="status", continuation=job["continuation"])
     assert (done["state"], done["rows"]["imported"]) == ("complete", 2)
+
+
+def test_a_fenced_import_from_a_file_with_no_identity_is_refused_by_name(served, writer, tmp_path, monkeypatch):  # noqa: F811
+    """Defect: a fenced writer's import from a file with no memory identity (a raw CSV or spreadsheet, or Markdown
+    without frontmatter) binds a job whose batches fail as "collection was not found": rows read from such a file
+    have unknown classes, which a fenced writer may not hold. The start must refuse and say what to change, while
+    the owner's import of the same file still binds."""
+    from granted_writer import grant_writer
+    from test_collection_store_writer import CID
+
+    from evermatter import auth_sessions, commands
+    from evermatter.cli_ops import OpError
+    from evermatter.governance.principal import OWNER_AUDIENCE
+    from evermatter.record_memory import record_memory
+
+    restrict_external(served, HEALTH)
+    recorder = grant_writer(served, tmp_path, monkeypatch, writable_paths=["Records/**"],
+                            capture_paths=["Knowledge Base/Records/Inbox"], protected=[SCOPE_ID],
+                            assign_public_vocabulary=True)(OWNER_AUDIENCE)
+    # The granted principal has no login of its own; the job's login check is not under test here.
+    monkeypatch.setattr(auth_sessions, "origin_login_state_sync",
+                        lambda _who, *, require_owner=False: auth_sessions.OriginLogin.VALID)
+    with request_scope(OWNER):
+        tides = commands.op_preserve_evidence(served, "harbour", "tides", "tides.md", TIDES)["path"]
+    settle_lineage(served, writer)
+    start = {"mode": "start", "source_ref": tides, "format": "markdown-table", "mapping": {
+        "table": 0, "fields": {"title": "Title", "count": {"from": "Count", "type": "integer"}}, "on_invalid": "skip",
+        "coverage": {name: {"classification": None} for name in ("Title", "Count")}}}
+
+    with request_scope(recorder), pytest.raises(OpError) as refused:
+        record_memory(served, "import", collection=CID, import_request=start)
+    assert (refused.value.code, refused.value.details["retryable"]) == ("SOURCE_IDENTITY_REQUIRED", False)
+    assert "saved as a Source" in refused.value.message
+
+    with request_scope(OWNER):
+        owned = record_memory(served, "import", collection=CID, import_request=start)
+    assert (owned["source_ref"], owned["error"]) == (tides, None)  # the owner's start binds a job from the file
+
+
+def test_a_fenced_append_that_cites_a_source_with_no_identity_is_refused_by_name(served, writer, tmp_path, monkeypatch):  # noqa: F811
+    """Defect: a fenced writer's append that cites a Source with no memory identity is refused as "collection was
+    not found", which names neither the cause nor the fix: the row's classes would be unknown."""
+    from granted_writer import grant_writer
+    from test_collection_store_writer import CID
+
+    from evermatter import structured_collections
+    from evermatter.governance.principal import OWNER_AUDIENCE
+
+    restrict_external(served, HEALTH)
+    recorder = grant_writer(served, tmp_path, monkeypatch, writable_paths=["Records/**"],
+                            capture_paths=["Knowledge Base/Records/Inbox"], protected=[SCOPE_ID],
+                            assign_public_vocabulary=True)(OWNER_AUDIENCE)
+    scan = "Knowledge Base/Sources/Clinic Scan.md"
+    commit(writer, {scan: note("title: Clinic Scan\ntype: source\n")})
+    settle_lineage(served, writer)
+
+    with request_scope(recorder), pytest.raises(structured_collections.CollectionError) as refused:
+        writer.append_record(CID, item={"title": "Harbour follow-up"}, item_key=FOLLOW_UP, sources=(scan,),
+                             why="capture")
+    assert refused.value.code == "SOURCE_IDENTITY_REQUIRED"

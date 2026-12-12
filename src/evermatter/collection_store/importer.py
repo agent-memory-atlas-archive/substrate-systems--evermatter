@@ -2931,6 +2931,13 @@ def _grant(writer, job: _Job, operation) -> None:
         raise _LineagePending
 
 
+def _require_identity(writer, operation, cid: str, source: Source) -> None:
+    """Refuse rows read from a file with no memory identity where this caller may not hold their unknown classes."""
+    # A derived collection's rows keep no Sources, so its import leaves no row whose classes are unknown.
+    if not derived_rows.is_derived(writer.connection, cid):
+        operation.require_identified_sources((source,))
+
+
 def _authorize(writer, job: _Job, *, prove: bool) -> Source:
     """Re-resolve the bound principal's authority now; raise _Lost when any part fails.
 
@@ -2945,6 +2952,8 @@ def _authorize(writer, job: _Job, *, prove: bool) -> Source:
             if not prove:
                 raise _Lost
             proof = _prove(writer, job, operation)
+        # The start refused this already; a continuation or batch meets it when the caller became restricted since.
+        _require_identity(writer, operation, job.collection_id, proof)
         proof.guard.recheck(writer.root)
         return proof
     except vault.PathGuardError as error:
@@ -4362,6 +4371,7 @@ def _start(root: Path, writer, collection: str, request: _Request) -> dict[str, 
             with governance.retry_while_rows_wait_for_lineage():
                 operation.require_collection(cid, complete=True)
             source, sha256, size = resolve_source(root, operation, request.source_ref)
+            _require_identity(writer, operation, cid, source)
             if request.members is not None:
                 members = _export(root, source.ref, sha256, request.members)
                 source = dataclasses.replace(source, members=members)

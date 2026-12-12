@@ -70,6 +70,8 @@ Owed rows in another collection do not count against the write's limit. They sto
 
 These write paths give the retry outcome: Records appends, updates, deletes and bulk upserts through the collection writer, and an import start. An import job pauses host-locally as `store_unavailable` with the code `IMPORT_LINEAGE_PENDING`, its status names the lineage wait, and a later tick resumes it. Its continuation refuses with that retryable code. Collection create and migration recovery keep the content-free refusal: a created collection holds no rows yet. The projection sweep keeps it too, and skips that one collection.
 
+A row read from, or citing, a file with no memory identity has unknown classes, so a caller from whom a class policy withholds anything can never write it, and no retry helps. An import start from such a file, its continuation and batches, and a Records append or update that cites one refuse with the non-retryable `SOURCE_IDENTITY_REQUIRED`, which names the fix: the owner runs the write, or the file is saved as a Source first.
+
 ### D5. The kernel withholds what it cannot prove
 
 `MetadataSubject` gains `sensitivity`, which is `None` when not supplied. Under a class scope, `None` or the unknown marker raises `MembershipUnresolved`. A class scope's match is not selection for the residual scope. A parent evaluated for inheritance, the writer's own new bytes and the home check pass an explicit empty tuple, each with a one-line reason. The connector boundary's placement tests compare scope sets without class scopes, so a class scope restricts only.

@@ -208,10 +208,9 @@ class CollectionWriter:
             version_sources.persist(self, bindings, txn_id=txn_id, row_ids=row_ids)
 
     def _recheck_publication(self, cid):
-        from ..governance import egress
         from ..vault_store import sensitivity_lineage
 
-        if self._operation.policy.class_scope_ids and egress.caller_restricted(self.root, principal=self._operation.who):
+        if self._operation.withholds_unproven_classes:
             sensitivity_lineage.prove_owed_rows(self.connection, self.root, cid, BULK_UPSERT_MAX_ROWS)
         self._operation.require_collection(cid, refresh=True)
 
@@ -2899,6 +2898,7 @@ class CollectionWriter:
         if plan is not None and plan.sources_prepared:
             if tuple(sources) != plan.source_arguments:
                 raise connection.CollectionStoreError("COLLECTION_STORE_INPUT_CHANGED", "explicit Source arguments changed after preparation")
+            self._operation.require_identified_sources(plan.explicit)
             return ([value.path for value in plan.explicit], [value.guard for value in plan.explicit], list(plan.explicit))
         validated, guards, resolved_sources = [], [], []
         cache = {}
@@ -2912,6 +2912,7 @@ class CollectionWriter:
             validated.append(relative)
             guards.append(guard)
             resolved_sources.append(resolved)
+        self._operation.require_identified_sources(resolved_sources)
         return validated, guards, resolved_sources
 
     def _require_items_capacity(self, cid):

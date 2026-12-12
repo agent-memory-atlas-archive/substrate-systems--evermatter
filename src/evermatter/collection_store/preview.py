@@ -1163,7 +1163,7 @@ def _pending_row_replay(vault_root, writer, prove, selector, args, refusal):
     arguments = {name: value for name, value in args.items() if name != "collection"}
     if stored["request_hash"] != request_digest("append", str(selector), CollectionWriter.append_arguments(**arguments)):
         raise collections.CollectionError("IDEMPOTENCY_KEY_REUSED", "request identity already names different arguments")
-    # A row save holds the vault boundary only inside its writer call (`_mutate`), which a replay never makes.
+    # The check reads the head that the lease's renewal had acknowledged; it never waits on the coordinator.
     admission.confirm_pending_create(runtime._SERVING.get(Path(vault_root).resolve()), binding)
     code, reason = admission.failure_reason(refusal)
     warning = runtime.publication_warning(

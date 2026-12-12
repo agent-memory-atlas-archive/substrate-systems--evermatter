@@ -1693,15 +1693,11 @@ def test_a_resent_create_does_not_hold_the_vault(service, monkeypatch):
     request = {"mutation_request_id": str(uuid.uuid4())}
     assert operational(create_daily(root, **request))["status"] == "committed"
     _until(lambda: copies.held() == 1)
-    attempts, walks, holders = [], [], []
-    publish, walk, report = admission._publish_current_epoch, chain.verify_store_chain, admission.confirm_pending_create
-    boundary = mutation_lock._state_for(service.manager._mutation_coordinator_for(root).lock_path)
+    attempts, walks = [], []
+    publish, walk = admission._publish_current_epoch, chain.verify_store_chain
     monkeypatch.setattr(admission, "_publish_current_epoch",
                         lambda *args, **kwargs: attempts.append(1) or publish(*args, **kwargs))
     monkeypatch.setattr(chain, "verify_store_chain", lambda *args, **kwargs: walks.append(1) or walk(*args, **kwargs))
-    # Its head report waits on the coordinator, so it must run after the resend leaves the vault boundary.
-    monkeypatch.setattr(admission, "confirm_pending_create",
-                        lambda *args: holders.append(boundary.owner_thread) or report(*args))
 
     resent = create_daily(root, "daily-create-resent", **request)
 
@@ -1709,7 +1705,6 @@ def test_a_resent_create_does_not_hold_the_vault(service, monkeypatch):
     assert operational(resent)["status"] == "replayed"
     assert resent["warnings"][0].startswith("collection_publication_pending")
     assert attempts == [] and walks == []
-    assert holders == [None]
     assert append(root, CID, "During the copy")["outcome"] == "committed"
     copies.release()
     _until(lambda: published(root), seconds=60)

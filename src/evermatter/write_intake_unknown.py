@@ -77,8 +77,10 @@ def can_infer_replay_effect(vault_root: Path, claim: _Claim, *, seconds: float) 
 def stands(vault_root: Path, keys: tuple[str, ...], deadline: float | None = None) -> tuple[Stands, Any]:
     """How the claims `keys` stand together. An open claim wins: the save may still commit through it.
 
-    A settled claim answers next. Every other claim, unknown, missing or one whose owner lock is provably free, is
-    final: a client call never reuses an intake key, so a final intake claim never changes.
+    A claim whose commit owes its head report counts as open too, so the row is read again and settles once the
+    coordinator acknowledges the head. A settled claim answers next. Every other claim, unknown, missing or one whose
+    owner lock is provably free, is final: a client call never reuses an intake key, so a final intake claim never
+    changes.
     """
     from . import write_intake_redeem
     from .writer_lease import get_manager
@@ -92,7 +94,7 @@ def stands(vault_root: Path, keys: tuple[str, ...], deadline: float | None = Non
         state, found = write_intake_redeem._claim_stands(  # noqa: SLF001
             vault_root, manager, key, read_timeout=remaining,
         )
-        if state == "open":
+        if state in ("open", "owed"):  # nosemgrep: ep-word-membership -- closed `dead_redeem_claim` states
             return "open", None
         if state in ("applied", "partial", "uncommitted") and settled is None:  # nosemgrep: ep-word-membership -- closed `dead_redeem_claim` states
             settled = (state, found)

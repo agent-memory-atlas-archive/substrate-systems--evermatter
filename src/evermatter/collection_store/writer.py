@@ -2552,7 +2552,13 @@ class CollectionWriter:
                 for warning in (*records.ignored_recipe_warnings(manifest), *planning.core_fields_warnings(supplied))])
             self._precommit(manifest)
             self._insert_txn(txn, receipt)
-            if (first := automatic_collection.carried_row(manifest.path)) is not None:
+            first = automatic_collection.carried_row(manifest.path)
+            if first is not None and admission is not None and not admission.carries_row():
+                # Refused before the commit: only a routine create confirms its head before it answers (design D11).
+                # A store with no marker (no admission) reports no head, so its create carries the row.
+                raise connection.busy("this store cannot take a new collection with its first row until it finishes "
+                                      "admitting this service; send the same call again shortly")
+            if first is not None:
                 # A second chained transaction in this commit, so the row shares the collection's fate (design D11).
                 appended = self._append(preparation, manifest.path, first.arguments, first.request_id, first=True)
         # The first row is the call's own write, though its create runs as an earlier step of the call.

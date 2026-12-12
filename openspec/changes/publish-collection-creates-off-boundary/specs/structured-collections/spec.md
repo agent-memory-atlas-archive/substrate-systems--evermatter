@@ -130,13 +130,14 @@ This narrows the bootstrap sentence of "Collection store snapshots are consisten
 
 #### Scenario: The coordinator cannot confirm a pending save
 
-- **WHEN** a create commits locally and the writer cannot report its head before answering
+- **WHEN** a create commits locally and, when the writer answers, the coordinator has not acknowledged a head at or after the create's transaction
 - **THEN** the writer SHALL report the committed but uncertain outcome and preserve the original request identity for reconciliation
-- **AND** the writer SHALL make the head report only after the request leaves the vault boundary
+- **AND** no request, retry or sweep SHALL wait on the coordinator for that head: each SHALL check the head that the lease's own renewal last had acknowledged, and MAY only ask the renewer for an early renewal
 - **AND** a local commit alone SHALL NOT settle a queued or redeemed save as applied
-- **AND** the request's record SHALL name the create's store, commit sequence and head hash, and every release SHALL read that record as an unknown outcome
-- **AND** a retry with the same identity, or the redeem sweep, SHALL repeat the head report and settle the save as stored only after the report succeeds and the live store still holds that commit
-- **AND** a retry that settles the save SHALL return the request's receipt when the live store holds it
+- **AND** the request's record SHALL name the create's store, commit sequence and head hash, under a state that a release since v0.217.0 reads as an unknown outcome
+- **AND** a retry with the same identity, the redeem sweep and the queued-save sweep SHALL settle the save as stored only after the coordinator has acknowledged a head at or after the commit and the live store still holds that commit
+- **AND** each sweep SHALL read such a record again on every pass until it settles
+- **AND** every retry after the save settled, by a retry or by a sweep, SHALL return the request's receipt when the live store holds it
 
 #### Scenario: The live store no longer holds an unreported create
 
@@ -299,6 +300,12 @@ When `add_record` with `new_collection` creates a store collection, the create S
 - **THEN** the row is committed in the create's transaction, and the call reports the collection and the row as committed and not to be sent again
 - **AND** the answer carries the row's item key and version
 - **AND** after the cutover, a read of the new collection returns the row once
+
+#### Scenario: A create that is not routine refuses its first row
+
+- **WHEN** `add_record` with `new_collection` reaches a create that the store admits but that is not routine, such as one on a tenure that has not admitted its store
+- **THEN** the call refuses with `COLLECTION_STORE_BUSY` before the collection or the row commits
+- **AND** the same call, sent again once the create is routine, creates the collection with its row
 
 #### Scenario: A refused row leaves no collection
 

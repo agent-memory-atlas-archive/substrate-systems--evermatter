@@ -594,31 +594,39 @@ def _coordinator_outage(service, outage):
     return disconnected
 
 
-def test_an_unreported_create_waits_outside_the_vault_and_its_retry_after_a_restart_returns_the_row(
-        service, monkeypatch):
-    """Defect: the head report waited on the coordinator under the vault boundary, so an outage held every write of
-    the vault; and a retry answered saved without the row's receipt."""
+@pytest.mark.parametrize("boundary", ["narrow", "wide"])
+def test_an_unreported_create_never_renews_on_the_store_thread_and_its_retries_after_a_restart_return_the_row(
+        service, monkeypatch, boundary):
+    """Defect: the create, its resend and its retry each renewed the lease on the serial store thread, so an outage
+    stalled every store request and, on the wide route, every write of the vault; and a retry answered saved without
+    the row's receipt."""
+    import threading
+
     from evermatter import mutation_lock, write_intake_kept
 
+    if boundary == "wide":
+        # The whole call then runs under the vault boundary, as `record_memory` leaves the narrow commands.
+        monkeypatch.setenv("EVERMATTER_WIDE_MUTATION_BOUNDARY", "1")
     late, waiting = _pending(monkeypatch)
     request, outage = str(uuid.uuid4()), [True]
     boundary = service.manager._mutation_coordinator_for(service.root)
-    holders, report = [], admission.confirm_pending_create
+    store_thread = runtime._SERVERS[service.root].thread
+    disconnected, renewals = _coordinator_outage(service, outage), []
 
-    def reporting(*args):
-        holders.append(mutation_lock._state_for(boundary.lock_path).owner_thread)
-        return report(*args)
+    def renewing(token, **claims):
+        renewals.append((threading.current_thread(), mutation_lock._state_for(boundary.lock_path).owner_thread))
+        return disconnected(token, **claims)
 
-    monkeypatch.setattr(admission, "confirm_pending_create", reporting)
-    monkeypatch.setattr(service.manager.client, "renew", _coordinator_outage(service, outage))
+    monkeypatch.setattr(service.manager.client, "renew", renewing)
     # The first call, its retry, and a resend under another key that replays the create from the store.
     for key in ("outage", "outage", "resent"):
         with pytest.raises(OpError) as uncertain:
             served_ledger(service, mutation_request_id=request, idempotency_key=key)
         assert uncertain.value.code == "MUTATION_COMMITTED_ACKNOWLEDGEMENT_UNCERTAIN"
         assert write_intake_kept.commit_answer(uncertain.value) is None
-    # No thread held the vault boundary while a report waited on the coordinator.
-    assert len(holders) == 3 and set(holders) == {None}
+    # Only the renewer renews: never the store thread, and never a thread that holds the vault boundary.
+    assert all(thread is not store_thread for thread, _ in renewals)
+    assert all(holder != thread.ident for thread, holder in renewals)
     outage[0] = late[0] = False
     _until(lambda: published(service.root), seconds=60)
     service.stop()
@@ -628,14 +636,17 @@ def test_an_unreported_create_waits_outside_the_vault_and_its_retry_after_a_rest
     started = Service(service.root, writer_lease.start_server_lifecycle())
     try:
         _until(lambda: started.manager.status().get("collection_store", {}).get("status") == "admitted", seconds=60)
-        with pytest.raises(OpError) as settled:
-            served_ledger(service, mutation_request_id=request, idempotency_key="outage")
+        # The retry settles against the head that the new tenure's own renewal had acknowledged.
+        _until(lambda: started.manager.acknowledged_store_head() is not None, seconds=60)
         with closing(connection.open_reader(connection.store_path(service.root))) as reader:
             item_key = reader.execute("SELECT item_key FROM items WHERE collection_id = ?",
                                       (ledger_id(service),)).fetchone()[0]
-
-        assert write_intake_kept.commit_answer(settled.value) is True
-        assert settled.value.details["receipt"]["item_key"] == item_key
+        # The retry that settles the record and a later one both return the row's receipt.
+        for _ in range(2):
+            with pytest.raises(OpError) as settled:
+                served_ledger(service, mutation_request_id=request, idempotency_key="outage")
+            assert write_intake_kept.commit_answer(settled.value) is True
+            assert settled.value.details["receipt"]["item_key"] == item_key
         _until(lambda: ledger_id(service) in routed(service.root), seconds=60)
         assert ledger_rows(service) == ["first"]
     finally:
@@ -667,6 +678,26 @@ def test_a_retry_of_an_unreported_create_that_the_live_store_no_longer_holds_ans
     assert lost.value.code == "MUTATION_OUTCOME_UNKNOWN"
     assert write_intake_kept.commit_answer(lost.value) is None
     late[0] = waiting[0] = False
+
+
+def test_a_create_that_is_not_routine_refuses_its_first_row_before_it_commits(service, monkeypatch):
+    """Defect: the first row joined every store create, also one that is not routine and so confirms no head before
+    it answers; a failure after that commit answered the row as saved while only this store held it."""
+    from evermatter import write_intake_kept
+
+    request = str(uuid.uuid4())
+    with monkeypatch.context() as unadmitted:
+        # As on a tenure that has not admitted its store: such a create publishes in its own request.
+        unadmitted.setattr(authority, "routine_create", lambda intent: False)
+        with pytest.raises((OpError, CollectionError, CollectionStoreError)) as refused:
+            served_ledger(service, mutation_request_id=request, idempotency_key="not-routine")
+
+    assert refused.value.code == "COLLECTION_STORE_BUSY"
+    assert write_intake_kept.commit_answer(refused.value) is False
+    assert "Ledger" not in served_inventory(service)
+    # Once the create is routine, the same call creates the collection with its row.
+    served_ledger(service, mutation_request_id=request, idempotency_key="resent")
+    assert ledger_rows(service) == ["first"]
 
 
 def test_a_pending_create_keeps_its_first_row(service, monkeypatch):

@@ -3882,7 +3882,7 @@ def test_a_commit_whose_head_is_unreported_reads_as_unknown_until_its_report_lan
     assert first.value.code == "MUTATION_COMMITTED_ACKNOWLEDGEMENT_UNCERTAIN"
     assert write_intake_kept.commit_answer(first.value) is None
     key, state, stored = _claim(manager)
-    # Every release since v0.217.0 reads this state alone as an unknown outcome: never saved, never a refusal.
+    # A release since v0.217.0 reads this state alone as an unknown outcome, never as saved.
     assert state == "outcome_unknown"
     record = json.loads(stored)
     assert record["binding"] == _BINDING
@@ -3892,19 +3892,48 @@ def test_a_commit_whose_head_is_unreported_reads_as_unknown_until_its_report_lan
     with pytest.raises(OpError) as again:
         send()
     assert again.value.code == "MUTATION_COMMITTED_ACKNOWLEDGEMENT_UNCERTAIN"
-    assert manager.idempotency.dead_redeem_claim(key, None, report_head=unreachable) == ("unknown", None)
+    assert manager.idempotency.dead_redeem_claim(key, None, report_head=unreachable) == ("owed", None)
     assert calls == [1] and len(reports) == 2 and reports[0] is not None
 
-    monkeypatch.setattr(manager, "report_collection_head", lambda binding, request_id: {"item_key": "row-1"})
+    receipts = {reports[0]: {"item_key": "row-1"}}
+    monkeypatch.setattr(manager, "report_collection_head", lambda binding, request_id: receipts.get(request_id))
+    monkeypatch.setattr(manager, "collection_receipt", receipts.get)
     if settled_by == "sweep":
         assert manager.idempotency.dead_redeem_claim(
             key, None, report_head=manager.report_collection_head) == ("applied", None)
-    with pytest.raises(OpError) as settled:
-        send()
-
-    assert write_intake_kept.commit_answer(settled.value) is True
-    if settled_by == "retry":
+    # The retry that settles the record, or the first one after the sweep did, and every later one return the receipt.
+    for _ in range(2):
+        with pytest.raises(OpError) as settled:
+            send()
+        assert write_intake_kept.commit_answer(settled.value) is True
         assert settled.value.details["receipt"] == {"item_key": "row-1"}
+    assert _claim(manager)[1] == "committed_uncertain" and calls == [1]
+
+
+def test_a_queued_save_whose_commit_owes_its_head_report_settles_once_the_head_is_acknowledged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect: the queued-save sweep read a claim that owed its head report as final and never read it again, so the
+    save stayed unknown after the coordinator had acknowledged the head."""
+    from evermatter import write_intake_unknown
+
+    calls: list[int] = []
+    manager, send = _unreported_commit(tmp_path, calls)
+    acknowledged = [False]
+
+    def report(binding: Mapping[str, object], request_id: str | None) -> None:
+        if not acknowledged[0]:
+            raise _unreported()
+
+    monkeypatch.setattr(manager, "report_collection_head", report)
+    with pytest.raises(OpError):
+        send()
+    key = _claim(manager)[0]
+    monkeypatch.setattr(writer_lease_module, "get_manager", lambda: manager)
+
+    assert write_intake_unknown.stands(tmp_path, (key,)) == ("open", None)
+    acknowledged[0] = True
+    assert write_intake_unknown.stands(tmp_path, (key,)) == ("applied", None)
     assert _claim(manager)[1] == "committed_uncertain" and calls == [1]
 
 

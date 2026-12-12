@@ -287,6 +287,7 @@ def create_new(session, manager, manifest_path, manifest_text, *, why, request_i
                         fence = fence_client.collection_store_fence()
                     with manager._report_lock:
                         kept = runtime is not None and runtime._admitted_token == token
+                        routine_tenure = kept and fence is not None and fence.enrolled
                         try:
                             if replay is not None:
                                 prepared = _recover_create(writer)
@@ -294,17 +295,20 @@ def create_new(session, manager, manifest_path, manifest_text, *, why, request_i
                                 prepared = _prepare_new(writer, manifest_path, manifest_text, why=why,
                                                         request_id=request_id, scaffold=scaffold,
                                                         fence_client=fence_client, facade_profile=facade_profile,
-                                                        automatic=automatic)
+                                                        automatic=automatic, routine_tenure=routine_tenure)
                         finally:
                             # A rejected prepare cannot revoke admission; a durable intent must gate reports,
                             # except a routine create's, which only its own collection waits for.
                             runtime = manager._collection_store
                             intent = authority.pending_create(writer.connection)
-                            routine = kept and fence is not None and fence.enrolled and authority.routine_create(intent)
+                            routine = _routine(routine_tenure, intent)
                             if routine:
                                 owed = created_binding(writer.connection, intent)
                             if runtime is not None and intent is not None and not routine:
                                 runtime._admitted_token = None
+                    if owed is not None:
+                        # The renewer reports the new head while this request finishes, so its reply can confirm.
+                        manager.request_store_renewal()
             if prepared["status"] == "unavailable":
                 return prepared
             if routine:
@@ -312,13 +316,19 @@ def create_new(session, manager, manifest_path, manifest_text, *, why, request_i
             return _resume_locked(session, fence_client, preparation_token=token)
     finally:
         if owed is not None:
-            # Even a failed preparation check can release a committed receipt through intake, so an error reports too.
+            # Even a failed preparation check can release a committed receipt through intake, so an error checks too.
             confirm_pending_create(manager._collection_store, owed)
+
+
+def _routine(routine_tenure, intent):
+    """Whether a create on a tenure that keeps its admission under an enrolled fence (``routine_tenure``) is routine:
+    it keeps that admission while it publishes (D1), and its reply confirms its head first (D11)."""
+    return routine_tenure and authority.routine_create(intent)
 
 
 @call_spans.timed("collection_create.prepare")
 def _prepare_new(writer, manifest_path, manifest_text, *, why, request_id, scaffold, fence_client,
-                 facade_profile=None, automatic=False):
+                 facade_profile=None, automatic=False, routine_tenure=False):
     from . import ownership
 
     sid = writer.connection.execute("SELECT value FROM store_meta WHERE key='store_id'").fetchone()[0]
@@ -339,7 +349,7 @@ def _prepare_new(writer, manifest_path, manifest_text, *, why, request_id, scaff
     return _prepare_create(writer, manifest_path, manifest_text, why=why, request_id=request_id,
                            scaffold=scaffold, expected_marker=expected,
                            target_marker=json.dumps(target, sort_keys=True, separators=(",", ":")).encode(),
-                           facade_profile=facade_profile, automatic=automatic)
+                           facade_profile=facade_profile, automatic=automatic, routine_tenure=routine_tenure)
 
 
 def target_marker(root, old, sid, entries, *, fence, supersede=False):
@@ -1688,62 +1698,68 @@ def created_binding(conn, intent):
     return {"store_id": store_id, "commit_seq": seq, "head_hash": head_hash}
 
 
-def _store_holds(runtime, binding, head=None):
-    """Whether the live store's chain holds the commit ``binding`` names and, when given, the reported ``head`` at or
-    after it, by indexed reads as ``holds_head`` makes them. None when the store cannot be read."""
+def _head_standing(runtime, binding, head):
+    """How the live store stands toward the commit ``binding`` names, by indexed reads as ``holds_head`` makes them:
+    "lost" when its chain lacks that commit, "reported" when it also holds the acknowledged ``head`` at or after the
+    commit, and "owed" otherwise, an unreadable store included."""
     try:
         with connection.head_reader(runtime.path, runtime.reader_pool()) as reader:
             reader.execute("BEGIN")
             if reader.execute("SELECT value FROM store_meta WHERE key='store_id'").fetchone() != (binding["store_id"],):
-                return False
+                return "lost"
             at = "SELECT store_head_hash FROM txns WHERE commit_seq=?"
             if reader.execute(at, (binding["commit_seq"],)).fetchone() != (binding["head_hash"],):
-                return False
-            return head is None or (head.store_id == binding["store_id"] and head.commit_seq >= binding["commit_seq"]
-                                    and reader.execute(at, (head.commit_seq,)).fetchone() == (head.head_hash,))
+                return "lost"
+            if (head is not None and head.store_id == binding["store_id"] and head.commit_seq >= binding["commit_seq"]
+                    and reader.execute(at, (head.commit_seq,)).fetchone() == (head.head_hash,)):
+                return "reported"
+            return "owed"
     except Exception:  # noqa: BLE001 - an unreadable store proves neither outcome
         logger.warning("could not read whether the store holds a reported collection create", exc_info=True)
-        return None
+        return "owed"
 
 
 @call_spans.timed("collection_create.head_report")
 def confirm_pending_create(runtime, binding):
-    """Report the head that holds a routine create's commit ``binding`` before a reply confirms the save (D11).
+    """Confirm that the coordinator holds a head at or after a routine create's commit ``binding`` (D11).
 
-    The renewal waits on the coordinator, so every caller runs it after the vault boundary ends; the head only grows
-    meanwhile. A store replaced by a copy from before the commit answers lost, never saved.
+    It reads the head that the tenure's own renewal last had acknowledged and never waits on the coordinator, so the
+    store thread and a holder of the vault boundary may run it. While that head predates the commit, it asks the
+    renewer for an early renewal and raises the create's error. A store replaced by a copy from before the commit
+    answers lost, never saved.
     """
-    if runtime is not None and _store_holds(runtime, binding) is False:
-        raise writer_lease._lost_head_error()
-    head = None
-    try:
-        if runtime is not None and (token := runtime._admitted_token) is not None:
-            head = runtime.manager._renew_collection_store(token)
-    except Exception:  # noqa: BLE001 - a reporting failure cannot undo the local transaction
-        logger.warning("could not report a pending collection before acknowledgement", exc_info=True)
-    held = None if head is None else _store_holds(runtime, binding, head)
-    if held:
+    standing = "owed" if runtime is None else _head_standing(
+        runtime, binding, runtime.manager.acknowledged_store_head())
+    if standing == "reported":
         return
-    if held is False:
+    if standing == "lost":
         raise writer_lease._lost_head_error()
+    if runtime is not None:
+        runtime.manager.request_store_renewal()
     raise writer_lease.head_unreported(
         fate="Only this store can confirm the local commit until the coordinator receives its head.",
-        message="This store kept the collection locally but could not confirm the save with its coordinator.",
-        remediation="Keep this store available. Check the original request before retrying with the same identity.",
+        message="This store kept the collection locally, and its coordinator has not confirmed the save yet.",
+        remediation="Keep this store available. Send the same call again with the same identity shortly: it answers "
+                    "once the coordinator has confirmed the save.",
         binding=binding,
     )
 
 
 def confirm_recorded_create(runtime, binding, request_id):
-    """A retry's or a sweep's repeat of ``confirm_pending_create`` for a recorded commit; returns the receipt that the
-    live store holds for ``request_id``, or None.
+    """A retry's or a sweep's ``confirm_pending_create`` for a recorded commit; returns the receipt that the live store
+    holds for ``request_id``, or None."""
+    confirm_pending_create(runtime, binding)
+    return None if request_id is None else recorded_receipt(runtime, request_id)
 
-    The receipt is read as ``CollectionWriter.request_receipt`` reads it: only when the caller may see its collection.
+
+def recorded_receipt(runtime, request_id):
+    """The receipt that the live store holds for ``request_id``, or None. Never raises.
+
+    It is read as ``CollectionWriter.request_receipt`` reads it: only when the caller may see its collection.
     """
     from . import governance
 
-    confirm_pending_create(runtime, binding)
-    if request_id is None:
+    if runtime is None:
         return None
     try:
         reader, _ = connection._open_read_only(runtime.path, connection.BUSY_TIMEOUT_MS)
@@ -2182,11 +2198,18 @@ def _replace_marker(session, token, expected, raw):
 
 
 class _CreateAdmission:
-    def __init__(self, writer, expected_marker, target_marker):
+    def __init__(self, writer, expected_marker, target_marker, *, routine_tenure=False):
         self.writer = writer
         self.expected = expected_marker
         self.target = target_marker
         self.txn_id = None
+        self.routine_tenure = routine_tenure
+
+    def carries_row(self):
+        """Whether this create may commit a first row with it, read after ``record``: only a routine create, whose
+        reply confirms its head first (D11). Any other answers from its own publication, which can end before the
+        coordinator has the head, and an error after its commit would answer the row as saved."""
+        return _routine(self.routine_tenure, authority.pending_create(self.writer.connection))
 
     def check(self, request_id, request_hash, replay):
         chain.verify_store_chain(self.writer.connection)
@@ -2249,8 +2272,9 @@ class _CreateAdmission:
 
 
 def _prepare_create(writer, manifest_path, manifest_text, *, why, request_id,
-                    expected_marker, target_marker, scaffold=True, facade_profile=None, automatic=False):
-    admission = _CreateAdmission(writer, expected_marker, target_marker)
+                    expected_marker, target_marker, scaffold=True, facade_profile=None, automatic=False,
+                    routine_tenure=False):
+    admission = _CreateAdmission(writer, expected_marker, target_marker, routine_tenure=routine_tenure)
     # The calling tool's profile: the create requires it and applies that profile's scaffold.
     writer._facade_profile = facade_profile
     receipt = writer._create_collection(manifest_path, manifest_text, why=why, request_id=request_id,

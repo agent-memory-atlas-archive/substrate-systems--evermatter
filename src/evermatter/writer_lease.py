@@ -3942,6 +3942,10 @@ class IdempotencyStore:
                         conn.execute("ALTER TABLE mutations ADD COLUMN refusal_receipt TEXT")
                     if "refusal_generation" not in columns:
                         conn.execute("ALTER TABLE mutations ADD COLUMN refusal_generation INTEGER")
+                    # A settled `_HeadReportOwed` record, kept for its request's receipt. Its row's `result` stays
+                    # NULL: an older release refuses a `committed_uncertain` row that holds one.
+                    if "reported_head" not in columns:
+                        conn.execute("ALTER TABLE mutations ADD COLUMN reported_head TEXT")
                     conn.execute(
                         "CREATE INDEX IF NOT EXISTS mutations_refused_expiry ON mutations (refusal_scope, updated_at, key) "
                         "WHERE state = 'refused'"
@@ -4433,6 +4437,7 @@ class IdempotencyStore:
         on_unsettled_refusal: Callable[[Exception], None] | None = None,
         unknown_hold: Callable[[], Any] | None = None,
         report_head: Callable[[Mapping[str, Any], str | None], Any] | None = None,
+        head_receipt: Callable[[str], Any] | None = None,
     ) -> Any:
         """Run `operation` once under the idempotency claim for `key`.
 
@@ -4441,9 +4446,10 @@ class IdempotencyStore:
         the claim's delete site, where an abandoned request keeps its input. `unknown_hold` is given for a call that
         the intake can keep: when the call meets its own unknown terminal, it reads the intake rows that may hold the
         call and returns their answer, a result or a refusal to raise, or None, which ends the terminal and runs the
-        call (OpenSpec settle-unknown-save-outcomes, decision 2). `report_head` repeats a `_HeadUnreported` leaf's
+        call (OpenSpec settle-unknown-save-outcomes, decision 2). `report_head` checks a `_HeadUnreported` leaf's
         head report for its commit binding and returns the receipt of the named request, or None. It raises that
-        leaf's error again while the report fails, and a lost outcome once the live store lacks the commit.
+        leaf's error again while the coordinator lacks the head, and a lost outcome once the live store lacks the
+        commit. `head_receipt` reads that receipt again for every later retry of a settled record.
         """
         from . import source_result_custody
 
@@ -4590,6 +4596,11 @@ class IdempotencyStore:
                 return self._replay("completed", terminal_result, on_replay)
             if disposition == "outcome_unknown":
                 raise _mutation_outcome_unknown_error()
+            if disposition == "committed_uncertain" and head_receipt is not None:
+                reported = self._reported_head(key, digest)
+                if reported is not None and reported.request_id is not None:
+                    # Settled by this release's retry or sweep: every later retry returns the request's receipt.
+                    stored = _reported_result_lost(head_receipt(reported.request_id))
             return self._replay(disposition, stored, on_replay)
 
         attempt = self._attempts.get(key)
@@ -4960,8 +4971,12 @@ class IdempotencyStore:
         known no-write, and "unknown" otherwise. The evidence is the stored public reply for "applied" and
         "partial", the stored refusal for a refused "uncommitted", else `None`. An open claim whose owner is gone
         first takes the retry path's transition (`_abandon_if_dead`). A foreground read supplies a timeout
-        and leaves that recovery to the sweep so a reply needs no idempotency write lock. The sweep also gives
-        `report_head`: a commit that owes its head report reads "applied" once the report succeeds, as a retry's does.
+        and leaves that recovery to the sweep so a reply needs no idempotency write lock.
+
+        A commit that owes its head report (`_HeadReportOwed`) reads "owed" while the coordinator lacks its head, so
+        every pass reads it again. The sweep gives `report_head`, which checks the head without waiting: the claim
+        reads "applied" once the coordinator has acknowledged it, as a retry's does, and "unknown" once the live store
+        no longer holds the commit.
         """
         if not self.path.exists():
             return "missing", None
@@ -4987,10 +5002,14 @@ class IdempotencyStore:
             return "unknown", None
         if disposition == "pending":
             return "open", None
-        if isinstance(stored, _HeadReportOwed) and report_head is not None and read_timeout is None:
+        if isinstance(stored, _HeadReportOwed):
+            if report_head is None or read_timeout is not None:
+                return "owed", None
             try:
                 report_head(stored.binding, stored.request_id)
-            except Exception:  # noqa: BLE001 - the next pass reports again; a lost commit stays for the owner
+            except _HeadUnreported:
+                return "owed", None
+            except Exception:  # noqa: BLE001 - a lost commit, or an unreadable store, stays for the owner
                 return "unknown", None
             self._record_head_reported(key, row[0], stored)
             return "applied", None
@@ -5751,16 +5770,31 @@ class IdempotencyStore:
         self._notify_waiters()
         return recorded
 
+    def _reported_head(self, key: str, digest: str) -> _HeadReportOwed | None:
+        """The settled `_HeadReportOwed` record of the `committed_uncertain` claim `key`, or None for any other claim."""
+        try:
+            with self._connect(read_only=True) as conn:
+                row = conn.execute(
+                    "SELECT reported_head FROM mutations WHERE key = ? AND digest = ? AND state = 'committed_uncertain'",
+                    (key, digest),
+                ).fetchone()
+        except Exception:  # noqa: BLE001 - the answer stands without the receipt
+            logger.warning("could not read a settled head report's record", exc_info=True)
+            return None
+        return None if row is None or row[0] is None else _HeadReportOwed.from_json(row[0])
+
     def _record_head_reported(self, key: str, digest: str, owed: _HeadReportOwed) -> None:
         """Record a reported `_HeadReportOwed` claim as `committed_uncertain`: saved, with its reply lost.
 
         The coordinator now holds a head at or after the commit, so a restore waits for a replica that covers it.
-        A failure leaves the record to the next retry or sweep, which reports the head again. Never raises.
+        The record moves to `reported_head`, so every later retry returns its request's receipt. A failure leaves
+        the record to the next retry or sweep, which checks the head again. Never raises.
         """
         try:
             with self._connect() as conn:
                 conn.execute(
-                    "UPDATE mutations SET state = 'committed_uncertain', result = NULL, owner = NULL, updated_at = ? "
+                    "UPDATE mutations SET state = 'committed_uncertain', result = NULL, owner = NULL, "
+                    "reported_head = result, updated_at = ? "
                     "WHERE key = ? AND digest = ? AND state = 'outcome_unknown' AND result = ?",
                     (self.clock(), key, digest, owed.to_json()),
                 )
@@ -6670,6 +6704,19 @@ class _ContentionWait:
             self._release_locked()
 
 
+class _RenewalStop(threading.Event):
+    """A lease manager's stop event. Setting it also ends the renewer's wait for a requested renewal."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        #: Set by `LeaseManager.request_store_renewal` to start the next renewal early.
+        self.renew_requested = threading.Event()
+
+    def set(self) -> None:
+        super().set()
+        self.renew_requested.set()
+
+
 class LeaseManager:
     def __init__(
         self,
@@ -6704,8 +6751,15 @@ class LeaseManager:
         self._granted_monotonic: float | None = None
         self._capture_queue = _FairCaptureQueue()
         self._lock = threading.RLock()
-        self._stop = threading.Event()
+        self._stop = _RenewalStop()
         self._renewer: threading.Thread | None = None
+        # The last collection store head that a renewal's coordinator record echoed back, and whether the last
+        # store renewal failed. A commit that owes its head report settles against this head (OpenSpec
+        # publish-collection-creates-off-boundary, D11), so no request waits on the coordinator.
+        self._store_head_acknowledged: CollectionStoreHead | None = None
+        self._store_renewal_failed = False
+        # When the renewer's current wait ends, on this host's monotonic clock; None while it renews or is stopped.
+        self._renew_due_at: float | None = None
         self._mutation_timeout_seconds = (
             config.mutation_timeout_seconds
             if mutation_timeout_seconds is None
@@ -8946,6 +9000,7 @@ class LeaseManager:
                         on_unsettled_refusal=keep_unsettled_refusal,
                         unknown_hold=hold_unknown if key is not None and kept_capture is not None else None,
                         report_head=self.report_collection_head,
+                        head_receipt=self.collection_receipt,
                 )
 
             try:
@@ -9857,14 +9912,24 @@ class LeaseManager:
                 self._store_condition.notify_all()
 
     def report_collection_head(self, binding: Mapping[str, Any], request_id: str | None) -> Any:
-        """Repeat the head report of a collection create recorded as `_HeadUnreported` (`_HeadReportOwed`).
+        """Check the head report of a collection create recorded as `_HeadUnreported` (`_HeadReportOwed`).
 
-        Returns the receipt that the live store holds for `request_id`, or None. Raises the create's error again
-        while the report fails, and a lost outcome once the live store no longer holds the commit `binding` names.
+        It never waits on the coordinator: it reads the head that this tenure's renewal last had acknowledged. Returns
+        the receipt that the live store holds for `request_id`, or None. Raises the create's error again while that
+        head predates the commit, and a lost outcome once the live store no longer holds the commit `binding` names.
         """
         from .collection_store import admission as store_admission
 
         return store_admission.confirm_recorded_create(self._collection_store, binding, request_id)
+
+    def collection_receipt(self, request_id: str) -> Any:
+        """The receipt that the live collection store holds for `request_id`, for a caller who may read it; else None.
+
+        A retry of a commit whose head report already settled returns it (`_HeadReportOwed`). Never raises.
+        """
+        from .collection_store import admission as store_admission
+
+        return store_admission.recorded_receipt(self._collection_store, request_id)
 
     def _renew_collection_store(self, token: int, *, due_only=False) -> CollectionStoreHead | None:
         if not self.config.enabled:
@@ -9886,6 +9951,7 @@ class LeaseManager:
             except Exception:
                 with self._lock:
                     self._note_renewal_failed()
+                    self._store_renewal_failed = True
                 raise
             with self._lock:
                 if self._fencing_token != token:
@@ -9897,8 +9963,12 @@ class LeaseManager:
                     self._raise_fenced(token)
                 self._note_grant(record.expires_at)
                 self._last_renew_monotonic = time.monotonic()
+                self._store_renewal_failed = False
                 self._record_lease_op("renew", "granted")
-                return head if head is not None and record.collection_store_head == head else None
+                if head is None or record.collection_store_head != head:
+                    return None
+                self._store_head_acknowledged = head
+                return head
 
     def _release_unadmitted_store(self, token, *, closing, deadline=None, cancelled=None):
         """A token with no store commits to publish has no head to flush and must not hold the lease.
@@ -10201,12 +10271,42 @@ class LeaseManager:
                 self._log_lease_event("lease_idle_released")
                 return True
 
+    def _renewal_wait(self, stop: threading.Event, interval: float) -> bool:
+        """Wait for the next renewal, and say whether `stop` ended the wait.
+
+        The wait lasts one interval, or less once `request_store_renewal` asks for an early renewal.
+        """
+        if not isinstance(stop, _RenewalStop):
+            return stop.wait(interval)
+        self._renew_due_at = time.monotonic() + interval
+        stop.renew_requested.wait(interval)
+        stop.renew_requested.clear()
+        self._renew_due_at = None
+        return stop.is_set()
+
+    def request_store_renewal(self) -> None:
+        """Ask the renewer to renew now, so that a commit whose head the coordinator lacks can settle sooner.
+
+        It never waits, so the store thread and a holder of the vault boundary may call it. It does nothing while a
+        renewal runs or is due, or after the last store renewal failed: through an outage only the renewer's own
+        schedule retries, so requests add no attempt that holds `_report_lock`.
+        """
+        due_at, stop = self._renew_due_at, self._stop
+        if (self._store_renewal_failed or due_at is None or due_at <= time.monotonic()
+                or not isinstance(stop, _RenewalStop)):
+            return
+        stop.renew_requested.set()
+
+    def acknowledged_store_head(self) -> CollectionStoreHead | None:
+        """The last collection store head that the coordinator acknowledged through this tenure's renewal, or None."""
+        return self._store_head_acknowledged
+
     def _renew_loop(
         self, *, stop: threading.Event | None = None, fencing_token: int | None = None
     ) -> None:
         interval = self._renew_interval_seconds()
         stop = self._stop if stop is None else stop
-        while not stop.wait(interval):
+        while not self._renewal_wait(stop, interval):
             with self._lock:
                 token = self._fencing_token
                 if fencing_token is not None and (

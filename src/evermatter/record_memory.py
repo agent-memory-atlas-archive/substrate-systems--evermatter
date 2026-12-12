@@ -644,7 +644,7 @@ def _append_creating(vault_root: Path, values: dict[str, Any], declared: dict[st
     append = {"item": item, "why": values["why"], "body": body, "hold": values["hold"],
               "effective_at": values["effective_at"]}
     request_id = writer_lease.active_mutation_request_id()
-    resent = _resent_creating(root, request_id, append, natural_key)
+    resent = _resent_creating(root, request_id, title, append, natural_key)
     if resent is not None:
         return resent
     draft = automatic_collection.minimal_manifest(root, title, item, natural_key)
@@ -703,7 +703,7 @@ def _plain_append(append: Mapping[str, Any]) -> dict[str, Any]:
     return {name: value for name, value in append.items() if value is not None}
 
 
-def _resent_creating(root: Path, request_id: str | None, append: Mapping[str, Any], natural_key: list[str]):
+def _resent_creating(root: Path, request_id: str | None, title: str, append: Mapping[str, Any], natural_key: list[str]):
     """The answer to a resend of an `add_record` with `new_collection` whose create the store holds, else None (D11).
 
     The store finds the create under the call's step identity by indexed reads. The resend answers through the plain
@@ -720,7 +720,7 @@ def _resent_creating(root: Path, request_id: str | None, append: Mapping[str, An
         return None
     row = created["row"]
     digest = request_digest("append", created["manifest_path"], CollectionWriter.append_arguments(**_plain_append(append)))
-    if created["natural_key"] != list(natural_key) or (
+    if created["title"] != title or created["natural_key"] != list(natural_key) or (
             row is not None and (row["collection_id"] != created["collection_id"] or row["request_hash"] != digest)):
         raise CollectionError("IDEMPOTENCY_KEY_REUSED", "request identity already names different arguments")
     return record_memory(root, "append", collection=created["manifest_path"], **append)

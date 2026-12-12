@@ -28,6 +28,7 @@ from test_collection_store_service import (
     late_clock,
     published,
     routed,
+    use_adopter_state,
 )
 from test_collection_store_service import call as served_call
 from test_collection_store_service import service as service  # noqa: F401 - the fixture, by name
@@ -576,6 +577,9 @@ def test_a_pending_create_keeps_its_first_row(service, monkeypatch):
     with pytest.raises((OpError, CollectionError)) as other:
         served_ledger(service, idempotency_key="other", item={**ROW, "count": 3}, **request)
     assert other.value.code == "IDEMPOTENCY_KEY_REUSED"
+    with pytest.raises((OpError, CollectionError)) as renamed:
+        served_ledger(service, idempotency_key="renamed", collection="Expenses", **request)
+    assert renamed.value.code == "IDEMPOTENCY_KEY_REUSED"
     collection_id = ledger_id(service)
     late[0] = waiting[0] = False
     _until(lambda: collection_id in routed(service.root), seconds=60)
@@ -617,9 +621,7 @@ def test_a_successor_finishes_a_pending_create_with_its_first_row_once(service, 
     assert installed(service.root, f"SELECT 1 FROM store_meta WHERE key = '{authority.PENDING_CREATE}'")
     waiting[0] = False
     if successor == "adopter":
-        monkeypatch.setenv("EVERMATTER_STATE_ROOT", str(tmp_path / "adopter-state"))
-        monkeypatch.setenv("EVERMATTER_WRITER_LEASE_REPLICA_ID", "adopter")
-        monkeypatch.setenv("EVERMATTER_WRITER_LEASE_STATE_DIR", str(tmp_path / "lease-adopter"))
+        use_adopter_state(monkeypatch, tmp_path)
     runtime._SERVERS.pop(service.root, None)
     runtime._SERVED.pop(service.root, None)
     started = Service(service.root, writer_lease.start_server_lifecycle())

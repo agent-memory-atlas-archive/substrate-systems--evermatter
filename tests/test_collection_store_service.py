@@ -12,6 +12,7 @@ state, as the release would.
 from __future__ import annotations
 
 import asyncio
+import atexit
 import datetime as dt
 import functools
 import hashlib
@@ -23,13 +24,13 @@ import sqlite3
 import threading
 import time
 import uuid
-from contextlib import closing, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from conftest import FIXTURE_VAULT, held_link_index_warm
+from conftest import FIXTURE_VAULT, _drain_background_threads, held_link_index_warm
 from test_collection_row_references import DIARY, SITE_FIELD, SITES, diary_text, sites_text
 from test_collection_store_importer import ndjson, write_source
 from test_collection_store_s1_gate import (
@@ -254,6 +255,9 @@ class Service:
             else:
                 self.manager.close(deadline=deadline)
         finally:
+            # Even a failed flush stops this manager. Never retry its close after fixture teardown.
+            if self.manager._stop.is_set():
+                atexit.unregister(self.manager.close)
             if server is not None:
                 server.thread.join(10)
             writer_lease._MANAGERS.pop(self.manager.config, None)
@@ -317,7 +321,6 @@ def service(tmp_path, monkeypatch, request):
 @pytest.fixture
 def original_service(vault, source_schema, selected_store, tmp_path, monkeypatch):  # noqa: F811
     """Serve a selected collection beside an enrolled Source with an evicted encrypted original."""
-    import atexit
     import shutil
 
     from test_media_store import _offload
@@ -1366,6 +1369,41 @@ def test_a_routine_create_holds_only_its_own_collection(service, monkeypatch):
     _until(lambda: all(view.exists() for view in views))
 
 
+def test_a_visible_marker_still_needs_a_durable_directory_before_cleanup(service, monkeypatch):
+    """A crash after rename can lose the marker if the retry deletes the intent without flushing the directory."""
+    root = service.root
+    replace_marker = admission._replace_marker
+    durable = threading.Event()
+    interrupted = threading.Event()
+    allow_flush = threading.Event()
+
+    def interrupt(session, token, expected, raw):
+        if not interrupted.is_set():
+            flush = session.fs.flush_directory
+
+            def unavailable(directory):
+                if directory is session.namespace and authority.read_marker(root) == raw:
+                    interrupted.set()
+                    if not allow_flush.is_set():
+                        raise OSError("the marker directory could not be flushed")
+                    result = flush(directory)
+                    result.require()
+                    durable.set()
+                    return result
+                return flush(directory)
+
+            monkeypatch.setattr(session.fs, "flush_directory", unavailable)
+        replace_marker(session, token, expected, raw)
+
+    monkeypatch.setattr(admission, "_replace_marker", interrupt)
+    assert operational(create_daily(root))["status"] == "committed"
+    assert interrupted.wait(60)
+    assert DAILY in routed(root) and authority.PENDING_CREATE in store_meta(root)
+    allow_flush.set()
+    _until(lambda: authority.PENDING_CREATE not in store_meta(root), seconds=60)
+    assert durable.is_set()
+
+
 def test_a_create_on_a_small_store_finishes_in_its_request(service):
     """Defect: a create whose copy fits in its request still answers pending, so its collection refuses
     requests that it could already serve."""
@@ -1534,19 +1572,27 @@ def test_repeated_stopped_copies_leave_no_kept_workspace(service, monkeypatch):
         stopped.append(1)
         return private_copy(*args, **{**kwargs, "cancelled": lambda: True})
 
-    monkeypatch.setattr(replica, "_private_copy_metadata", stopping)
-    copies.release()
-    restarted = Service(root, writer_lease.start_server_lifecycle())
-    try:
-        _until(lambda: stopped, seconds=60)  # the restarted service's admission reaches its verification copy
-        monkeypatch.setattr(replica, "_private_copy_metadata", private_copy)
+    with ExitStack() as cleanup:
+        # Restore verification before shutdown even when the wait for admission fails.
+        with monkeypatch.context() as interrupted:
+            interrupted.setattr(replica, "_private_copy_metadata", stopping)
+            copies.release()
+            restarted = Service(root, writer_lease.start_server_lifecycle())
+            cleanup.callback(restarted.stop)
+            _until(lambda: stopped, seconds=60)
         _until(lambda: DAILY in routed(root), seconds=30)
         workspace = replica.replica_path(root).parent
         assert not [entry.name for entry in workspace.iterdir() if entry.name.startswith(replica.WORKSPACE_PREFIX)]
         assert schema.META_REPLICA_PUBLICATION_HELD not in store_meta(root)
         assert append(root, DAILY, "Daily row")["outcome"] == "committed"
-    finally:
-        restarted.stop()
+
+
+def use_adopter_state(monkeypatch, tmp_path):
+    # The first host's graph rebuild could otherwise create a deferred index in the adopter's empty state.
+    _drain_background_threads()
+    monkeypatch.setenv("EVERMATTER_STATE_ROOT", str(tmp_path / "adopter-state"))
+    monkeypatch.setenv("EVERMATTER_WRITER_LEASE_REPLICA_ID", "adopter")
+    monkeypatch.setenv("EVERMATTER_WRITER_LEASE_STATE_DIR", str(tmp_path / "lease-adopter"))
 
 
 def test_a_copy_failure_other_than_time_still_waits(service, monkeypatch, tmp_path):
@@ -1588,9 +1634,7 @@ def test_a_copy_failure_other_than_time_still_waits(service, monkeypatch, tmp_pa
     healthy.stop()  # hands off at a replica that carries the head
 
     monkeypatch.setattr(admission, "time", late_clock([True]))
-    monkeypatch.setenv("EVERMATTER_STATE_ROOT", str(tmp_path / "adopter-state"))
-    monkeypatch.setenv("EVERMATTER_WRITER_LEASE_REPLICA_ID", "adopter")
-    monkeypatch.setenv("EVERMATTER_WRITER_LEASE_STATE_DIR", str(tmp_path / "lease-adopter"))
+    use_adopter_state(monkeypatch, tmp_path)
     adopter = restart()
     try:
         _until(lambda: settled(adopter))
@@ -1636,7 +1680,8 @@ def test_a_resent_create_does_not_hold_the_vault(service, monkeypatch):
     assert attempts == []
 
 
-def test_an_adopter_finishes_a_routine_create(service, monkeypatch, tmp_path):
+@pytest.mark.parametrize("published_first", [False, True])
+def test_an_adopter_finishes_a_routine_create(service, monkeypatch, tmp_path, published_first):
     """Defect: a replica published while a create was pending carries its intent, so an adopter or a restore
     refused it, or cleared the intent and admitted the collection without ever routing it."""
     root = service.root
@@ -1654,9 +1699,7 @@ def test_an_adopter_finishes_a_routine_create(service, monkeypatch, tmp_path):
     waiting[0] = False
     marker = authority.marker_path(root)
     agreed = marker.read_bytes()
-    monkeypatch.setenv("EVERMATTER_STATE_ROOT", str(tmp_path / "adopter-state"))
-    monkeypatch.setenv("EVERMATTER_WRITER_LEASE_REPLICA_ID", "adopter")
-    monkeypatch.setenv("EVERMATTER_WRITER_LEASE_STATE_DIR", str(tmp_path / "lease-adopter"))
+    use_adopter_state(monkeypatch, tmp_path)
 
     def adopt():
         runtime._SERVERS.pop(root, None)
@@ -1672,6 +1715,27 @@ def test_an_adopter_finishes_a_routine_create(service, monkeypatch, tmp_path):
         with suppress(OpError):
             unrelated.stop()
     marker.write_bytes(agreed)
+
+    # Lose the first adopter after installation, while the coordinator still names the previous instance.
+    with monkeypatch.context() as interrupted:
+        installed_copy = threading.Event()
+
+        publish = replica.publish_replica
+
+        def no_report(*args, **kwargs):
+            if published_first:
+                assert publish(*args, **kwargs).status == "published"
+            installed_copy.set()
+            return replica.PublicationResult("retry_pending", reason="publication interrupted", stopped=True)
+
+        interrupted.setattr(replica, "publish_replica", no_report)
+        first = adopt()
+        try:
+            assert installed_copy.wait(60)
+            assert authority.PENDING_CREATE in store_meta(root) and DAILY not in routed(root)
+        finally:
+            with suppress(OpError):
+                first.stop()
 
     adopter = adopt()
     try:

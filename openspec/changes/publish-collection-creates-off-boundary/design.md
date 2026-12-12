@@ -144,7 +144,7 @@ Under the boundary, the routine cutover checks these conditions:
 
 When a check fails, the cutover leaves everything unchanged and D4 checks again later. It never stops or waits for a copy, and it never records divergence. A foreign replica is still found by the publisher's next check-then-swap, which records the divergence as it does today.
 
-The cutover then replaces the marker file. After that, it clears the intent in one store transaction. It replaces each `verify_store_chain` walk with lookups of the two heads that it relies on: the published head and the create's transaction. This tenure verified the chain at admission, and only its own writer has appended to the chain since then.
+The cutover then replaces the marker file and flushes its directory. A retry that finds the target already visible checks the installed bytes and token again. It flushes the file and directory because a rename can survive a failed flush. Only then does the writer clear the intent in one store transaction. It replaces each `verify_store_chain` walk with lookups of the two heads that it relies on: the published head and the create's transaction. This tenure verified the chain at admission, and only its own writer has appended to the chain since then.
 
 The cutover no longer publishes the new collection's views. `authority.projection_eligible` admits them once the marker names the collection, and the store thread's view pass publishes them.
 
@@ -170,7 +170,7 @@ The other operations behave as follows:
 
 ### D7. A restart with a routine create pending re-admits the tenure
 
-`_routed_store` runs before `takeover.decide`, so it cannot know the takeover's action. For a served routine create whose intent status is `pending` or `marker_admitted`, it no longer refuses. After `takeover.decide`, a takeover whose action is not `admit` refuses as `_routed_store` does today. A same-instance re-admission admits every collection except the new one, and the store thread finishes the create (D4, D5). A pending non-routine create keeps today's refusal.
+`_routed_store` runs before `takeover.decide`, so it cannot know the takeover's action. For a served routine create whose intent status is `pending` or `marker_admitted`, it no longer refuses. A pending intent blocks any other takeover unless D9 proves that the same adoption already installed its copy. A same-instance re-admission admits every collection except the new one, and the store thread finishes the create (D4, D5). A pending non-routine create keeps today's refusal.
 
 ### D8. A same-instance re-admission admits when its copy only ran out of time
 
@@ -198,7 +198,12 @@ An adopter or a restore therefore also accepts a replica that carries a routine 
 
 Accepting the replica is not enough, because `takeover._restamp` deletes the intent on every adoption and continuation in place. Without the intent, ownership would admit the collection with no cutover, so `_require_create_file_ownership` would never run. The marker would also never gain the collection's entry, and `replica.file_writer_marker` would never relax the file fence again. So `_restamp` keeps a routine create's intent when the marker is the intent's expected marker. It still clears the intent when the marker is the intent's target, as today, and it still deletes the publication keys.
 
-The adoption's admission publication must be durable before admission, as for every adoption. It records the published head, epoch and intent digest that `_restamp` deleted. The intent names no store instance, so after admission the create is routine for the adopted tenure. The store thread then finishes it by D4 and D5.
+A restart can find the newly installed instance before the coordinator has received its first head. The ordinary takeover checks still apply. The current epoch can match only for the same installed instance with proof of its own swap. A later epoch always refuses. Under the boundary, recovery checks the store, head, exact routine intent and expected marker. It requires one of two proofs.
+
+1. Before publication, the live lineage extends the staged lineage by exactly the installed instance at that head. Its predecessor digest matches the staged bytes.
+2. After replacement, the staged and live instances and lineages agree. The last adoption is at this head. The published digest or the ready record binds the installed bytes.
+
+Recovery keeps the installed instance and uses normal publication recovery. A different intent, lineage or replica cannot use this route. The adoption's admission publication must be durable before admission, as for every adoption. It records the published head, epoch and intent digest that `_restamp` deleted. The intent names no store instance, so after admission the create is routine for the adopted tenure. The store thread then finishes it by D4 and D5.
 
 `_restamp` rewrites stored metadata, so this part of the change is a stored-data surface for review.
 
@@ -229,7 +234,7 @@ The call answers one outcome for the collection and the row:
 A resend cannot draft the create again. `automatic_collection.minimal_manifest` draws a fresh collection id unless vocabulary v2 supplies a stable one, and the create's request hash covers the manifest text. A second draft under the same identity would therefore refuse with `IDEMPOTENCY_KEY_REUSED`. So a resend is found by its identity:
 
 - Before it drafts, `_append_creating` looks for the call's create under `<request id>:create` with indexed reads. When the store holds it, the call drafts nothing and checks no automatic bound.
-- It compares the row's request hash and the declared natural key with the first call's. When they match, it answers the first call's outcome: `pending` while the create is pending, and the row's receipt after the cutover. When either differs, it refuses with `IDEMPOTENCY_KEY_REUSED`.
+- It compares the row's request hash and checks the requested title and natural key against the creation manifest. Later revisions cannot change that identity. When they match, it answers the first call's outcome: `pending` while the create is pending, and the row's receipt after the cutover. When either differs, it refuses with `IDEMPOTENCY_KEY_REUSED`.
 - A create recorded without its row, which only a call before this change can leave, gets its row as a plain append.
 - When the title already resolves to the pending collection, the call is a plain append. Before D6 refuses it, a request whose identity names a committed transaction of that collection with the same request hash replays as `pending`.
 
@@ -285,16 +290,18 @@ The workflow that this change alters is a served create on a store whose copy ca
 - **T7.** While the publisher's copy holds its registered pin and the write-ahead log passes its limit, new reads take snapshots without a refusal, and no truncating checkpoint runs.
 - **T8.** On a vault without vocabulary v2, on the direct route and the queued intake route, `add_record` with `new_collection` answers `pending` with the row committed in the create's transaction. The answer carries the row's item key and version.
   - A restart and an adoption before the cutover each finish the collection with the row once.
-  - A resend while pending answers `pending`, and a resend after the cutover replays the row through the plain append. Neither adds a second row. A resend with a different row refuses with `IDEMPOTENCY_KEY_REUSED`.
+  - A resend while pending answers `pending`, and a resend after the cutover replays the row through the plain append. Neither adds a second row. A resend with a different title or row refuses with `IDEMPOTENCY_KEY_REUSED`.
   - A row that fails a check inside the create's transaction leaves no collection.
   - An injected failure after the commit, once in the create's recovery check and once in a later preparation check, answers `pending` or committed for both. The queued route does not settle the save as failed with nothing written, and the store thread finishes the collection with the row once.
   - On the Markdown route, an append that fails after the create answers committed with `unapplied` naming the row, and the queued route fails the save as incomplete with its input kept.
 
   This catches a create that commits while its row is refused or lost, a resend that cannot replay, and an answer that hides a committed write (D11).
+- **Records load target.** Compare the previous package and the candidate on the same generated fixtures under the shipped query profiles. Record every bound in the Records load target before and after the write change. Report any existing miss separately from a regression.
 - **Drill.** On a disposable store of production size, under host load, run a routine create. Measure:
   - the request's whole hold under the vault boundary, with the share of its chain walks and its attempt;
   - the cutover's hold, with the share of its fence read, replica hash, manifest discovery and projection scan;
-  - the outside copy's time against the ceiling, and the write-ahead log's growth during it;
+  - the outside copy's time against the ceiling, the snapshot lifetime and the write-ahead log's growth rate during it;
+  - the number of vaults copying concurrently, their combined peak log growth and available disk space;
   - read latency during the copy;
   - the stop flush's hold.
 

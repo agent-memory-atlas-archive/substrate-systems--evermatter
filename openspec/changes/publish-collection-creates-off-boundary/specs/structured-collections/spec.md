@@ -134,6 +134,13 @@ This narrows the bootstrap sentence of "Collection store snapshots are consisten
 - **THEN** a restart on the same host re-admits the tenure and the store thread cuts over
 - **AND** an adopter or a restore whose marker is the intent's expected marker adopts the replica, keeps the intent and finishes the create
 
+#### Scenario: An adopter stops after installation but before reporting the head
+
+- **WHEN** the installed instance still holds the same routine intent and the coordinator still names the previous instance
+- **THEN** recovery requires a matching head, expected marker and proof that the installed lineage continues the verified replica
+- **AND** recovery resumes publication before admission, including when the replica already carries the installed instance
+- **AND** the store finishes the create without replacing the live store or losing the first row
+
 #### Scenario: A crash during the marker replacement
 
 - **WHEN** the service stops while it replaces the marker
@@ -144,7 +151,8 @@ This narrows the bootstrap sentence of "Collection store snapshots are consisten
 
 - **WHEN** the service stops after the marker names the new collection and before the intent is cleared
 - **THEN** the installed replica carries the new collection and the intent
-- **AND** recovery sees that the marker admitted the collection and clears the intent
+- **AND** recovery verifies and flushes the installed marker and its directory before it clears the intent
+- **AND** a failed flush leaves the intent available to retry
 - **AND** an adopter whose marker is the intent's target adopts and clears the intent
 
 #### Scenario: A replica with an unrelated marker still refuses
@@ -279,7 +287,7 @@ When `add_record` with `new_collection` creates a store collection, the create S
 - **WHEN** the same call is sent again with the same request identity while the create is pending, or after its cutover
 - **THEN** it answers `pending` while the create is pending, and the row's receipt after the cutover, where a plain append serves it
 - **AND** the collection holds the row once
-- **AND** a resend with the same request identity and a different row refuses with `IDEMPOTENCY_KEY_REUSED`
+- **AND** a resend with the same request identity and a different original title, natural key or row refuses with `IDEMPOTENCY_KEY_REUSED`
 
 #### Scenario: A Markdown collection names a row that it did not save
 

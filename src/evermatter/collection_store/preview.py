@@ -1102,11 +1102,12 @@ def _created_with_row(writer, request_id):
     """The collection that `add_record` with `new_collection` under ``request_id`` created, by indexed reads (D11).
 
     None when the store holds no create under the request's step identity. Otherwise the collection's id, manifest
-    path and natural key, and the collection and request hash of the transaction under ``request_id`` itself: the
+    path, original title and natural key, and the collection and request hash of the transaction under ``request_id`` itself: the
     first row, or None for a create recorded without its row.
     """
     import json
 
+    from .. import vault
     from ..writer_lease import step_request_id
 
     with writer.read_snapshot(mutation=True):
@@ -1114,12 +1115,14 @@ def _created_with_row(writer, request_id):
         if created is None:
             return None
         row = writer.request_receipt(request_id)
-        path, natural_key = writer.connection.execute(
-            "SELECT c.manifest_path, m.natural_key_json FROM collections c JOIN collection_manifests m "
-            "ON m.collection_id = c.collection_id AND m.manifest_version = c.manifest_version WHERE c.collection_id = ?",
+        # A later revision can rename the collection. Only the creation manifest describes the original request.
+        path, natural_key, manifest = writer.connection.execute(
+            "SELECT c.manifest_path, m.natural_key_json, m.manifest_text FROM collections c JOIN collection_manifests m "
+            "ON m.collection_id = c.collection_id AND m.manifest_version = 1 WHERE c.collection_id = ?",
             (created["collection_id"],),
         ).fetchone()
     return {"collection_id": created["collection_id"], "manifest_path": path,
+            "title": vault.parse_frontmatter(manifest, strict=True)[0]["title"],
             "natural_key": None if natural_key is None else json.loads(natural_key),
             "row": None if row is None else {"collection_id": row["collection_id"], "request_hash": row["request_hash"]}}
 

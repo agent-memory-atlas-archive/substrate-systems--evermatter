@@ -55,7 +55,7 @@ Write each step's test first where the step changes logic that branches.
 - [x] 3.6 T5: resend a pending create while its copy is held. The replay answers `pending` without a publication attempt or a chain walk, and an append to another collection commits meanwhile. A resend after a covering publication cuts over.
       Verify: `test_a_resent_create_does_not_hold_the_vault` passes.
 - [x] 3.7 T6: adopt a replica that carries a routine create's intent with the marker at the intent's expected marker. The intent survives the restamp. After admission, the marker names the new collection and the intent is cleared. With an unrelated marker the adoption refuses with `COLLECTION_STORE_SYNC_PENDING`.
-      Verify: `test_an_adopter_finishes_a_routine_create` passes.
+      Verify: `test_an_adopter_finishes_a_routine_create` passes before and after replica publication. An interrupted marker flush keeps the intent until a durable retry.
 - [x] 3.8 T7: while the publisher's copy holds its registered pin and the write-ahead log passes its limit, new reads take snapshots without a refusal, and no truncating checkpoint runs.
       Verify: `test_a_long_copy_does_not_close_the_reader_gate` passes.
 - [x] 3.9 Add a user note.
@@ -70,7 +70,7 @@ Write each step's test first where the step changes logic that branches.
 
 ## 5. Measure on a production-sized store
 
-- [ ] 5.1 With the released package, on a disposable store of production size and under host load, run a routine create. Measure the request's whole hold and the cutover's hold under the vault boundary, each split into its parts. Also measure the outside copy's time, the write-ahead log's growth and read latency during it, and the stop flush's hold. Keep the numbers in private evidence.
+- [ ] 5.1 With the released package, on a disposable store of production size and under host load, run a routine create. Compare all bounds from the Records load target before and after the write change, on the same generated fixtures. Measure the request's whole hold and the cutover's hold under the vault boundary, each split into its parts. Measure the copy time, snapshot lifetime, log growth rate, read latency and stop hold. Record simultaneous vaults, combined log growth and available space. Keep the numbers in private evidence.
       Verify: other writes commit during the copy, and the copy finishes well within the ceiling. The record states whether each hold stayed below the mutation timeout. The public record states only these outcomes.
 - [ ] 5.2 Change the ceiling if the copy did not finish well within it. If a hold did not stay below the mutation timeout, open the follow-up that the design's Risks section names.
       Verify: the ceiling's value and basis are in the code comment, and any follow-up exists.

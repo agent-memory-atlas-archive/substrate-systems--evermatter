@@ -468,9 +468,8 @@ def _resolve(session, *, force=False):
                     with connection.checked_sql(staged.reader, check):
                         staged.relation = {head: chain.head_relation(staged.reader, *head) for head in heads if head is not None}
                 action, reason = ((takeover.SYNC_PENDING, "the vault replica has not arrived")
-                                  if staged is None else takeover.decide(staged=staged, **facts))
-            if creating is not None and action != "admit":
-                # Only a same-instance re-admission keeps a pending routine create's tenure (design D7).
+                                  if staged is None else takeover.decide(staged=staged, creating=creating is not None, **facts))
+            if creating is not None and action not in {"admit", "resume_adoption"}:
                 if isinstance(creating, takeover.Pending):
                     return unresolved(creating)
                 raise creating
@@ -480,7 +479,7 @@ def _resolve(session, *, force=False):
             # Hashing the replica for a same-head re-admission stays outside the boundary.
             unchanged = takeover.unchanged_replica(session, recorded, local) if action == "admit" else None
             # nosemgrep: ep-word-membership -- takeover.decide returns these action tokens.
-            if action in {"admit", "adopt", "continue"} or (
+            if action in {"admit", "adopt", "continue", "resume_adoption"} or (
                     action == takeover.DIVERGED and local is not None and not diverged):
                 try:
                     with manager.consistency_guard(session.root, operation="collection_store_takeover"):
@@ -1334,8 +1333,7 @@ def _routed_store(session, stack):
                     if isinstance(creating, takeover.Pending):
                         return creating
                     raise creating
-                # A routine create passes: a same-instance re-admission keeps its tenure and only its collection
-                # waits, and `_resolve` refuses with ``creating`` after any other takeover decision (design D7).
+                # Only re-admission or recovery of an interrupted adoption can keep this intent (D7, D9).
                 if creating is None:
                     if intent["kind"] == authority.MIGRATE:
                         return pending(takeover.SYNC_PENDING, migration_pending(intent).reason)
@@ -1409,6 +1407,10 @@ def _takeover_facts(session, runtime, token, raw, marker, fence):
 
 def _settle(session, runtime, token, facts, staged, action, reason, check, *, unchanged=None):
     """Under the boundary: revalidate cheaply what the decision read, then apply it."""
+    if action == "resume_adoption":
+        with closing(connection.open_head_reader(session.path)) as conn:
+            if not takeover.installed_create(conn, facts["local"], staged, facts["raw_marker"], token):
+                return takeover.BUSY, "the local create does not match an interrupted adoption"
     if action == "adopt":
         from ..vault_store import availability
 
@@ -1823,6 +1825,9 @@ def _cut_over(session, fence_client, token, writer):
                                        "the installed vault replica is not the one this store published")
         _require_create_file_ownership(writer, intent)
         _replace_marker(session, token, intent["expected_marker"].encode(), intent["target_marker"].encode())
+    else:
+        # A previous rename can be visible even when its directory flush failed.
+        _flush_installed_marker(session, token, intent["target_marker"].encode())
     with writer.handle.transaction() as conn:
         session.require(token)
         if authority.marker_status(writer, intent) != "marker_admitted":
@@ -2030,16 +2035,19 @@ def _upgrade_marker(session, writer, token):
     return True
 
 
+def _flush_installed_marker(session, token, raw):
+    with session.fs.file(session.namespace, "mode.json", access="write").require() as installed:
+        if session.fs.read(installed).require() != raw:
+            raise CollectionStoreError("COLLECTION_STORE_MARKER_CONFLICT", "installed marker changed")
+        session.require(token)
+        os.fsync(installed.descriptor)
+    session.fs.flush_directory(session.namespace).require()
+
+
 def _replace_marker(session, token, expected, raw):
     """Publish one marker atomically under the existing custody, lease and mutation boundary."""
     if authority.read_marker(session.root) == raw:
-        with session.fs.file(session.namespace, "mode.json", access="write").require() as installed:
-            if session.fs.read(installed).require() != raw:
-                raise CollectionStoreError("COLLECTION_STORE_MARKER_CONFLICT", "installed marker changed")
-            session.require(token)
-            os.fsync(installed.descriptor)
-        session.fs.flush_directory(session.namespace).require()
-        return
+        return _flush_installed_marker(session, token, raw)
     leaf = ".exomem-collection-marker-" + secrets.token_hex(16)
     with session.fs.file(session.namespace, leaf, create=True, exclusive=True, access="write").require() as stage:
         session.fs.write(stage, raw).require()

@@ -354,8 +354,8 @@ def _kept_create(raw_intent, raw_marker):
     return authority.routine_create(intent) and intent["expected_marker"].encode() == raw_marker
 
 
-def decide(*, marker, raw_marker, recorded, local, local_relation, staged, token):
-    """Return ``admit``, ``stage``, ``adopt``, ``continue`` or the unresolved code, with its reason."""
+def decide(*, marker, raw_marker, recorded, local, local_relation, staged, token, creating=False):
+    """Return the next takeover action or the unresolved code, with its reason."""
     sid = marker["store_id"]
     recorded_head = None if recorded is None else (recorded.commit_seq, recorded.head_hash)
     if recorded is not None and recorded.store_id != sid:
@@ -390,17 +390,62 @@ def decide(*, marker, raw_marker, recorded, local, local_relation, staged, token
     # Epochs compare only once this coordinator has recorded a head for the store; until
     # then (a copied vault, even after an earlier attempt enrolled its fence) they are foreign.
     if recorded is not None and epoch is not None and int(epoch) >= token:
-        return "COLLECTION_STORE_DIVERGED", "the vault replica claims a lease this coordinator never granted"
+        # A retry can still hold the lease that swapped this instance. Settlement must prove that exact swap.
+        if not (creating and int(epoch) == token and local is not None
+                and local.instance_id == meta[schema.META_INSTANCE_ID]):
+            return "COLLECTION_STORE_DIVERGED", "the vault replica claims a lease this coordinator never granted"
     if any(staged.collections.get(entry["collection_id"]) != entry["manifest_path"]
            for entry in marker["collections"]):
         return "COLLECTION_STORE_SYNC_PENDING", "the vault replica predates the authority marker"
     refusal = replica_adoptability(meta, raw_marker, intent_only=True)
     if refusal is not None:
         return refusal
+    if creating:
+        return "resume_adoption", "the installed create needs proof before the holder can publish"
     head = (sequence, meta.get(schema.META_STORE_HEAD_HASH))
     if local is not None and recorded_head == head == (local.commit_seq, local.head_hash):
         return "continue", "this host's store already carries the recorded replica head"
     return "adopt", "the vault replica carries the recorded head"
+
+
+def _adoption_entry(instance, parent, meta):
+    return {
+        "instance_id": instance, "adopted_from": parent,
+        "adopted_at_commit_seq": int(meta[schema.META_COMMIT_SEQ]),
+        "head_hash": meta.get(schema.META_STORE_HEAD_HASH),
+    }
+
+
+def installed_create(conn, local, staged, raw_marker, token):
+    """Prove an interrupted install on either side of publishing its new instance, before reporting the head."""
+    source = staged.metadata
+    intent = source.get(authority.PENDING_CREATE)
+    if (local is None or intent is None or not _kept_create(intent, raw_marker)
+            or local.store_id != source[schema.META_STORE_ID]
+            or local.commit_seq != int(source[schema.META_COMMIT_SEQ])
+            or local.head_hash != source.get(schema.META_STORE_HEAD_HASH)):
+        return False
+    keys = (authority.PENDING_CREATE, schema.META_LINEAGE, schema.META_LAST_PUBLISHED_REPLICA_SHA256,
+            schema.META_PENDING_REPLICA_PUBLICATION, schema.META_LEASE_EPOCH)
+    meta = dict(conn.execute("SELECT key,value FROM store_meta WHERE key IN (?,?,?,?,?)", keys))
+    if meta.get(authority.PENDING_CREATE) != intent:
+        return False
+    try:
+        if not int(source[schema.META_LEASE_EPOCH]) <= int(meta[schema.META_LEASE_EPOCH]) <= token:
+            return False
+        lineage = json.loads(meta[schema.META_LINEAGE])
+        pending = json.loads(meta.get(schema.META_PENDING_REPLICA_PUBLICATION, "null"))
+        digest = meta.get(schema.META_LAST_PUBLISHED_REPLICA_SHA256)
+        installed_digests = replica.installed_digests(digest, pending)
+    except (KeyError, TypeError, ValueError):
+        return False
+    if local.instance_id != source[schema.META_INSTANCE_ID]:
+        installed = _adoption_entry(local.instance_id, source[schema.META_INSTANCE_ID], source)
+        return digest == staged.digest and lineage == [*staged.lineage, installed]
+    # The swap may have reached disk before its ready record was replaced with the published digest.
+    return (lineage == staged.lineage and len(lineage) >= 2
+            and lineage[-1] == _adoption_entry(local.instance_id, lineage[-2]["instance_id"], source)
+            and staged.digest in installed_digests)
 
 
 def _restamp(conn, staged, token, local_meta, raw_marker):
@@ -411,11 +456,7 @@ def _restamp(conn, staged, token, local_meta, raw_marker):
     """
     meta = staged.metadata
     instance = str(uuid.uuid4())
-    lineage = [*staged.lineage, {
-        "instance_id": instance, "adopted_from": meta[schema.META_INSTANCE_ID],
-        "adopted_at_commit_seq": int(meta[schema.META_COMMIT_SEQ]),
-        "head_hash": meta.get(schema.META_STORE_HEAD_HASH),
-    }]
+    lineage = [*staged.lineage, _adoption_entry(instance, meta[schema.META_INSTANCE_ID], meta)]
     values = {
         schema.META_INSTANCE_ID: instance,
         schema.META_LINEAGE: json.dumps(lineage, separators=(",", ":")),

@@ -1,56 +1,60 @@
 ## ADDED Requirements
 
-### Requirement: Store-mode corpus reads list unowned files without a tree walk
+### Requirement: A store-mode corpus read does not list owned folders
 
-In store mode, a corpus read SHALL list the Markdown files that the store does not own from the store's unowned inventory, in the request's snapshot. It SHALL NOT list any directory of the vault while that inventory is current. It SHALL keep each inventory row that the caller's path rule admits. For each caller, the listing SHALL equal what the caller's walk lists today, without the files at paths that the store owns. In file mode, a corpus read SHALL walk as it does today.
+In store mode, a corpus read SHALL NOT list a folder that the store owns by the ownership rule, except the walk's anchor, the managed root and an ancestor of a start folder. It SHALL list the unowned subtrees, each collection layer folder and each part folder that a stored page names. It SHALL read the disk on each request. In file mode, a corpus read SHALL walk as it does today.
 
-#### Scenario: A store-mode find lists no directory
+#### Scenario: A store-mode find lists only the unowned part of the vault
 
-- **WHEN** a caller runs find or recall on a store-mode vault whose unowned inventory is current
-- **THEN** the request lists no directory of the vault
-- **AND** it returns the stored pages and the unowned files that its walk would return
+- **WHEN** a caller runs find on store-mode vaults of two sizes that hold the same unowned files and part folders
+- **THEN** both requests make the same number of folder listings
+- **AND** neither lists an owned folder that is not the anchor, the managed root or a start folder's ancestor
+
+#### Scenario: An outside change shows at once
+
+- **WHEN** a person creates or deletes an unowned Markdown file in a collection layer while no watcher runs
+- **THEN** the next corpus read lists the new file and drops the deleted one
 
 #### Scenario: File mode keeps its walk
 
-- **WHEN** a caller runs find or recall on a file-mode vault
+- **WHEN** a caller runs find on a file-mode vault
 - **THEN** the request walks the tree as it does today
 - **AND** its results equal the results before this change
 
-### Requirement: A store-mode corpus read confirms each listed unowned file
+### Requirement: A store-mode corpus read applies the caller's entry rule
 
-A store-mode corpus read SHALL confirm each inventory row that it keeps with one `lstat` and the walk's entry rule. A row whose file is missing, is a symlink or has another hard link SHALL drop out of that read. The number of filesystem calls of one read SHALL grow with the unowned files it lists, not with the vault's tree.
+A store-mode corpus read SHALL apply the caller's walk entry rule to every entry it lists and to each ancestor of a start folder. It SHALL follow each ancestor's spelling on disk, so a case-variant folder is listed as the caller's walk lists it.
 
-#### Scenario: A deleted unowned file disappears at once
+#### Scenario: A refused ancestor refuses its start folder
 
-- **WHEN** a person deletes a listed unowned file and no event import or sweep has run since
-- **THEN** the next corpus read does not list the file
-- **AND** no audit counts it as a link target
+- **WHEN** a part folder or a collection layer lies below a symlinked or junction folder, or on Windows below a reparse point
+- **THEN** the corpus read lists nothing below it, as the caller's walk would
 
-#### Scenario: Filesystem calls do not grow with the tree
+#### Scenario: A case-variant folder keeps its disk spelling
 
-- **WHEN** the same unowned files sit in a small and in a large store-mode vault
-- **THEN** one corpus read makes the same number of filesystem calls in both vaults
+- **WHEN** a stored Source page's folder is spelled on disk in another letter case
+- **THEN** the corpus read lists its part folder under the disk's spelling, as the caller's walk would
 
-### Requirement: A store-mode unowned listing has a stated freshness bound
+### Requirement: A store-mode corpus read lists what the walk lists, except one class
 
-A store-mode corpus read SHALL list a new unowned file after the importer handles the file's watcher event, or after the next complete sweep when the event was missed. The unowned inventory SHALL count as current only while the importer's record of its last complete sweep exists, holds the reconcile interval that the sweep ran under, and began less than two such intervals ago.
+For each caller, a store-mode corpus read SHALL list what the caller's walk lists today, without the files at paths that the store owns. It SHALL NOT list Markdown below a dot-named entry inside an owned folder below the managed root, unless a stored page names that entry as its part folder. It SHALL find each part folder from the store's record of its page's part count, and list every entry of it that the walk admits.
 
-#### Scenario: An outside file appears after its event
+#### Scenario: Declared part folders are listed
 
-- **WHEN** a person creates an unowned Markdown file while the watcher runs
-- **THEN** a corpus read lists the file once the importer has handled the event
+- **WHEN** a stored Source page declares more than one part and its part folder holds a surplus part
+- **THEN** the corpus read lists every part in the folder that the walk admits, the surplus part included
 
-#### Scenario: A missed event heals at the next sweep
+#### Scenario: An undeclared dot-named folder is not listed
 
-- **WHEN** a person creates an unowned Markdown file and the watcher misses the event
-- **THEN** a corpus read lists the file once the next complete sweep has run
+- **WHEN** an owned folder below the managed root holds a dot-named folder that no stored page names as its part folder
+- **THEN** a store-mode corpus read does not list its Markdown
+- **AND** a file-mode corpus read lists it
 
-### Requirement: A store-mode corpus read walks when its unowned inventory is not current
+### Requirement: Every corpus walk applies the shared entry rule
 
-When the unowned inventory is not current or cannot be read, a store-mode corpus read SHALL walk as it does today. The request's diagnostics SHALL name the listing's source, the inventory or a walk. For a walk they SHALL name one reason from a closed set: no complete sweep, stale sweep, or unreadable inventory. A setting SHALL return every store-mode read to the walk.
+Every corpus walk SHALL refuse a symlinked or junction folder, a symlinked file, a file with another hard link, a conflict copy and a reserved path, at every level. The working-set walk SHALL keep its own name rule for dot-named entries and the convention's skip folders. A stored page SHALL be listed by each walk's path rule as its file would be.
 
-#### Scenario: A stale inventory makes the read walk
+#### Scenario: The working-set walk does not follow a symlinked folder
 
-- **WHEN** the last complete sweep began more than two recorded intervals ago, or none is recorded
-- **THEN** the corpus read walks the tree as it does today
-- **AND** its diagnostics name a walk and the reason
+- **WHEN** the managed root holds a symlinked folder, a hard-linked Markdown file and a conflict copy
+- **THEN** the activation index and the context catalogue list none of them, in file mode and in store mode

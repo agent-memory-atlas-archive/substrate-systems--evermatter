@@ -440,6 +440,26 @@ def test_a_walk_is_never_charged_for_a_page_that_another_walk_failed_on(stored, 
     assert commands.op_list_inbound_links(stored, target=zinc, limit=64)["derived_mentions"]["status"] == "available"
 
 
+def test_slow_name_selection_yields_on_stop_but_advances_on_the_next_turn(stored, writer, monkeypatch):  # noqa: F811
+    name_amber_in_notes(writer, 21)
+    queue_amber(writer, monkeypatch)
+    derivation.drain(stored, writer, walk_names=False)
+    assert store_rows(stored, MENTIONS) == [(20,)]
+
+    clock, select = [0.0], name_mention_pass.due_keys
+
+    def slow(*args, **kwargs):
+        clock[0] += 2 * derivation.SLICE_SECONDS
+        return select(*args, **kwargs)
+
+    monkeypatch.setattr(derivation, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(name_mention_pass, "due_keys", slow)
+    derivation.drain(stored, writer, deadline=clock[0] + derivation.SLICE_SECONDS, stopping=True)
+    assert store_rows(stored, MENTIONS) == [(20,)]
+    derivation.drain(stored, writer, deadline=clock[0] + derivation.SLICE_SECONDS)
+    assert store_rows(stored, MENTIONS) == [(21,)]
+
+
 def test_name_walk_survives_an_interrupted_step(stored, writer, monkeypatch):  # noqa: F811
     name_amber_in_notes(writer, 21)
     queue_amber(writer, monkeypatch)

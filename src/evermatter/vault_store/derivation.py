@@ -745,8 +745,8 @@ def drain(
     or a governed transition's settlement reads their exact rows, and every revision up to a commit's
     own when no store thread would finish the rest. A later revision still runs in pieces. A drain
     without a deadline yields to nothing, so it keeps every revision whole. Its first batch takes at
-    least one page whatever the cost, so a busy store makes progress. A stop checks the deadline
-    after selection even for that first page. It can leave the pending work to the next start.
+    least one page or one name step so a busy store makes progress. A stop checks the deadline
+    after selection even for that first step. It can leave the pending work to the next start.
 
     The deadline is a target. A drain overruns it by the first page whatever that page costs, by a
     batch whose pages cost more than the last batch's average, by a one-intent batch that resumes a
@@ -783,12 +783,14 @@ def drain(
                     # The next revision fits a slice but not what is left of this one.
                     yielded = True
                     break
-                if (taken or stopping) and deadline is not None and time.monotonic() >= deadline:
+                # Even a slow selection must leave one page or name step able to advance on an ordinary turn.
+                cutoff = deadline if taken or stopping else None
+                if cutoff is not None and time.monotonic() >= cutoff:
                     yielded = True
                     break
                 if not batch:
                     # A request derives only its own intents; the store thread walks the names.
-                    if from_revision or not walk_names or not _walk_name_mentions(root, writer, result, deadline):
+                    if from_revision or not walk_names or not _walk_name_mentions(root, writer, result, cutoff):
                         break
                     if deadline is not None:
                         # One bounded step per stretch: a queued request or a new intent goes first.

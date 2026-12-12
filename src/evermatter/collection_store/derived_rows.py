@@ -971,8 +971,8 @@ def release_positions(main, reader, schema, ids) -> dict[str, ReleasePosition]:
     projections, jobs = {}, dict.fromkeys(ids)
     if reader is not None:
         for cid, job, *row in reader.execute(
-            f"SELECT c.collection_id,p.job_id,c.contract,c.state,c.applied_seq,p.record_json "
-            f"FROM {schema}.derived_collections c LEFT JOIN {schema}.derived_progress p "
+            f"SELECT c.collection_id,p.job_id,c.contract,c.state,c.applied_seq,c.cursor_json,c.stop_json,"
+            f"p.record_json FROM {schema}.derived_collections c LEFT JOIN {schema}.derived_progress p "
             "ON p.collection_id=c.collection_id WHERE c.collection_id IN (SELECT value FROM json_each(?))",
             (_json(list(ids)),),
         ):

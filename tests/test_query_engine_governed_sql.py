@@ -1584,3 +1584,41 @@ def test_two_uniform_recipients_each_warm_their_own_copy(world):
     assert second_cold["sources"][0]["cached"] is False
     assert second_cold["rows"] == first_cold["rows"] == [["day one"], ["day three"], ["day two"]]
     assert sql(world, statement, second)["sources"][0]["cached"] is True
+
+
+def test_a_derived_rebuild_that_finishes_before_release_invalidates_an_unknown_count(derived):
+    """Defect: a derived lookup that refused while its rows rebuilt left no release witness, so a describe
+    that reported ``rows: unknown`` was still released after the rebuild finished without a store commit."""
+    from test_collection_store_derived import finish
+
+    from evermatter.collection_store import derived_rows
+    from evermatter.collection_store.writer import CollectionWriter
+
+    writer, job = derived("rebuild-release")
+    assert finish(writer, job)["state"] == "complete"
+    root, path = writer.root, writer.handle.path
+    writer.handle.close()
+    for suffix in ("", "-wal", "-shm"):
+        derived_rows.path(path).with_name(derived_rows.FILENAME + suffix).unlink(missing_ok=True)
+    with store_connection.open_writer(path, lease_check=lambda: True) as handle:
+        restarted = CollectionWriter(root, handle)
+        with preview_store(root, handle):
+            assert derived_rows.step(root, restarted) not in {"done", "idle"}
+        with store_connection.store_reader(path) as reader:
+            snapshot = store_connection.SnapshotHandle(path, reader, handle, own_reader=True)
+            reader.execute("BEGIN")
+            snapshot.pinned_commit = store_connection.pin_commit(reader)
+            with snapshot.tracks_release(), preview_store(root, snapshot):
+                described = commands.op_record_memory(root, action="query",
+                                                      query={"version": 1, "describe": {"relation": "Samples"}})
+            assert described["relation"]["rows"] == "unknown"
+            with preview_store(root, handle):
+                for _ in range(16):
+                    if derived_rows.step(root, restarted) in {"done", "idle"}:
+                        break
+                else:
+                    raise AssertionError("the rebuild did not settle")
+            with store_connection.store_reader(path) as fresh:
+                fresh.execute("BEGIN")
+                assert store_connection.pin_commit(fresh) == snapshot.pinned_commit
+                assert not snapshot.release_contributors_current(fresh)

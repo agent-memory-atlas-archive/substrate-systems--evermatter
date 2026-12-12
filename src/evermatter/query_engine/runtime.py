@@ -501,9 +501,11 @@ class ReadSession:
         if found is None:
             try:
                 if derived_rows.is_derived(self.connection, collection_id):
-                    found = derived_rows.row_source(self.connection, collection_id, attached=self._attached)
-                    # The first member can start after an empty derived collection read from STORE.
+                    # Witness before the lookup: a refusal while rows rebuild shapes the reply too (an unknown
+                    # count), and the rebuild can finish without a store commit. An empty derived collection
+                    # read from STORE can also gain its first member that way.
                     self._derived_ids.add(collection_id)
+                    found = derived_rows.row_source(self.connection, collection_id, attached=self._attached)
                 else:
                     found = derived_rows.STORE
             except derived_rows.Rebuilding as error:

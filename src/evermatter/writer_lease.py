@@ -11113,7 +11113,9 @@ def _collection_store_thread(func):
                             # A SQL refusal can suggest catalogue names. Release it under the same proof as rows.
                             return refusal
 
-                    answer = server.read_beside(sql_read, initial=routing.proof, borrow=False,
+                    # SQL resolves and witnesses each derived source itself; the import-status census that
+                    # progress=True reads scans every open import, even for a statement naming no collection.
+                    answer = server.read_beside(sql_read, initial=routing.proof, borrow=False, progress=False,
                                                 sql_profile=routing.sql_profile)
                     if isinstance(answer, OpError):
                         raise answer

@@ -146,8 +146,8 @@ def rewrite_wikilinks_for_move(text: str, old_rel: str, new_rel: str) -> tuple[s
     holding only such links is neither rewritten nor, when append-only, refused.
     """
     old_no_ext = obsidian_links.without_suffix(old_rel)
-    # The inbound index drops only a lowercase .md. Preserve any other spelling for the next move.
-    new_text = obsidian_links.page_text(new_rel) if new_rel.endswith(".md") else new_rel
+    # The extensionless original stays distinct from a companion ending in .md.md.
+    new_text = obsidian_links.page_text(new_rel)
     old_full = managed_form(old_no_ext)
     new_full = managed_form(new_text)
     old_stripped = managed_relative(old_full)

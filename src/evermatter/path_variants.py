@@ -34,7 +34,7 @@ import json
 import os
 import re
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -97,24 +97,16 @@ def sibling_names(root: Path, view: Any = None) -> Iterator[tuple[str, list[str]
             parts = parent.split("/")
             live.update("/".join(parts[:index]) for index in range(1, len(parts) + 1))
         folders.append((parent, list(subdirs), kept))
-    # The projector can refuse a split before its parent reaches disk. Include every store-only parent.
-    stored: dict[str, set[str]] = {}
-    if view is not None:
-        for path in view.page_paths():
-            request_budget.checkpoint()
-            while path:
-                parent, _, name = path.rpartition("/")
-                children = stored.setdefault(parent, set())
-                if name in children:
-                    break
-                children.add(name)
-                path = parent
     for parent, subdirs, kept in folders:
         names = {*kept, *(name for name in subdirs if (f"{parent}/{name}" if parent else name) in live)}
-        names.update(stored.pop(parent, ()))
+        if view is not None:
+            on_disk = set(subdirs)
+            for child in view.children(parent):
+                names.add(child.name)
+                # The projector can refuse a split before its parent reaches disk. Visit that subtree too.
+                if child.is_dir and child.name not in on_disk:
+                    folders.append((f"{parent}/{child.name}" if parent else child.name, [], []))
         yield parent, subdirs, sorted(names)
-    for parent in sorted(stored):
-        yield parent, [], sorted(stored[parent])
 
 
 def sibling_groups(names: Iterable[str], is_folder: Callable[[str], bool], *, parent: str) -> list[list[str]]:
@@ -202,21 +194,30 @@ def _candidates(root: Path, view: Any, folder: str) -> tuple[dict[str, str | Non
 
     files = _files_under(root, view, folder)
     present = set(files)
-    held = view.held_pages(files).__contains__ if view is not None else None
     candidates: dict[str, str | None] = {}
     hidden: list[dict] = []
-    for rel in files:
-        if Path(rel).name.startswith("."):
-            hidden.append({"path": rel, "code": "HIDDEN_FILE", "reason": "move or delete a hidden file by hand"})
-            continue
-        try:
-            pair = _paired_artifact(root, rel, held)
-        except MoveFileError as error:
-            hidden.append({"path": rel, **error.as_dict()})
-            continue
-        if pair is not None and rel == pair[1] and pair[0] in present:
-            continue
-        candidates[rel] = pair[1] if pair is not None and pair[0] == rel else None
+    partners: dict[str, tuple[str, str]] = {}
+    # Classify either half once, with the same bounded body window used for generic page reads.
+    with view.prefetch(files, max_bytes=8 * 1024 * 1024) if view is not None else nullcontext():
+        held = view.page_metas(files).__contains__ if view is not None else None
+        for rel in files:
+            request_budget.checkpoint()
+            if Path(rel).name.startswith("."):
+                hidden.append({"path": rel, "code": "HIDDEN_FILE", "reason": "move or delete a hidden file by hand"})
+                continue
+            try:
+                pair = partners.pop(rel, None) or _paired_artifact(root, rel, held)
+            except MoveFileError as error:
+                hidden.append({"path": rel, **error.as_dict()})
+                continue
+            if pair is not None:
+                page, original = pair
+                sibling = original if rel == page else page
+                if sibling > rel and sibling in present:
+                    partners[sibling] = pair
+                if rel == original and page in present:
+                    continue
+            candidates[rel] = pair[1] if pair is not None and pair[0] == rel else None
     return candidates, hidden
 
 
@@ -255,7 +256,9 @@ def _empty_tree(root: Path, view: Any, folder: str) -> list[str] | None:
 
 
 def _plan(root: Path) -> dict[str, Any]:
-    with _store_view(root) as view:
+    from .vault_store import read
+
+    with read.request_snapshot(root), _store_view(root) as view:
         splits = _splits(root, view)
         moves: list[dict] = []
         blocked: list[dict] = []

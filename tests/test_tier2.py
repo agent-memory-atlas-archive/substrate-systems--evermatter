@@ -390,20 +390,52 @@ def _field_log(vault: Path, suffix: str = ".md", *, legacy: bool = False) -> tup
     return original, note
 
 
-@pytest.mark.parametrize("suffix", [".md", ".MD"])
-def test_move_keeps_original_and_companion_links_distinct(vault: Path, suffix: str) -> None:
-    """An extensionless link names the original even if the companion has its own stable identity."""
-    original, note = _field_log(vault, suffix)
+def test_move_keeps_original_and_companion_links_distinct(vault: Path) -> None:
+    """Resolve each rewritten link as a fresh reader, including the append-only referrer."""
+    original, note = _field_log(vault)
     destination = note.replace("garden/", "orchard/")
-    for leaf, target in (("Weather", original), ("Rain", original[:-3])):
-        (vault / f"Knowledge Base/Notes/{leaf}.md").write_text(f"# Weather\n\n[[{target}]]\n")
-    other = vault / "Knowledge Base/Evidence/Other.md"
-    other.write_text(f"# Field notes\n\n[[{note}|log]]\n")
+    pages = {
+        "Notes/Weather": original,
+        "Notes/Rain": original[:-3],
+        "Evidence/Other": note + "|log",
+    }
+    for leaf, target in pages.items():
+        (vault / f"Knowledge Base/{leaf}.md").write_text(f"# Weather\n\n[[{target}]]\n")
     preview = move_module.move_file(vault, old_path=note, new_path=destination, today=TODAY, preview=True)
     move_module.move_file(vault, old_path=note, new_path=destination, today=TODAY, preview_digest=preview.preview_digest)
-    assert f"[[{destination}|log]]" in _read(other)
-    for leaf in ("Weather", "Rain"):
-        assert f"[[{destination[:-3].removesuffix('.md')}]]" in _read(vault / f"Knowledge Base/Notes/{leaf}.md")
+    resolver = vault_module.WikilinkResolver(vault)
+    for leaf in pages:
+        text = _read(vault / f"Knowledge Base/{leaf}.md")
+        (link,) = vault_module.find_body_wikilinks(text)
+        _, warning, physical = vault_module._normalize_wikilink(link.group(1).partition("|")[0], vault, resolver=resolver)
+        assert warning is None
+        assert physical.path == (destination if leaf == "Evidence/Other" else destination[:-3])
+
+
+def test_move_keeps_an_extensionless_link_to_the_original_through_two_folder_changes(vault: Path) -> None:
+    original, note = _field_log(vault, ".MD")
+    referrer = vault / "Knowledge Base/Notes/Weather.md"
+    referrer.write_text(f"# Weather\n\n[[{original[:-3]}]]\n")
+    for folder in ("orchard", "grove"):
+        destination = f"Knowledge Base/Evidence/{folder}/{Path(note).name}"
+        move_module.move_file(vault, old_path=note, new_path=destination, today=TODAY)
+        (link,) = vault_module.find_body_wikilinks(_read(referrer))
+        _, warning, physical = vault_module._normalize_wikilink(link.group(1), vault)
+        assert warning is None
+        assert physical.path == destination[:-3]
+        note = destination
+
+
+def test_move_keeps_links_in_place_when_both_pages_share_a_resolver_key(vault: Path) -> None:
+    original, note = _field_log(vault, ".MD")
+    referrer = vault / "Knowledge Base/Notes/Weather.md"
+    before = f"# Weather\n\n[[{original}]] [[{original[:-3]}]] [[{note}|log]]\n"
+    referrer.write_text(before)
+    with pytest.raises(move_module.MoveFileError) as error:
+        move_module.move_file(vault, old_path=note, new_path=note.replace("garden/", "orchard/"), today=TODAY)
+    assert error.value.code == "AMBIGUOUS_PATH"
+    assert _read(referrer) == before
+    assert (vault / note).exists() and (vault / original).exists()
 
 
 def test_move_refuses_to_leave_an_immutable_note_pointing_at_a_vacated_original(vault: Path) -> None:

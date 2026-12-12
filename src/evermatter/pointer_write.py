@@ -243,7 +243,6 @@ def page_matcher(
         for form in (no_ext, managed_relative(managed_form(no_ext))):
             arriving[form] = held
 
-    held_paths = frozenset(arriving.values())
     held_resolver: list[vault.WikilinkResolver] = []
 
     def resolver() -> vault.WikilinkResolver:
@@ -264,11 +263,6 @@ def page_matcher(
         # Resolve the original spelling once. Stripping .md twice turns a companion into its original.
         _, warning, candidate = vault._normalize_wikilink(target, root, resolver_factory=resolver)
         if warning is not None:
-            # The legacy index gives rain.MD and rain.MD.md one key. An exact path in a moved
-            # pair names one physical file even when its sibling shares that key.
-            physical = managed_form(target)
-            if physical in held_paths and target != key and managed_form(key) in held_paths:
-                return identity_at(root, physical)
             if "/" not in key:
                 # A bare name that no live page holds, of a page that one of the moves renames.
                 for form, held in arriving.items():

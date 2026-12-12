@@ -76,6 +76,7 @@ from .vault import (
     respell_new_path,
     sibling_name_variants,
     walk_vault_md,
+    wikilink_keys,
     write_log_entry,
 )
 from .vault_store import availability as store_availability
@@ -714,8 +715,14 @@ def iter_inbound_rewrites(
     pointers = page_fields.pointer_fields(vault_root) if pages else frozenset()
     # One matcher holds one resolver for every append-only referrer of the move.
     targets = {old_rel: new_rel}
+    ambiguous_pair = False
     if paired and store_ownership.is_markdown(paired[0]):
         targets[paired[0]] = paired[1]
+        # The index can give two physical pages one key. A rewritten path must still identify one page.
+        ambiguous_pair = any(
+            wikilink_keys(page, None)[0] == wikilink_keys(original, None)[0]
+            for page, original in zip((old_rel, new_rel), paired, strict=True)
+        )
     matcher = pointer_write.page_matcher(vault_root, targets, resolver_factory=resolver_factory)
     # Read on the first append-only page the undo changes, so pages it does not plan never
     # reach the records.
@@ -758,10 +765,13 @@ def iter_inbound_rewrites(
             yield InboundRewrite(rel, abs_file, in_append_only_tree(rel), 0, text, guard, kept=True)
             continue
         new_text, n_changed = text, 0
+        companion_changed = False
         for before, after in targets.items():
             if before in withheld:
                 continue
             new_text, changed = _rewrite_wikilinks(new_text, before, after)
+            if before == old_rel and changed:
+                companion_changed = True
             n_changed += changed
         append_tree = in_append_only_tree(rel)
         # A generated index inside an append-only tree is not captured
@@ -775,7 +785,10 @@ def iter_inbound_rewrites(
             append_tree = None
         repoint = refusal = None
         restored = False
-        if append_tree is not None and n_changed:
+        if companion_changed and ambiguous_pair:
+            new_text = text
+            refusal = ("AMBIGUOUS_PATH", "the original and its note share a link target. Give them distinct link names first.")
+        elif append_tree is not None and n_changed:
             record = None
             try:
                 if undo:
@@ -1530,9 +1543,10 @@ def _move_file_local(
     targets = [old_rel]
     if paired_binary and store_ownership.is_markdown(paired_binary[0]):
         targets.append(paired_binary[0])
-        if not paired_binary[0].endswith(".md"):
-            # The index keeps an uppercase extension literally. An extensionless link has its own bucket.
-            targets.append(paired_binary[0][:-3] + ".md")
+    # The index keeps an uppercase extension literally. An extensionless link has its own bucket.
+    for target in tuple(targets):
+        if originals.is_note_path(target) and not target.endswith(".md"):
+            targets.append(target[:-3] + ".md")
     if store_writer is not None and update_wikilinks:
         # The store's links and the disk's, each once; the commit binds the store's linking pages. A
         # limited mover that rewrites for itself reads its linking pages through its governed views.

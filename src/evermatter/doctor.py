@@ -3508,7 +3508,24 @@ def _check_remote_owner_former_audience(vault_root: Path | None) -> list[DoctorC
 
 def shared_coordinator_endpoint(writer_url: str, storage_url: str) -> bool:
     """Only a single configured endpoint shares the lease and OAuth bearer."""
-    return writer_url.strip().rstrip("/") == storage_url.strip().rstrip("/")
+    from ipaddress import ip_address
+    from urllib.parse import urlsplit
+
+    def endpoint(url: str):
+        parts = urlsplit(url.strip())
+        if parts.scheme not in {"http", "https"} or not parts.hostname or parts.username is not None:
+            raise ValueError("Expected a coordinator HTTP origin and optional path prefix")
+        # Never resolve a hostname to share a credential. DNS can point distinct services at one address.
+        host = parts.hostname
+        if ":" in host:
+            host = str(ip_address(host))
+        port = parts.port if parts.port is not None else (443 if parts.scheme == "https" else 80)
+        return parts.scheme, host, port, parts.path.rstrip("/"), parts.query, parts.fragment
+
+    try:
+        return endpoint(writer_url) == endpoint(storage_url)
+    except ValueError:
+        return False
 
 
 def _check_ha_env() -> list[DoctorCheck]:

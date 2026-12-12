@@ -9,7 +9,7 @@ cut, with intents still due, yields the thread to the requests then queued
 (``StoreServer._derive_owed``). A check that meets a page whose rows still wait reads that page from its
 stored bytes (``underived_parsed``).
 
-A batch takes intents in ``(revision, path)`` order, whole revisions where they fit, derives them
+A batch takes intents in revision order, whole revisions where they fit, derives them
 with the code that file mode uses, re-derives the pages whose links they move, deletes the intents
 and advances the store revision. A drain with a deadline sizes each batch to the pages that fit in
 the time it has left, at the cost a page took in the last batch (``_batch_limit``), and runs a
@@ -29,7 +29,7 @@ import time
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from sqlite3 import Connection, OperationalError
@@ -726,7 +726,7 @@ class Drained:
 
 def drain(
     root: Path, writer: CollectionWriter, *, deadline: float | None = None, from_revision: int = 0,
-    walk_names: bool = True, whole_through: int | None = None,
+    walk_names: bool = True, whole_through: int | None = None, stopping: bool = False,
 ) -> Drained:
     """Derive every due intent, a batch per transaction, until none is due or ``deadline`` passes.
 
@@ -745,7 +745,8 @@ def drain(
     or a governed transition's settlement reads their exact rows, and every revision up to a commit's
     own when no store thread would finish the rest. A later revision still runs in pieces. A drain
     without a deadline yields to nothing, so it keeps every revision whole. Its first batch takes at
-    least one page whatever the cost, so that every drain makes progress.
+    least one page whatever the cost, so a busy store makes progress. A stop checks the deadline
+    after selection even for that first page. It can leave the pending work to the next start.
 
     The deadline is a target. A drain overruns it by the first page whatever that page costs, by a
     batch whose pages cost more than the last batch's average, by a one-intent batch that resumes a
@@ -782,18 +783,18 @@ def drain(
                     # The next revision fits a slice but not what is left of this one.
                     yielded = True
                     break
+                if (taken or stopping) and deadline is not None and time.monotonic() >= deadline:
+                    yielded = True
+                    break
                 if not batch:
                     # A request derives only its own intents; the store thread walks the names.
-                    if from_revision or not walk_names or not _walk_name_mentions(root, writer, result):
+                    if from_revision or not walk_names or not _walk_name_mentions(root, writer, result, deadline):
                         break
                     if deadline is not None:
                         # One bounded step per stretch: a queued request or a new intent goes first.
                         yielded = True
                         break
                     continue
-                if taken and deadline is not None and time.monotonic() >= deadline:
-                    yielded = True
-                    break
                 completed = _derive(root, writer, batch, result)
                 _measured(writer, len(batch), time.monotonic() - began, deadline)
                 taken = True
@@ -890,9 +891,11 @@ class _Intent:
     metered: int
     failed_code: str | None
     relationship_move: int
+    # Carry the selected cursor so no second lookup can consume the time left before the transaction.
+    cursor: dependency_pass.DependencyPass | None = None
 
 
-#: The columns that make an ``_Intent``, in the order of its fields.
+#: The queue columns of an ``_Intent``, in the order of its fields.
 _INTENT_COLUMNS = "path, revision, operation, attempts, metered, failed_code, relationship_move"
 
 
@@ -912,8 +915,9 @@ def _next_batch(
     ).fetchone()
     if first is None:
         return []
-    if first[3] > 0 or dependency_pass.for_intents(writer.connection, [(first[0], first[1])]):
-        return [_Intent(*first)]
+    cursor = dependency_pass.for_intents(writer.connection, [(first[0], first[1])]).get(first[0])
+    if first[3] > 0 or cursor is not None:
+        return [_Intent(*first, cursor=cursor)]
     rows = writer.connection.execute(
         f"SELECT {_INTENT_COLUMNS} FROM store_derivation_queue WHERE {_DUE} "
         "AND revision >= ? AND attempts = 0 ORDER BY revision, rowid LIMIT ?",
@@ -945,7 +949,8 @@ def _next_batch(
         if ready:
             return ready
         # A failed page can retry alongside a cursor from the same original revision.
-        return [next(intent for intent in intents if intent.path in cursors)]
+        intent = next(intent for intent in intents if intent.path in cursors)
+        return [replace(intent, cursor=cursors[intent.path])]
     return intents
 
 
@@ -966,11 +971,8 @@ def _derive(root: Path, writer: CollectionWriter, batch: list[_Intent], result: 
     """Derive ``batch`` in one transaction; on failure record it against each intent and return False."""
     from . import relationships, write
 
-    if len(batch) == 1:
-        [intent] = batch
-        cursor = dependency_pass.for_intents(writer.connection, [(intent.path, intent.revision)]).get(intent.path)
-        if cursor is not None:
-            return _derive_dependency_pass(root, writer, intent, cursor, result)
+    if len(batch) == 1 and batch[0].cursor is not None:
+        return _derive_dependency_pass(root, writer, batch[0], batch[0].cursor, result)
     started = False
     try:
         # Close the transaction before releasing capacity, including on rollback, as a commit does. A
@@ -1077,7 +1079,9 @@ def _derive_dependency_pass(
     return True
 
 
-def _walk_name_mentions(root: Path, writer: CollectionWriter, result: Drained) -> bool:
+def _walk_name_mentions(
+    root: Path, writer: CollectionWriter, result: Drained, deadline: float | None,
+) -> bool:
     """Run one bounded step of the due Entity name walks in one transaction; whether a step ran.
 
     No reader waits on a walk: its Entity's receipt completed with the walk's first step, and status
@@ -1087,9 +1091,9 @@ def _walk_name_mentions(root: Path, writer: CollectionWriter, result: Drained) -
     batch derive one by one (``name_mention_pass.isolate``).
     """
     keys = name_mention_pass.due_keys(writer.connection, _stamp(_now()))
-    if not keys:
-        return False
     began = time.monotonic()
+    if not keys or (deadline is not None and began >= deadline):
+        return False
     try:
         return _step_name_walks(root, writer, result, keys)
     finally:

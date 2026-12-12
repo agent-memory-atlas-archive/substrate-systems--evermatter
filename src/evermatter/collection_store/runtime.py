@@ -1124,7 +1124,7 @@ class CollectionStoreRuntime:
                 return
             with (principal.library_scope(), state_paths.outside_resolution_scope(),
                   policy.outside_request_policy_snapshot()):
-                derivation.drain(self.root, CollectionWriter(self.root, handle), deadline=min(
+                derivation.drain(self.root, CollectionWriter(self.root, handle), stopping=True, deadline=min(
                     now + STOP_DERIVATION_SECONDS, now + max(0.0, deadline - now) * DRAIN_SHARE))
         except Exception:  # noqa: BLE001 - the intents stay queued, and the next holder's start derives them
             logger.warning("the derived rows of the vault store did not advance before the handoff",

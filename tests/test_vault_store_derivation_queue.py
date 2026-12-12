@@ -1150,15 +1150,16 @@ def test_a_failed_batch_is_not_taken_whole_again_on_each_turn_of_the_store_threa
     failed again: five failing batches for one bad page, with every read waiting meanwhile."""
     bad = "Knowledge Base/Notes/Zzz Bad.md"
     good = [f"Knowledge Base/Notes/Good {number}.md" for number in range(5)]
-    monkeypatch.setattr(derivation, "SLICE_SECONDS", 0.05)
+    clock = [0.0]
+    monkeypatch.setattr(derivation, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     real = derive.derive_paths
-    batches = []
+    failed_batches = []
 
     def derive_paths(tx, root, *, written, **keywords):
-        batches.append(sorted(written))
         if bad in written:
             if len(written) > 1:
-                time.sleep(derivation.SLICE_SECONDS * 2)
+                failed_batches.append(sorted(written))
+                clock[0] += derivation.SLICE_SECONDS * 2
             raise RuntimeError("the derivation broke")
         return real(tx, root, written=written, **keywords)
 
@@ -1179,11 +1180,10 @@ def test_a_failed_batch_is_not_taken_whole_again_on_each_turn_of_the_store_threa
     while turns < 2 * (len(good) + 1) and store_rows(
         served, "SELECT 1 FROM store_derivation_queue WHERE path != ? OR failed_code IS NULL", bad
     ):
-        derivation.drain(served.resolve(), writer, deadline=time.monotonic() + derivation.SLICE_SECONDS)
+        derivation.drain(served.resolve(), writer, deadline=clock[0] + derivation.SLICE_SECONDS)
         turns += 1
 
-    whole = [batch for batch in batches if len(batch) > 1]
-    assert len(whole) == 1, f"the failed batch was taken {len(whole)} times"
+    assert len(failed_batches) == 1, failed_batches
     assert store_rows(served, "SELECT path FROM store_derivation_queue") == [(bad,)], "a good page waits"
     assert set(good) <= set(bm25_paths(served, "ferry"))
     attempts, code, retry_at = store_rows(

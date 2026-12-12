@@ -1838,6 +1838,8 @@ def play_claude(
         **claude_env()[0],
         **hook_env(root),
         "EVERMATTER_RETRIEVE_INJECT": "mcp",
+        # Claude starts the connectors together. Give discovery the same bounded wait as warm-up.
+        "MCP_TIMEOUT": str(warmup.WARM_BUDGET_SECONDS * 1000),
         # The hooks inherit this environment and run the arm's code, so its switch settings reach them here.
         **(arm_env or {}),
     }

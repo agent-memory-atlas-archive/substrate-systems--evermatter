@@ -632,6 +632,25 @@ def test_one_function_call_over_a_long_value_is_refused_within_the_wall_clock_ba
     assert workers and all(process.poll() is not None for process in workers)
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux exposes a running child's limits through prlimit")
+def test_the_worker_keeps_a_stricter_inherited_file_size_limit(workers):
+    import resource
+
+    limits = runtime.QueryLimits(profile="interactive")
+    previous = resource.getrlimit(resource.RLIMIT_FSIZE)
+    inherited = limits.max_temp_bytes // 2
+    if previous[0] != resource.RLIM_INFINITY:
+        inherited = min(inherited, previous[0])
+    with sql_worker.Worker(limits, runtime.Deadline(limits.timeout_ms)) as worker:
+        try:
+            resource.setrlimit(resource.RLIMIT_FSIZE, (inherited, previous[1]))
+            worker.directory  # Start the worker while the parent has the stricter soft limit.
+        finally:
+            resource.setrlimit(resource.RLIMIT_FSIZE, previous)
+        soft, _ = resource.prlimit(workers[-1].pid, resource.RLIMIT_FSIZE)
+        assert soft == inherited
+
+
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the file-size limit is enforced and tested on Linux")
 def test_a_sort_that_spills_past_the_temp_store_cap_is_refused(world, monkeypatch, workers, short_budget):
     monkeypatch.setitem(runtime.PROFILES["analytics"], "max_temp_bytes", 1024 * 1024)

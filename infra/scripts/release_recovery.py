@@ -99,6 +99,8 @@ def run(*args: str) -> str:
 
 
 RELEASE_WORKFLOW = ".github/workflows/release-please.yml"
+# Published releases never change and recovery runs from main against older tags, so both prefixes stay readable (new first).
+IMAGE_RECEIPT_PREFIXES = ("evermatter-image-", "exomem-image-")
 # Release tags use the fixed SemVer spelling that the release workflow declares.
 RELEASE_TAG = re.compile(r"v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?")
 
@@ -231,12 +233,20 @@ def _compat_build(name: str, kind: str, tag: str, directory: Path) -> None:
 def cloud_files(tag: str) -> dict[str, tuple[str, str]]:
     source = "plugins/cloud/generated"
     metadata = run("git", "show", f"{tag}:{source}/release.json")
-    # These filenames are the existing public Cloud release asset contract.
-    mapping = {
+    definition = json.loads(run("git", "show", f"{tag}:plugins/cloud/definition.json"))
+    # Tags cut before the definition named its release assets used these names.
+    mapping = definition.get("release_assets") or {
         "claude.zip": "exomem-cloud-claude.zip",
         "openai.zip": "exomem-cloud-openai.zip",
         "release.json": "exomem-cloud-release.json",
     }
+    # An alias uploads an archive under its former name too, while a published link still
+    # uses that name; the change that moves the link removes the alias.
+    targets = [(name, target) for name, target in mapping.items()] + [
+        (name, alias)
+        for name, aliases in definition.get("release_asset_aliases", {}).items()
+        for alias in aliases
+    ]
     hashes = json.loads(metadata)["files"]
     return {
         target: (
@@ -247,7 +257,7 @@ def cloud_files(tag: str) -> dict[str, tuple[str, str]]:
                 subprocess.check_output(["git", "show", f"{tag}:{source}/{name}"])
             ).hexdigest(),
         )
-        for name, target in mapping.items()
+        for name, target in targets
     }
 
 
@@ -777,9 +787,9 @@ def build_cache_run(
 ) -> str | None:
     """The newest release run whose artifact `name` may seed this release's build cache.
 
-    A release image is built from that cache and then attested, so only a run of the
-    release workflow, dispatched on a release tag in this repository at that tag's own
-    commit, may supply it. A branch or another tag can carry a release tag's name, and
+    A release image is built from that cache and then attested, so only a successful
+    run of the release workflow, dispatched on a release tag at its commit in this
+    repository, may supply it. A branch or another tag can carry a release tag's name, and
     a fork's run can carry the workflow's path, but neither can carry a release tag's
     commit without running the reviewed code there. A candidate that fails a check is
     skipped, so a planted artifact costs a cache miss and never supplies the cache.
@@ -793,6 +803,8 @@ def build_cache_run(
             continue
         try:
             producer = api(f"repos/{repository}/actions/runs/{run_id}")
+            if producer.get("conclusion") != "success":
+                continue
             tag = producer.get("head_branch") or ""
             if not RELEASE_TAG.fullmatch(tag):
                 continue
@@ -884,8 +896,11 @@ def verify_image_bundle(bundle: Path, tag: str, commit: str, repository: str, na
             raise ValueError("signed producer invocation has no exact attempt")
         run_id = _run_number(parts[0], label="signed producer run")
         attempt = _run_number(parts[2], label="signed producer attempt")
-        expected = f"exomem-image-{name}-{commit}-{digest.removeprefix('sha256:')}-{run_id}-{attempt}.sigstore.json"
-        if bundle.name != expected:
+        expected = {
+            f"{receipt_prefix}{name}-{commit}-{digest.removeprefix('sha256:')}-{run_id}-{attempt}.sigstore.json"
+            for receipt_prefix in IMAGE_RECEIPT_PREFIXES
+        }
+        if bundle.name not in expected:
             raise ValueError("receipt locator differs from the signed producer invocation")
     verify_build_target(target, name)
     return digest
@@ -928,7 +943,7 @@ def image_evidence(tag: str, commit: str, directory: Path) -> None:
     names = [
         a["name"]
         for a in release_assets(tag)
-        if a["name"].startswith("exomem-image-")
+        if a["name"].startswith(IMAGE_RECEIPT_PREFIXES)
     ]
     download_release(tag, names, directory)
     producer_artifacts(tag, commit, ("release-image-evidence-",), directory)
@@ -938,7 +953,12 @@ def recovered_image(
     name: str, repository: str, tag: str, commit: str, directory: Path
 ) -> tuple[str | None, list[Path]]:
     found: dict[str, list[Path]] = {}
-    for path in directory.glob(f"exomem-image-{name}-{commit}-*.sigstore.json"):
+    paths = sorted(
+        path
+        for prefix in IMAGE_RECEIPT_PREFIXES
+        for path in directory.glob(f"{prefix}{name}-{commit}-*.sigstore.json")
+    )
+    for path in paths:
         digest = verify_image_bundle(path, tag, commit, repository, name)
         found[digest] = [path]
     if len(found) > 1:

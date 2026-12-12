@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from exomem.recall_canary import validate_target
+from evermatter.recall_canary import validate_target
 
 from . import private
 
@@ -56,7 +56,7 @@ class Arm:
 
 
 def parse_arm(name: str, url: str, token_env: str) -> Arm:
-    if not name or not name.replace("-", "").replace("_", "").isalnum():
+    if not private.valid_name(name):
         raise CaptureError("an arm name may hold only letters, digits, '-' and '_'")
     try:
         validate_target(url)

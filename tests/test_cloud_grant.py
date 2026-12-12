@@ -18,8 +18,8 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from exomem import cloud_containment, cloud_grant
-from exomem.cloud_grant import Operation, OperationRefused, Reason
+from evermatter import cloud_containment, cloud_grant
+from evermatter.cloud_grant import Operation, OperationRefused, Reason
 
 CELL = "cellabcdefgh2345"
 OTHER_CELL = "cellzyxwvuts5432"
@@ -28,6 +28,8 @@ OPERATION_ID = "1d4f6a2e-5b3c-4e7d-8f9a-0b1c2d3e4f5a"
 ENDPOINT = "https://objects.example"
 BUCKET = "exomem-cells"
 EXPORT_KEY = f"cells/{CELL}/exports/{OPERATION_ID}.zip"
+ENCRYPTED_EXPORT_KEY = f"exports/{CELL}/{OPERATION_ID}.age"
+RECIPIENT = "signed-test-recipient"
 IMPORT_KEY = f"cells/{CELL}/imports/{OPERATION_ID}.age"
 DIGEST = hashlib.sha256(b"ciphertext").hexdigest()
 
@@ -46,9 +48,9 @@ def signer() -> Ed25519PrivateKey:
 def env(signer) -> dict[str, str]:
     """The three trust anchors a Job receives, under the names cellctl renders them (a rename here fails a test)."""
     return {
-        "EXOMEM_CLOUD_GRANT_PUBLIC_KEY": _pem(signer),
-        "EXOMEM_CLOUD_OBJECT_STORE_ENDPOINT": ENDPOINT,
-        "EXOMEM_CLOUD_OBJECT_STORE_BUCKET": BUCKET,
+        "EVERMATTER_CLOUD_GRANT_PUBLIC_KEY": _pem(signer),
+        "EVERMATTER_CLOUD_OBJECT_STORE_ENDPOINT": ENDPOINT,
+        "EVERMATTER_CLOUD_OBJECT_STORE_BUCKET": BUCKET,
     }
 
 
@@ -87,6 +89,50 @@ def test_an_export_grant_and_the_exact_object_url_pass(signer, env):
     assert _reasons(env, grant=_grant(signer), urls=[_url()]) == []
 
 
+def test_staging_an_operation_key_keeps_both_grant_signers_valid(signer, env):
+    next_signer = Ed25519PrivateKey.generate()
+    next_grant = _grant(next_signer)
+    assert _reasons(env, grant=next_grant, urls=[_url()]) == [Reason.GRANT_INVALID]
+
+    env["EVERMATTER_CLOUD_GRANT_NEXT_PUBLIC_KEY"] = _pem(next_signer)
+    assert _reasons(env, grant=next_grant, urls=[_url()]) == []
+    assert _reasons(env, grant=_grant(signer), urls=[_url()]) == []
+
+
+def test_a_protected_export_accepts_a_grant_from_the_staged_key(signer, env):
+    next_signer = Ed25519PrivateKey.generate()
+    grant = _grant(next_signer, object_key=ENCRYPTED_EXPORT_KEY, recipient=RECIPIENT)
+    env["EVERMATTER_CLOUD_GRANT_NEXT_PUBLIC_KEY"] = _pem(next_signer)
+    authorised = cloud_grant.authorize_encrypted_export(grant=grant, cell_id=CELL, operation_id=OPERATION_ID, env=env)
+    assert authorised.recipient == RECIPIENT
+
+
+def test_a_protected_export_reads_its_recipient_from_the_signed_grant(signer, env):
+    grant = _grant(signer, object_key=ENCRYPTED_EXPORT_KEY, recipient=RECIPIENT)
+    authorised = cloud_grant.authorize_encrypted_export(grant=grant, cell_id=CELL, operation_id=OPERATION_ID, env=env)
+    assert (authorised.recipient, authorised.object_key) == (RECIPIENT, ENCRYPTED_EXPORT_KEY)
+
+
+@pytest.mark.parametrize("extra_claims,reason", [
+    pytest.param({"cell_id": OTHER_CELL}, Reason.GRANT_INVALID, id="another-cell"),
+    pytest.param({"operation_id": str(uuid.uuid4())}, Reason.GRANT_OPERATION, id="another-export"),
+    pytest.param({"object_key": EXPORT_KEY}, Reason.GRANT_REQUEST, id="legacy-object"),
+    pytest.param({"recipient": ""}, Reason.GRANT_INVALID, id="missing-recipient-value"),
+])
+def test_a_protected_export_rejects_a_grant_from_another_binding(signer, env, extra_claims, reason):
+    claims = {"object_key": ENCRYPTED_EXPORT_KEY, "recipient": RECIPIENT} | extra_claims
+    grant = _grant(signer, **claims)
+    with pytest.raises(OperationRefused) as refused:
+        cloud_grant.authorize_encrypted_export(grant=grant, cell_id=CELL, operation_id=OPERATION_ID, env=env)
+    assert refused.value.reason is reason
+
+
+def test_a_legacy_export_grant_cannot_start_the_protected_pack(signer, env):
+    with pytest.raises(OperationRefused) as refused:
+        cloud_grant.authorize_encrypted_export(grant=_grant(signer), cell_id=CELL, operation_id=OPERATION_ID, env=env)
+    assert refused.value.reason is Reason.GRANT_INVALID
+
+
 def test_an_import_grant_passes_only_for_the_ciphertext_the_request_names(signer, env):
     grant = _grant(signer, Operation.IMPORT)
     same = {"ciphertext_bytes": 10, "ciphertext_sha256": DIGEST}
@@ -94,6 +140,21 @@ def test_an_import_grant_passes_only_for_the_ciphertext_the_request_names(signer
     assert _reasons(env, grant=grant, urls=[_url(IMPORT_KEY)], operation=Operation.IMPORT, bound=same) == []
     assert _reasons(env, grant=grant, urls=[_url(IMPORT_KEY)], operation=Operation.IMPORT, bound=other) == [
         Reason.GRANT_REQUEST]
+
+
+def test_a_protected_import_requires_the_signed_recipient_in_report_mode(signer, env):
+    recipient = "age1lvyvwawkr0mcnnnncaghunadrqkmuf9e6507x9y920xxpp866cnql7dp2z"
+    parameters = dict(
+        operation=Operation.IMPORT, cell_id=CELL, operation_id=OPERATION_ID, urls=[_url(IMPORT_KEY)],
+        bound={"ciphertext_bytes": 10, "ciphertext_sha256": DIGEST}, env=env,
+        enforce=False, require_import_recipient=True,
+    )
+    assert cloud_grant.authorize_operation(
+        grant=_grant(signer, Operation.IMPORT, recipient=recipient), **parameters,
+    ) == recipient
+    with pytest.raises(OperationRefused) as refused:
+        cloud_grant.authorize_operation(grant=_grant(signer, Operation.IMPORT), **parameters)
+    assert refused.value.reason is Reason.GRANT_INVALID
 
 
 def test_a_restore_grant_verifies_so_the_restore_job_can_reuse_the_check(signer, env):
@@ -282,18 +343,19 @@ def test_enforce_mode_with_no_trust_anchors_refuses_everything(signer):
     assert refused.value.reason is Reason.GRANT_UNCONFIGURED
 
 
-def test_a_check_that_fails_unexpectedly_never_stops_report_mode_and_stops_enforce_mode(env, caplog, monkeypatch):
-    def broken(**_kwargs):
-        raise RuntimeError("unexpected")
+def test_a_check_that_fails_unexpectedly_never_stops_report_mode_and_stops_enforce_mode(env, caplog):
+    class UnavailableConfiguration(dict):
+        def get(self, *_args, **_kwargs):
+            raise RuntimeError("unexpected")
 
     caplog.set_level(logging.INFO)
-    monkeypatch.setattr(cloud_grant, "reasons_for", broken)
+    unavailable = UnavailableConfiguration(env)
     cloud_grant.authorize_operation(operation=Operation.EXPORT, operation_id=OPERATION_ID, cell_id=CELL,
-                                    urls=[_url()], grant=None, env=env)
+                                    urls=[_url()], grant=None, env=unavailable)
     assert [record.fields["reason"] for record in _events(caplog)] == ["check_failed"]
     with pytest.raises(RuntimeError):
         cloud_grant.authorize_operation(operation=Operation.EXPORT, operation_id=OPERATION_ID, cell_id=CELL,
-                                        urls=[_url()], grant=None, env=env, enforce=True)
+                                        urls=[_url()], grant=None, env=unavailable, enforce=True)
 
 
 def test_an_event_names_only_a_reason_the_operation_and_the_cell(signer, env, caplog):
@@ -326,3 +388,56 @@ def test_a_cell_id_that_is_not_a_cell_id_cannot_forge_a_second_event_line(env, c
     lines = capsys.readouterr().err.splitlines()
     assert len(lines) == 2  # the missing grant and the foreign key, which the fake cell ID makes of the URL
     assert all(line.count("event=cloud_operation_check") == 1 and "cell_id=invalid" in line for line in lines)
+
+
+@pytest.mark.parametrize(("repository", "anchor", "reason"), [
+    (f"s3:{ENDPOINT}/{BUCKET}/cells/{CELL}", ENDPOINT, Reason.NONE),
+    (f"s3:{ENDPOINT}:443/{BUCKET}/cells/{CELL}", ENDPOINT, Reason.NONE),
+    (f"s3:{ENDPOINT}/{BUCKET}/cells/{CELL}", "", Reason.DESTINATION_UNCONFIGURED),
+    (f"s3:https://other.example/{BUCKET}/cells/{CELL}", ENDPOINT, Reason.URL_HOST),
+    (f"s3:{ENDPOINT}:8080/{BUCKET}/cells/{CELL}", ENDPOINT, Reason.URL_HOST),
+    (f"s3:http://objects.example/{BUCKET}/cells/{CELL}", ENDPOINT, Reason.URL_SCHEME),
+    (f"s3:https://user@objects.example/{BUCKET}/cells/{CELL}", ENDPOINT, Reason.URL_USERINFO),
+    (f"s3:{ENDPOINT}/another-bucket/cells/{CELL}", ENDPOINT, Reason.URL_PATH),
+    (f"s3:{ENDPOINT}/{BUCKET}/cells/{OTHER_CELL}", ENDPOINT, Reason.URL_PATH),
+    (f"s3:{ENDPOINT}/{BUCKET}/cells/{CELL}/", ENDPOINT, Reason.URL_PATH),
+    (f"s3:{ENDPOINT}/{BUCKET}/cells/{CELL}?", ENDPOINT, Reason.URL_QUERY),
+    (f"s3:{ENDPOINT}/{BUCKET}/cells/{CELL}#", ENDPOINT, Reason.URL_MALFORMED),
+])
+def test_restic_repository_reports_the_exact_pinned_location(repository, anchor, reason, caplog):
+    caplog.set_level(logging.INFO)
+    env = {"RESTIC_REPOSITORY": repository, "EVERMATTER_CLOUD_BACKUP_ENDPOINT": anchor,
+           "EVERMATTER_CLOUD_BACKUP_BUCKET": BUCKET}
+    cloud_grant.check_repository(operation="backup", cell_id=CELL, env=env)
+    event, = _events(caplog)
+    assert event.fields["reason"] == reason
+    assert event.fields["verdict"] == ("pass" if reason == Reason.NONE else "would_refuse")
+    assert set(event.fields) == {"operation", "cell_id", "reason", "verdict"}
+
+
+@pytest.mark.parametrize("cell_id", ["", "not-a-cell"])
+def test_a_repository_cannot_pass_without_a_valid_cell_id(cell_id, caplog):
+    caplog.set_level(logging.INFO)
+    env = {"RESTIC_REPOSITORY": f"s3:{ENDPOINT}/{BUCKET}/cells/{cell_id}",
+           "EVERMATTER_CLOUD_BACKUP_ENDPOINT": ENDPOINT, "EVERMATTER_CLOUD_BACKUP_BUCKET": BUCKET}
+    cloud_grant.check_repository(operation="backup", cell_id=cell_id, env=env)
+
+    event, = _events(caplog)
+    assert event.fields["reason"] == Reason.DESTINATION_UNCONFIGURED
+    assert event.fields["verdict"] == "would_refuse"
+    assert event.fields["cell_id"] == "invalid"
+
+
+def test_the_report_mode_repository_check_survives_an_exception_but_enforce_refuses(caplog, monkeypatch):
+    def failed(*args):
+        raise RuntimeError("an internal check failed with private data")
+
+    monkeypatch.setattr(cloud_grant, "_repository_reason", failed)
+    cloud_grant.check_repository(operation="restore", cell_id=CELL, operation_id=OPERATION_ID)
+    event, = _events(caplog)
+    assert event.fields["reason"] == Reason.CHECK_FAILED
+    assert event.fields["operation_id"] == OPERATION_ID
+    assert "private data" not in caplog.text
+    with pytest.raises(OperationRefused) as refused:
+        cloud_grant.check_repository(operation="restore", cell_id=CELL, enforce=True)
+    assert refused.value.reason == Reason.CHECK_FAILED

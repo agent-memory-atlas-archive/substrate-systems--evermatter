@@ -15,7 +15,7 @@ import pytest
 import test_adoption_consume as consume
 from test_adoption_series import _window
 
-from exomem import (
+from evermatter import (
     adoption_plan,
     adoption_run,
     cloud_import_job,
@@ -24,7 +24,7 @@ from exomem import (
     write_intake,
     writer_lease,
 )
-from exomem.governance import principal as principal_module
+from evermatter.governance import principal as principal_module
 
 CELL = "abcdefghijklmnop"
 FILES = {"a.md": b"# A\n", "b.md": b"# B\n", "paper.pdf": consume.PDF}
@@ -37,16 +37,16 @@ def vault(tmp_path: Path) -> Path:
 
 @pytest.fixture(autouse=True)
 def _private_journal_folder(tmp_path, monkeypatch):
-    monkeypatch.setattr(consume.local_import, "user_state_dir", lambda name: str(tmp_path / "user-state"))
+    monkeypatch.setattr("evermatter.machine_paths.journal_home", lambda name: tmp_path / "user-state")
     yield
     writer_lease.reset_managers_for_tests()
 
 
 @pytest.fixture
 def cloud_cell(monkeypatch):
-    monkeypatch.setenv("EXOMEM_CLOUD_CELL", "1")
-    monkeypatch.setenv("EXOMEM_CLOUD_CELL_ID", CELL)
-    monkeypatch.setenv("EXOMEM_CLOUD_CELL_TOKEN", "t" * 64)  # the serving cell holds its bearer; only it may file as the owner
+    monkeypatch.setenv("EVERMATTER_CLOUD_CELL", "1")
+    monkeypatch.setenv("EVERMATTER_CLOUD_CELL_ID", CELL)
+    monkeypatch.setenv("EVERMATTER_CLOUD_CELL_TOKEN", "t" * 64)  # the serving cell holds its bearer; only it may file as the owner
 
 
 def _stage(vault: Path, *, filing: str | None = "cell", files: dict[str, bytes] = FILES) -> str:
@@ -107,7 +107,7 @@ def _file_call(vault: Path, import_id: str, **arguments) -> dict:
 @pytest.fixture
 def one_step_calls(monkeypatch):
     """A call budget so short that each `file` call runs one lifecycle step, so a stage takes many calls."""
-    monkeypatch.setenv("EXOMEM_MCP_REQUEST_BUDGET_SECONDS", "1")
+    monkeypatch.setenv("EVERMATTER_MCP_REQUEST_BUDGET_SECONDS", "1")
 
 
 def test_a_cloud_stage_that_asks_the_cell_to_file_is_found_at_start_and_filed(vault: Path, cloud_cell) -> None:
@@ -313,7 +313,7 @@ def test_a_free_space_stop_parks_the_stage_and_a_later_call_resumes_it(vault: Pa
     import_id = _stage(vault)
     filer = import_filing.Filer(vault)
     filer.register(import_id, principal=_owner(), surface=None)
-    monkeypatch.setenv("EXOMEM_IMPORT_RESERVE_BYTES", str(1 << 50))  # more than any volume holds
+    monkeypatch.setenv("EVERMATTER_IMPORT_RESERVE_BYTES", str(1 << 50))  # more than any volume holds
 
     delays = [filer.run_once(import_id) for _ in range(6)]
     parked = import_filing.read_view(vault, import_id)
@@ -325,7 +325,7 @@ def test_a_free_space_stop_parks_the_stage_and_a_later_call_resumes_it(vault: Pa
     assert need["need"] == "free_space" and need["bytes"] >= 1 << 50  # the chunk plus the reserve that the volume must hold
     assert _sources(vault) == []
 
-    monkeypatch.delenv("EXOMEM_IMPORT_RESERVE_BYTES")
+    monkeypatch.delenv("EVERMATTER_IMPORT_RESERVE_BYTES")
     _drive(filer, import_id)  # the hourly check, or a file call, finds room
 
     assert import_filing.read_view(vault, import_id)["state"] == "done"
@@ -337,7 +337,7 @@ def test_a_read_only_cell_parks_the_stage_for_a_later_check_and_files_it_when_th
     import_id = _stage(vault)
     filer = import_filing.Filer(vault)
     filer.register(import_id, principal=_owner(), surface=None)
-    monkeypatch.setenv("EXOMEM_CLOUD_READ_ONLY", "1")
+    monkeypatch.setenv("EVERMATTER_CLOUD_READ_ONLY", "1")
 
     delay = filer.run_once(import_id)
     parked = import_filing.read_view(vault, import_id)
@@ -347,7 +347,7 @@ def test_a_read_only_cell_parks_the_stage_for_a_later_check_and_files_it_when_th
     assert parked["needs"] == [{"need": "read_only"}]
     assert _sources(vault) == []
 
-    monkeypatch.delenv("EXOMEM_CLOUD_READ_ONLY")
+    monkeypatch.delenv("EVERMATTER_CLOUD_READ_ONLY")
     _drive(filer, import_id)  # the next scheduled check finds the cell writable
 
     done = import_filing.read_view(vault, import_id)
@@ -571,46 +571,57 @@ def test_a_done_stage_lists_at_most_100_left_out_files_and_counts_them_all(vault
     assert [item["path"] for item in left_out["items"]] == sorted(item["path"] for item in left_out["items"])
 
 
-def _spy_on_file_calls(monkeypatch) -> list[str]:
-    """The name of the thread that makes each `file` call."""
-    callers: list[str] = []
-    real = adoption_run.file
-
-    def spy(*args, **kwargs):
-        callers.append(threading.current_thread().name)
-        return real(*args, **kwargs)
-
-    monkeypatch.setattr(adoption_run, "file", spy)
-    return callers
-
-
+@pytest.mark.parametrize("proof_only", [False, True], ids=["bearer", "proof-only"])
 def test_a_wake_call_after_the_login_ended_registers_the_stage_under_the_new_login_and_files_nothing_itself(
-    vault: Path, cloud_cell, monkeypatch,
+    vault: Path, cloud_cell, monkeypatch, proof_only: bool,
 ) -> None:
     """Home wakes a stage whose Cloud login ended: the call must resume it for the new caller and answer without filing."""
     import_id = _stage(vault)
     filer = import_filing.Filer(vault)
     cloud_owner = write_intake.principal_record(principal_module.cloud_owner_principal(CELL, surface="cloud-import"))
     filer.register(import_id, principal=cloud_owner, surface=None)
-    monkeypatch.delenv("EXOMEM_CLOUD_CELL_TOKEN")  # the cell no longer holds the login that registered the stage
+    monkeypatch.delenv("EVERMATTER_CLOUD_CELL_TOKEN")  # the cell no longer holds the login that registered the stage
     filer.run_once(import_id)
     ended = import_filing.read_view(vault, import_id)
     assert ended["state"] == "parked" and ended["stop"]["code"] == "IMPORT_FILING_LOGIN_ENDED"
     assert ended["needs"] == [{"need": "login"}]
 
-    monkeypatch.setenv("EXOMEM_CLOUD_CELL_TOKEN", "t" * 64)
-    callers = _spy_on_file_calls(monkeypatch)
+    if proof_only:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+        from evermatter.cloud_origin import PROOF_PUBLIC_KEY_ENV
+
+        proof_key = Ed25519PrivateKey.generate().public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+        monkeypatch.setenv(PROOF_PUBLIC_KEY_ENV, proof_key.decode("ascii"))
+    else:
+        monkeypatch.setenv("EVERMATTER_CLOUD_CELL_TOKEN", "t" * 64)
+    resumed_login = principal_module.cloud_owner_principal(CELL, surface="mcp")
+    callers: list[tuple[str, str | None]] = []
+    real_file = adoption_run.file
+
+    def observe_file(*args, **kwargs):
+        callers.append((threading.current_thread().name, principal_module.effective_principal().issuer_family))
+        return real_file(*args, **kwargs)
+
+    monkeypatch.setattr(adoption_run, "file", observe_file)
+    command = write_intake.command_named("adoption_studio")
     import_filing.start(vault)
     try:
         started = time.monotonic()
-        reply = _file_call(vault, import_id, wait=False)
+        with principal_module.request_scope(resumed_login):
+            reply = writer_lease.invoke_command(
+                command, vault, action="file", path=f"_Imports/{import_id}", wait=False)
         answered_in = time.monotonic() - started
         view = _wait_for(vault, import_id, "done")
     finally:
         import_filing.stop(vault)
 
     assert reply["state"] == "working" and reply["needs"] == [] and reply["mutated"] is False
-    assert answered_in < 5 and "MainThread" not in callers and set(callers) == {"exomem-import-filer"}
+    assert answered_in < 5
+    assert set(callers) == {("exomem-import-filer", cloud_owner["issuer_family"])}
     assert view["state"] == "done" and len(_sources(vault)) == len(FILES)
 
 

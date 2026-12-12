@@ -96,7 +96,7 @@ Records collection with a declared natural key and a short field list, where the
 an object field count too; it declares only the keys of a minimal manifest, so no saved views,
 references, rollups, templates or governance; and the vault has created fewer than three collections
 automatically in the last 24 hours. A vault with a collection store and a vault of plain
-files both qualify. The limits live in `exomem.automatic_collection`. Every other creation,
+files both qualify. The limits live in `evermatter.automatic_collection`. Every other creation,
 every Planning collection and every schema change other than adding fields, merge or deletion still needs your
 confirmation. The inventory shows `created_automatically` for each collection, so you can
 review what the agent created. A file collection whose create the inventory cannot place in
@@ -124,6 +124,26 @@ Read `rows` in a standard `query_records` reply. To include an export, pass a su
 | `import` | Manage a resumable collection import. |
 | `discard` | Discard a held candidate with a reason. |
 | `describe` / `validate` | Read the contract or validate a proposed collection without committing it. |
+
+### Read a collection within the reply budget
+
+A flat `query_records` read through MCP returns at most 32 KiB per reply, counting the structured result and its text copy.
+Each page includes complete rows that fit or one oversized row fragment. A reply with more data carries `continuation`.
+Send the same query with `more` set to it for the next page. The reply names the query by a `fingerprint` instead of
+echoing it, and a different query with the same `more` is refused.
+
+A plain browse (no filters, sort, `columns`, `options.detail`, view, aggregate or export format)
+leaves out the long-text columns that its `item_presentation.long_text` declares, and `projection.omitted_columns` says
+how many. Name `columns` to read exact values for those columns. Pass `options={"detail": "full"}` to read every
+released column. Filters and sorts use the governed values before the browse projection.
+
+When one row alone is larger than a reply, the reply has an empty `rows` and a `fragment`: a piece of the row's released JSON
+(compact, sorted keys) with `record_id`, `row_index`, `start`, `end`, `total` and `sha256`. Follow `more` until the
+fragments end, then join their `text` in order of `start` and parse the result as JSON. The JSON holds the `row`, its
+`source_versions` and any link notes.
+A fragment release applies the same field and link rules as a page, and a change to the row's released form between
+fragments refuses the continuation. Exports, saved views, aggregates, datasets, keyed row-and-body reads and typed
+`query` requests keep their own contracts.
 
 ### Find a work by its exact title
 

@@ -2,14 +2,19 @@
 
 # Cloud operator access
 
+Names that start with `EXOMEM_` in this runbook are secret names or control-plane settings that read only that name. [Cloud platform deploy](cloud-platform-deploy.md#setting-names) lists them.
+
 **Status:** the identity and audit procedures are rehearsed on the disposable
 K3s cluster of the cellctl live suite (`infra/cellctl/tests/test_k3s_integration.py`),
 which runs their marked blocks as written. The log-canary blocks carry the same
 markers but need a real cell with search, recall and review, so they run only
 on the Cloud node. On 2026-09-28 the retired operator certificate, its
 checks, a break-glass mint, exec and audit trail, and the log canary with its
-negative control all ran on the Cloud node as written. The routine reader's
-issue, check and revoke blocks have run only on the disposable cluster so far.
+negative control all ran on the Cloud node as they were written then. The
+canary-scan-define, canary-scan and canary-control blocks have changed since
+that run, so that evidence does not cover their current form. The routine
+reader's issue, check and revoke blocks have run only on the disposable cluster
+so far.
 
 That evidence covers the legacy profile below.
 The access record, tenant log and scoped deploy profile remain disabled until their operational checks pass.
@@ -28,11 +33,24 @@ Use the least identity that does the job.
 - **Chart administration (the K3s admin kubeconfig, `/etc/rancher/k3s/k3s.yaml`).** Root
   only. Use it for scripted Helm and apply procedures, and for approving the
   CSRs below. Those procedures name it explicitly; nothing uses it by default.
-- **Break-glass (`exomem-break-glass`).** Mint it for one task and let it
-  expire. It is in group `exomem:break-glass`, which the chart binds to
-  `cluster-admin`, and cell admission admits connect subresources only for this
-  group. No file for it outlives the task, and client certificates cannot be
-  revoked, so the one-hour expiry is the control.
+- **Break-glass (`exomem-break-glass:<cell ID>:<opening ID>`).** Open it for one
+  task in one cell, for the exec that the admin kubeconfig must not make: cell
+  admission admits connect subresources only for its group, `exomem:break-glass`.
+  No binding gives that group a role. Each opening binds only its own user, in the
+  namespaces it names, to the role `exomem-break-glass-cell`. That role allows exec
+  and the read of a pod that exec makes first, and nothing else. It reads no Secret,
+  because a cell's Secret holds keys that outlive the opening. Run every other
+  command of the task, every read, write and log included, as the admin kubeconfig
+  in the same node session. No file for the identity outlives the task, and
+  client certificates cannot be revoked, so the cluster ends the opening: its
+  certificate lasts an hour, and the reaper restarts the pods of a namespace once
+  its last binding has lapsed.
+
+## Who may hold which identity
+
+The routine reader is the only identity an agent session holds. Root SSH to a node, `exomem-admin` with sudo and the admin kubeconfig are operator-only access, used outside any agent session. Production Ansible runs are operator-only too: `site.yml`, the convergence gate and the host steps of `cloud-dedicated-host.md` log in as `exomem-admin` with become, so they run as root. Unlike the break-glass identity above, this access is not time-bounded or audited; the K3s credential-custody change does not add that. Nothing in this repository enforces it either: an agent session loses this access only when root SSH leaves agent enrolment and the SOPS age identity moves to operator-only custody, which another programme owns.
+
+The K3s server token, agent token and etcd snapshot keys live only in root-only `0600` files on the nodes: `/etc/rancher/k3s/server-token`, `/etc/rancher/k3s/agent-token`, `/etc/rancher/k3s/join-token` and `/etc/rancher/k3s/etcd-s3.env`, and in SOPS. `config.yaml` holds none of them. The operator rotates the server token and the etcd upload key with `infra/scripts/rotate_k3s_credentials.py`, as in [Rotate the server token and etcd upload key](cloud-dedicated-host.md#rotate-the-server-token-and-etcd-upload-key). The agent token keeps its own procedure, [Rotate the agent token](cloud-dedicated-host.md#rotate-the-agent-token).
 
 The metrics API grant is read-only (`get`/`list` for `metrics.k8s.io` nodes and
 pods). Use its observations with declared reservations for capacity checks;
@@ -222,9 +240,9 @@ Apply them only through the selected operational packet, with the current releas
 | Node collection | Ansible `access_record_enabled` and optional `access_record_pam_enabled` | Qualified node metadata, bounded buffering and operator alerts |
 | Control plane | `EXOMEM_CLOUD_ACCESS_LOG_ENABLED` | Receipt, tenant isolation and recovery workflow checks |
 | Controller | `CELLCTL_ACCESS_RECORD_ENABLED`; chart `cellctl.accessRecord.enabled` and `readerSecretName` | Exact object-version derivation and placement history |
-| Notification receiver | `POST /api/exomem/access-record/receipts` | Configured bucket and prefix, raw-body signature and durable receipt |
-| Tenant log | `GET /api/exomem/cloud/access-log`; `/exomem/access-log` | Healthy, delayed, unknown and denied browser states |
-| Scoped deployment | Chart `operatorDeploy.enabled`; separate `EXOMEM_DEPLOY_TOKEN`; `/api/exomem/admin/cloud-release` | Correct signed family accepted; other families and non-image changes denied |
+| Notification receiver | `POST /api/evermatter/access-record/receipts` | Configured bucket and prefix, raw-body signature and durable receipt |
+| Tenant log | `GET /api/evermatter/cloud/access-log`; `/exomem/access-log` | Healthy, delayed, unknown and denied browser states |
+| Scoped deployment | Chart `operatorDeploy.enabled`; separate `EXOMEM_DEPLOY_TOKEN`; `/api/evermatter/admin/cloud-release` | Correct signed family accepted; other families and non-image changes denied |
 
 The notification receiver uses `EXOMEM_ACCESS_RECORD_BUCKET_ID`, `EXOMEM_ACCESS_RECORD_PREFIX` and `EXOMEM_ACCESS_RECORD_NOTIFICATION_SECRET`.
 Configure `EXOMEM_ACCESS_LOG_RETENTION_DAYS` and `EXOMEM_ACCESS_RECORD_HEARTBEAT_MAX_AGE_SECONDS` when the profile is enabled.
@@ -316,82 +334,83 @@ Keep full chart upgrades outside the scoped deploy identity.
 
 ## Break-glass: mint a one-hour identity
 
-Use break-glass only when the everyday identity cannot do the task, for
-example a shell in a cell or reading a Secret. First record the reason and the
-cell in the operator channel. The certificate and kubeconfig live in a private
-directory in memory (`/dev/shm`) and are removed when the task ends. Nothing
-standing is written.
+Use break-glass only for a shell or another exec in a cell or scratch pod. First
+record the reason and the cell in the operator channel. One opening reaches one
+cell. Name only the namespaces the task needs: the cell's own namespace, or a
+scratch namespace of that cell when the task reads only a scratch copy. An opening
+that names only a scratch namespace leaves the live cell running. The certificate
+and kubeconfig live in a private directory in memory (`/dev/shm`) and are removed
+when the task ends. Nothing standing is written.
+
+Run the mint on the node as root, from the release checkout. Set `CELL_ID` first.
+The script reads the group, the role, the TTL label, the name prefix and the TTL
+bound from the platform chart's ConfigMap `exomem-break-glass` in
+`exomem-platform`. It asks for a one-hour certificate and checks that the signer
+gave no more. It then binds the one-cell role to the new user in each namespace
+you name. Each binding lapses once the bound (`breakGlass.maxTtlMinutes`, 55
+minutes by default) has passed since the certificate began. The script prints
+that time as `lapses=`. A mint that fails keeps nothing. The block below names
+the cell's own namespace. For a task that needs only a scratch namespace,
+create that namespace first and name it in the script's `mint` call instead, as
+the export runbook does.
 
 <!-- rehearsed: mint-break-glass -->
 ```bash
-BREAK_GLASS_CSR="exomem-break-glass-$(date -u +%Y%m%dt%H%M%S)"
-# The work runs in a subshell, so set -e and the cleanup trap stay out of your
-# shell and a failure leaves no key behind. Only the directory comes back.
-BREAK_GLASS_DIR=$(
-  set -euo pipefail
-  umask 077
-  exec 3>&1 1>&2
-  ADMIN_KUBECONFIG="${ADMIN_KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}"
-  admin() { k3s kubectl --kubeconfig "$ADMIN_KUBECONFIG" "$@"; }
-  dir=$(mktemp -d "${BREAK_GLASS_TMP:-/dev/shm}/exomem-break-glass.XXXXXX")
-  trap 'rm -rf -- "$dir"' EXIT
-  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$dir/key.pem"
-  openssl req -new -key "$dir/key.pem" -subj "/O=exomem:break-glass/CN=exomem-break-glass" -out "$dir/csr.pem"
-  admin apply -f - <<EOF
-apiVersion: certificates.k8s.io/v1
-kind: CertificateSigningRequest
-metadata:
-  name: ${BREAK_GLASS_CSR}
-spec:
-  request: $(base64 -w0 < "$dir/csr.pem")
-  signerName: kubernetes.io/kube-apiserver-client
-  expirationSeconds: 3600
-  usages: [digital signature, client auth]
-EOF
-  admin certificate approve "$BREAK_GLASS_CSR"
-  certificate=""
-  for _ in $(seq 30); do
-    certificate=$(admin get csr "$BREAK_GLASS_CSR" -o jsonpath='{.status.certificate}')
-    [ -n "$certificate" ] && break
-    sleep 1
-  done
-  test -n "$certificate"
-  printf '%s' "$certificate" | base64 -d > "$dir/cert.pem"
-  # The signer must have honoured expirationSeconds: at most an hour from now
-  # (a minute's slack for clock granularity), never the signer's default year.
-  not_after=$(openssl x509 -in "$dir/cert.pem" -noout -enddate | cut -d= -f2)
-  echo "notAfter=$not_after"
-  test "$(date -u -d "$not_after" +%s)" -le "$(( $(date -u +%s) + 3600 + 60 ))"
-  admin config view --raw -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > "$dir/ca.pem"
-  server=$(admin config view --raw -o jsonpath='{.clusters[0].cluster.server}')
-  k3s kubectl --kubeconfig "$dir/kubeconfig" config set-cluster exomem --server="$server" \
-    --certificate-authority="$dir/ca.pem" --embed-certs=true >/dev/null
-  k3s kubectl --kubeconfig "$dir/kubeconfig" config set-credentials exomem-break-glass \
-    --client-certificate="$dir/cert.pem" --client-key="$dir/key.pem" --embed-certs=true >/dev/null
-  k3s kubectl --kubeconfig "$dir/kubeconfig" config set-context break-glass --cluster=exomem \
-    --user=exomem-break-glass >/dev/null
-  k3s kubectl --kubeconfig "$dir/kubeconfig" config use-context break-glass >/dev/null
-  rm -f -- "$dir/key.pem" "$dir/csr.pem" "$dir/cert.pem" "$dir/ca.pem"
-  trap - EXIT
-  printf '%s\n' "$dir" >&3
-)
+: "${CELL_ID:?set CELL_ID to the cell ID}"
+BREAK_GLASS_DIR=$(bash infra/scripts/cloud_break_glass.sh mint "$CELL_ID" "exo-cell-$CELL_ID") || BREAK_GLASS_DIR=""
 BREAK_GLASS_KUBECONFIG="$BREAK_GLASS_DIR/kubeconfig"
 if [ -n "$BREAK_GLASS_DIR" ] && [ -s "$BREAK_GLASS_KUBECONFIG" ]; then
-  echo "csr=$BREAK_GLASS_CSR kubeconfig=$BREAK_GLASS_KUBECONFIG"
+  BREAK_GLASS_CSR=$(sed -n 's/^csr=//p' "$BREAK_GLASS_DIR/opening")
+  BREAK_GLASS_USER=$(sed -n 's/^user=//p' "$BREAK_GLASS_DIR/opening")
+  echo "opening=$BREAK_GLASS_USER csr=$BREAK_GLASS_CSR kubeconfig=$BREAK_GLASS_KUBECONFIG"
 else
   echo 'break-glass mint failed; nothing was kept' >&2
 fi
 ```
 
-Use it for the task alone, in the same shell, naming the kubeconfig on every
+Use it for the exec alone, in the same shell, naming the kubeconfig on the
 command, for example:
 
 ```bash
-k3s kubectl --kubeconfig "$BREAK_GLASS_KUBECONFIG" -n "exo-cell-<cell id>" exec -it cell-0 -- sh
+k3s kubectl --kubeconfig "$BREAK_GLASS_KUBECONFIG" -n "exo-cell-$CELL_ID" exec -it cell-0 -- sh
+```
+
+Run everything else as the admin kubeconfig. When the task creates a scratch
+namespace, set `SCRATCH` to its name and bind the opening to it once it exists:
+
+<!-- rehearsed: bind-break-glass -->
+```bash
+bash infra/scripts/cloud_break_glass.sh bind "$BREAK_GLASS_DIR" "$SCRATCH"
+```
+
+A task that runs longer than the opening needs the next opening before the
+current one lapses. Open a second shell on the node a few minutes before the
+`lapses=` time, and run the mint block there with the same namespaces. The
+namespace then keeps a live binding, so the reaper restarts none of its pods
+during the task. Use the new kubeconfig from then on.
+
+The cluster ends each opening. The reaper checks every 30 seconds. Once the last
+binding of a namespace has passed its TTL, it deletes every pod in that namespace.
+Their controllers recreate them, which ends every shell the opening started. It
+then deletes the binding. The tenant of a namespace that an opening named
+therefore sees one restart of the cell after the opening. To end an opening
+sooner, set the TTL label of each of its bindings to the present. The reaper does the
+rest on its next pass:
+
+<!-- rehearsed: end-break-glass-early -->
+```bash
+: "${BREAK_GLASS_USER:?set BREAK_GLASS_USER to the opening= value that the mint block printed}"
+admin() { k3s kubectl --kubeconfig "${ADMIN_KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}" "$@"; }
+binding="break-glass-${BREAK_GLASS_USER##*:}"
+label=$(admin -n exomem-platform get configmap exomem-break-glass -o jsonpath='{.data.ttlLabel}')
+for namespace in $(admin get rolebinding --all-namespaces --field-selector "metadata.name=$binding" \
+    -o jsonpath='{.items[*].metadata.namespace}'); do
+  admin -n "$namespace" label rolebinding "$binding" "$label=0s" --overwrite
+done
 ```
 
 End the task by removing the directory. The certificate stays valid until it
-expires, so do not copy it anywhere:
+expires, and the binding until its TTL, so do not copy the certificate anywhere:
 
 <!-- rehearsed: end-break-glass -->
 ```bash
@@ -415,15 +434,19 @@ lines below:
 set -euo pipefail
 AUDIT_LOG="${AUDIT_LOG:-/var/lib/rancher/k3s/server/logs/audit.log}"
 : "${BREAK_GLASS_CSR:?the break-glass CSR name the mint step printed}"
+: "${BREAK_GLASS_USER:?the break-glass user the mint step printed}"
 # The CSR's creation and its approval.
 grep -F '"resource":"certificatesigningrequests"' "$AUDIT_LOG" | grep -F "\"name\":\"$BREAK_GLASS_CSR\"" \
   | grep -F '"verb":"create"'
 grep -F '"resource":"certificatesigningrequests"' "$AUDIT_LOG" | grep -F "\"name\":\"$BREAK_GLASS_CSR\"" \
   | grep -F '"subresource":"approval"'
-# Every request made as break-glass, exec sessions included: by the minted
+# The opening's binding in each namespace it names.
+grep -F '"resource":"rolebindings"' "$AUDIT_LOG" | grep -F "\"name\":\"break-glass-${BREAK_GLASS_USER##*:}\"" \
+  | grep -F '"verb":"create"'
+# Every request made as break-glass, exec sessions included: by any opening's
 # identity, by anyone carrying the group, or by an admin impersonating either
 # (impersonatedUser).
-grep -F -e '"username":"exomem-break-glass"' -e '"exomem:break-glass"' "$AUDIT_LOG"
+grep -F -e '"username":"exomem-break-glass:' -e '"exomem:break-glass"' "$AUDIT_LOG"
 )
 ```
 
@@ -489,8 +512,8 @@ pod restarted or was replaced since step 1, start again with a new canary.
 
 Define the search. `canary_hits` reads every container's current log, and its
 previous log when the container has restarted. `canary_file_hits` reads the
-kubelet's files for the namespaces it is given. Both keep logs in memory and
-print only counts:
+kubelet's files for the namespaces that match the pattern it is given. Both keep
+logs in memory and print only counts:
 
 <!-- rehearsed: canary-scan-define -->
 ```bash
@@ -498,6 +521,8 @@ ADMIN_KUBECONFIG="${ADMIN_KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}"
 # The scan reads as the routine reader, whose token never sits on the node.
 op() { k3s kubectl --kubeconfig "$ADMIN_KUBECONFIG" --as=system:serviceaccount:exomem-platform:exomem-routine-reader "$@"; }
 CANARY_PODS=0 CANARY_STREAMS=0 CANARY_UNREADABLE=0 CANARY_HITS=0 CANARY_FILES=0 CANARY_FILE_HITS=0
+# Each pod canary_hits scans, as "<namespace>_<pod>_<uid> <node>".
+CANARY_SCANNED=()
 # The canary and its base64 alignments: for 0, 1 or 2 bytes before it, the
 # encoded characters that depend on the canary alone.
 canary_patterns() {
@@ -513,16 +538,19 @@ canary_patterns() {
   done
 }
 canary_hits() {
-  local namespace=$1 selector=${2:-} pods pod statuses container restarts stream text count
+  local namespace=$1 selector=${2:-} pods entry pod uid node statuses container restarts stream text count
   local -a scope=(--namespace "$namespace") previous
   if [ -n "$selector" ]; then scope+=(--selector "$selector"); fi
-  if ! pods=$(op get pods "${scope[@]}" -o jsonpath='{.items[*].metadata.name}'); then
+  # name/uid/node per pod; neither a pod name nor a node name holds a slash.
+  if ! pods=$(op get pods "${scope[@]}" -o jsonpath='{range .items[*]}{.metadata.name}{"/"}{.metadata.uid}{"/"}{.spec.nodeName}{" "}{end}'); then
     CANARY_UNREADABLE=$((CANARY_UNREADABLE + 1))
     printf '%s pods unreadable\n' "$namespace"
     return 0
   fi
-  for pod in $pods; do
+  for entry in $pods; do
+    IFS=/ read -r pod uid node <<<"$entry"
     CANARY_PODS=$((CANARY_PODS + 1))
+    CANARY_SCANNED+=("${namespace}_${pod}_${uid} ${node}")
     if ! statuses=$(op get pod "$pod" --namespace "$namespace" -o jsonpath='{range .status.initContainerStatuses[*]}{.name}{" "}{.restartCount}{"\n"}{end}{range .status.containerStatuses[*]}{.name}{" "}{.restartCount}{"\n"}{end}') \
         || [ -z "$statuses" ]; then
       CANARY_UNREADABLE=$((CANARY_UNREADABLE + 1))
@@ -549,30 +577,37 @@ canary_hits() {
     done <<<"$statuses"
   done
 }
-# canary_file_hits NAME...: the kubelet's files under the pod directories
-# matching these find -name patterns (<namespace>_<pod>_<uid>). As root.
+# canary_file_hits REGEX: this node's kubelet files under the pod directories
+# (<namespace>_<pod>_<uid>) whose namespace matches this extended regex. As root.
 canary_file_hits() {
-  local root=${CANARY_POD_LOGS:-/var/log/pods} name file count
-  local -a names=()
-  for name in "$@"; do names+=(-o -name "$name"); done
-  while IFS= read -r -d '' file; do
-    CANARY_FILES=$((CANARY_FILES + 1))
-    # containerd splits a long line into partial (P) records at 16 KiB;
-    # rejoin them per stream (stdout and stderr interleave) so a canary
-    # straddling a split is still one line.
-    count=$(zcat -f -- "$file" \
-      | awk '{ s = $2; tag = $3; sub(/^[^ ]+ [^ ]+ [^ ]+ /, ""); buf[s] = buf[s] $0; if (tag != "P") { print buf[s]; buf[s] = "" } } END { for (s in buf) if (buf[s] != "") print buf[s] }' \
-      | grep -cF "${CANARY_PATTERNS[@]}" || true)
-    CANARY_FILE_HITS=$((CANARY_FILE_HITS + count))
-    if [ "$count" -gt 0 ]; then printf '%s hits=%s\n' "$file" "$count"; fi
-  done < <(find "$root" -mindepth 1 -maxdepth 1 -type d \( "${names[@]:1}" \) -exec find {} -type f -print0 \;)
+  local root=${CANARY_POD_LOGS:-/var/log/pods} pattern=$1 dir namespace file count
+  for dir in "$root"/*/; do
+    dir=${dir%/}
+    # A namespace name cannot hold an underscore, so it ends at the first one.
+    namespace=${dir##*/}
+    namespace=${namespace%%_*}
+    [[ -d "$dir" && ! -L "$dir" && "$namespace" =~ $pattern ]] || continue
+    while IFS= read -r -d '' file; do
+      CANARY_FILES=$((CANARY_FILES + 1))
+      # containerd splits a long line into partial (P) records at 16 KiB;
+      # rejoin them per stream (stdout and stderr interleave) so a canary
+      # straddling a split is still one line.
+      count=$(zcat -f -- "$file" \
+        | awk '{ s = $2; tag = $3; sub(/^[^ ]+ [^ ]+ [^ ]+ /, ""); buf[s] = buf[s] $0; if (tag != "P") { print buf[s]; buf[s] = "" } } END { for (s in buf) if (buf[s] != "") print buf[s] }' \
+        | grep -cF "${CANARY_PATTERNS[@]}" || true)
+      CANARY_FILE_HITS=$((CANARY_FILE_HITS + count))
+      if [ "$count" -gt 0 ]; then printf '%s hits=%s\n' "$file" "$count"; fi
+    done < <(find "$dir" -type f -print0)
+  done
 }
 ```
 
 Scan every pod in every cell and scratch namespace, cellctl and the gateway,
-then the kubelet's files for those namespaces. The scan passes only with at
-least one cell, at least one cellctl pod and one gateway pod, every stream
-readable, some kubelet files read, and no hit anywhere. It runs in a subshell,
+then the kubelet's files for those namespaces. The kubelet files are this
+node's alone, so the scan also checks that every pod it scanned has its kubelet
+directory on this node. The scan passes only with at least one cell, at least
+one cellctl pod and one gateway pod, every stream readable, some kubelet files
+read, every scanned pod's directory here, and no hit anywhere. It runs in a subshell,
 so a failed check does not end your shell:
 
 <!-- rehearsed: canary-scan -->
@@ -592,21 +627,41 @@ if [ "$elapsed" -ge 3600 ]; then
   echo 'more than an hour since the write; start again with a new canary' >&2
   exit 1
 fi
+# The namespaces the chart's connect guard protects, and the cell namespaces
+# among them. A chart test holds both patterns to the chart.
+GUARDED_NAMESPACES='^((exo|evm)-cell-[a-z2-7]{16}|exo-scratch-[a-z2-7]{16}-[0-9a-f]{8})$'
+CELL_NAMESPACES='^(exo-cell-|evm-cell-)[a-z2-7]{16}$'
 canary_patterns
 CANARY_PODS=0 CANARY_STREAMS=0 CANARY_UNREADABLE=0 CANARY_HITS=0 CANARY_FILES=0 CANARY_FILE_HITS=0
+CANARY_SCANNED=()
 cells=0
 while read -r namespace; do
-  case "$namespace" in exo-cell-*) cells=$((cells + 1)) ;; esac
+  if [[ "$namespace" =~ $CELL_NAMESPACES ]]; then cells=$((cells + 1)); fi
   canary_hits "$namespace"
 done < <(op get namespaces -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' \
-  | grep -E '^exo-(cell-[a-z2-7]{16}|scratch-[a-z2-7]{16}-[0-9a-f]{8})$')
+  | grep -E "$GUARDED_NAMESPACES")
 before=$CANARY_PODS
 canary_hits exomem-cloud app.kubernetes.io/name=cellctl
 cellctl=$((CANARY_PODS - before))
 before=$CANARY_PODS
 canary_hits exomem-cloud app.kubernetes.io/name=exomem-cloud-gateway
 gateway=$((CANARY_PODS - before))
-canary_file_hits 'exo-cell-*' 'exo-scratch-*' 'exomem-cloud_*'
+canary_file_hits "$GUARDED_NAMESPACES"
+canary_file_hits '^exomem-cloud$'
+# A pod the scan read whose kubelet directory is not on this node runs on
+# another node, whose rotated logs the file pass above did not read. The file
+# pass skips symlinked directories, so this check does too.
+elsewhere=0
+for entry in "${CANARY_SCANNED[@]}"; do
+  read -r dir node <<<"$entry"
+  # A pod not yet scheduled has written no logs.
+  [ -n "$node" ] || continue
+  dir=${CANARY_POD_LOGS:-/var/log/pods}/$dir
+  if [ ! -d "$dir" ] || [ -L "$dir" ]; then
+    elsewhere=$((elsewhere + 1))
+    printf '%s: no kubelet directory on this node; the API places the pod on node %s\n' "${entry%% *}" "$node"
+  fi
+done
 # Jobs are deleted with their pods 300 s after they finish, so the cluster
 # cannot list the ones whose logs are gone. The audit log records every Job
 # create at Metadata level; list those in cell and scratch namespaces since
@@ -614,10 +669,9 @@ canary_file_hits 'exo-cell-*' 'exo-scratch-*' 'exomem-cloud_*'
 # the scan rather than reading as no Jobs.
 audit=${AUDIT_LOG:-/var/lib/rancher/k3s/server/logs/audit.log}
 test -r "$audit"
-jobs_listing=$(python3 - "$CANARY_WRITTEN_AT" "$audit" <<'PY'
+jobs_listing=$(python3 - "$CANARY_WRITTEN_AT" "$audit" "$GUARDED_NAMESPACES" <<'PY'
 import glob, json, os, re, sys
-since, path = sys.argv[1][:19], sys.argv[2]
-scope = re.compile(r"^exo-(cell-[a-z2-7]{16}|scratch-[a-z2-7]{16}-[0-9a-f]{8})$")
+since, path, scope = sys.argv[1][:19], sys.argv[2], re.compile(sys.argv[3])
 stem, ext = os.path.splitext(path)
 for name in sorted(glob.glob(f"{stem}-*{ext}")) + [path]:
   with open(name, encoding="utf-8", errors="replace") as log:
@@ -642,12 +696,13 @@ while read -r namespace job created; do
   jobs_after=$((jobs_after + 1))
   echo "job created after the write, logs searched only while its pod exists: $namespace/$job at $created"
 done <<< "$jobs_listing"
-echo "cells=$cells cellctl=$cellctl gateway=$gateway pods=$CANARY_PODS streams=$CANARY_STREAMS unreadable=$CANARY_UNREADABLE hits=$CANARY_HITS files=$CANARY_FILES file_hits=$CANARY_FILE_HITS jobs_after_write=$jobs_after"
+echo "cells=$cells cellctl=$cellctl gateway=$gateway pods=$CANARY_PODS streams=$CANARY_STREAMS unreadable=$CANARY_UNREADABLE hits=$CANARY_HITS files=$CANARY_FILES file_hits=$CANARY_FILE_HITS elsewhere=$elsewhere jobs_after_write=$jobs_after"
 test "$cells" -gt 0
 test "$cellctl" -ge 1
 test "$gateway" -ge 1
 test "$CANARY_UNREADABLE" -eq 0
 test "$CANARY_FILES" -gt 0
+test "$elsewhere" -eq 0
 test "$CANARY_HITS" -eq 0
 test "$CANARY_FILE_HITS" -eq 0
 )
@@ -706,7 +761,7 @@ canary_patterns
 for _ in $(seq 10); do
   CANARY_PODS=0 CANARY_STREAMS=0 CANARY_UNREADABLE=0 CANARY_HITS=0 CANARY_FILES=0 CANARY_FILE_HITS=0
   canary_hits "$CONTROL_NAMESPACE"
-  canary_file_hits "${CONTROL_NAMESPACE}_*"
+  canary_file_hits "^${CONTROL_NAMESPACE}\$"
   [ "$CANARY_HITS" -ge 2 ] && [ "$CANARY_FILE_HITS" -ge 2 ] && break
   sleep 2
 done
@@ -725,7 +780,7 @@ kept.
 
 ## Cloud compute policy and capacity
 
-The `cloud` image selects `EXOMEM_CLOUD_RESOURCE_POLICY=service-v1`; local and
+The `cloud` image selects `EVERMATTER_CLOUD_RESOURCE_POLICY=service-v1`; local and
 Hosted images retain their existing policy. This profile governs CPU residency,
 thread and recovery budgets. A vault's stored mode and engagement preference
 remain user settings and must match their pre-roll values after deployment.
@@ -739,15 +794,18 @@ recovery owner is running and whether a small or bulk parent is active. Unknown
 counts or ages remain unknown. A resource refusal retains canonical bytes and
 exact queued custody; unchanged refused input is not repeatedly prepared.
 
-Service overrides accept `EXOMEM_EMBED_BATCH` from 1 to 8, `EXOMEM_CPU_THREADS`
-from 1 to 2 and `EXOMEM_SYNC_WORKERS` from 4 to 8. Device overrides require CPU.
+Service overrides accept `EVERMATTER_EMBED_BATCH` from 1 to 8, `EVERMATTER_CPU_THREADS`
+from 1 to 2 and `EVERMATTER_SYNC_WORKERS` from 4 to 8. Device overrides require CPU.
 The core recall encoder stays resident; optional models and large caches retain
 idle reclamation. Whole-model preload and unsafe native-thread overrides are
-rejected. Keep the `model_env` forbidden-prefix checks: that tenant-facing map
-must not select `EXOMEM_CLOUD_*` policy or change state placement. Offline jobs
-using the Cloud image retain `EXOMEM_CLOUD_CELL=1`, as the existing init job does.
+rejected. A Cloud cell cannot set these overrides: `cellctl.modelEnvironment`
+accepts only the closed set in `cellctl.manifests.MODEL_ENV_KEYS` and their alias
+names. The chart refuses any other name when it renders, from its copy of the set
+in `files/cell-model-environment-v1.json`, and `cellctl` refuses it at startup. So
+that map cannot select `EVERMATTER_CLOUD_*` policy or change state placement. Offline jobs
+using the Cloud image retain `EVERMATTER_CLOUD_CELL=1`, as the existing init job does.
 
-The `cloud` image sets `EXOMEM_DISABLE_CLIP=1` because it carries no CLIP stack.
+The `cloud` image sets `EVERMATTER_DISABLE_CLIP=1` because it carries no CLIP stack.
 Recall then reports no image-search degradation, and the media worker does not
 attempt CLIP, also for jobs queued before the switch. During an initial
 embedding build, recall answers from the pages built so far and adds

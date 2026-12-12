@@ -40,11 +40,15 @@
         },
         {
           "type": "generic",
-          "path": "src/exomem/__init__.py"
+          "path": "src/evermatter/__init__.py"
         },
         {
           "type": "generic",
           "path": "uv.lock"
+        },
+        {
+          "type": "generic",
+          "path": "infra/cellctl/uv.lock"
         },
         {
           "type": "json",
@@ -55,9 +59,14 @@
           "type": "json",
           "path": "server.json",
           "jsonpath": "$.packages[0].version"
+        },
+        {
+          "type": "json",
+          "path": "gemini-extension.json",
+          "jsonpath": "$.version"
         }
       ]
     }
   },
-  "last-release-sha": "b075174b672ba2671cce67be313a8aa7099f2f58"
+  "last-release-sha": "77fabce56c0b1d959243c06e6d9bac950b3f81ac"
 }

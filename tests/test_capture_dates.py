@@ -9,8 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from exomem import capture_dates
-from exomem.vocabulary import registry
+from evermatter import capture_dates
+from evermatter.vocabulary import registry
 
 
 @pytest.fixture
@@ -47,12 +47,10 @@ def test_a_shipped_format_reads_the_time_a_name_states(vault, name, time, format
 @pytest.mark.parametrize(
     "name",
     [
-        "IMG-20200314-WA0001.jpg",  # a send date, not a capture
-        "image(20200314-101112).png",  # a paste time
+        "image(20200314-101112).png",  # No registered maker establishes what these digits mean.
         "1696150000000.jpg",  # an epoch save time
         "20201332_101112.jpg",  # month 13 is not a moment
         "18500101_101112.jpg",  # before any camera in this registry
-        "PXL_20230102_030405678.jpg",  # a Pixel name states UTC, and the registry has no clock basis
         "IMG12-20230115_123456.jpg",  # a number inside a name is the maker's own shape, never a set number
         "holiday.jpg",
         "",
@@ -60,6 +58,20 @@ def test_a_shipped_format_reads_the_time_a_name_states(vault, name, time, format
 )
 def test_a_name_that_states_no_capture_time_yields_nothing(vault, name):
     assert capture_dates.from_file_name(vault, name) is None
+
+
+@pytest.mark.parametrize(
+    ("name", "time", "day", "basis"),
+    [
+        ("PXL_20230102_000405678.jpg", "2023-01-02T00:04:05Z", "2023-01-02", "utc"),
+        ("Screen Shot 2023-01-02 at 12.04.05 AM.png", "2023-01-02T00:04:05", "2023-01-02", "local"),
+        ("Screenshot 2023-01-02 110405.png", "2023-01-02T11:04:05", "2023-01-02", "local"),
+        ("IMG-20200314-WA0001.jpg", None, "2020-03-14", "local"),
+    ],
+)
+def test_new_maker_formats_keep_what_the_clock_or_save_name_states(vault, name, time, day, basis):
+    found = capture_dates.from_file_name(vault, name)
+    assert (found.time, found.date, found.basis) == (time, day, basis)
 
 
 def test_a_name_beyond_next_year_is_not_a_capture_time(vault):
@@ -123,14 +135,14 @@ def test_each_source_is_written_by_its_own_producer_and_carries_the_pack_class()
 
 
 def _sidecar(**facts) -> str:
-    from exomem import preserve
-    from exomem.capture_metadata import CaptureFacts
+    from evermatter import preserve
+    from evermatter.capture_metadata import CaptureFacts
 
     return preserve.set_capture_fields("---\ntitle: x\n---\nbody\n", CaptureFacts(**facts))
 
 
 def _stated(content: str) -> dict:
-    from exomem.vault import parse_frontmatter
+    from evermatter.vault import parse_frontmatter
 
     return {key: value for key, value in parse_frontmatter(content)[0].items() if key.startswith("capture_")}
 
@@ -142,8 +154,8 @@ MATCHED = {
 
 
 def test_a_re_read_that_states_no_date_keeps_a_date_recovered_from_a_matched_original():
-    from exomem import preserve
-    from exomem.capture_metadata import CaptureFacts
+    from evermatter import preserve
+    from evermatter.capture_metadata import CaptureFacts
 
     recovered = _sidecar(**MATCHED)
 
@@ -154,8 +166,8 @@ def test_a_re_read_that_states_no_date_keeps_a_date_recovered_from_a_matched_ori
 
 
 def test_a_re_read_that_states_a_camera_date_replaces_a_date_recovered_from_a_matched_original():
-    from exomem import preserve
-    from exomem.capture_metadata import CaptureFacts
+    from evermatter import preserve
+    from evermatter.capture_metadata import CaptureFacts
 
     camera = CaptureFacts(time="2020-01-02T03:04:05", date="2020-01-02", date_source="camera-exif")
 
@@ -167,8 +179,8 @@ def test_a_re_read_that_states_a_camera_date_replaces_a_date_recovered_from_a_ma
 
 
 def test_a_file_name_date_never_replaces_a_date_recovered_from_a_matched_original():
-    from exomem import preserve
-    from exomem.capture_metadata import CaptureFacts
+    from evermatter import preserve
+    from evermatter.capture_metadata import CaptureFacts
 
     named = CaptureFacts(time="2020-01-02T03:04:05", date="2020-01-02", date_source="file-name")
 
@@ -178,8 +190,8 @@ def test_a_file_name_date_never_replaces_a_date_recovered_from_a_matched_origina
 
 
 def test_a_re_read_replaces_a_file_name_date_because_the_file_still_states_it():
-    from exomem import preserve
-    from exomem.capture_metadata import CaptureFacts
+    from evermatter import preserve
+    from evermatter.capture_metadata import CaptureFacts
 
     named = _sidecar(time="2020-01-02T03:04:05", date="2020-01-02", date_source="file-name")
 

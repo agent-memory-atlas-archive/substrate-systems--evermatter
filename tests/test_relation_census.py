@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from memory_measurement import run_in_fresh_process
 
-from exomem import (
+from evermatter import (
     commands,
     doctor,
     epistemic_graph,
@@ -17,9 +17,9 @@ from exomem import (
     relation_registry,
     semantic_units,
 )
-from exomem.__main__ import main
-from exomem.governance import egress
-from exomem.governance.principal import (
+from evermatter.__main__ import main
+from evermatter.governance import egress
+from evermatter.governance.principal import (
     RequestPrincipal,
     library_scope,
     owner_principal,
@@ -157,6 +157,24 @@ def census_vault(tmp_path: Path) -> Path:
     return _built(_seed_census_vault(tmp_path / "vault"))
 
 
+def test_census_counts_derived_mentions_outside_authored_coverage(census_vault: Path) -> None:
+    entity = "Knowledge Base/Entities/Libraries/Cinder Ledger.md"
+    _write(census_vault, entity, _page(
+        "entity", "Cinder Ledger", "A library.", extra="entity_type: library\nstatus: active\n",
+    ))
+    rel = f"{NOTES}/quiet.md"
+    _write(census_vault, rel, _page("insight", "Quiet Note", "The library released a correction."))
+    before = relation_census.census(_built(census_vault))["metrics"]
+    _write(census_vault, rel, _page("insight", "Quiet Note", "Cinder Ledger released a correction."))
+    after = relation_census.census(_built(census_vault))["metrics"]
+
+    assert before["derived_name_mentions"] == 0
+    assert after["derived_name_mentions"] == 1
+    assert after["authored_edges"] == before["authored_edges"]
+    assert after["typed_coverage"] == before["typed_coverage"]
+    assert after["disconnected"] == before["disconnected"]
+
+
 def test_raw_write_does_not_change_external_census_freshness(census_vault: Path) -> None:
     """A content-scoped census must not expose hidden whole-vault write increments."""
     guest = RequestPrincipal("principal:" + "ab" * 32, surface="mcp", issuer_family="mcp-oauth:synthetic")
@@ -276,6 +294,25 @@ def test_entity_coverage_counts_persons_linked_only_by_relates_to(census_vault: 
         "persons_without_affiliation": 1,
         "without_inbound": 1,
     }
+
+
+def test_a_promoted_child_of_person_counts_as_a_person(tmp_path: Path) -> None:
+    vault = _seed_census_vault(tmp_path / "vault")
+    _write(
+        vault,
+        "Knowledge Base/_Schema/entity-types.yaml",
+        "schema_version: 1\nentity_types:\n  colleague:\n    folder: Colleagues\n"
+        "    label: Colleague\n    aliases: []\n    capture_guidance: A person met through work.\n"
+        "    parent: person\n",
+    )
+    _write(
+        vault,
+        "Knowledge Base/Entities/Colleagues/quill-example.md",
+        "---\ntype: entity\nentity_type: colleague\n---\n# Quill Example\n\nPlain.\n",
+    )
+    result = relation_census.census(_built(vault))
+
+    assert result["metrics"]["entity_coverage"]["persons"] == 2
 
 
 def _seed_check_vault(vault: Path) -> Path:
@@ -492,8 +529,8 @@ def _withhold(vault: Path) -> None:
 
 
 def _reset_governance_caches() -> None:
-    from exomem import find as find_module
-    from exomem.governance import membership, policy
+    from evermatter import find as find_module
+    from evermatter.governance import membership, policy
 
     policy._CACHE.clear()
     membership.clear_memo()
@@ -680,7 +717,7 @@ def test_policy_blocked_is_the_owners_alone_and_decided_after_the_audience(
     """A governed policy that does not compile is `policy_blocked` for the owner.
     Every other caller is refused on its audience first, so its answer is the
     same whether or not the policy compiles, and nothing is read for it."""
-    from exomem.governance import policy
+    from evermatter.governance import policy
 
     vaults = {}
     for name, compiles in (("compiles", True), ("broken", False)):
@@ -795,7 +832,7 @@ def test_unavailable_graph_reports_unavailable_not_zero(
     assert not epistemic_graph.sidecar_path(unbuilt).exists()
 
     built = _built(_seed_census_vault(tmp_path / "built"))
-    monkeypatch.setenv("EXOMEM_DISABLE_GRAPH_INDEX", "1")
+    monkeypatch.setenv("EVERMATTER_DISABLE_GRAPH_INDEX", "1")
     disabled = commands.op_schema_memory(built, operation="census", subject="relations")
     assert disabled["available"] is False
     assert "metrics" not in disabled
@@ -834,7 +871,7 @@ def test_census_operation_accepts_only_detail_and_date_scope(census_vault: Path)
 def test_cli_census_reads_the_local_snapshot_without_a_service(
     census_vault: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.delenv("EXOMEM_REST_API_KEY", raising=False)
+    monkeypatch.delenv("EVERMATTER_REST_API_KEY", raising=False)
 
     exit_code = main(["relations", "census", "--json", "--vault", str(census_vault)])
 
@@ -850,7 +887,7 @@ def test_cli_local_census_binds_the_owner_on_a_governed_vault(
     _visible_only, with_secret = _governed_twins(tmp_path)
     _withhold(with_secret)
     _reset_governance_caches()
-    monkeypatch.delenv("EXOMEM_REST_API_KEY", raising=False)
+    monkeypatch.delenv("EVERMATTER_REST_API_KEY", raising=False)
     with library_scope():
         expected = relation_census.census(with_secret)
 
@@ -870,7 +907,7 @@ def test_cli_notes_a_refused_rest_key_before_reading_locally(
     def refused(_detail: str) -> dict:
         raise relation_census.ServiceKeyRefused(401)
 
-    monkeypatch.setenv("EXOMEM_VAULT_PATH", str(census_vault))
+    monkeypatch.setenv("EVERMATTER_VAULT_PATH", str(census_vault))
     monkeypatch.setattr(relation_census, "service_census", refused)
 
     exit_code = main(["relations", "census", "--json"])
@@ -912,12 +949,12 @@ def test_service_census_falls_back_on_any_service_failure(
 ) -> None:
     import httpx
 
-    from exomem import install_info
+    from evermatter import install_info
 
-    monkeypatch.delenv("EXOMEM_REST_API_KEY", raising=False)
+    monkeypatch.delenv("EVERMATTER_REST_API_KEY", raising=False)
     assert relation_census.service_census("counts") is None
 
-    monkeypatch.setenv("EXOMEM_REST_API_KEY", "synthetic-key")
+    monkeypatch.setenv("EVERMATTER_REST_API_KEY", "synthetic-key")
     monkeypatch.setattr(
         install_info, "report", lambda: {"managed_service_target": "http://127.0.0.1:9"}
     )

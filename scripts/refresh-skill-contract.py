@@ -12,7 +12,15 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
-from exomem import read_next_action, semantic_authoring, vault_skills, workflow_skills  # noqa: E402
+from evermatter import (  # noqa: E402
+    activation_conventions,
+    domain_registers,
+    read_next_action,
+    repository_identity,
+    semantic_authoring,
+    vault_skills,
+    workflow_skills,
+)
 
 
 def main() -> None:
@@ -27,7 +35,7 @@ def main() -> None:
     changes = {}
     for target in targets:
         text = target.read_text(encoding="utf-8")
-        start = text.index("<!-- exomem-semantic-authoring:")
+        start = text.index("<!-- evermatter-semantic-authoring:")
         changes[target] = text[:start] + concise
     doc = REPO_ROOT / "docs" / "semantic-language.md"
     text = doc.read_text(encoding="utf-8")
@@ -36,7 +44,7 @@ def main() -> None:
     before, block = text.split(start, 1)
     _, after = block.split(end, 1)
     changes[doc] = before + start + concise + end + after
-    hook = REPO_ROOT / "src/exomem/_hooks/exomem_retrieve_nudge.py"
+    hook = REPO_ROOT / "src/evermatter/_hooks/evermatter_retrieve_nudge.py"
     text = hook.read_text(encoding="utf-8")
     start = "# BEGIN GENERATED RECALL COMPATIBILITY\n"
     end = "# END GENERATED RECALL COMPATIBILITY"
@@ -49,7 +57,46 @@ def main() -> None:
         f"_COMPAT_NEXT_ACTION = {pprint.pformat(moves, width=100)}\n"
         f"KIND_SKILL = {vault_skills.KIND_SKILL!r}\n\n\n{lead_label}"
     )
-    changes[hook] = before + start + compatibility + end + after
+    hook_text = before + start + compatibility + end + after
+    start = "# BEGIN GENERATED DOMAIN REGISTER DISPLAY\n"
+    end = "# END GENERATED DOMAIN REGISTER DISPLAY"
+    before, rest = hook_text.split(start, 1)
+    _, after = rest.split(end, 1)
+    _, register_limit = activation_conventions.BUDGET_BOUNDS["domain_registers_max_chars"]
+    register_display = (
+        f"_REGISTERS_MAX_CHARS = {register_limit}\n"
+        f"_REGISTERS_HEADER = {domain_registers.DISPLAY_HEADER!r}\n"
+        f"_REGISTERS_STALE_NOTICE = {domain_registers.STALE_NOTICE!r}\n\n\n"
+        f"{inspect.getsource(domain_registers.register_line)}"
+    )
+    hook_text = before + start + register_display + end + after
+    start = "# BEGIN GENERATED REPOSITORY KEY\n"
+    end = "# END GENERATED REPOSITORY KEY"
+    before, rest = hook_text.split(start, 1)
+    _, after = rest.split(end, 1)
+    # The hook derives the repository key without the installed package: embed the package's own functions.
+    repository_key = (
+        f"REPOSITORY_KEY_LABEL = {repository_identity.REPOSITORY_KEY_LABEL!r}\n"
+        f"REPOSITORY_KEY_HEX = {repository_identity.REPOSITORY_KEY_HEX}\n"
+        # Keeps its bytes: stored or signed data derives from the workspace key, so the rename never changes it.
+        f"WORKSPACE_KEY_LABEL = {repository_identity.WORKSPACE_KEY_LABEL!r}\n"
+        f"WORKSPACE_KEY_HEX = {repository_identity.WORKSPACE_KEY_HEX}\n"
+        f"_GIT_CONFIG_MAX_BYTES = {repository_identity._GIT_CONFIG_MAX_BYTES}\n\n\n"  # noqa: SLF001
+        + "\n\n".join(
+            inspect.getsource(function)
+            for function in (
+                repository_identity.normalise_remote,
+                repository_identity.repository_key,
+                repository_identity.workspace_root,
+                repository_identity.workspace_key,
+                repository_identity._read_regular,  # noqa: SLF001
+                repository_identity._git_config_path,  # noqa: SLF001
+                repository_identity.origin_remote,
+                repository_identity.repository_key_for,
+            )
+        )
+    )
+    changes[hook] = before + start + repository_key + end + after
     stale = [path for path, text in changes.items() if path.read_text(encoding="utf-8") != text]
     if args.check:
         if stale:

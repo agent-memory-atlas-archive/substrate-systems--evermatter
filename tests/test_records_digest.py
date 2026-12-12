@@ -9,7 +9,7 @@ tests. Data is invented.
 from __future__ import annotations
 
 import importlib.util
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 import pytest
@@ -17,16 +17,25 @@ import test_subject_records as ledgers
 from test_activate_context_maps import _activate
 from test_activation_conventions import _override
 from test_collection_row_references import path
+from test_collection_store_writer import create, manifest_path
 from test_collection_store_writer import store as store  # noqa: F401
 from test_context_catalogue import _built
 from test_governance_egress import _external, write_rule, write_scope
 from test_subject_records import LEDGER, hide_rows
-from test_working_set_index import _seed_structure
+from test_working_set_index import _seed_planning, _seed_structure
 
-from exomem import call_spans, commands, records_digest, records_rows, request_budget
-from exomem import structured_collections as collections
-from exomem.governance.principal import owner_principal, request_scope
-from exomem.query_engine import route, runtime
+from evermatter import (
+    call_spans,
+    commands,
+    recall_summary,
+    records_digest,
+    records_rows,
+    request_budget,
+)
+from evermatter import structured_collections as collections
+from evermatter.collection_store import reader_gate
+from evermatter.governance.principal import owner_principal, request_scope
+from evermatter.query_engine import route, runtime
 
 DEPOT = "6f0f2b4c-1d3f-4a71-9c3d-2f9b5d2a7c11"
 DEPOT_PATH = "Knowledge Base/Records/Depot Stock/_collection.md"
@@ -59,7 +68,8 @@ def entry_of(packet, title):
 
 
 def lead(*, match="resolved", evidence=("exact_alias",), manifest=LEDGER_PATH, ref=LEDGER_REF, title="Tab"):
-    return {"kind": "collection", "title": title, "path": manifest, "ref": ref, "match": match,
+    return {"kind": "collection", "collection_profile": "records",
+            "title": title, "path": manifest, "ref": ref, "match": match,
             "evidence": list(evidence)}
 
 
@@ -77,8 +87,8 @@ def digest(root, packet, reads=None, *, principal=None, **kwargs):
 def _hook():
     """The hook as Claude Code runs it: a standalone script, loaded from the file the plugin ships."""
     spec = importlib.util.spec_from_file_location(
-        "exomem_retrieve_nudge_records_under_test",
-        Path(records_digest.__file__).parent / "_hooks/exomem_retrieve_nudge.py")
+        "evermatter_retrieve_nudge_records_under_test",
+        Path(records_digest.__file__).parent / "_hooks/evermatter_retrieve_nudge.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -89,7 +99,7 @@ def _hook():
 
 def test_a_turn_naming_a_collection_gets_its_newest_rows_with_their_read_time_and_call(vault, monkeypatch):
     """The failure this catches: the agent told to "query it" and answering a status question with "I don't know"."""
-    monkeypatch.setenv("EXOMEM_ACTIVATION_PACKET", "maps")
+    monkeypatch.setenv("EVERMATTER_ACTIVATION_PACKET", "maps")
     depot(vault)
     packet = _activate(vault, turn="Depot stock")
     entry = entry_of(packet, "Depot stock")
@@ -109,7 +119,7 @@ def test_a_turn_naming_a_collection_gets_its_newest_rows_with_their_read_time_an
 
 def test_a_weak_lexical_match_gets_a_header_and_the_call_and_no_rows(vault, monkeypatch):
     """A turn that only brushes a collection must not serve its rows as if the turn had asked for them."""
-    monkeypatch.setenv("EXOMEM_ACTIVATION_PACKET", "maps")
+    monkeypatch.setenv("EVERMATTER_ACTIVATION_PACKET", "maps")
     depot(vault)
     packet = _activate(vault, turn="check the depot")
     [item] = [lead for lead in packet["turn_slice"]["items"] if lead.get("kind") == "collection"]
@@ -119,22 +129,38 @@ def test_a_weak_lexical_match_gets_a_header_and_the_call_and_no_rows(vault, monk
     assert "Read it with: record_memory(action='query'" in entry["summary"]
 
 
+def test_a_planning_collection_in_the_map_has_a_read_route_in_the_hook(vault):
+    planning_path = _seed_planning(vault)
+    _built(vault).close()
+    _activate(vault, turn="Planning work", max_chars=8000)
+    packet = _activate(vault, turn="Planning work", max_chars=8000)
+    [item] = [
+        item for item in packet["map"]["items"]
+        if item.get("path") == planning_path and item["kind"] == "collection"
+    ]
+    text, _ = _hook()._format_map_block(packet["map"], 8000, "")
+    assert item["collection_profile"] == "planning"
+    assert f"read current items with {item['collection_read_tool']}" in text
+    assert item["collection_read_tool"] != "query_records"
+    assert "records" not in packet
+
+
 def test_a_turn_that_reaches_no_collection_carries_no_records_block(vault, monkeypatch):
     """The block costs nothing on the turns that never mention a collection."""
-    monkeypatch.setenv("EXOMEM_ACTIVATION_PACKET", "maps")
+    monkeypatch.setenv("EVERMATTER_ACTIVATION_PACKET", "maps")
     depot(vault)
     assert "records" not in _activate(vault, turn="What are the Cargo Sled constraints?")
 
 
 def test_a_vault_can_turn_the_block_off_with_a_zero_collection_cap(vault, monkeypatch):
-    monkeypatch.setenv("EXOMEM_ACTIVATION_PACKET", "maps")
+    monkeypatch.setenv("EVERMATTER_ACTIVATION_PACKET", "maps")
     depot(vault)
     _override(vault, {"schema_version": 1, "budgets": {"records_max_collections": 0}})
     assert "records" not in _activate(vault, turn="Depot stock")
 
 
 def test_the_registry_sets_how_many_rows_a_collection_shows(vault, monkeypatch):
-    monkeypatch.setenv("EXOMEM_ACTIVATION_PACKET", "maps")
+    monkeypatch.setenv("EVERMATTER_ACTIVATION_PACKET", "maps")
     depot(vault)
     _override(vault, {"schema_version": 1, "budgets": {"records_rows": 2}})
     entry = entry_of(_activate(vault, turn="Depot stock"), "Depot stock")
@@ -144,7 +170,7 @@ def test_the_registry_sets_how_many_rows_a_collection_shows(vault, monkeypatch):
 
 def test_a_collection_with_no_date_is_a_header_because_a_file_has_no_last_write_to_order_by(vault, monkeypatch):
     """The failure this catches: serving arbitrary rows as "the newest" from a collection nothing orders."""
-    monkeypatch.setenv("EXOMEM_ACTIVATION_PACKET", "maps")
+    monkeypatch.setenv("EVERMATTER_ACTIVATION_PACKET", "maps")
     depot(vault)
     manifest = vault / DEPOT_PATH
     manifest.write_text(manifest.read_text().replace("    observed_on:\n      type: date\n", "    observed_on:\n      type: string\n"))
@@ -154,7 +180,7 @@ def test_a_collection_with_no_date_is_a_header_because_a_file_has_no_last_write_
 
 def test_a_directory_past_the_scan_bound_is_a_header_and_is_never_opened(vault, monkeypatch):
     """A big file collection costs a directory count, not a read of every item."""
-    monkeypatch.setenv("EXOMEM_ACTIVATION_PACKET", "maps")
+    monkeypatch.setenv("EVERMATTER_ACTIVATION_PACKET", "maps")
     depot(vault)
     _override(vault, {"schema_version": 1, "budgets": {"records_scan_rows": 5}})
     entry = entry_of(_activate(vault, turn="Depot stock"), "Depot stock")
@@ -198,7 +224,7 @@ def test_a_collection_the_caller_may_not_read_has_no_entry_and_no_title(vault, e
 
 def test_the_block_is_timed_as_its_own_span(vault, monkeypatch):
     """The span is the production instrument for the block's latency."""
-    monkeypatch.setenv("EXOMEM_ACTIVATION_PACKET", "maps")
+    monkeypatch.setenv("EVERMATTER_ACTIVATION_PACKET", "maps")
     depot(vault)
     token = call_spans.MCP_CALL_TOKEN.set("records-digest-span")
     try:
@@ -272,7 +298,9 @@ def test_a_link_in_the_natural_key_serves_the_record_ref_in_place_of_the_key(sto
     entry = tab(digest(store.root, packet_of(lead())))
     refs = [row["ref"] for row in entry["rows"]]
     assert refs[0] == collections.record_ref(LEDGER, ledgers.key("r2"))
-    assert all("key" not in row and row["ref"].startswith("exomem://record/") for row in entry["rows"])
+    assert all(
+        "key" not in row and row["ref"].startswith(collections.RECORD_REF_PREFIX) for row in entry["rows"]
+    )
     # The plain key part stays a value; the link part is never printed.
     assert entry["rows"][0]["values"]["label"] == "r2" and "person" not in entry["rows"][0]["values"]
 
@@ -326,32 +354,38 @@ def test_a_collection_of_text_fields_alone_still_serves_rows_by_last_change(stor
 # --- reader slots, deadlines and the request budget -------------------------------------------------------------
 
 
-def hold_a_reader(build):
-    """Another request's query, holding one of the store's two reader slots."""
-    return runtime.query_snapshot(build.handle.path, limits=runtime.QueryLimits(profile="interactive"))
+def readers_beyond(build, free):
+    """Other requests' queries, holding every reader slot of the store's gate but ``free`` of them."""
+    gate = reader_gate.gate_for(build.handle.path)
+    stack = ExitStack()
+    for _ in range(gate.slots + gate.reserve - free):
+        stack.enter_context(runtime.query_snapshot(build.handle.path, limits=runtime.QueryLimits(profile="interactive")))
+    return stack
 
 
 def test_with_the_other_reader_busy_the_block_says_unavailable_and_never_waits(store, monkeypatch, corpus_cache_on):
     """The failure this catches: recall queuing behind a long query, or an empty block that reads as "no rows"."""
     build = world(store, monkeypatch, indexes=BY_DAY)
-    with hold_a_reader(build):
+    with readers_beyond(build, free=1):  # the block leaves the last slot free, so it cannot take one
         entry = tab(digest(build.root, packet_of(lead())))
     assert entry["state"] == "unavailable" and "rows" not in entry and "busy" in entry["summary"]
     assert records_rows.BUSY in entry["summary"]
 
 
 def test_the_block_leaves_the_last_reader_slot_to_the_agents_own_query(store, monkeypatch, corpus_cache_on):
-    """The failure this catches: recall filling both slots, so the query it tells the agent to run is refused."""
+    """The failure this catches: recall filling every slot, so the query it tells the agent to run is refused."""
     build = world(store, monkeypatch, indexes=BY_DAY)
     limits = runtime.QueryLimits(profile="records")
-    with records_digest.open_reads(build.root) as reads, reads.session(build.root):
+    gate = reader_gate.gate_for(build.handle.path)
+    with readers_beyond(build, free=2), records_digest.open_reads(build.root) as reads, reads.session(build.root):
         with runtime.query_snapshot(build.handle.path, limits=limits):  # the agent's query gets the last slot
             with pytest.raises(runtime.QueryError, match="in use"):
                 with runtime.query_snapshot(build.handle.path, limits=limits):
                     pass
-    with runtime.query_snapshot(build.handle.path, limits=limits), \
-            runtime.query_snapshot(build.handle.path, limits=limits):
-        pass  # both slots free again once the request ends
+    assert gate.open_slots() == 0
+    with ExitStack() as every:
+        for _ in range(gate.slots + gate.reserve):
+            every.enter_context(runtime.query_snapshot(build.handle.path, limits=limits))  # all free once it ends
 
 
 def test_a_spent_wall_bound_says_timed_out_for_each_collection_and_serves_no_partial_page(store, monkeypatch,
@@ -398,6 +432,20 @@ def test_a_skipped_block_never_passes_the_reply_character_limit(vault):
     # A limit a few characters under what the block spent: the block must degrade or leave, never overshoot.
     tight = skipped_block(whole["budget"]["used_chars"] - 5)
     assert tight["budget"]["used_chars"] <= tight["budget"]["limit_chars"]
+
+
+def test_a_block_with_no_room_at_all_leaves_a_gap_that_sends_the_agent_to_the_rows(vault):
+    """The failure this catches: rows a turn reached dropped without a word, so the agent answers as if none exist.
+
+    The collection comes as the chosen method, a route the reply's turn-item names never list."""
+    depot(vault)
+    method = {"kind": "collection", "source_ref": depot_lead()["path"], "name": "Depot stock", "selection": "method_fit"}
+    packet = digest(vault, packet_of(task_context={"methods": {"items": [method]}},
+                                     budget={"limit_chars": 6000, "used_chars": 5990}))
+    assert "records" not in packet
+    assert {"role": "records", "reason": "budget"} in packet["missing"]
+    recall_summary.attach(packet)
+    assert any("check query_records" in sentence for sentence in packet["limits"])
 
 
 def test_a_total_the_store_cannot_count_in_time_leaves_the_rows_and_no_zero(store, monkeypatch, corpus_cache_on):
@@ -504,6 +552,16 @@ def test_a_lead_that_is_not_a_collection_gets_no_entry(store, monkeypatch, corpu
     build = world(store, monkeypatch, indexes=BY_DAY)
     page = {"kind": "page", "title": "Tab", "path": LEDGER_PATH, "match": "resolved", "evidence": ["exact_alias"]}
     assert "records" not in digest(build.root, packet_of(page))
+
+
+def test_a_planning_collection_reached_as_a_method_stays_out_of_records(store, monkeypatch, corpus_cache_on):
+    build = world(store, monkeypatch, indexes=BY_DAY)
+    create(store, "planning")
+    packet = packet_of(lead(), task_context={"methods": {"items": [{
+        "kind": "collection", "source_ref": manifest_path("planning"), "title": "Work", "selection": "method_fit",
+    }]}})
+    entries = records(digest(build.root, packet))["entries"]
+    assert [entry["collection"]["title"] for entry in entries] == ["Tab"]
 
 
 def test_strong_collections_beyond_the_cap_are_counted_by_title_and_not_read(store, monkeypatch, corpus_cache_on):
@@ -636,7 +694,7 @@ def test_the_hook_cuts_whole_collections_and_counts_the_ones_it_dropped(store, m
 def test_a_collection_the_block_could_not_read_reaches_the_hook_with_its_state_and_the_call(store, monkeypatch,
                                                                                          corpus_cache_on):
     build = world(store, monkeypatch, indexes=BY_DAY)
-    with hold_a_reader(build):
+    with readers_beyond(build, free=1):
         block = records(digest(build.root, packet_of(lead())))
     reason, line = _hook()._format_records_block(block, 6000).splitlines()
     assert reason.startswith("- records (unavailable): ")

@@ -66,6 +66,8 @@ from dataclasses import asdict, dataclass
 from datetime import date
 from pathlib import Path
 
+from evermatter.env_compat import SETTING_PREFIXES
+
 FIXTURE_SET_ID = "context-activation-fixtures-v1"
 CORPUS_ID = "context-activation-corpus-v5"
 
@@ -911,9 +913,9 @@ def _page(
 def _register_corpus_vocabulary(root: Path) -> None:
     """Register the corpus's categories and route them to roles (amendment A1)."""
 
-    from exomem import context_roles, semantic_language_registry
-    from exomem.commands import op_schema_memory
-    from exomem.governance.principal import library_scope
+    from evermatter import context_roles, semantic_language_registry
+    from evermatter.commands import op_schema_memory
+    from evermatter.governance.principal import library_scope
 
     current = semantic_language_registry.load_registry(root)
     with library_scope():
@@ -1087,6 +1089,10 @@ def _logical_corpus_hash(
     corpora with the same seed remain comparable.
     """
 
+    from evermatter import memory_refs
+
+    # Either identity key holds a page's id, so the digest drops whichever line the page carries.
+    identity_keys = "|".join(map(re.escape, memory_refs.IDENTITY_KEYS))
     pages: list[tuple[str, str]] = []
     for path in sorted(root.rglob("*.md")):
         relative = path.relative_to(root).as_posix()
@@ -1104,7 +1110,7 @@ def _logical_corpus_hash(
         if match:
             governed_type = match.group(1).strip()
         if governed_type in {"entity", "failure", "insight", "pattern"}:
-            text = re.sub(r"(?m)^exomem_id:\s*[^\n]+\n", "", text, count=1)
+            text = re.sub(rf"(?m)^(?:{identity_keys}):\s*[^\n]+\n", "", text, count=1)
         if governed_type == "note" and re.search(r"(?m)^tags:.*\bresource\b", frontmatter):
             text = re.sub(r"(?m)^(?:created|updated):\s*[^\n]+\n", "", text)
         text = re.sub(r"(?m)^(?:plan|record)_audit:\s*[^\n]+\n", "", text)
@@ -1153,7 +1159,7 @@ def _source_snapshot_digest(root: Path, paths: Iterable[str]) -> str:
 
 
 def _page_frontmatter(root: Path, relative: str) -> dict[str, object]:
-    from exomem import vault
+    from evermatter import vault
 
     path = root / relative
     try:
@@ -1204,7 +1210,7 @@ def _read_declared_projection(
         as_of = str(frontmatter.get("updated") or "")
         snapshot_paths = (source_path,)
     elif declaration.source_kind == "records":
-        from exomem import record_governance, structured_collections
+        from evermatter import record_governance, structured_collections
 
         collection = structured_collections.load_manifest(root, source_path)
         if collection.path != source_path:
@@ -1378,7 +1384,7 @@ def _compiled_note(
 ) -> str:
     """Create one fixture note through the canonical compiled-note writer."""
 
-    from exomem import note
+    from evermatter import note
 
     tag_text = "" if not tags else " " + " ".join(f"#{tag}" for tag in tags)
     body = (
@@ -1416,7 +1422,7 @@ def _compiled_note(
 def _replace_note(root: Path, *, old_path: str, title: str, slug: str, observation: str) -> str:
     """Supersede one fixture note through the reviewed canonical writer."""
 
-    from exomem import replace
+    from evermatter import replace
 
     arguments = {
         "vault_root": root,
@@ -1458,7 +1464,7 @@ def _entity(
 ) -> str:
     """Create one person fixture through the canonical entity writer."""
 
-    from exomem import link
+    from evermatter import link
 
     return link.link(
         root,
@@ -1482,7 +1488,7 @@ def _governed_resource(
 ) -> str:
     """Create one curated resource through the supported generic writer."""
 
-    from exomem.commands import op_manage_memory_file
+    from evermatter.commands import op_manage_memory_file
 
     tag_text = " ".join(f"#{tag}" for tag in tags)
     content = (
@@ -1554,7 +1560,7 @@ def _create_records_collection(
 ) -> str:
     """Create and populate Records through the public product command."""
 
-    from exomem.commands import op_record_memory
+    from evermatter.commands import op_record_memory
 
     op_record_memory(
         root,
@@ -1641,7 +1647,7 @@ def _create_planning_item(
 ) -> str:
     """Create one collection and item through the canonical Planning writer."""
 
-    from exomem import planning
+    from evermatter import planning
 
     planning.create_collection(
         root,
@@ -1714,10 +1720,10 @@ def _build_corpus_in_process(
     ``design.md`` recorded against the real vault (2026-09-16 reproduction).
     """
 
-    from exomem.init import init_vault
+    from evermatter.init import init_vault
 
     root = Path(root)
-    init_vault(root)
+    init_vault(root, vault_layout="nested")
     _register_corpus_vocabulary(root)
     rng = random.Random(seed)
     key_to_path: dict[str, str] = {}
@@ -2137,7 +2143,7 @@ def build_corpus(
         )
 
         environment = {
-            key: value for key, value in os.environ.items() if not key.startswith("EXOMEM_")
+            key: value for key, value in os.environ.items() if not key.startswith(SETTING_PREFIXES)
         }
         inherited_pythonpath = environment.get("PYTHONPATH", "")
         environment.update(
@@ -2151,16 +2157,16 @@ def build_corpus(
                     )
                     if path
                 ),
-                "EXOMEM_STATE_ROOT": str(paths["state"]),
-                "EXOMEM_CONFIG_PATH": str(paths["config"]),
-                "EXOMEM_LOG_DIR": str(paths["logs"]),
-                "EXOMEM_CALL_LEDGER_DIR": str(paths["call_ledger"]),
-                "EXOMEM_WRITER_LEASE_STATE_DIR": str(paths["writer_lease"]),
-                "EXOMEM_LEASE_COORDINATOR_DB": str(paths["lease_db"]),
-                "EXOMEM_VAULT_PATH": str(root),
-                "EXOMEM_DISABLE_EMBEDDINGS": "1",
-                "EXOMEM_DISABLE_GRAPH_DRAIN": "1",
-                "EXOMEM_DISABLE_GRAPH_SCHEDULING": "1",
+                "EVERMATTER_STATE_ROOT": str(paths["state"]),
+                "EVERMATTER_CONFIG_PATH": str(paths["config"]),
+                "EVERMATTER_LOG_DIR": str(paths["logs"]),
+                "EVERMATTER_CALL_LEDGER_DIR": str(paths["call_ledger"]),
+                "EVERMATTER_WRITER_LEASE_STATE_DIR": str(paths["writer_lease"]),
+                "EVERMATTER_LEASE_COORDINATOR_DB": str(paths["lease_db"]),
+                "EVERMATTER_VAULT_PATH": str(root),
+                "EVERMATTER_DISABLE_EMBEDDINGS": "1",
+                "EVERMATTER_DISABLE_GRAPH_DRAIN": "1",
+                "EVERMATTER_DISABLE_GRAPH_SCHEDULING": "1",
                 "XDG_STATE_HOME": str(paths["xdg_state"]),
                 "TMPDIR": str(paths["tmp"]),
             }

@@ -9,15 +9,17 @@ current.
 
 from __future__ import annotations
 
+import sqlite3
 import threading
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 from conftest import _drain_background_threads
 from test_working_set_index import _seed_planning
 
-from exomem import context_catalogue as cc
-from exomem import (
+from evermatter import context_catalogue as cc
+from evermatter import (
     episode_capture,
     episode_memory,
     epistemic_graph,
@@ -25,7 +27,7 @@ from exomem import (
     working_set_index,
     working_set_runtime,
 )
-from exomem.governance import principal
+from evermatter.governance import principal
 
 KB = "Knowledge Base"
 INSIGHTS = f"{KB}/Notes/Insights"
@@ -100,7 +102,11 @@ def _anchors(vault: Path) -> None:
 
 
 def _built(vault: Path) -> cc.ContextCatalogue:
-    _graph(vault)
+    from evermatter.vault_store import mode
+
+    # Store-mode writes already derive the graph that the catalogue reads.
+    if not mode.store_mode_active(vault):
+        _graph(vault)
     working_set_index.WorkingSetIndex(vault).rebuild()
     catalogue = cc.ContextCatalogue(vault)
     catalogue.rebuild()
@@ -138,6 +144,24 @@ def test_a_page_joins_a_topic_only_by_the_declarations_the_spec_names(vault: Pat
     }
     assert dict(joined.unresolved_project_domains) == {"fleet-ops": ("no-such-domain",)}
     assert topics["fleet-notes"] == ("fleet",)
+
+
+def test_an_existing_catalogue_rederives_the_profile_of_its_collections(vault: Path) -> None:
+    _seed(vault)
+    planning_path = _seed_planning(vault)
+    catalogue = _built(vault)
+    catalogue.close()
+    with closing(sqlite3.connect(catalogue.path)) as conn, conn:
+        conn.execute("ALTER TABLE entries DROP COLUMN collection_profile")
+        # Older entry digests predate the profile field as well.
+        conn.execute("UPDATE entries SET entry_digest = 'previous format' WHERE path = ?", (planning_path,))
+
+    with closing(cc.ContextCatalogue(vault)) as upgraded:
+        assert planning_path in upgraded.pending()
+        upgraded.update([])
+        collection, = upgraded.entries_by_id([planning_path])
+        assert planning_path not in upgraded.pending()
+        assert collection.collection_profile == "planning"
 
 
 def test_an_incremental_update_equals_a_fresh_build_after_every_kind_of_edit(vault: Path, tmp_path: Path) -> None:
@@ -224,7 +248,7 @@ def test_an_incremental_update_equals_a_fresh_build_after_every_kind_of_edit(vau
 
 
 def _source_schema(vault: Path):
-    from exomem import schema
+    from evermatter import schema
 
     return schema.load_source_schema(vault)
 
@@ -244,7 +268,7 @@ def test_a_description_serves_no_part_of_a_page_it_links_to(vault: Path) -> None
 
 def test_the_kill_switch_builds_and_reads_nothing(vault: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     _seed(vault)
-    monkeypatch.setenv("EXOMEM_DISABLE_WORKING_SET", "1")
+    monkeypatch.setenv("EVERMATTER_DISABLE_WORKING_SET", "1")
 
     state, catalogue, stale = cc.ensure(vault)
 

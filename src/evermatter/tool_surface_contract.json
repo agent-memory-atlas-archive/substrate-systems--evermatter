@@ -1,0 +1,16 @@
+{
+  "contract_version": 1,
+  "fields": [
+    "name",
+    "title",
+    "description",
+    "inputSchema",
+    "outputSchema",
+    "icons",
+    "annotations",
+    "meta",
+    "execution"
+  ],
+  "tool_count": 25,
+  "sha256": "5698f969d3d149ca02d501a40190fbf14b9b06af1bb948ade96ec4393e0bc11c"
+}

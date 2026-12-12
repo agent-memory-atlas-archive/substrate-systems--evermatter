@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from exomem import capture_metadata
+from evermatter import capture_metadata
 
 pytestmark = pytest.mark.frame_codecs
 
@@ -16,7 +16,7 @@ pytestmark = pytest.mark.frame_codecs
 def _jpeg(
     path: Path, *, original: str | None = None, offset: str | None = None, modified: str | None = None,
     gps: dict[int, object] | None = None, make: str | None = None, model: str | None = None,
-    size: tuple[int, int] = (40, 30),
+    size: tuple[int, int] = (40, 30), xmp: bytes | None = None,
 ) -> Path:
     from PIL import Image
 
@@ -35,7 +35,7 @@ def _jpeg(
     place = exif.get_ifd(0x8825)
     for tag, value in (gps or {}).items():
         place[tag] = value
-    Image.new("RGB", size, (30, 90, 160)).save(path, "JPEG", exif=exif)
+    Image.new("RGB", size, (30, 90, 160)).save(path, "JPEG", exif=exif, xmp=xmp)
     return path
 
 
@@ -67,6 +67,67 @@ def test_a_photo_without_an_offset_records_the_local_time_as_the_camera_wrote_it
     photo = _jpeg(tmp_path / "old.jpg", original="2012:12:25 23:59:58")
 
     assert capture_metadata.read(photo, "image").fields()["capture_time"] == "2012-12-25T23:59:58"
+
+
+def test_gps_time_without_a_position_keeps_utc(tmp_path):
+    photo = _jpeg(tmp_path / "gps.jpg", gps={7: (0.0, 4.0, 38.5), 29: "2023:01:02"})
+
+    fields = capture_metadata.read(photo, "image").fields()
+
+    assert fields["capture_time"] == "2023-01-02T00:04:38Z"
+    assert fields["capture_date"] == "2023-01-02"
+    assert fields["capture_date_basis"] == "utc"
+    assert fields["capture_date_source"] == "camera-exif"
+    assert "capture_lat" not in fields
+
+
+def test_xmp_original_date_without_seconds_wins_over_the_xmp_iptc_date(tmp_path):
+    photo = _jpeg(tmp_path / "original.jpg", xmp=b"""
+        <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+                 xmlns:exif="http://ns.adobe.com/exif/1.0/"
+                 xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/">
+          <rdf:Description photoshop:DateCreated="2020-03-14T05:06:07">
+            <exif:DateTimeOriginal>2020-03-15T12:15+02:00</exif:DateTimeOriginal>
+          </rdf:Description>
+        </rdf:RDF>
+    """)
+
+    fields = capture_metadata.read(photo, "image").fields()
+
+    assert fields["capture_date"] == "2020-03-15"
+    assert fields["capture_date_source"] == "camera-exif"
+    assert "capture_time" not in fields
+
+
+def test_xmp_with_an_invalid_offset_cannot_replace_the_valid_original_date(tmp_path):
+    photo = _jpeg(tmp_path / "source.jpg", xmp=b"""
+        <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+                 xmlns:exif="http://ns.adobe.com/exif/1.0/"
+                 xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/">
+          <rdf:Description exif:DateTimeOriginal="2020-03-15T08:30:10+01:99"
+                           photoshop:DateCreated="2020-03-14T05:06:07+02:00"/>
+        </rdf:RDF>
+    """)
+
+    fields = capture_metadata.read(photo, "image").fields()
+
+    assert fields["capture_date"] == "2020-03-14"
+    assert fields["capture_time"] == "2020-03-14T05:06:07+02:00"
+
+
+def test_iptc_original_date_survives_an_xmp_packet_with_a_dtd(tmp_path):
+    photo = _jpeg(tmp_path / "iptc.jpg", xmp=b'<!DOCTYPE rejected [<!ENTITY x "no">]><rejected>&x;</rejected>')
+    # IPTC IIM date dataset and its Photoshop APP13 resource framing.
+    iim = b"\x1c\x02\x37\x00\x0820200314"
+    app13 = b"Photoshop 3.0\0" + b"8BIM\x04\x04\0\0" + len(iim).to_bytes(4, "big") + iim + b"\0"
+    jpeg = photo.read_bytes()
+    photo.write_bytes(jpeg[:2] + b"\xff\xed" + (len(app13) + 2).to_bytes(2, "big") + app13 + jpeg[2:])
+
+    fields = capture_metadata.read(photo, "image").fields()
+
+    assert fields["capture_date"] == "2020-03-14"
+    assert fields["capture_date_source"] == "camera-exif"
+    assert "capture_time" not in fields
 
 
 def test_a_scan_that_records_only_its_modification_time_has_no_capture_date(tmp_path):
@@ -182,6 +243,20 @@ def test_a_video_with_only_a_utc_creation_time_dates_by_the_utc_day_and_says_so(
     assert fields["capture_date_basis"] == "utc"
 
 
+def test_a_quicktime_video_with_only_an_original_day_stays_at_day_precision(tmp_path):
+    clip = _video(
+        tmp_path / "clip.mov", "mov",
+        {"com.apple.quicktime.creationdate": "2024-06-01", "creation_time": "2024-06-07T23:30:00Z"},
+        flags="use_metadata_tags",
+    )
+
+    fields = capture_metadata.read(clip, "video").fields()
+
+    assert fields["capture_date"] == "2024-06-01"
+    assert fields["capture_date_source"] == "camera-exif"
+    assert "capture_time" not in fields
+
+
 def test_a_video_that_states_no_time_still_states_its_size(tmp_path):
     clip = _video(tmp_path / "plain.mp4", "mp4", {})
 
@@ -252,8 +327,8 @@ def test_a_job_result_with_an_out_of_bounds_value_is_refused():
 
 def _extract_into_sidecar(vault, monkeypatch, original: Path, *, category: str, media_type: str) -> str:
     """Preserve `original`, run the worker's extraction on it with OCR stubbed, and return the sidecar text."""
-    from exomem import extract, media_worker, preserve
-    from exomem.ocr_models import OcrReading
+    from evermatter import extract, media_worker, preserve
+    from evermatter.ocr_models import OcrReading
 
     monkeypatch.setattr(extract, "_ocr_png", lambda _png: OcrReading("", ()))
     monkeypatch.setattr(extract, "_has_audio_stream", lambda _path: False)
@@ -269,7 +344,7 @@ def _extract_into_sidecar(vault, monkeypatch, original: Path, *, category: str, 
 
 
 def test_extraction_writes_exactly_the_stated_fields_into_the_sidecar(vault, tmp_path, monkeypatch):
-    from exomem.vault import parse_frontmatter
+    from evermatter.vault import parse_frontmatter
 
     photo = _jpeg(
         tmp_path / "phone.jpg", original="2024:06:01 14:03:22", offset="+03:00", gps=_HELSINKI,
@@ -287,7 +362,7 @@ def test_extraction_writes_exactly_the_stated_fields_into_the_sidecar(vault, tmp
 
 
 def test_extraction_of_a_scan_records_no_capture_date_and_no_position(vault, tmp_path, monkeypatch):
-    from exomem.vault import parse_frontmatter
+    from evermatter.vault import parse_frontmatter
 
     scan = _jpeg(tmp_path / "scan.jpg", modified="2025:03:09 10:00:00", gps={**_HELSINKI, 9: "V"})
 
@@ -298,8 +373,8 @@ def test_extraction_of_a_scan_records_no_capture_date_and_no_position(vault, tmp
 
 
 def test_extraction_of_a_video_records_its_utc_basis(vault, tmp_path, monkeypatch):
-    from exomem import extract, media_worker, preserve
-    from exomem.vault import parse_frontmatter
+    from evermatter import extract, media_worker, preserve
+    from evermatter.vault import parse_frontmatter
 
     clip = _video(tmp_path / "clip.mp4", "mp4", {"creation_time": "2024-06-01T23:30:00.000000Z"})
     monkeypatch.setattr(
@@ -321,7 +396,7 @@ def test_extraction_of_a_video_records_its_utc_basis(vault, tmp_path, monkeypatc
 
 
 def test_a_photo_that_states_no_time_takes_the_time_its_file_name_states(vault, tmp_path, monkeypatch):
-    from exomem.vault import parse_frontmatter
+    from evermatter.vault import parse_frontmatter
 
     stripped = _jpeg(tmp_path / "20200314_101112.jpg")
 
@@ -334,7 +409,7 @@ def test_a_photo_that_states_no_time_takes_the_time_its_file_name_states(vault, 
 
 
 def test_the_time_a_photo_states_wins_over_the_time_its_file_name_states(vault, tmp_path, monkeypatch):
-    from exomem.vault import parse_frontmatter
+    from evermatter.vault import parse_frontmatter
 
     photo = _jpeg(tmp_path / "20200314_101112.jpg", original="2024:06:01 14:03:22")
 
@@ -353,7 +428,7 @@ def test_the_time_a_photo_states_wins_over_the_time_its_file_name_states(vault, 
     ],
 )
 def test_the_upload_receipt_says_when_an_image_arrives_without_camera_metadata(vault, tmp_path, name, kwargs, noticed):
-    from exomem import preserve
+    from evermatter import preserve
 
     image = _jpeg(tmp_path / name, **kwargs)
 
@@ -368,7 +443,7 @@ def test_a_screenshot_or_diagram_arrives_with_no_notice_to_send_the_original(vau
     """A PNG never carried camera metadata, so telling the user to send the original would be noise."""
     from PIL import Image
 
-    from exomem import preserve
+    from evermatter import preserve
 
     diagram = tmp_path / "diagram.png"
     Image.new("RGB", (64, 48), (200, 30, 30)).save(diagram)

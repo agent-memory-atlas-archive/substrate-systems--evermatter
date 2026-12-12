@@ -11,11 +11,12 @@ closed to the most-restrictive audience — never to the owner and never to OPEN
 from __future__ import annotations
 
 import hashlib
+from dataclasses import asdict
 
 import pytest
 
-from exomem.governance import principal as principal_module
-from exomem.governance.principal import (
+from evermatter.governance import principal as principal_module
+from evermatter.governance.principal import (
     MOST_RESTRICTIVE_AUDIENCE,
     OWNER_AUDIENCE,
     RequestPrincipal,
@@ -123,7 +124,7 @@ def test_stdio_authorization_request_stays_the_local_owner() -> None:
     """The stdio transport binds its own header-less request; that is not HTTP."""
     from fastmcp.server.dependencies import _current_http_request
 
-    from exomem.governance import authorization_transport
+    from evermatter.governance import authorization_transport
 
     request = authorization_transport._StdioAuthorizationRequest(
         authorization_transport.CredentialCarrier.absent()
@@ -285,7 +286,7 @@ def test_every_dispatch_site_binds_a_principal() -> None:
     binding now returns nothing rather than everything — and this names it."""
     import pathlib
 
-    src = pathlib.Path(__file__).resolve().parent.parent / "src" / "exomem"
+    src = pathlib.Path(__file__).resolve().parent.parent / "src" / "evermatter"
     offenders = []
     for path in sorted(src.rglob("*.py")):
         if path.name == "writer_lease.py":
@@ -340,7 +341,7 @@ def test_bind_vault_wrapper_preserves_dispatcher_bound_mcp_principal(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The raw dispatcher is the set-point; wrappers consume trusted context."""
-    from exomem import command_surface
+    from evermatter import command_surface
 
     monkeypatch.setattr(
         principal_module,
@@ -365,8 +366,8 @@ def test_bind_vault_wrapper_preserves_dispatcher_bound_mcp_principal(
 
 
 def test_bind_vault_wrapper_refuses_unbound_stdio_adapter() -> None:
-    from exomem import command_surface
-    from exomem.governance.authorization_request import AuthorizationContextUnavailable
+    from evermatter import command_surface
+    from evermatter.governance.authorization_request import AuthorizationContextUnavailable
 
     def leaf(vault_root: str) -> str:
         return "ok"
@@ -376,11 +377,30 @@ def test_bind_vault_wrapper_refuses_unbound_stdio_adapter() -> None:
 
 
 def test_bind_vault_wrapper_refuses_unbound_remote_adapter() -> None:
-    from exomem import command_surface
-    from exomem.governance.authorization_request import AuthorizationContextUnavailable
+    from evermatter import command_surface
+    from evermatter.governance.authorization_request import AuthorizationContextUnavailable
 
     def leaf(vault_root: str) -> str:
         return "ok"
 
     with pytest.raises(AuthorizationContextUnavailable):
         command_surface.bind_vault(leaf, "/vault")()
+
+
+# --------------------------------------------------------------------------
+# Stored form: signed tokens and stored records carry `asdict(principal)`
+# --------------------------------------------------------------------------
+
+
+def test_a_principals_stored_form_keeps_the_fields_that_an_earlier_release_reads() -> None:
+    """Catches a new principal field. Signed download and artifact capabilities, stored upload
+    handoffs and the reclassification preview digest carry `asdict(principal)`, and an earlier
+    release's `RequestPrincipal(**values)` refuses a key that it lacks. A rollback, or an older
+    replica in a rolling deploy, would then refuse those tokens and records. Context that the
+    principal does not carry, such as a replayed save's login (`write_intake.replay_scope`),
+    travels beside it."""
+    assert set(asdict(owner_principal(surface="mcp"))) == {
+        "audience_id", "surface", "session_id", "authorization_session_id", "purpose", "resolved",
+        "issuer_family", "verified_authorization_session", "remote_owner", "local_owner",
+        "client_binding", "origin_session", "administrative_ingress",
+    }

@@ -8,7 +8,6 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
 
 import pytest
 from conftest import FIXTURE_VAULT
@@ -26,11 +25,11 @@ from test_local_ingress_worker import (
     managed,  # noqa: F401 - shared ingress fixture
 )
 
-from exomem import access, auth_sessions, local_ingress, server, server_auth
-from exomem.collection_store import governance, runtime
-from exomem.governance import connector_boundary, lifecycle, receipts
-from exomem.governance.authorization_request import RecordsRelease
-from exomem.query_engine.runtime import current_deadline
+from evermatter import access, auth_sessions, local_ingress, server, server_auth
+from evermatter.collection_store import governance, runtime
+from evermatter.governance import connector_boundary, lifecycle, receipts
+from evermatter.governance.authorization_request import RecordsRelease
+from evermatter.query_engine.runtime import current_deadline
 
 
 @pytest.mark.anyio
@@ -53,14 +52,14 @@ async def test_records_wire_disclosure_matches_the_sidecar_commit(
     schema_refs = "Knowledge Base/_Schema/references"
     shutil.copytree(FIXTURE_VAULT / schema_refs, root / schema_refs)
     monkeypatch.setattr(server, "load_dotenv", lambda *_args, **_kwargs: None)
-    monkeypatch.delenv("EXOMEM_OAUTH_STORAGE_URL", raising=False)
+    monkeypatch.delenv("EVERMATTER_OAUTH_STORAGE_URL", raising=False)
     # This fixture uses a fake multi-host writer coordinator and local OAuth storage.
     monkeypatch.setattr(server_auth, "_shared_storage_settings", lambda: None)
     monkeypatch.setenv("GITHUB_CLIENT_ID", "fixture-client")
     monkeypatch.setenv("GITHUB_CLIENT_SECRET", "fixture-secret")
-    monkeypatch.setenv("EXOMEM_GITHUB_USERNAME", "example-owner")
-    monkeypatch.setenv("EXOMEM_OWNER_OAUTH_SUBJECT", f"github:{OWNER_ID}")
-    monkeypatch.setenv("EXOMEM_REST_API_KEY", REST_KEY)
+    monkeypatch.setenv("EVERMATTER_GITHUB_USERNAME", "example-owner")
+    monkeypatch.setenv("EVERMATTER_OWNER_OAUTH_SUBJECT", f"github:{OWNER_ID}")
+    monkeypatch.setenv("EVERMATTER_REST_API_KEY", REST_KEY)
     app = _real_app(tmp_path)
     identity = auth_sessions.SessionIdentity(github_user_id=OWNER_ID, github_login="example-owner")
     local_authority = server_auth.build_local_session_authority()
@@ -172,6 +171,14 @@ async def test_records_wire_disclosure_matches_the_sidecar_commit(
 
         return real_append(root, **{**event, "on_commit": close_after_commit})
 
+    read_inside_reasons = []
+    note_read_inside = runtime.connection.note_read_inside
+
+    def record_read_inside(reason):
+        read_inside_reasons.append(reason)
+        note_read_inside(reason)
+
+    monkeypatch.setattr(runtime.connection, "note_read_inside", record_read_inside)
     monkeypatch.setattr(auth_sessions, "origin_session_active", live_origin)
     monkeypatch.setattr(receipts, "append_event", append)
     monkeypatch.setattr(receipts, "_receipt_append_target", prepare)
@@ -209,12 +216,15 @@ async def test_records_wire_disclosure_matches_the_sidecar_commit(
                         assert append.result(timeout=5)["outcome"] == "committed"
             retired.set()
         if cut == "new-hold" and not retired.is_set():
-            # A hold changes the collection's eligibility without moving the audit head.
-            with closing(sqlite3.connect(runtime.connection.store_path(root))) as database, database:
-                database.execute(
-                    "INSERT INTO held_candidates (held_id, collection_id, kind, candidate_json) "
-                    "VALUES ('held-during-wire-read', ?, 'write-refusal', '{}')", (CID,),
-                )
+            # The owner's append that the schema refuses keeps its item as a hold, which changes
+            # what the release decides without moving the audit head. A boolean has no exact
+            # conversion to text, so the append stays refused.
+            finish.set()
+            with ThreadPoolExecutor(max_workers=1) as writer:
+                held = writer.submit(call, root, "record_memory", action="append", collection=CID,
+                                     item={"title": "Held row", "remark": True},
+                                     why="retain the candidate").exception(timeout=5)
+            assert held.code == "SCHEMA_FIELD_TYPE" and held.details["held"]["held_id"], held
             retired.set()
         proving_source = True
         try:
@@ -301,8 +311,8 @@ async def test_records_wire_disclosure_matches_the_sidecar_commit(
     if cut == "queued-oversized-access":
         from pathlib import Path
 
-        from exomem.collection_store.governance import OperationAuthorization
-        from exomem.query_engine.runtime import current_queued_checkpoint
+        from evermatter.collection_store.governance import OperationAuthorization
+        from evermatter.query_engine.runtime import current_queued_checkpoint
 
         policy_path = access.access_config_path(root)
         initialize = OperationAuthorization.__init__
@@ -336,8 +346,20 @@ async def test_records_wire_disclosure_matches_the_sidecar_commit(
                 response = await doors.local.post("/api/record_memory", headers={"Authorization": f"Bearer {local}"},
                                                   json=query)
             assert retired.is_set(), response.text
-            if cut in {"after-commit", "compatible-appends", "contributor-after-cutoff", "credential-reread",
-                       "brief-writer-lock"}:
+            if cut in {"after-commit", "compatible-appends", "contributor-after-cutoff",
+                       "credential-reread", "brief-writer-lock", "access-comment-at-cutoff",
+                       "access-comment-after-cutoff", "new-hold"}:
+                if cut == "new-hold":
+                    # The hold lands before the release cutoff, whose proof reads the store live
+                    # and decides the hold with the page. The hold changes nothing this page
+                    # releases, so the page goes out once at its pinned commit, without a fresh
+                    # snapshot.
+                    assert source_proof_attempts == 1
+                if cut.startswith("access-comment-"):
+                    # A comment edit changes the Access bytes that the release proved, so the page
+                    # is withheld and one fresh snapshot, proved under the edited bytes, answers
+                    # (design D4).
+                    assert source_proof_attempts == 2
                 assert response.status_code == 200
                 assert "Witnessed row" in response.text and "Later row" not in response.text
                 if "text/event-stream" in response.headers.get("content-type", ""):
@@ -372,20 +394,25 @@ async def test_records_wire_disclosure_matches_the_sidecar_commit(
                     assert not committed_disclosures
                 else:
                     assert "Witnessed row" in response.text and len(committed_disclosures) <= 1
-            elif cut in {"access-after-store-read", "access-comment-at-cutoff", "access-comment-after-cutoff",
-                         "access-during-origin"}:
-                assert source_proof_attempts == 1
-                assert "Witnessed row" not in response.text
-                assert "COLLECTION_STORE_BUSY" in response.text
-                assert not committed_disclosures
+            elif cut in {"access-after-store-read", "access-during-origin"}:
+                # The exclusion lands after the page's proof, so the page is withheld. Under the exclusion the
+                # read's one fresh snapshot reads by the ordinary release path, beside the held store thread and
+                # never waiting for the lease (task 4.2, design D8). The exclusion names none of the page's rows, so
+                # only the read's path shows that the fresh try read as the restricted caller.
+                assert read_inside_reasons == ["restricted_release"]
+                assert source_proof_attempts == 1 and not holding.done()
+                assert response.status_code == 200
+                assert "Witnessed row" in response.text and "QUERY_RELEASE_CHANGED" not in response.text
+                assert len(committed_disclosures) == 1
             elif cut == "deadline-in-final-marker-check":
                 assert source_proof_attempts == 1
                 assert "Witnessed row" not in response.text
                 assert "QUERY_TIMEOUT" in response.text
                 assert not committed_disclosures
-            elif cut == "new-hold" or cut.startswith("queued-"):
+            elif cut.startswith("queued-"):
+                # A change of the release rules is no move of the lease (design D8).
                 assert "Witnessed row" not in response.text
-                assert "COLLECTION_STORE_BUSY" in response.text
+                assert "QUERY_RELEASE_CHANGED" in response.text
                 assert not committed_disclosures
             elif cut == "receipt-storage-unavailable":
                 if surface == "rest":

@@ -20,7 +20,7 @@ from fastmcp import Client
 from test_curation_execution import _propose
 from test_relation_endpoints import _entity, _extension, _page_path, _save_extension, _served
 
-from exomem import (
+from evermatter import (
     command_surface,
     commands,
     curation,
@@ -29,6 +29,7 @@ from exomem import (
     freshness,
     review_ids,
     semantic_contract,
+    write_intake,
 )
 
 NOTES = "Knowledge Base/Notes/Insights"
@@ -41,7 +42,7 @@ def _rebuild(vault: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     freshness.clear()
     freshness.rebaseline(vault)
     epistemic_graph.EpistemicGraphIndex(vault).rebuild_all()
-    monkeypatch.delenv("EXOMEM_DISABLE_CORPUS_CACHE", raising=False)
+    monkeypatch.delenv("EVERMATTER_DISABLE_CORPUS_CACHE", raising=False)
     semantic_contract.build_corpus_context(vault)
 
 
@@ -131,11 +132,12 @@ def test_accepting_without_naming_a_relation_is_refused_and_writes_nothing(
     refused = _accept(call, group, item)
 
     assert refused["error"]["code"] == "RELATION_CHOICE_REQUIRED", refused
-    # A person and an organization are two entities, so the plain link is no answer: the agent
-    # reads the top five options and no plain link.
-    assert item["plain_link"] is None
+    # No pair takes a plain link: the agent reads the top five options and no plain link.
+    assert "plain_link" not in item
     assert refused["error"]["candidates"] == [o["key"] for o in item["options"][:5]]
-    assert refused["error"]["message"].endswith("Nothing was saved.")
+    # The refused accept is kept for a later redeem, so the reply says where the input is, not that nothing was kept.
+    assert refused["error"]["message"].startswith("Not saved:")
+    assert f"Your input is kept as {write_intake.REF_PREFIX}" in refused["error"]["message"]
     assert (vault / person).read_bytes() == before
 
 
@@ -148,7 +150,7 @@ def test_a_candidate_between_two_people_offers_no_plain_link_and_refuses_one(
     group, item = _shared_source_item(call, person, other)
     before = (vault / person).read_bytes()
 
-    assert item["plain_link"] is None
+    assert "plain_link" not in item
     assert "dismiss" in item["when_none_is_stated"]
     refused = _accept_requesting(call, group, item, "links_to")
 
@@ -357,7 +359,7 @@ def test_suggest_relations_carries_no_review_for_a_candidate_the_queue_has_dismi
 def test_suggest_relations_says_so_when_the_queue_cannot_confirm_a_candidate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from exomem import relation_queue
+    from evermatter import relation_queue
 
     _vault, call, person, organization = _person_and_organization(tmp_path, monkeypatch)
     # The reference authority moved while the queue was read, so no candidate can be confirmed.
@@ -375,7 +377,7 @@ def test_suggest_relations_says_so_when_the_queue_cannot_confirm_a_candidate(
 def test_suggest_relations_does_not_echo_the_cause_when_the_queue_cannot_be_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from exomem import relation_queue
+    from evermatter import relation_queue
 
     _vault, call, person, organization = _person_and_organization(tmp_path, monkeypatch)
 
@@ -536,7 +538,7 @@ def _accept_requesting(call, group: dict[str, Any], item: dict[str, Any], relati
     return call("decide_review_item", arguments)
 
 
-def test_a_candidate_between_two_plain_notes_offers_relations_and_the_plain_link(
+def test_a_candidate_between_two_plain_notes_offers_relations_and_no_plain_link(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     vault, call, pages, group, item = _two_plain_notes(tmp_path, monkeypatch)
@@ -545,11 +547,14 @@ def test_a_candidate_between_two_plain_notes_offers_relations_and_the_plain_link
     assert 0 < len(item["options"]) <= 8
     assert item["bullet"] is None
     assert item["relation_type"] is None
-    assert item["plain_link"] == "links_to"
+    # A pair with no stated relation is dismissed; no answer keeps a plain link.
+    assert "plain_link" not in item
+    assert "dismiss" in item["when_none_is_stated"]
     refused = _accept_requesting(call, group, item, None)
 
     assert refused["error"]["code"] == "RELATION_CHOICE_REQUIRED", refused
-    assert refused["error"]["candidates"][-1] == item["plain_link"]
+    assert refused["error"]["candidates"] == [option["key"] for option in item["options"][:5]]
+    assert "links_to" not in refused["error"]["candidates"]
     assert (vault / pages[0]).read_bytes() == before
 
 
@@ -567,17 +572,17 @@ def test_an_offered_relation_between_two_plain_notes_is_accepted_without_a_recor
     )
 
 
-def test_the_plain_link_between_two_plain_notes_is_accepted_as_the_last_resort(
+def test_naming_the_plain_link_for_a_candidate_between_two_notes_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     vault, call, pages, group, item = _two_plain_notes(tmp_path, monkeypatch)
+    before = (vault / pages[0]).read_bytes()
 
-    accepted = _accept_requesting(call, group, item, item["plain_link"])
+    refused = _accept_requesting(call, group, item, "links_to")
 
-    assert "error" not in accepted, accepted
-    assert f"- links_to [[{pages[1].removesuffix('.md')}]]" in (vault / pages[0]).read_text(
-        encoding="utf-8"
-    )
+    assert refused["error"]["code"] == "PLAIN_LINK_REFUSED", refused
+    assert "links_to" not in refused["error"]["candidates"]
+    assert (vault / pages[0]).read_bytes() == before
 
 
 def test_naming_the_generic_relation_for_a_candidate_is_refused(

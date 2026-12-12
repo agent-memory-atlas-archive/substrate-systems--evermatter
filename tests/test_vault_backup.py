@@ -1,7 +1,7 @@
 """The personal vault backup, driven end to end against a real restic and a disposable repository.
 
 Each test builds a throwaway vault, points the backup config at a repository under the test's temporary folder,
-and injects damage on disk. The data is invented. A test that needs restic fails where `EXOMEM_REQUIRE_RESTIC`
+and injects damage on disk. The data is invented. A test that needs restic fails where `EVERMATTER_REQUIRE_RESTIC`
 is set (the CI job that installs it) and skips elsewhere with the install hint, so a green run in the job that
 installs restic never means the restic tests were quietly absent.
 """
@@ -23,7 +23,8 @@ from urllib.parse import quote
 import pytest
 from filelock import FileLock
 
-from exomem import (
+from evermatter import (
+    backup_repository,
     preserve,
     private_state,
     reserved_paths,
@@ -31,23 +32,13 @@ from exomem import (
     vault_backup,
     vault_backup_cli,
 )
-from exomem.governance.principal import library_scope
+from evermatter.governance.principal import library_scope
 
 #: Keep rules combine as a union in restic, so "keep only the newest snapshot" must zero the other three.
 ONLY_THE_LAST = {"keep_last": 1, "keep_daily": 0, "keep_weekly": 0, "keep_monthly": 0}
 RECORDING = "Field recording, side A: the river gauge read 2.4 m at dawn.\n"
 NOTE = "---\ntitle: Tidal gauge\n---\nThe gauge at the east pier read 3.1 m.\n"
 NOTE_PATH = "Knowledge Base/Notes/tidal-gauge.md"
-
-
-@pytest.fixture
-def restic_binary() -> str:
-    found = shutil.which("restic")
-    if found is None:
-        if os.environ.get("EXOMEM_REQUIRE_RESTIC"):
-            pytest.fail("restic is not on PATH: the core-tests job installs the pinned release with scripts/ci-install-restic.sh")
-        pytest.skip("restic is not on PATH; run scripts/ci-install-restic.sh or install restic >= 0.17.1")
-    return found
 
 
 @pytest.fixture
@@ -135,7 +126,7 @@ def test_the_whole_workflow_backs_up_verifies_and_recovers_a_deleted_note(
 def test_the_owner_cli_backs_up_reports_and_restores_into_a_separate_directory(
     restic_binary: str, vault: Path, tmp_path: Path, configured, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    from exomem.__main__ import main
+    from evermatter.__main__ import main
 
     configured()
     note = _write_note(vault)
@@ -330,6 +321,47 @@ def test_an_unusable_entry_is_reported_with_the_field_and_never_run(
     assert shown["state"] == "invalid_config" and shown["field"] == field
     with pytest.raises(vault_backup.ConfigError):
         vault_backup.run_now(vault)
+
+
+@pytest.mark.parametrize("prefix", ["", "local:"])
+def test_a_relative_repository_inside_the_vault_is_refused(vault: Path, configured, monkeypatch, prefix: str) -> None:
+    monkeypatch.chdir(vault.parent)
+    configured(repository=f"{prefix}{vault.name}/repository")
+
+    shown = vault_backup.status(vault)
+
+    assert (shown["state"], shown["field"]) == ("invalid_config", "repository")
+
+
+def test_local_backup_checks_the_clean_path_before_resolving_symlinks(vault: Path, configured, monkeypatch) -> None:
+    outside = vault.parent / "outside" / "child"
+    outside.mkdir(parents=True)
+    try:
+        (vault / "linked").symlink_to(outside, target_is_directory=True)
+    except OSError:
+        pytest.skip("directory symlinks are unavailable")
+    monkeypatch.chdir(vault.parent)
+    configured(repository=f"{vault.name}/linked/../repository")
+
+    shown = vault_backup.status(vault)
+
+    assert (shown["state"], shown["field"]) == ("invalid_config", "repository")
+
+
+def test_a_local_repository_can_name_the_external_working_directory(vault: Path, configured, monkeypatch) -> None:
+    monkeypatch.chdir(vault.parent)
+    configured(repository="local:")
+
+    assert vault_backup.status(vault)["state"] == "configured"
+
+
+def test_backup_settings_cannot_be_staged_inside_the_vault(vault: Path, configured) -> None:
+    configured()
+    source = Path(os.environ[vault_backup.CONFIG_ENV])
+    stage = vault / "checked-backup.json"
+
+    assert backup_repository.stage_config(source, vault, stage) == 1
+    assert not stage.exists()
 
 
 def test_a_second_flight_is_refused_while_one_runs(vault: Path, configured) -> None:

@@ -17,6 +17,7 @@ All data is invented.
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import sqlite3
 from collections.abc import Iterator
@@ -25,7 +26,7 @@ from pathlib import Path
 
 import pytest
 
-from exomem.collection_store import chain, connection, schema, tokens
+from evermatter.collection_store import chain, connection, schema, tokens
 
 COLLECTION_ID = "00000000-0000-4000-8000-000000000001"
 OTHER_COLLECTION_ID = "00000000-0000-4000-8000-000000000002"
@@ -68,6 +69,7 @@ EXPECTED_TABLES = {
     "store_mode_objects",
     "store_pages",
     "store_binaries",
+    "store_path_keys",
     "store_manifest",
     "store_projection_queue",
     "store_derivation_queue",
@@ -828,7 +830,8 @@ def test_readers_see_committed_rows_and_cannot_write(store: connection.WriterCon
     reader = connection.open_reader(store.path)
     try:
         assert reader.execute("SELECT count(*) FROM items").fetchone()[0] == 1
-        with pytest.raises(sqlite3.OperationalError):
+        # The reader's authorizer refuses a write (`DatabaseError`) before `query_only` does (`OperationalError`).
+        with pytest.raises(sqlite3.DatabaseError):
             reader.execute("INSERT INTO store_meta(key, value) VALUES ('probe', 'x')")
     finally:
         reader.close()
@@ -901,6 +904,31 @@ def test_held_bytes_round_trip_exactly(store: connection.WriterConnection) -> No
         "SELECT code, held_bytes FROM held_candidates WHERE held_id='h1'"
     ).fetchone()
     assert stored == ("VIEW_CONFLICT", raw)
+
+
+def test_a_release_without_the_held_index_opens_and_uses_a_store_that_has_it(tmp_path, monkeypatch) -> None:
+    """Rolling back to a release that never creates the held-candidate index must still open the store, read
+    and write its held candidates, and leave the index in place (design D14)."""
+    path = tmp_path / "state" / "collections.sqlite"
+    index = "SELECT 1 FROM sqlite_master WHERE type='index' AND name='held_candidates_by_collection'"
+    insert = ("INSERT INTO held_candidates(held_id, collection_id, kind, code, held_bytes)"
+              " VALUES (?, ?, 'view-correction', 'VIEW_CONFLICT', ?)")
+    with connection.open_writer(path, lease_check=_allow) as current:
+        assert current.connection.execute(index).fetchone() == (1,)
+        with current.transaction() as tx:
+            _seed_collection(tx)
+            tx.execute(insert, ("h1", COLLECTION_ID, b"first"))
+    with monkeypatch.context() as previous:
+        previous.setattr(schema, "HELD_BY_COLLECTION_INDEX", "SELECT 1")  # the earlier release has no such statement
+        with closing(connection.open_reader(path)) as reader:
+            assert reader.execute("SELECT held_id FROM held_candidates ORDER BY held_id").fetchall() == [("h1",)]
+        with connection.open_writer(path, lease_check=_allow) as earlier:
+            with earlier.transaction() as tx:
+                tx.execute(insert, ("h2", COLLECTION_ID, b"second"))
+            assert earlier.connection.execute(
+                "SELECT held_id FROM held_candidates WHERE collection_id=? ORDER BY held_id", (COLLECTION_ID,),
+            ).fetchall() == [("h1",), ("h2",)]
+            assert earlier.connection.execute(index).fetchone() == (1,)
 
 
 def test_commit_seq_and_store_head_are_unique(store: connection.WriterConnection) -> None:
@@ -1133,6 +1161,38 @@ def test_ensure_schema_restores_the_update_guard(store: connection.WriterConnect
         assert conn.execute("SELECT * FROM item_rows ORDER BY row_id").fetchall() == before
 
 
+def test_a_store_gains_the_revision_token_trigger_and_each_revision_move_draws_a_new_token(
+    store: connection.WriterConnection,
+) -> None:
+    path = store.path
+    store.connection.execute("DROP TRIGGER store_mode_revision_token")
+    store.close()
+    with connection.open_writer(path, lease_check=_allow) as reopened:
+        conn = reopened.connection
+        assert conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='trigger' AND name='store_mode_revision_token'"
+        ).fetchone() == (1,)
+        with reopened.transaction() as tx:
+            tx.execute(
+                "INSERT INTO store_mode(id, mode, revision, changed_at, release)"
+                " VALUES (1, 'file', 0, '2026-12-08T00:00:00Z', 'test')"
+            )
+        assert conn.execute(
+            "SELECT 1 FROM store_meta WHERE key = ?", (schema.META_REVISION_TOKEN,)
+        ).fetchone() is None
+        tokens_drawn = []
+        for _ in range(2):
+            with reopened.transaction() as tx:
+                tx.execute("UPDATE store_mode SET revision = revision + 1 WHERE id = 1")
+            row = conn.execute(
+                "SELECT value FROM store_meta WHERE key = ?", (schema.META_REVISION_TOKEN,)
+            ).fetchone()
+            assert row is not None
+            assert re.fullmatch(r"[0-9a-f]{32}", row[0])
+            tokens_drawn.append(row[0])
+        assert tokens_drawn[0] != tokens_drawn[1]
+
+
 def test_schema_ensure_restores_protection_at_current_version(
     store: connection.WriterConnection,
 ) -> None:
@@ -1175,7 +1235,7 @@ def test_open_without_authority_refuses_before_creating_schema(tmp_path: Path) -
 
 
 def test_unbound_store_does_not_accept_any_vault_boundary(tmp_path: Path) -> None:
-    from exomem.mutation_lock import VaultMutationCoordinator
+    from evermatter.mutation_lock import VaultMutationCoordinator
 
     coordinator = VaultMutationCoordinator(tmp_path / "locks", tmp_path / "vault-a")
     target = tmp_path / "vault-b-state" / "collections.sqlite"
@@ -1187,8 +1247,8 @@ def test_unbound_store_does_not_accept_any_vault_boundary(tmp_path: Path) -> Non
 
 
 def test_writer_is_bound_to_its_vault_boundary(tmp_path: Path) -> None:
-    from exomem.mutation_lock import VaultMutationCoordinator
-    from exomem.writer_lease import LeaseConfig
+    from evermatter.mutation_lock import VaultMutationCoordinator
+    from evermatter.writer_lease import LeaseConfig
 
     vault_a, vault_b = tmp_path / "vault-a", tmp_path / "vault-b"
     state = LeaseConfig.from_env().state_dir
@@ -1215,8 +1275,8 @@ def test_writer_is_bound_to_its_vault_boundary(tmp_path: Path) -> None:
 
 
 def test_writer_refuses_a_path_outside_its_bound_vault(tmp_path: Path) -> None:
-    from exomem.mutation_lock import VaultMutationCoordinator
-    from exomem.writer_lease import LeaseConfig
+    from evermatter.mutation_lock import VaultMutationCoordinator
+    from evermatter.writer_lease import LeaseConfig
 
     vault = tmp_path / "vault-a"
     coordinator = VaultMutationCoordinator(LeaseConfig.from_env().state_dir, vault)

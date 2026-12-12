@@ -55,7 +55,7 @@ import pytest
 from test_graph_replay_currency import _assert_matches_a_fresh_rebuild
 from test_records_recall_graph import _manifest as _records_manifest
 
-from exomem import (
+from evermatter import (
     deferred_index,
     epistemic_graph,
     file_watcher,
@@ -66,10 +66,11 @@ from exomem import (
     index_sync,
     writer_lease,
 )
-from exomem import find as find_module
-from exomem import vault as vault_module
-from exomem.cli_ops import OpError
-from exomem.epistemic_graph import EpistemicGraphIndex
+from evermatter import find as find_module
+from evermatter import vault as vault_module
+from evermatter.cli_ops import OpError
+from evermatter.epistemic_graph import EpistemicGraphIndex
+from evermatter.vault_store import name_mention_pass
 
 PAGE_A = "Knowledge Base/Notes/Insights/queue-a.md"
 PAGE_B = "Knowledge Base/Notes/Insights/queue-b.md"
@@ -440,8 +441,8 @@ def test_same_stat_observed_retitle_refreshes_warm_search_and_graph(
     vault: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A preserved stat signature must not keep an old title in any projection."""
-    from exomem import lexstore, semantic_contract
-    from exomem.find_corpus import CACHE
+    from evermatter import lexstore, semantic_contract
+    from evermatter.find_corpus import CACHE
 
     page = vault / PAGE_B
     page.write_text(_page("Blue", "A plain claim."), encoding="utf-8")
@@ -697,6 +698,9 @@ _DECLARED_FALLBACK_DISPOSITIONS = {
     # Not a race: a cold process-local resolver cache. The delta is proven
     # complete when it fires, so the queue owns the repair.
     "resolver_snapshot_unavailable": "defer",
+    # An Entity's rows landed but its name walks could not be queued: the delta
+    # and the pages the pass rewrote bound the repair.
+    "entity_names_changed": "defer",
     # Unknown scope: the sidecar or the delta cannot be trusted to bound it.
     "checkpoint_scope_is_not_paths": "rebuild",
     "graph_snapshot_unavailable": "rebuild",
@@ -1025,7 +1029,7 @@ def test_a_stale_receipt_does_not_bless_a_fresh_batch(vault: Path, monkeypatch) 
     assert index_sync.deferral_telemetry()["covered_deferral_accepted"] == 1
 
 
-#: Every call in `src/exomem/` that records a graph receipt UNDER A GENERATION,
+#: Every call in `src/evermatter/` that records a graph receipt UNDER A GENERATION,
 #: keyed by module and enclosing function, and what path set it claims for that
 #: generation. The predecessor probe reads these rows as proof that a skipped
 #: generation's repair is already queued (`seamless-managed-worker-handoff`
@@ -1057,7 +1061,9 @@ _DECLARED_GENERATION_RECORDING_SITES = {
     # is.
     "epistemic_graph.py::EpistemicGraphIndex::_queue_graph_repair": (
         "the deferring write's own checkpoint scope, widened, never narrowed; or a "
-        "behind publication's movement at the ACKNOWLEDGED generation"
+        "behind publication's movement at the ACKNOWLEDGED generation; or the "
+        "Entities whose name walks a published refresh started, at the generation "
+        "that refresh ACKNOWLEDGED"
     ),
     # A pass-through seam, not a scope decision: it records whatever generation
     # its caller hands it. Its callers are declared below.
@@ -1090,7 +1096,7 @@ _GENERATION_RECORDING_CALLEES = frozenset(
 
 
 def _generation_recording_sites() -> dict[str, str]:
-    """Every generation-recording call in `src/exomem/`, keyed by site.
+    """Every generation-recording call in `src/evermatter/`, keyed by site.
 
     Read out of the source rather than from a hand list, and attributed to the
     enclosing function, so the declaration above is a claim about code that
@@ -1197,6 +1203,193 @@ def _write_without_graph_repair(
     return int(checkpoint.generation)
 
 
+def test_entity_name_repair_serves_reads_while_pending_and_survives_a_superseding_edit(
+    vault: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entity = "Knowledge Base/Entities/Libraries/Amber Registry.md"
+    (vault / entity).parent.mkdir(parents=True)
+    active = "---\ntitle: Amber Registry\ntype: entity\nentity_type: library\nstatus: active\n---\n"
+    sources = {f"Knowledge Base/Notes/Insights/mention-{i:02}.md" for i in range(21)}
+    for rel in sources:
+        (vault / rel).write_text(_page("Earlier note", "Amber Registry replied."), encoding="utf-8")
+    _seed_live_freshness(vault)
+    graph = EpistemicGraphIndex(vault)
+    graph.rebuild_all()
+
+    def mentions() -> set[str]:
+        with closing(sqlite3.connect(graph.path)) as conn:
+            return {rel for (rel,) in conn.execute("SELECT source_path FROM graph_edges WHERE origin = 'name_mention'")}
+
+    assert mentions() == set()
+    _write_without_graph_repair(vault, monkeypatch, {entity: active})
+    index_sync.drain_graph_work(vault)
+    assert 0 < len(mentions()) <= 20
+    assert graph.available()
+    assert deferred_index.list_graph_paths(vault) == [entity]
+
+    _write_without_graph_repair(vault, monkeypatch, {entity: active.replace("active", "retired")})
+    epistemic_graph.clear_publication_memos()
+    for _ in range(8):
+        if not deferred_index.list_graph_paths(vault):
+            break
+        index_sync.drain_graph_work(vault)
+    assert not deferred_index.list_graph_paths(vault)
+    assert graph.available()
+    assert not mentions()
+
+
+def test_an_entity_page_that_sets_name_mentions_skip_loses_its_edges_until_it_sets_it_back(
+    vault: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """File mode: the field changes the Entity's names, so the name walk drops and restores its edges."""
+    entity = "Knowledge Base/Entities/Libraries/Amber Registry.md"
+    (vault / entity).parent.mkdir(parents=True)
+    active = "---\ntitle: Amber Registry\ntype: entity\nentity_type: library\nstatus: active\n---\n"
+    (vault / PAGE_B).write_text(_page("Earlier note", "Amber Registry replied."), encoding="utf-8")
+    _seed_live_freshness(vault)
+    graph = EpistemicGraphIndex(vault)
+    graph.rebuild_all()
+
+    def mentions() -> set[str]:
+        with closing(sqlite3.connect(graph.path)) as conn:
+            return {rel for (rel,) in conn.execute("SELECT source_path FROM graph_edges WHERE origin = 'name_mention'")}
+
+    states = (
+        (active, {PAGE_B}),
+        (active.replace("active\n", "active\nname_mentions: skip\n"), set()),
+        (active, {PAGE_B}),
+    )
+    for raw, expected in states:
+        _write_without_graph_repair(vault, monkeypatch, {entity: raw})
+        epistemic_graph.clear_publication_memos()
+        for _ in range(8):
+            if not deferred_index.list_graph_paths(vault):
+                break
+            index_sync.drain_graph_work(vault)
+        assert not deferred_index.list_graph_paths(vault)
+        assert mentions() == expected
+
+
+def test_an_entity_name_change_keeps_the_graph_readable_while_its_walk_runs(vault: Path) -> None:
+    entity = "Knowledge Base/Entities/Libraries/Amber Registry.md"
+    (vault / entity).parent.mkdir(parents=True)
+    (vault / PAGE_B).write_text(_page("Earlier note", "Amber Registry replied."), encoding="utf-8")
+    _seed_live_freshness(vault)
+    graph = EpistemicGraphIndex(vault)
+    graph.rebuild_all()
+    epistemic_graph.clear_publication_memos()
+    vault_module.batch_atomic_write(
+        [vault_module.PlannedWrite(
+            vault / entity, "---\ntitle: Amber Registry\ntype: entity\nentity_type: library\nstatus: active\n---\n",
+        )],
+        vault_root=vault,
+    )
+    graph_sync.await_active_rebuild(vault, timeout=30)
+    checkpoint = graph_sync.read_checkpoint(vault)
+    assert checkpoint is not None
+
+    assert graph.available() and not graph.reads_suspended()
+    assert _acknowledged(vault) == int(checkpoint.generation)
+    mentions = graph.inbound_name_mentions(entity, after="", limit=10, reader=None)
+    assert mentions["status"] == "pending"
+    assert deferred_index.list_graph_paths(vault) == [entity]
+
+    index_sync.drain_graph_work(vault)
+
+    assert not deferred_index.list_graph_paths(vault)
+    assert graph.inbound_name_mentions(entity, after="", limit=10, reader=None)["status"] == "available"
+    assert any(edge["origin"] == "name_mention" for edge in graph.edges(source_path=PAGE_B))
+
+
+def test_a_name_that_another_entity_takes_keeps_the_spellings_of_its_running_walk(
+    vault: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mercury = "Knowledge Base/Entities/Libraries/Mercury.md"
+    probe = "Knowledge Base/Entities/Libraries/Probe.md"
+    (vault / mercury).parent.mkdir(parents=True)
+    entity = "---\ntitle: {title}\ntype: entity\nentity_type: library\nstatus: active\n---\n"
+    for i in range(21):
+        (vault / f"Knowledge Base/Notes/Insights/reading-{i:02}.md").write_text(
+            _page("Reading", "Mercury rose."), encoding="utf-8",
+        )
+    (vault / mercury).write_text(entity.format(title="Mercury"), encoding="utf-8")
+    _seed_live_freshness(vault)
+    graph = EpistemicGraphIndex(vault)
+    graph.rebuild_all()
+
+    def walk(key: str) -> tuple[list[str], list[str]] | None:
+        with closing(sqlite3.connect(graph.path)) as conn:
+            found = name_mention_pass.for_keys(conn, [key])
+        return (sorted(found[0].paths), sorted(found[0].spellings)) if found else None
+
+    _write_without_graph_repair(vault, monkeypatch, {mercury: entity.format(title="Quicksilver")})
+    index_sync.drain_graph_work(vault)
+    assert walk("mercury") == ([mercury], ["Mercury"])
+
+    # The new Entity drains alone while the renamed one's walk still runs.
+    _write_without_graph_repair(vault, monkeypatch, {
+        probe: entity.format(title="Probe").replace("status:", "aliases: [MERCURY]\nstatus:"),
+    })
+    graph.drain_paths([vault / probe])
+
+    # Store mode restarts a key the same way: pages after the earlier position may still hold its spellings.
+    assert walk("mercury") == ([mercury, probe], ["MERCURY", "Mercury"])
+
+
+def test_a_new_name_rederives_no_page_that_only_holds_it_in_another_case(
+    vault: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entity = "Knowledge Base/Entities/Libraries/Mercury.md"
+    (vault / entity).parent.mkdir(parents=True)
+    notes = {f"Knowledge Base/Notes/Insights/reading-{i:02}.md" for i in range(45)}
+    for rel in notes:
+        (vault / rel).write_text(_page("Reading", "The mercury reading rose."), encoding="utf-8")
+    _seed_live_freshness(vault)
+    graph = EpistemicGraphIndex(vault)
+    graph.rebuild_all()
+    _write_without_graph_repair(vault, monkeypatch, {
+        entity: "---\ntitle: Mercury\ntype: entity\nentity_type: library\nstatus: active\n---\n",
+    })
+    derived = []
+    real = EpistemicGraphIndex._drain_source
+
+    def counted(self, rel):  # noqa: ANN001, ANN202 - the drain's own source read
+        derived.append(rel)
+        return real(self, rel)
+
+    monkeypatch.setattr(EpistemicGraphIndex, "_drain_source", counted)
+    index_sync.drain_graph_work(vault)
+
+    assert not deferred_index.list_graph_paths(vault)
+    assert graph.available()
+    assert not set(derived) & notes
+
+
+def test_standalone_entity_creation_leaves_only_scoped_graph_repair(
+    vault: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entity = "Knowledge Base/Entities/Libraries/Amber Registry.md"
+    (vault / entity).parent.mkdir(parents=True)
+    (vault / PAGE_B).write_text(_page("Earlier note", "Amber Registry replied."), encoding="utf-8")
+    _seed_live_freshness(vault)
+    graph = EpistemicGraphIndex(vault)
+    graph.rebuild_all()
+    _write_without_graph_repair(vault, monkeypatch, {
+        entity: "---\ntitle: Amber Registry\ntype: entity\nentity_type: library\nstatus: active\n---\n",
+    })
+
+    def unexpected_rebuild(*_args, **_kwargs):
+        pytest.fail("a new Entity name rebuilt the graph")
+
+    monkeypatch.setattr(EpistemicGraphIndex, "rebuild_all", unexpected_rebuild)
+    index_sync.upsert_after_write(vault, [vault / entity], created_paths=[vault / entity])
+    assert deferred_index.graph_full_rebuild_pending(vault) is None
+    if deferred_index.list_graph_paths(vault):
+        index_sync.drain_graph_work(vault)
+    assert graph.available()
+    assert any(edge["origin"] == "name_mention" for edge in graph.edges(source_path=PAGE_B))
+
+
 def test_a_drain_records_the_topology_it_derived_under(
     vault: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -1217,7 +1410,7 @@ def test_a_drain_records_the_topology_it_derived_under(
     assert deferred_index.list_graph_paths(vault) == []
     assert EpistemicGraphIndex(vault).available()
 
-    caplog.set_level(logging.INFO, logger="exomem.epistemic_graph")
+    caplog.set_level(logging.INFO, logger="evermatter.epistemic_graph")
     vault_module.batch_atomic_write(
         [
             vault_module.PlannedWrite(
@@ -2247,7 +2440,7 @@ def test_a_background_dispatch_that_meets_a_busy_boundary_stops_at_queued(
     boundary, and the dispatch's failure branch registered a whole-vault
     rebuild for a write whose own paths were the whole repair.
     """
-    from exomem.cli_ops import OpError
+    from evermatter.cli_ops import OpError
 
     _acknowledged_behind_withdrawn_reads(vault)
     whole_vault_passes.clear()
@@ -2281,6 +2474,7 @@ def test_a_background_dispatch_that_fails_unclassified_still_registers(
     with graph_sync.standalone_join_waived():
         index_sync.upsert_after_write(vault, [vault / CREATED], created_paths=[vault / CREATED])
 
+    graph_sync.await_active_rebuild(vault, timeout=5)
     assert whole_vault_passes, "an unclassified failure was left to the write's own paths"
 
 
@@ -2645,7 +2839,7 @@ def test_a_busy_boundary_never_counts_against_a_page(
     unreadable until a whole-vault rebuild. Whatever raises out of the drain
     rotates, as it always did, however long it lasts.
     """
-    from exomem.cli_ops import OpError
+    from evermatter.cli_ops import OpError
 
     committed = _write_without_graph_repair(
         vault, monkeypatch, {PAGE_A: _page("A", "A is revised against [[queue-b]].")}
@@ -2729,7 +2923,7 @@ def test_a_busy_boundary_refuses_the_whole_batch_and_replays_no_receipt(
     behind. The refusal is about the boundary, not the pages, so every receipt
     stays exactly where it was and the next pass retries the whole batch.
     """
-    monkeypatch.setenv("EXOMEM_MUTATION_TIMEOUT", "0.3")
+    monkeypatch.setenv("EVERMATTER_MUTATION_TIMEOUT", "0.3")
     writer_lease.reset_managers_for_tests()
     committed = _write_without_graph_repair(
         vault,
@@ -2743,7 +2937,7 @@ def test_a_busy_boundary_refuses_the_whole_batch_and_replays_no_receipt(
     assert sorted(queued) == [PAGE_A, PAGE_B]
     drains = _counting(monkeypatch, EpistemicGraphIndex, "drain_paths")
     rotations = _counting(monkeypatch, deferred_index, "rotate_graph_receipts")
-    caplog.set_level(logging.INFO, logger="exomem.index_sync")
+    caplog.set_level(logging.INFO, logger="evermatter.index_sync")
 
     with _writer_holding_the_boundary(vault):
         assert index_sync.drain_graph_work(vault) == 0
@@ -2903,7 +3097,7 @@ def test_an_unreadable_page_is_quarantined_rather_than_rotated_forever(
     the hot retries: the page still exists, so the rows of its last readable
     version stay.
     """
-    from exomem import doctor
+    from evermatter import doctor
 
     rows_before = _node_rows(vault, PAGE_A)
     assert rows_before
@@ -3234,7 +3428,7 @@ def test_a_full_rebuild_that_derives_a_quarantined_page_clears_its_record(
     The record outliving it left the doctor warning about a page that the
     published graph had just derived.
     """
-    from exomem import doctor
+    from evermatter import doctor
 
     with monkeypatch.context() as locked:
         _quarantine_unreadable_page_a(vault, monkeypatch, locked)
@@ -3255,7 +3449,7 @@ def test_observer_loss_at_governed_publication_queues_the_write(vault, monkeypat
 
     from test_graph_post_handoff_writes import _governed_write
 
-    from exomem import epistemic_graph, file_watcher
+    from evermatter import epistemic_graph, file_watcher
 
     graph = epistemic_graph.EpistemicGraphIndex(vault)
     watcher = file_watcher.FileWatcher(vault)
@@ -3430,7 +3624,7 @@ def test_fatal_graph_rows_hold_recovery_until_the_sidecar_changes(vault, monkeyp
     watcher._suspend_reads_for_acknowledgement(graph)
     graph.withdraw_availability()
     with monkeypatch.context() as disabled:
-        disabled.setenv("EXOMEM_DISABLE_GRAPH_INDEX", "1")
+        disabled.setenv("EVERMATTER_DISABLE_GRAPH_INDEX", "1")
         assert epistemic_graph.upsert_after_write(vault, [vault / PAGE_A]).code == "graph_index_disabled"
     observed = freshness.mark_external_pending(vault, paths=[PAGE_A])
     watcher._recover_external_pending(observed)

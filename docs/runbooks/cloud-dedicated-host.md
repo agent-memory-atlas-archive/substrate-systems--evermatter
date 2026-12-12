@@ -196,10 +196,12 @@ pod traffic crosses a wire during the switch. A later agent joins with the
 backend already in force.
 
 The switch is a reviewed commit that sets `k3s_flannel_backend:
-wireguard-native` in `infra/ansible/roles/k3s/defaults/main.yml`. When the
-signing cap is ready (`make-cloud-cells-operator-resistant` task 4.8), the same
-commit also sets `k3s_cluster_signing_duration: 1h`. The cap also restarts the
-server, so the window pays for one restart.
+wireguard-native` in `infra/ansible/roles/k3s/defaults/main.yml`. The same
+window sets the certificate cap, `k3s_cluster_signing_duration: 1h`, in the
+inventory's `infra/ansible/group_vars/hosted_nodes.yml`. The cap limits every
+certificate that the CSR API signs to one hour. The role's default stays empty,
+because the first run that renders the cap restarts the server. Setting it in
+this window makes the switch and the cap share one restart.
 
 A node's run with the commit refuses a node whose kernel cannot load the
 `wireguard` module, before it changes anything there. It admits UDP 51830 from
@@ -229,22 +231,25 @@ Record the cells expected to serve during the switch.
 2. On the inventory server, run `sudo k3s kubectl get nodes -o name`. Thaw and stop unless it returns exactly the server's Kubernetes node name.
 3. On the server, check that flannel runs at the MTU rollout's 1350: `ssh exomem-admin@<server> 'cat /sys/class/net/flannel.1/mtu'`. If it does not, thaw deployments and finish the MTU rollout first.
 4. Merge the reviewed commit only now, then run steps 4 and 5 of [Select the merged commit](#select-the-merged-commit). The inventory must still name that server.
-5. Converge the inventory server: `infra/scripts/ansible_with_sops.sh --inventory infra/ansible/inventory.yml "${fleet_vars[@]}" -- --limit "${inventory_server:?}"`. *Rehearsed: k3s-link check 13.*
-6. On the inventory server, read the flannel backend: `sudo k3s kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name} {.metadata.annotations.flannel\.alpha\.coreos\.com/backend-type}{"\n"}{end}'`. *Rehearsed: k3s-link check 13.*
-7. On the server, read flannel's WireGuard device: `ssh exomem-admin@<server> 'sudo wg show flannel-wg listen-port; cat /sys/class/net/flannel-wg/mtu; grep FLANNEL_MTU /run/flannel/subnet.env; ls /sys/class/net'`. *Rehearsed: k3s-link check 13.*
-8. On the server, list the firewall rules: `ssh exomem-admin@<server> 'sudo ufw show added'`.
-9. On the inventory server, list cell pods: `sudo k3s kubectl get pods --all-namespaces --selector app.kubernetes.io/name=exomem-cell`. For a missing or unready expected cell, follow [Cell unavailable](#cell-unavailable).
-10. Thaw deployments with [Freeze and thaw deployments](#freeze-and-thaw-deployments).
+5. In the selected checkout, add `k3s_cluster_signing_duration: 1h` to `infra/ansible/group_vars/hosted_nodes.yml`. The convergence then applies the certificate cap with the same restart.
+6. Converge the inventory server: `infra/scripts/ansible_with_sops.sh --inventory infra/ansible/inventory.yml "${fleet_vars[@]}" -- --limit "${inventory_server:?}"`. *Rehearsed: k3s-link check 13.*
+7. On the inventory server, read the flannel backend: `sudo k3s kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name} {.metadata.annotations.flannel\.alpha\.coreos\.com/backend-type}{"\n"}{end}'`. *Rehearsed: k3s-link check 13.*
+8. On the server, read flannel's WireGuard device: `ssh exomem-admin@<server> 'sudo wg show flannel-wg listen-port; cat /sys/class/net/flannel-wg/mtu; grep FLANNEL_MTU /run/flannel/subnet.env; ls /sys/class/net'`. *Rehearsed: k3s-link check 13.*
+9. On the server, list the firewall rules: `ssh exomem-admin@<server> 'sudo ufw show added'`.
+10. On the inventory server, list cell pods: `sudo k3s kubectl get pods --all-namespaces --selector app.kubernetes.io/name=exomem-cell`. For a missing or unready expected cell, follow [Cell unavailable](#cell-unavailable).
+11. Thaw deployments with [Freeze and thaw deployments](#freeze-and-thaw-deployments).
 
 Expected result: the run reports "Require the flannel device and new pods at
-the configured MTU" as passed; a rerun after a recovery may skip it, and steps 6
-and 7 then decide. Step 6 prints `wireguard`. Step 7 prints
+the configured MTU" as passed; a rerun after a recovery may skip it, and steps 7
+and 8 then decide. Step 7 prints `wireguard`. Step 8 prints
 `51830`, `1320` and `FLANNEL_MTU=1320`, and no `flannel.1` in the device list.
-Step 8 succeeds, prints `Added user rules`, and shows no `Exomem K3s inter-node` rule on 8472. Step 9 shows every cell pod running and ready.
+Step 9 succeeds, prints `Added user rules`, and shows no `Exomem K3s inter-node` rule on 8472. Step 10 shows every cell pod running and ready.
 
 The rehearsal also shows what the live checks cannot. A capture on the link
-during a cross-node HTTP request holds only flannel's WireGuard UDP and
-host-network traffic, with no HTTP in clear (check 15). Inside a WireGuard
+during a cross-node HTTP request holds flannel's WireGuard UDP and no HTTP in
+clear (check 15). The check permits host-network traffic between the nodes
+(the API server's 6443 and the kubelet's 10250); the capture does not show
+that such traffic occurs. Inside a WireGuard
 private link, a pod packet at the pod MTU crosses unfragmented (check 16).
 
 The switch restarts no workload. A pod that started before the switch keeps
@@ -262,8 +267,8 @@ convergence. A rerun recreates a device whose MTU or backend differs from the
 configuration, but not a device that is missing.
 
 1. If that node has neither `flannel-wg` nor `flannel.1` (`ssh exomem-admin@<node> 'ls /sys/class/net'`), restart K3s on it, which creates the device from the configuration on disk: `ssh exomem-admin@<node> 'sudo systemctl restart k3s'`, or `k3s-agent` on an agent.
-2. Run step 5 again.
-3. Repeat steps 6 to 10. The rerun may skip the device check, so steps 6 and 7 decide: a missing device fails the recovery even when the rerun succeeds. Expected result: each passes.
+2. Run step 6 again.
+3. Repeat steps 7 to 11. The rerun may skip the device check, so steps 7 and 8 decide: a missing device fails the recovery even when the rerun succeeds. Expected result: each passes.
 4. If the device check fails again, roll the backend back.
 
 ### Select the merged commit
@@ -384,8 +389,8 @@ that cellctl set for a new reason during the operation.
 
 Roll back in an operator window when the switch fails its checks, or pod
 traffic between nodes fails after it. The rollback is a reviewed commit that
-sets `k3s_flannel_backend` back to `vxlan` and keeps `k3s_flannel_mtu` set. If
-the switch commit also set the signing cap, keep the cap. A run then writes the
+sets `k3s_flannel_backend` back to `vxlan` and keeps `k3s_flannel_mtu` set.
+Keep `k3s_cluster_signing_duration: 1h` in the inventory. A run then writes the
 flannel configuration with `Type: vxlan`, admits UDP 8472 from each other node
 and deletes the rules for 51830. It recreates the device: it deletes
 `flannel-wg` and `flannel.1`, and K3s creates `flannel.1` again.
@@ -400,9 +405,9 @@ Include the node that prompted rollback even if its serving pod is gone.
 1. Freeze deployments with [Freeze and thaw deployments](#freeze-and-thaw-deployments). Start no platform deploy, cell image release, host join or other playbook until the last step is done.
 2. Merge the rollback commit, then run steps 4 and 5 of [Select the merged commit](#select-the-merged-commit).
 3. Converge every node in one run: `infra/scripts/ansible_with_sops.sh --inventory infra/ansible/inventory.yml "${fleet_vars[@]}"`. `site.yml` checks every node's backend and converges every node's firewall first, then the server, then each agent one at a time. Pod traffic between the server and an agent stops until that agent's run ends. *Rehearsed: k3s-link check 17.*
-4. Read every node's flannel backend with the command of step 6 above. *Rehearsed: k3s-link check 17.*
+4. Read every node's flannel backend with the command of step 7 above. *Rehearsed: k3s-link check 17.*
 5. On each node, read the device: `ssh exomem-admin@<node> 'cat /sys/class/net/flannel.1/mtu; grep FLANNEL_MTU /run/flannel/subnet.env; ls /sys/class/net'`. *Rehearsed: k3s-link check 17.*
-6. On each node, list the firewall rules as in step 8 above, and list the cell pods as in step 9 above.
+6. On each node, list the firewall rules as in step 9 above, and list the cell pods as in step 10 above.
 7. Check pod traffic from cellctl to each expected node outside its own node.
    1. In the server admin session, list serving pods and cellctl:
       `sudo k3s kubectl get pods --all-namespaces --selector app.kubernetes.io/name=exomem-cell --field-selector metadata.name=cell-0 --output wide`
@@ -464,8 +469,8 @@ terraform -chdir=infra/terraform/foundation output -json > /run/user/$UID/founda
 chmod 0600 /run/user/$UID/foundation.json
 infra/scripts/generate_ansible_inventory.py /run/user/$UID/foundation.json \
   infra/ansible/inventory.yml --user exomem-admin \
-  --admin-addresses "${EXOMEM_ADMIN_ADDRESSES:?private NetBird address map required}" \
-  --dedicated-hosts "${EXOMEM_DEDICATED_HOSTS:?private dedicated host list required}"
+  --admin-addresses "${EVERMATTER_ADMIN_ADDRESSES:?private NetBird address map required}" \
+  --dedicated-hosts "${EVERMATTER_DEDICATED_HOSTS:?private dedicated host list required}"
 fleet_vars_text="$(infra/scripts/active_ansible_vars.py hosted-node)"
 mapfile -t fleet_vars <<< "${fleet_vars_text}"
 infra/scripts/ansible_with_sops.sh --inventory infra/ansible/inventory.yml "${fleet_vars[@]}"
@@ -622,7 +627,7 @@ Expected result: `cat /proc/mdstat` shows every array rebuilding, then `[UU]`.
 A `RESOLVED: cell-array-degraded` email follows within a few minutes of the
 rebuild finishing. After the last `site.yml` run, every peer holds the host's new public key and the tunnel is up.
 The removed disk held the old WireGuard key, the agent token
-(`/etc/rancher/k3s/config.yaml`) and the agent's kubelet client certificate
+(`/etc/rancher/k3s/join-token`) and the agent's kubelet client certificate
 unencrypted. Unless the provider confirms that it destroyed the disk,
 [rotate the agent token](#rotate-the-agent-token), then
 [the client CA](#rotate-the-client-ca).
@@ -738,7 +743,7 @@ The cell stays ready, so `cell-unavailable` does not fire. The email names no ce
 cellctl reads the count from the same readiness answer as
 [Cell recall lagging](#cell-recall-lagging): `originals.state` and
 `originals.unresolved`. The answer names no file. A cell reads `unknown` before
-its first fixity pass, and `off` while `EXOMEM_DISABLE_ORIGINAL_FIXITY=1` is set.
+its first fixity pass, and `off` while `EVERMATTER_DISABLE_ORIGINAL_FIXITY=1` is set.
 It also reads `unknown`, with `originals.last_pass_at`, when its last pass is
 older than three pass intervals. Each of these keeps that cell's last reading,
 so the alert cannot resolve until every serving cell has a `measured` reading.
@@ -752,6 +757,81 @@ so the alert cannot resolve until every serving cell has a `measured` reading.
 Expected result: after the cell's next fixity pass, up to one hour, the cell's
 readiness shows `originals.unresolved` `0`. A `RESOLVED: cell-originals-damaged`
 email follows within a few minutes of that pass.
+
+## Break-glass overdue
+
+cellctl emails `break-glass-overdue` while a break-glass binding stays more than
+`breakGlass.overdueAfterMinutes` (5 by default) past its TTL. A working reaper
+deletes each binding within one of its periods (`breakGlass.reaperPeriodSeconds`),
+so the alert means that the reaper has stopped, crashes or is refused. Until it
+runs again, every session that the opening started in that namespace stays open.
+The email names no binding, and cellctl logs the overdue list only when it changes,
+so a log read can show nothing while the alert stands. Step 1 lists them through the API.
+[cloud-operator-access.md](cloud-operator-access.md#break-glass-mint-a-one-hour-identity)
+says how an opening ends. Run this procedure on the node with its admin kubeconfig.
+
+1. List the deployed break-glass bindings with their creation times and TTLs.
+
+   ```bash
+   admin() { k3s kubectl --kubeconfig "${ADMIN_KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}" "$@"; }
+   settings=$(admin -n exomem-platform get configmap exomem-break-glass -o json) &&
+   ttl_label=$(jq -er '.data.ttlLabel | select(length > 0)' <<< "$settings") &&
+   role=$(jq -er '.data.role | select(length > 0)' <<< "$settings") &&
+   max_ttl=$(jq -er '.data.maxTtlSeconds | tonumber' <<< "$settings") &&
+   bindings=$(admin get rolebindings --all-namespaces --selector="$ttl_label" -o json) &&
+   printf 'Maximum TTL is %s seconds.\n' "$max_ttl" &&
+   jq -r --arg label "$ttl_label" --arg role "$role" '
+     .items[] | select(.roleRef.kind == "ClusterRole" and .roleRef.name == $role) |
+     [.metadata.namespace, .metadata.name, .metadata.creationTimestamp, .metadata.labels[$label]] | @tsv
+   ' <<< "$bindings"
+   ```
+
+   A binding expires at its creation time plus the lower of its TTL and the printed maximum.
+   It is overdue after `breakGlass.overdueAfterMinutes` more minutes.
+2. Check the reaper: `admin -n exomem-cloud get deployment exomem-break-glass-reaper`.
+3. Read why it does not end them: `admin -n exomem-cloud logs deployment/exomem-break-glass-reaper --since=1h`.
+4. If the Deployment shows no ready pod, fix the reason that `admin -n exomem-cloud describe deployment exomem-break-glass-reaper` shows.
+5. If the reaper runs and logs `was not fully ended`, fix the API error that the line names.
+6. If the reaper cannot run soon, agree a restart window with the recovery operator for each affected namespace.
+   Finish or pause recovery safely. Keep new openings paused in that namespace until steps 7 and 8 are done.
+7. Immediately before each restart, repeat step 1 and check every opening in the namespace.
+   Proceed only if the list still shows an overdue binding and every binding there has expired.
+   Run `admin -n <namespace> delete pods --all` to end the sessions.
+   Admission lets only the reaper delete the bindings, so they stay until the reaper runs.
+8. If the restart happened before the last affected certificate expired, repeat step 7 after that expiry.
+   Check certificate expiry against the fresh binding list before deleting pods again.
+   Use the `notAfter` time printed by the mint for each opening. If the time is unavailable, wait 61 minutes from that binding's creation time. The mint checks the certificate's maximum lifetime before creating its bindings.
+
+Expected result: the reaper logs `deleted <n> binding(s)`, step 1 lists no overdue binding,
+and a `RESOLVED: break-glass-overdue` email follows within a few minutes.
+
+## Etcd snapshots stale
+
+cellctl emails `etcd-snapshots-stale` while the newest usable K3s etcd snapshot on a node, or the newest copy in the
+snapshot bucket, is older than `alerts.etcd_snapshot_warn_age_seconds` in `infra/contracts/observability-v1.json`.
+It also fires while no usable record of either kind exists. The bound is 7200 seconds, four of K3s's 30-minute
+snapshot intervals, so one restart or one slow upload alone does not fire it. A usable record has `readyToUse` and a
+creation time. A failed snapshot or upload leaves a record that does not count. The email names neither kind. When
+cellctl cannot list the records, it leaves the alert as it stands and logs the error. A lost server restores from the
+newest snapshot ([cloud-node-loss.md](cloud-node-loss.md)), so each stale hour widens what a restore loses. A new
+cluster raises the alert until its first snapshot and upload finish, up to 30 minutes after K3s starts; step 5 takes
+that snapshot at once. Run steps 2 to 5 on the K3s server.
+
+1. Read what cellctl saw: `kubectl -n exomem-cloud logs deployment/cellctl | grep etcd-snapshots-stale`. A line with `could not be listed` names the API error to fix first.
+2. List the newest records. Each line shows the creation time, `bucket` or `node`, readiness and the error.
+
+   ```bash
+   k3s kubectl --kubeconfig "${ADMIN_KUBECONFIG:-/etc/rancher/k3s/k3s.yaml}" get etcdsnapshotfiles.k3s.cattle.io -o json |
+   jq -r '.items | sort_by(.status.creationTime) | .[-12:][] |
+     [.status.creationTime, (if .spec.s3 then "bucket" else "node" end), (.status.readyToUse | tostring), (.status.error.message // "")] | @tsv'
+   ```
+
+3. If no new record appears, the schedule stopped. Read `systemctl status k3s` and `journalctl -u k3s --since "3 hours ago" | grep -i snapshot`.
+4. If `node` records are new and `bucket` records are not ready, the upload fails. Read the error column, then check the bucket, its endpoint and the upload key in `/etc/rancher/k3s/etcd-s3.env`. [Rotate the server token and etcd upload key](#rotate-the-server-token-and-etcd-upload-key) replaces the key.
+5. After the fix, take a snapshot now: `sudo /usr/local/sbin/exomem-k3s-etcd-snapshot save --name alert-check`.
+
+Expected result: step 2 lists a new `node` and a new `bucket` record, both with `true`. A
+`RESOLVED: etcd-snapshots-stale` email follows within about ten minutes.
 
 ## Move a cell to a new claim
 
@@ -825,7 +905,10 @@ readiness deadline (`cellctl.upgradeReadyDeadlineMinutes` in
 rolls back a cell that is not ready within it after its start. Compare it with
 the time from the restore's end to `ready`, which `kubectl -n "$NS" get events`
 shows. If the restart comes close to the deadline, raise it (the chart accepts
-5 to 120) before the next upgrade.
+5 to 120) before the next upgrade. A target that is still rebuilding its
+catalogue at the deadline keeps waiting, up to
+`cellctl.upgradeRebuildDeadlineMinutes` (240 by default), while its readiness
+answer shows the rebuild under way; cellctl's log has one line for each step.
 No alert fires while a cell waits out this deadline: `cell-unavailable` skips a
 cell under a hold, so a broken image stays down until the restore with only the
 rollout pause to show it.
@@ -1119,6 +1202,147 @@ those disks. Unless the wipe is confirmed,
 [the client CA](#rotate-the-client-ca): `blkdiscard` and an empty
 `blkid --probe` do not prove erasure.
 
+
+## Rotate the server token and etcd upload key
+
+`infra/scripts/rotate_k3s_credentials.py` rotates the K3s server token and the
+etcd snapshot upload key together, as steps 06 to 21 of one procedure. It does
+not rotate the agent token: use [Rotate the agent token](#rotate-the-agent-token)
+for that. It does not rotate a CA either.
+
+The operator runs it outside any agent session, and only after the whole
+credential-custody programme has landed. Another programme owns that work. It
+has four parts:
+
+- root SSH leaves agent enrolment;
+- the SOPS age identity moves to operator-only custody;
+- the HCP Terraform state of the durability root becomes operator-only, because
+  step 12 escrows the new upload key from that state's outputs;
+- decrypts run where agents cannot reach.
+
+Until all four land, a rotation leaves the new values readable by an agent with
+production access. Agents run as the operator's own OS user, so the places this
+procedure uses are agent-reachable until then too: the work directory
+`/run/user/$UID/k3s-rotation` holds the saved Terraform plan and step 15's
+plaintext variables, and step 4 puts `TF_TOKEN_app_terraform_io` in the
+operator's shell. The custody programme names where they move.
+
+The script prints one content-free line per step: its outcome, counts, HTTP
+codes and Terraform's plan summary, never a value. It keeps its non-secret step
+state on disk in `--state-dir`, and the saved Terraform plan and other secret
+temporaries only in the tmpfs `--work-dir`. A rerun with the same arguments
+skips completed steps.
+
+### Arguments
+
+The subcommands are `run` (every step not yet done), `step <id>` (one step) and
+`status` (which steps are done; takes `--version` and `--previous-version`, or
+`--state-dir`). `run` and `step` take:
+
+- `--version`: the new version, for example `v3`. Every target ciphertext of
+  this version must be new.
+- `--previous-version`: the version the server runs now. Step 17 probes the
+  read-only `/v1-k3s/encrypt/status` route, which needs the server role, and
+  expects 401 for it.
+- `--server`: the server's NetBird address.
+- `--since`: an RFC 3339 time from before the leak or the last trusted
+  snapshot. Step 20 checks every snapshot object written since.
+- `--work-dir`: a tmpfs or ramfs directory, for example
+  `/run/user/$UID/k3s-rotation`. The script refuses any other filesystem.
+- `--state-dir`: where the step state lives across reboots. The default is
+  `${XDG_STATE_HOME:-~/.local/state}/exomem/k3s-credential-rotation/<previous>-to-<version>`,
+  for example `.../v2-to-v3`, so each rotation keeps its own record. Keep it
+  after the rotation: a later restore reads step 14's time from it, and the
+  next rotation writes a directory of its own.
+- `--age-recipient`: an age public key that the new ciphertexts are sealed to.
+  Repeat it for each recipient. The script needs at least one, prints them all
+  before the first step, and ignores `SOPS_AGE_RECIPIENTS` in its environment.
+- `--node-command`: the transport to the server as a JSON argv list. The
+  default is `["ssh", "-T", "exomem-admin@<server>", "sudo"]`. The rehearsal
+  passes its container command.
+- `--escrow-source`: `sops` (the default) reads values from
+  `infra/secrets/escrow/`. `plain-dir:PATH` is for the rehearsal only.
+- `--restore-key-version`: the escrowed restore key version for steps 19 and 20.
+  The default is `v1`.
+- `--group-vars`: the group variables that give the S3 endpoint, region and
+  bucket. The default is `infra/ansible/group_vars/hosted_nodes.yml`.
+- `--repo-root`: the worktree. The default is the script's own checkout.
+
+### Procedure
+
+1. Search the incident transcripts for reads of the server's CA material, by
+   path only: `grep -c -E '/var/lib/rancher/k3s/server/(tls|cred|db)' <transcripts>`.
+   Expect 0.
+2. List who reaches port 6443 over NetBird. The server token alone fetches the
+   bootstrap data, CA keys and secrets-encryption key included, from
+   `/v1-k3s/server-bootstrap`. If step 1 found a read, or the token reached
+   anyone who can also reach 6443, stop. Rotate the client CA and run
+   `k3s secrets-encrypt rotate-keys` as separate work first.
+3. Create a worktree from `origin/main` and check that `git status --short`
+   prints nothing.
+4. Set `SOPS_AGE_KEY_FILE`, `TF_CLOUD_ORGANIZATION` and
+   `TF_TOKEN_app_terraform_io` in your shell. Until custody lands, an agent
+   session of your OS user can read them there.
+5. Start the rotation:
+
+   ```bash
+   infra/scripts/rotate_k3s_credentials.py run --version v3 --previous-version v2 \
+     --server <server> --since <RFC 3339 time> --work-dir "/run/user/$UID/k3s-rotation" \
+     --age-recipient <operator age public key>
+   ```
+
+   Check that the `recipients:` line names exactly the operator-only
+   recipients. If it does not, press Ctrl-C before step 06 ends.
+6. Wait for the run to stop after `step 13-select-version: done`. Steps 06 to
+   12 take the pre-rotation snapshot, escrow the new server token, wait for an
+   upload, plan and apply the upload-key replacement, and escrow the new key.
+   Step 10 refuses any plan other than `Plan: 1 to add, 0 to change, 1 to destroy.`
+7. Update the B2 key watcher's pinned set as in
+   [cloud-key-custody.md](cloud-key-custody.md). In your copy of the pinned
+   set, replace the old upload key's ID with the new one. Then run
+   `gh secret set KEY_WATCHER_PINNED_SET --env key-watcher < <your file>` and
+   `gh workflow run b2-key-watcher.yml`.
+8. Push the branch that step 13 committed, and open the selection pull request.
+   Get it reviewed, but do not merge it yet.
+9. Freeze production convergence. From now until the merge in step 11, no
+   session runs `site.yml` or a gate. The freeze is text only.
+10. Run the same command as in step 5 again. Steps 14 to 17 rotate the running
+    server token, converge the fleet, save the bootstrap data again, restart
+    the server and probe both tokens on `/v1-k3s/encrypt/status`, which needs
+    the server role. Step 17 expects 401 for the previous version and 200 for
+    the new one.
+11. As soon as `step 17-probe-tokens: done` prints, merge the selection pull
+    request. Nothing after step 17 can undo the rotation.
+12. Let the run finish steps 18 to 21: a post-rotation snapshot, the bucket
+    check, the tamper check and the next scheduled upload. Step 21 waits for
+    the next scheduled snapshot, up to 30 minutes.
+13. Run the governed gate twice. The freeze ended with the merge in step 11.
+    Expect the second pass to report no change.
+14. Ask the operator for an explicit go to delete the pre-rotation snapshots.
+    This cannot be undone.
+15. With that go, delete the pre-rotation snapshot objects in the B2 console.
+    No etcd key has `deleteFiles`.
+16. Delete the local `pre-credential-rotation` snapshot on the server.
+17. Keep the previous version's escrow only while an S3 snapshot still needs
+    it.
+
+If a step fails, the script prints `failed` or `refused` and the next action.
+For step 14 to 16 failures (wrong token, `newer than datastore`, a re-save that
+refuses), follow the failure branches of
+[Rotate the agent token](#rotate-the-agent-token), with the server token's
+escrow files.
+
+After a reboot or a lost session, run the same command again. The state
+directory survives the reboot, so the run continues at the first step that is
+not done. A ciphertext that this rotation already wrote, with the digest the
+state file records, is kept as it is, and no new value is generated. A Terraform
+plan lost with the tmpfs makes step 11 refuse once. The next run plans again.
+
+Expected result: the run ends with `step 21-scheduled-upload: done`, and the
+governed gate's second pass reports no change. The key watcher reports
+`0 active`. On `/v1-k3s/encrypt/status`, which needs the server role, the old
+token gets 401 and the new one 200.
+
 ## Rotate the agent token
 
 Rotate `k3s_agent_token` when a disk that held it leaves your custody unwiped.
@@ -1151,7 +1375,7 @@ on a disposable cluster.
    - for the first selection of an agent token, the old credential is the selected server token's escrow file, for example `k3s-server-token.v1.sops.json`, because agents used the server token until an agent token was set. The new token is `k3s-agent-token.v1.sops.json`.
 
    ```bash
-   escrow=infra/secrets/escrow/k3s-agent-token.v1.sops.json
+   escrow=infra/secrets/escrow/k3s-agent-token.v2.sops.json
    sops decrypt --extract '["token"]' "$escrow" \
      | ssh exomem-admin@<server> 'read -r token; printf "user = \"node:%s\"\n" "$token" \
        | sudo curl -sS -o /dev/null -w "%{http_code}\n" -K - \
@@ -1167,11 +1391,11 @@ its kubelet client certificate.
 
 If step 4 reports that the server token changed, do not restart K3s. With the
 old token in its configuration, the server would no longer find its bootstrap
-data in etcd. While the server runs, rotate the token back to the escrowed
+data in etcd. While the server runs, rotate the token back to the selected escrowed
 server token, then run step 4 again:
 
 ```bash
-sops decrypt --extract '["token"]' infra/secrets/escrow/k3s-server-token.v1.sops.json \
+sops decrypt --extract '["token"]' infra/secrets/escrow/k3s-server-token.v2.sops.json \
   | ssh exomem-admin@<server> "sudo sh -c 'read -r t; test -n \"\$t\" && exec k3s token rotate --new-token \"\$t\"'"
 ```
 
@@ -1304,15 +1528,15 @@ Steps:
    printf '%s' "$certificate" | base64 -d > "$work/cert.pem"
    openssl x509 -in "$work/cert.pem" -noout -enddate
    admin config view --raw -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > "$work/ca.pem"
-   k3s kubectl --kubeconfig "$probe" config set-cluster exomem --server="$(admin config view --raw -o jsonpath='{.clusters[0].cluster.server}')" --certificate-authority="$work/ca.pem" --embed-certs=true >/dev/null
+   k3s kubectl --kubeconfig "$probe" config set-cluster evermatter --server="$(admin config view --raw -o jsonpath='{.clusters[0].cluster.server}')" --certificate-authority="$work/ca.pem" --embed-certs=true >/dev/null
    k3s kubectl --kubeconfig "$probe" config set-credentials probe --client-certificate="$work/cert.pem" --client-key="$work/key.pem" --embed-certs=true >/dev/null
-   k3s kubectl --kubeconfig "$probe" config set-context probe --cluster=exomem --user=probe >/dev/null
+   k3s kubectl --kubeconfig "$probe" config set-context probe --cluster=evermatter --user=probe >/dev/null
    k3s kubectl --kubeconfig "$probe" config use-context probe >/dev/null
    k3s kubectl --kubeconfig "$probe" auth whoami -o jsonpath='{.status.userInfo.username}'; echo
    )
    ```
 
-2. Take an etcd snapshot now, and record the name it prints: `ssh exomem-admin@<server> 'sudo k3s etcd-snapshot save --name pre-client-ca-rotation'`.
+2. Take an etcd snapshot now, and record the name it prints: `ssh exomem-admin@<server> 'sudo /usr/local/sbin/exomem-k3s-etcd-snapshot save --name pre-client-ca-rotation'`. Use the helper rather than `k3s etcd-snapshot` directly: the shell command sends its own S3 credentials, and the helper loads the root-only environment file first.
 3. Load a new client CA on the server, and record the directory it prints: `ssh exomem-admin@<server> 'sudo /usr/local/sbin/exomem-k3s-rotate-client-ca'`.
 
 After step 3 succeeds, continue to step 4; to back out, undo after step 7.

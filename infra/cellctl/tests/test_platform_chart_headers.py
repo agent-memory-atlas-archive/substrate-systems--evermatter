@@ -14,6 +14,7 @@ thing, or its rate limiting would silently key on nothing useful.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import re
@@ -371,7 +372,7 @@ def test_transfer_tools_open_gateway_443_to_public_addresses_only_when_switched_
     values = yaml.safe_load((PLATFORM_CHART / "values.yaml").read_text(encoding="utf-8"))
     assert values["cloudGateway"]["transferTools"] == {"enabled": False}
     off = _helm_template()
-    assert "EXOMEM_CLOUD_TRANSFER_TOOLS_ENABLED" not in _gateway_env(off)
+    assert "EVERMATTER_CLOUD_TRANSFER_TOOLS_ENABLED" not in _gateway_env(off)
 
     on = _helm_template("--set", "cloudGateway.transferTools.enabled=true")
     gateway_on = _find(on, "NetworkPolicy", "exomem-cloud-gateway")["spec"]
@@ -380,8 +381,8 @@ def test_transfer_tools_open_gateway_443_to_public_addresses_only_when_switched_
     https, = gateway_on["egress"][len(gateway_off["egress"]):]
     assert https["ports"] == [{"port": 443, "protocol": "TCP"}]
     assert https["to"] == [{"ipBlock": {"cidr": "0.0.0.0/0", "except": values["cells"]["jobEgressExcept"]}}]
-    assert _gateway_env(on)["EXOMEM_CLOUD_TRANSFER_TOOLS_ENABLED"] == {
-        "name": "EXOMEM_CLOUD_TRANSFER_TOOLS_ENABLED", "value": "true",
+    assert _gateway_env(on)["EVERMATTER_CLOUD_TRANSFER_TOOLS_ENABLED"] == {
+        "name": "EVERMATTER_CLOUD_TRANSFER_TOOLS_ENABLED", "value": "true",
     }
 
 
@@ -392,6 +393,24 @@ def test_transfer_tools_refuse_to_open_443_without_the_private_exceptions_or_a_g
     result = _helm_template_result("--set", "cloudGateway.transferTools.enabled=true", flag, setting)
     assert result.returncode != 0, setting
     assert "transferTools" in result.stderr, result.stderr
+
+
+@pytest.mark.skipif(HELM is None, reason="helm binary not on PATH")
+def test_the_chart_guards_exactly_the_namespace_labels_that_only_the_platform_sets() -> None:
+    """Defect: a label that cellctl's render tooling treats as platform-only (PLATFORM_NAMESPACE_LABELS) with no
+    chart guard lets cellctl relabel a cell's namespace; a guard for a label the list omits leaves the upgrade
+    check's namespace shapes without that label. The CEL stays in the chart, so this reads it back."""
+    from cellctl.manifests import PLATFORM_NAMESPACE_LABELS
+
+    policy = _find(_helm_template(), "ValidatingAdmissionPolicy", "exomem-cellctl-scope")
+    guards = [v["expression"] for v in policy["spec"]["validations"]
+              if v["message"].startswith("Only the platform may set or remove a namespace's")]
+
+    # Each guard names exactly one listed label, and each listed label has a guard of its own.
+    assert [sum(f"'{label}'" in guard for label in PLATFORM_NAMESPACE_LABELS) for guard in guards] == (
+        [1] * len(PLATFORM_NAMESPACE_LABELS))
+    assert {label for label in PLATFORM_NAMESPACE_LABELS if any(f"'{label}'" in guard for guard in guards)} == set(
+        PLATFORM_NAMESPACE_LABELS)
 
 
 @pytest.mark.skipif(HELM is None, reason="helm binary not on PATH")
@@ -534,6 +553,25 @@ def test_cellctl_is_a_single_nonroot_read_only_recreate_deployment() -> None:
 
 
 @pytest.mark.skipif(HELM is None, reason="helm binary not on PATH")
+def test_cellctl_seccomp_profile_is_opt_in_and_names_the_committed_file() -> None:
+    """Defect: the Pod names a profile file no node holds (a digest copied by hand, not taken from the file),
+    or the default render changes without anyone opting in."""
+    selector = {"node-role.kubernetes.io/control-plane": "true"}
+    default = _find(_helm_template(), "Deployment", "cellctl")["spec"]["template"]["spec"]
+    assert default["securityContext"]["seccompProfile"] == {"type": "RuntimeDefault"}
+    assert default["nodeSelector"] == selector
+
+    digest = hashlib.sha256((PLATFORM_CHART / "files/seccomp/cellctl.json").read_bytes()).hexdigest()[:12]
+    pinned = _find(_helm_template("--set", "cellctl.seccompProfile=Localhost"), "Deployment", "cellctl")
+    pod = pinned["spec"]["template"]["spec"]
+    assert pod["securityContext"]["seccompProfile"] == {
+        "type": "Localhost", "localhostProfile": f"exomem/cellctl-{digest}.json"}
+    assert pod["nodeSelector"] == {
+        **selector, "kubernetes.io/arch": "amd64",
+        f"node-restriction.kubernetes.io/exomem-seccomp-cellctl-{digest}": "installed"}
+
+
+@pytest.mark.skipif(HELM is None, reason="helm binary not on PATH")
 def test_cloud_workload_images_and_cell_admission_are_digest_pinned() -> None:
     import json
     import re
@@ -590,12 +628,44 @@ def test_cell_image_admission_pairs_each_repository_with_the_repository_that_bui
     built = next(v["expression"] for v in spec["validations"] if "predicate.source.repository" in v["expression"])
     for source in sources:
         prefix = f'image.startsWith("{source["repository"]}@sha256:")'
-        (name,) = re.findall(re.escape(prefix) + r" && verifyAttestationSignatures\(image, attestations\.family, \[attestors\.(\w+)\]\)", signed)
+        # One branch per accepted predicate type; each names the same attestor of this source.
+        names = set(re.findall(re.escape(prefix) + r" && verifyAttestationSignatures\(image, attestations\.family\d, \[attestors\.(\w+)\]\)", signed))
+        (name,) = names
         (identity,) = attestors[name]["cosign"]["keyless"]["identities"]
         for other in sources:
             subject = f"https://github.com/{other['builder']}/.github/workflows/release-please.yml@refs/tags/v1.2.3"
             assert bool(re.search(identity["subjectRegExp"], subject)) == (other is source), (name, other)
-        assert f'{prefix} && extractPayload(image,attestations.family).predicate.source.repository == "{source["builder"]}"' in built
+        assert re.search(re.escape(prefix) + r" && verifyAttestationSignatures\(image, attestations\.family\d, \[attestors\." + name + r"\]\) > 0 && extractPayload\(image,attestations\.family\d\)\.predicate\.family == \"[^\"]+\" && extractPayload\(image,attestations\.family\d\)\.predicate\.source\.repository == " + re.escape(f'"{source["builder"]}"'), built)
+
+
+@pytest.mark.skipif(HELM is None, reason="helm binary not on PATH")
+def test_image_admission_accepts_each_family_predicate_type_and_checks_a_payload_only_on_its_own_signature() -> None:
+    # Catches the policy reading one predicate type only, so a release signed under the other is refused,
+    # and a payload read from an attestation whose signature was never checked: with two attestations, a
+    # signed one of another family could otherwise vouch for the forged payload of the other.
+    import re
+
+    profile = json.loads((PLATFORM_CHART / "files/image-admission-v1.json").read_text(encoding="utf-8"))
+    accepted = profile["acceptedFamilyPredicateTypes"]
+    # An older verifier image reads the last type, and the policy checks the last type first.
+    assert accepted[-1] == profile["familyPredicateType"]
+    documents = _helm_template(
+        "--set", "operatorDeploy.enabled=true",
+        "--set-string", "operatorDeploy.sourceRepository=substrate-systems/evermatter",
+        "--set-string", "operatorDeploy.registryReadSecretName=registry-read",
+    )
+    spec = _find(documents, "ImageValidatingPolicy", "exomem-release-image-cloud-cell")["spec"]
+    assert [a["intoto"]["type"] for a in spec["attestations"]] == accepted
+    built = next(v["expression"] for v in spec["validations"] if "predicate.source.repository" in v["expression"])
+    sources = len(spec["attestors"])
+    for index in range(len(accepted)):
+        bound = re.findall(
+            rf"verifyAttestationSignatures\(image, attestations\.family{index}, \[attestors\.\w+\]\) > 0 && "
+            rf"extractPayload\(image,attestations\.family{index}\)\.predicate\.family ==", built)
+        assert len(bound) == sources
+    assert built.count(".predicate.family ==") == sources * len(accepted)
+    # Kyverno caches only a successful verification: the signer's current type must be tried before a missing one.
+    assert built.index(f"attestations.family{len(accepted) - 1}") < built.index("attestations.family0")
 
 
 def test_cellctl_labels_its_target_image_jobs_with_the_key_and_value_the_chart_selects_on() -> None:
@@ -618,7 +688,12 @@ def test_only_a_labelled_cell_job_may_run_another_image_and_the_job_policy_selec
         "--set-string", "operatorDeploy.registryReadSecretName=registry-read",
     )
     policy_names = sorted(doc["metadata"]["name"] for doc in documents if doc.get("kind") == "ImageValidatingPolicy")
-    assert policy_names == ["exomem-release-image-cellctl", "exomem-release-image-cloud-cell", "exomem-release-image-cloud-cell-job"]
+    assert policy_names == [
+        "exomem-release-image-cellctl",
+        "exomem-release-image-cloud-cell",
+        "exomem-release-image-cloud-cell-job",
+        "exomem-release-image-exomem-break-glass-reaper",
+    ]
 
     native = _find(documents, "ValidatingAdmissionPolicy", "exomem-cell-job-image")["spec"]
     (native_rule,) = native["validations"]
@@ -640,6 +715,48 @@ def test_only_a_labelled_cell_job_may_run_another_image_and_the_job_policy_selec
     (native_producers,) = [c["expression"] for c in native["matchConditions"] if c["name"] == "confined-producer"]
     (job_producers,) = [c["expression"] for c in job["matchConditions"] if c["name"] == "expected-producer"]
     assert job_producers.split() == native_producers.split()
+
+
+@pytest.mark.skipif(HELM is None, reason="helm binary not on PATH")
+def test_native_cell_floor_replaces_only_the_cell_kyverno_policies() -> None:
+    documents = _helm_template(
+        "--set", "operatorDeploy.enabled=true",
+        "--set-string", "operatorDeploy.sourceRepository=example/evermatter",
+        "--set-string", "operatorDeploy.registryReadSecretName=registry-read",
+        "--set-string", "operatorDeploy.minimumRelease=1.2.3",
+    )
+    kyverno_policies = {
+        policy["metadata"]["name"]
+        for policy in documents
+        if policy.get("kind") == "ImageValidatingPolicy"
+    }
+    assert kyverno_policies == {"exomem-release-image-cellctl", "exomem-release-image-exomem-break-glass-reaper"}
+    env = _container_env(documents, "cellctl")
+    assert env["CELLCTL_REQUIRE_QUALIFIED_IMAGES"]["value"] == "true"
+    assert env["CELLCTL_MINIMUM_QUALIFIED_RELEASE"]["value"] == "1.2.3"
+
+
+@pytest.mark.skipif(HELM is None, reason="helm binary not on PATH")
+def test_every_deployment_on_the_cellctl_image_is_one_the_deploy_identity_updates() -> None:
+    # Catches a release that rolls cellctl and leaves a second Deployment (the break-glass reaper) on the
+    # old image: the deploy group can patch only the Deployments that operatorDeploy.workloads lists.
+    documents = _helm_template(
+        "--set", "operatorDeploy.enabled=true",
+        "--set-string", "operatorDeploy.sourceRepository=substrate-systems/evermatter",
+        "--set-string", "operatorDeploy.registryReadSecretName=registry-read",
+    )
+    values = yaml.safe_load((PLATFORM_CHART / "values.validation.yaml").read_text(encoding="utf-8"))
+    repository = values["cellctl"]["image"].split("@")[0]
+    on_cellctl_image = {
+        document["metadata"]["name"] for document in documents if document.get("kind") == "Deployment"
+        and any(c["image"].startswith(repository + "@") for c in document["spec"]["template"]["spec"]["containers"])
+    }
+    assert {"cellctl", "exomem-break-glass-reaper"} <= on_cellctl_image
+    for name in on_cellctl_image:
+        role = _find(documents, "Role", f"exomem-image-deploy-{name}")
+        assert role["rules"][0]["resourceNames"] == [name]
+        policy = _find(documents, "ImageValidatingPolicy", f"exomem-release-image-{name}")["spec"]
+        assert any('predicate.family == "cellctl"' in v["expression"] for v in policy["validations"]), name
 
 
 @pytest.mark.skipif(HELM is None, reason="helm binary not on PATH")
@@ -713,30 +830,30 @@ def test_traefik_rollout_can_replace_the_hostport_pod_on_one_node() -> None:
 # src/exomem-gateway/server.ts validateGatewayEnvironment and cloud-config.ts),
 # plus DATABASE_URL for its own Postgres role and the port the chart probes.
 GATEWAY_ENV = {
-    "EXOMEM_CONTROL_PLANE_KEY",
-    "EXOMEM_PUBLIC_BASE_URL",
-    "EXOMEM_CELL_PROTOCOL_VERSION",
-    "EXOMEM_GATEWAY_CONTROL_HOSTNAME",
-    "EXOMEM_GATEWAY_INTERNAL_ORIGIN",
-    "EXOMEM_GATEWAY_TRUSTED_INGRESS_SOURCE_HEADER",
-    "EXOMEM_GATEWAY_TRUSTED_INGRESS_SOURCE_VALUE",
-    "EXOMEM_CLOUD_MCP_URL",
-    "EXOMEM_CLOUD_MCP_PATH",
-    "EXOMEM_CLOUD_CELL_TOKEN_KEY",
-    "EXOMEM_CLOUD_ENABLED",
-    "EXOMEM_MARKETPLACE_REVIEWER_ACCESS_ENABLED",
+    "EVERMATTER_CONTROL_PLANE_KEY",
+    "EVERMATTER_PUBLIC_BASE_URL",
+    "EVERMATTER_CELL_PROTOCOL_VERSION",
+    "EVERMATTER_GATEWAY_CONTROL_HOSTNAME",
+    "EVERMATTER_GATEWAY_INTERNAL_ORIGIN",
+    "EVERMATTER_GATEWAY_TRUSTED_INGRESS_SOURCE_HEADER",
+    "EVERMATTER_GATEWAY_TRUSTED_INGRESS_SOURCE_VALUE",
+    "EVERMATTER_CLOUD_MCP_URL",
+    "EVERMATTER_CLOUD_MCP_PATH",
+    "EVERMATTER_CLOUD_CELL_TOKEN_KEY",
+    "EVERMATTER_CLOUD_ENABLED",
+    "EVERMATTER_MARKETPLACE_REVIEWER_ACCESS_ENABLED",
     "DATABASE_URL",
-    "EXOMEM_GATEWAY_PORT",
+    "EVERMATTER_GATEWAY_PORT",
     # automate-cloud-releases D5: the hold and the upstream timeouts.
-    "EXOMEM_CLOUD_HOLD_BUDGET_SECONDS",
-    "EXOMEM_CLOUD_HOLD_INTERVAL_MS",
-    "EXOMEM_CLOUD_HOLD_JITTER_MS",
-    "EXOMEM_CLOUD_HOLD_RETRY_AFTER_SECONDS",
-    "EXOMEM_CLOUD_HOLD_MAX",
-    "EXOMEM_CLOUD_HOLD_MAX_PER_TENANT",
-    "EXOMEM_CLOUD_CONNECT_TIMEOUT_MS",
-    "EXOMEM_CLOUD_UPSTREAM_TIMEOUT_SECONDS",
-    "EXOMEM_CLOUD_UPSTREAM_IDLE_SECONDS",
+    "EVERMATTER_CLOUD_HOLD_BUDGET_SECONDS",
+    "EVERMATTER_CLOUD_HOLD_INTERVAL_MS",
+    "EVERMATTER_CLOUD_HOLD_JITTER_MS",
+    "EVERMATTER_CLOUD_HOLD_RETRY_AFTER_SECONDS",
+    "EVERMATTER_CLOUD_HOLD_MAX",
+    "EVERMATTER_CLOUD_HOLD_MAX_PER_TENANT",
+    "EVERMATTER_CLOUD_CONNECT_TIMEOUT_MS",
+    "EVERMATTER_CLOUD_UPSTREAM_TIMEOUT_SECONDS",
+    "EVERMATTER_CLOUD_UPSTREAM_IDLE_SECONDS",
 }
 
 
@@ -758,26 +875,26 @@ def test_the_cloud_gateway_renders_exactly_the_substrate_gateway_env_contract() 
     values = yaml.safe_load((PLATFORM_CHART / "values.validation.yaml").read_text(encoding="utf-8"))
     gateway = values["cloudGateway"]
     hostname = gateway["hostname"]
-    assert env["EXOMEM_GATEWAY_CONTROL_HOSTNAME"]["value"] == hostname
-    assert env["EXOMEM_CLOUD_MCP_PATH"]["value"] == "/mcp"
-    assert env["EXOMEM_CLOUD_MCP_URL"]["value"] == f"https://{hostname}/mcp"
-    assert env["EXOMEM_CELL_PROTOCOL_VERSION"]["value"] == "1"
-    assert env["EXOMEM_PUBLIC_BASE_URL"]["value"] == gateway["publicBaseUrl"]
-    assert env["EXOMEM_GATEWAY_INTERNAL_ORIGIN"]["value"] == (
+    assert env["EVERMATTER_GATEWAY_CONTROL_HOSTNAME"]["value"] == hostname
+    assert env["EVERMATTER_CLOUD_MCP_PATH"]["value"] == "/mcp"
+    assert env["EVERMATTER_CLOUD_MCP_URL"]["value"] == f"https://{hostname}/mcp"
+    assert env["EVERMATTER_CELL_PROTOCOL_VERSION"]["value"] == "1"
+    assert env["EVERMATTER_PUBLIC_BASE_URL"]["value"] == gateway["publicBaseUrl"]
+    assert env["EVERMATTER_GATEWAY_INTERNAL_ORIGIN"]["value"] == (
         "http://exomem-cloud-gateway.exomem-cloud.svc.cluster.local:8080"
     )
-    assert env["EXOMEM_GATEWAY_PORT"]["value"] == "8080"
-    assert env["EXOMEM_CLOUD_ENABLED"] == {
-        "name": "EXOMEM_CLOUD_ENABLED", "value": "true",
+    assert env["EVERMATTER_GATEWAY_PORT"]["value"] == "8080"
+    assert env["EVERMATTER_CLOUD_ENABLED"] == {
+        "name": "EVERMATTER_CLOUD_ENABLED", "value": "true",
     }
     # Ordinary Cloud accounts remain enabled; the separate reviewer authority
     # requires an explicit opt-in after the matched service/schema rollout.
-    assert env["EXOMEM_MARKETPLACE_REVIEWER_ACCESS_ENABLED"] == {
-        "name": "EXOMEM_MARKETPLACE_REVIEWER_ACCESS_ENABLED", "value": "false",
+    assert env["EVERMATTER_MARKETPLACE_REVIEWER_ACCESS_ENABLED"] == {
+        "name": "EVERMATTER_MARKETPLACE_REVIEWER_ACCESS_ENABLED", "value": "false",
     }
     # Secrets come from Secrets. The cell token key is the same Secret entry
     # cellctl reads as its current key (64 hex characters).
-    assert env["EXOMEM_CLOUD_CELL_TOKEN_KEY"]["valueFrom"]["secretKeyRef"] == {
+    assert env["EVERMATTER_CLOUD_CELL_TOKEN_KEY"]["valueFrom"]["secretKeyRef"] == {
         "name": "exomem-cloud-cell-token-key",
         "key": "current",
     }
@@ -785,25 +902,25 @@ def test_the_cloud_gateway_renders_exactly_the_substrate_gateway_env_contract() 
     cellctl_env = {e["name"]: e for e in cellctl["spec"]["template"]["spec"]["containers"][0]["env"]}
     assert (
         cellctl_env["CELLCTL_CELL_TOKEN_KEY_CURRENT"]["valueFrom"]["secretKeyRef"]
-        == env["EXOMEM_CLOUD_CELL_TOKEN_KEY"]["valueFrom"]["secretKeyRef"]
+        == env["EVERMATTER_CLOUD_CELL_TOKEN_KEY"]["valueFrom"]["secretKeyRef"]
     )
-    assert "secretKeyRef" in env["EXOMEM_CONTROL_PLANE_KEY"]["valueFrom"]
+    assert "secretKeyRef" in env["EVERMATTER_CONTROL_PLANE_KEY"]["valueFrom"]
     assert "secretKeyRef" in env["DATABASE_URL"]["valueFrom"]
     # automate-cloud-releases D5: each hold and timeout value reaches the gateway from
     # its chart value; the hold ships off (budget 0) until the client timeouts are measured.
     defaults = yaml.safe_load((PLATFORM_CHART / "values.yaml").read_text(encoding="utf-8"))["cloudGateway"]
     hold, upstream = defaults["hold"], defaults["upstream"]
-    assert {name: env[name]["value"] for name in GATEWAY_ENV if name.startswith(("EXOMEM_CLOUD_HOLD_",
-            "EXOMEM_CLOUD_CONNECT_", "EXOMEM_CLOUD_UPSTREAM_"))} == {
-        "EXOMEM_CLOUD_HOLD_BUDGET_SECONDS": str(hold["budgetSeconds"]),
-        "EXOMEM_CLOUD_HOLD_INTERVAL_MS": str(hold["intervalMs"]),
-        "EXOMEM_CLOUD_HOLD_JITTER_MS": str(hold["jitterMs"]),
-        "EXOMEM_CLOUD_HOLD_RETRY_AFTER_SECONDS": str(hold["retryAfterSeconds"]),
-        "EXOMEM_CLOUD_HOLD_MAX": str(hold["max"]),
-        "EXOMEM_CLOUD_HOLD_MAX_PER_TENANT": str(hold["maxPerTenant"]),
-        "EXOMEM_CLOUD_CONNECT_TIMEOUT_MS": str(upstream["connectTimeoutMs"]),
-        "EXOMEM_CLOUD_UPSTREAM_TIMEOUT_SECONDS": str(upstream["timeoutSeconds"]),
-        "EXOMEM_CLOUD_UPSTREAM_IDLE_SECONDS": str(upstream["idleSeconds"]),
+    assert {name: env[name]["value"] for name in GATEWAY_ENV if name.startswith(("EVERMATTER_CLOUD_HOLD_",
+            "EVERMATTER_CLOUD_CONNECT_", "EVERMATTER_CLOUD_UPSTREAM_"))} == {
+        "EVERMATTER_CLOUD_HOLD_BUDGET_SECONDS": str(hold["budgetSeconds"]),
+        "EVERMATTER_CLOUD_HOLD_INTERVAL_MS": str(hold["intervalMs"]),
+        "EVERMATTER_CLOUD_HOLD_JITTER_MS": str(hold["jitterMs"]),
+        "EVERMATTER_CLOUD_HOLD_RETRY_AFTER_SECONDS": str(hold["retryAfterSeconds"]),
+        "EVERMATTER_CLOUD_HOLD_MAX": str(hold["max"]),
+        "EVERMATTER_CLOUD_HOLD_MAX_PER_TENANT": str(hold["maxPerTenant"]),
+        "EVERMATTER_CLOUD_CONNECT_TIMEOUT_MS": str(upstream["connectTimeoutMs"]),
+        "EVERMATTER_CLOUD_UPSTREAM_TIMEOUT_SECONDS": str(upstream["timeoutSeconds"]),
+        "EVERMATTER_CLOUD_UPSTREAM_IDLE_SECONDS": str(upstream["idleSeconds"]),
     }
     assert hold["budgetSeconds"] == 0
 
@@ -815,11 +932,11 @@ def test_cloud_reviewer_access_requires_an_explicit_boolean_switch(enabled: str)
         "--set", f"cloudGateway.marketplaceReviewerAccessEnabled={enabled}",
     ))
     assert set(env) == GATEWAY_ENV
-    assert env["EXOMEM_CLOUD_ENABLED"]["value"] == "true"
-    assert env["EXOMEM_MARKETPLACE_REVIEWER_ACCESS_ENABLED"]["value"] == enabled
+    assert env["EVERMATTER_CLOUD_ENABLED"]["value"] == "true"
+    assert env["EVERMATTER_MARKETPLACE_REVIEWER_ACCESS_ENABLED"]["value"] == enabled
     baseline = _gateway_env(_helm_template())
-    assert {key: value for key, value in env.items() if key != "EXOMEM_MARKETPLACE_REVIEWER_ACCESS_ENABLED"} == {
-        key: value for key, value in baseline.items() if key != "EXOMEM_MARKETPLACE_REVIEWER_ACCESS_ENABLED"
+    assert {key: value for key, value in env.items() if key != "EVERMATTER_MARKETPLACE_REVIEWER_ACCESS_ENABLED"} == {
+        key: value for key, value in baseline.items() if key != "EVERMATTER_MARKETPLACE_REVIEWER_ACCESS_ENABLED"
     }
 
 
@@ -859,12 +976,12 @@ def test_reviewer_opt_in_does_not_enable_a_disabled_cloud_gateway() -> None:
 
 @pytest.mark.skipif(HELM is None, reason="helm binary not on PATH")
 def test_the_cloud_ingress_sets_the_trusted_ingress_source_header_the_gateway_expects() -> None:
-    # Without it the gateway skips its per-IP bucket. Traefik overwrites any
-    # client-sent copy, and only Traefik pods reach the gateway.
+    # The gateway is configured with the header the ingress sets. Traefik
+    # overwrites any client-sent copy, and only Traefik pods reach the gateway.
     documents = _helm_template()
     env = _gateway_env(documents)
-    header = env["EXOMEM_GATEWAY_TRUSTED_INGRESS_SOURCE_HEADER"]["value"]
-    value = env["EXOMEM_GATEWAY_TRUSTED_INGRESS_SOURCE_VALUE"]["value"]
+    header = env["EVERMATTER_GATEWAY_TRUSTED_INGRESS_SOURCE_HEADER"]["value"]
+    value = env["EVERMATTER_GATEWAY_TRUSTED_INGRESS_SOURCE_VALUE"]["value"]
     assert header == "x-exomem-ingress-source"
 
     middleware = _find(documents, "Middleware", "exomem-cloud-trusted-ingress")
@@ -995,6 +1112,8 @@ def test_the_cloud_route_objects_render_in_the_edge_namespace() -> None:
     # credential holder can verify its cell.
     assert any(rule["match"] == "Host(`mcp.example.test`) && Path(`/.well-known/exomem-cell`) && Method(`GET`)"
                for rule in route["spec"]["routes"])
+    assert any(rule["match"] == "Host(`mcp.example.test`) && Path(`/.well-known/evermatter-cell`) && Method(`GET`)"
+               for rule in route["spec"]["routes"])
 
     # The edge namespace holds no Secret but the certificate cert-manager
     # writes there at runtime: the chart itself renders none, and no issuer.
@@ -1044,6 +1163,8 @@ def test_only_the_edge_namespace_may_request_a_certificate_from_the_cloud_cluste
 
 RETIRED_OPERATOR_GROUP = "exomem:operators"
 BREAK_GLASS_GROUP = "exomem:break-glass"
+BREAK_GLASS_ROLE = "exomem-break-glass-cell"
+BREAK_GLASS_TTL_LABEL = "exomem.io/break-glass-ttl"
 CONNECT_SUBRESOURCES = {"pods/exec", "pods/attach", "pods/portforward", "pods/proxy", "pods/ephemeralcontainers"}
 
 
@@ -1101,14 +1222,72 @@ def test_the_everyday_operator_reads_status_events_and_logs_but_no_secret_or_con
 
 
 @pytest.mark.skipif(HELM is None, reason="helm binary not on PATH")
-def test_the_break_glass_group_is_bound_to_cluster_admin_and_nothing_else() -> None:
-    # D4: no standing credential carries this group; a one-hour certificate
-    # minted through an approved CSR does.
-    (binding,) = _group_bindings(_helm_template(), BREAK_GLASS_GROUP)
-    assert binding["kind"] == "ClusterRoleBinding"
-    assert binding["metadata"]["name"] == "exomem-break-glass"
-    assert binding["roleRef"] == {"apiGroup": "rbac.authorization.k8s.io", "kind": "ClusterRole", "name": "cluster-admin"}
-    assert binding["subjects"] == [{"kind": "Group", "name": BREAK_GLASS_GROUP, "apiGroup": "rbac.authorization.k8s.io"}]
+def test_no_binding_names_the_break_glass_group_and_the_role_a_binding_gets_execs_only() -> None:
+    # D6 amendment (task 4.8): the chart holds no standing break-glass binding; an opening creates one
+    # RoleBinding of this role for its one user. The group only opens the connect guard. Catches a role
+    # that reads a cell's Secret, whose backup password and object-store key outlive the opening.
+    documents = _helm_template()
+    assert not _group_bindings(documents, BREAK_GLASS_GROUP)
+    assert not [doc for doc in documents if doc.get("kind") in {"RoleBinding", "ClusterRoleBinding"}
+                and doc["roleRef"]["name"] in {"cluster-admin", BREAK_GLASS_ROLE}]
+    role = _find(documents, "ClusterRole", BREAK_GLASS_ROLE)
+    granted = {(group, resource): set(rule["verbs"]) for rule in role["rules"]
+               for group in rule["apiGroups"] for resource in rule["resources"]}
+    # `kubectl exec` reads the pod first.
+    assert granted == {("", "pods"): {"get"}, ("", "pods/exec"): {"create"}}
+    assert all("resourceNames" not in rule and "nonResourceURLs" not in rule for rule in role["rules"])
+
+
+@pytest.mark.skipif(HELM is None, reason="helm binary not on PATH")
+def test_the_mint_the_reaper_and_the_overdue_check_take_their_values_from_the_one_chart_block() -> None:
+    # D6 amendment (task 4.8): the role, the TTL label and the bound live in `breakGlass`; a changed
+    # value reaches the admission policy, the mint's ConfigMap, the reaper and cellctl's check alike,
+    # and no Python module or script repeats one. Catches a mint that still asks for 55 minutes where
+    # the deployment set a shorter bound.
+    documents = _helm_template("--set", "breakGlass.maxTtlMinutes=40", "--set", "breakGlass.overdueAfterMinutes=4")
+    mint = _find(documents, "ConfigMap", "exomem-break-glass")
+    assert mint["metadata"]["namespace"] == "exomem-platform"
+    assert mint["data"] == {"group": BREAK_GLASS_GROUP, "role": BREAK_GLASS_ROLE, "ttlLabel": BREAK_GLASS_TTL_LABEL,
+                            "commonNamePrefix": "exomem-break-glass", "maxTtlSeconds": str(40 * 60)}
+    reaper = _find(documents, "Deployment", "exomem-break-glass-reaper")["spec"]["template"]["spec"]
+    (container,) = reaper["containers"]
+    assert container["args"] == ["reap"]
+    assert container["image"] == _find(documents, "Deployment", "cellctl")["spec"]["template"]["spec"]["containers"][0]["image"]
+    assert reaper["serviceAccountName"] == "exomem-break-glass-reaper"
+    reaper_env = {entry["name"]: entry["value"] for entry in container["env"]}
+    cellctl_env = _container_env(documents, "cellctl")
+    policy = _find(documents, "ValidatingAdmissionPolicy", "exomem-break-glass-binding")["spec"]
+    ttl_format = {variable["name"]: variable["expression"] for variable in policy["variables"]}["ttlFormatOk"]
+    for env in (reaper_env, {name: entry["value"] for name, entry in cellctl_env.items() if "value" in entry}):
+        assert env["CELLCTL_BREAK_GLASS_ROLE"] == BREAK_GLASS_ROLE
+        assert env["CELLCTL_BREAK_GLASS_TTL_LABEL"] == BREAK_GLASS_TTL_LABEL
+        assert env["CELLCTL_BREAK_GLASS_MAX_TTL_SECONDS"] == str(40 * 60)
+        # The reaper reads a label with the pattern that admission checks it with.
+        assert ttl_format == f"variables.ttl.matches('{env['CELLCTL_BREAK_GLASS_TTL_PATTERN']}')"
+    assert cellctl_env["CELLCTL_BREAK_GLASS_OVERDUE_SECONDS"]["value"] == str(4 * 60)
+    messages = " ".join(validation["message"] for validation in policy["validations"])
+    assert "at most 40 minutes" in messages and BREAK_GLASS_TTL_LABEL in messages
+
+
+@pytest.mark.skipif(HELM is None, reason="helm binary not on PATH")
+def test_the_reaper_may_only_list_and_delete_bindings_and_delete_pods_and_cellctl_may_only_list_them() -> None:
+    documents = _helm_template()
+    reaper_role = _find(documents, "ClusterRole", "exomem-break-glass-reaper")
+    assert {(group, resource): set(rule["verbs"]) for rule in reaper_role["rules"]
+            for group in rule["apiGroups"] for resource in rule["resources"]} == {
+        ("rbac.authorization.k8s.io", "rolebindings"): {"list", "delete"},
+        ("", "pods"): {"deletecollection"},
+    }
+    (binding,) = [doc for doc in documents if doc.get("kind") == "ClusterRoleBinding"
+                  and doc["roleRef"]["name"] == "exomem-break-glass-reaper"]
+    assert binding["subjects"] == [{"kind": "ServiceAccount", "name": "exomem-break-glass-reaper", "namespace": "exomem-cloud"}]
+    cellctl_role = _find(documents, "ClusterRole", "cellctl")
+    on_bindings = [rule for rule in cellctl_role["rules"] if "rolebindings" in rule["resources"]]
+    assert [(rule["apiGroups"], rule["verbs"]) for rule in on_bindings] == [(["rbac.authorization.k8s.io"], ["list"])]
+    policy = _find(documents, "ValidatingAdmissionPolicy", "exomem-break-glass-reaper-scope")["spec"]
+    assert policy["failurePolicy"] == "Fail"
+    assert _find(documents, "ValidatingAdmissionPolicyBinding", "exomem-break-glass-reaper-scope")["spec"] == {
+        "policyName": "exomem-break-glass-reaper-scope", "validationActions": ["Deny"]}
 
 
 @pytest.mark.skipif(HELM is None, reason="helm binary not on PATH")
@@ -1138,16 +1317,23 @@ def test_connect_subresources_in_cell_namespaces_are_admitted_only_for_break_gla
     # namespaces (exo-scratch-<cell id>-<8 hex>), which hold a restored
     # plaintext vault.
     scope = _find(documents, "ValidatingAdmissionPolicy", "exomem-cellctl-scope")
-    assert "matches('^exo-cell-[a-z2-7]{16}$')" in " ".join(v["expression"] for v in scope["spec"]["validations"])
-    guarded = "^exo-(cell-[a-z2-7]{16}|scratch-[a-z2-7]{16}-[0-9a-f]{8})$"
+    cells = "^(exo-cell-|evm-cell-)[a-z2-7]{16}$"
+    assert f"matches('{cells}')" in " ".join(v["expression"] for v in scope["spec"]["validations"])
+    guarded = "^((exo|evm)-cell-[a-z2-7]{16}|exo-scratch-[a-z2-7]{16}-[0-9a-f]{8})$"
     assert f"request.namespace.matches('{guarded}')" in expression
-    import re
-
     pattern = re.compile(guarded)
-    for name in ("exo-cell-" + "a" * 16, "exo-scratch-" + "a" * 16 + "-0123abcd"):
+    for name in ("exo-cell-" + "a" * 16, "evm-cell-" + "a" * 16, "exo-scratch-" + "a" * 16 + "-0123abcd"):
         assert pattern.fullmatch(name), name
-    for name in ("exo-cell-" + "a" * 15, "exo-scratch-" + "a" * 16, "exo-scratch-" + "a" * 8, "exomem-cloud", "exo-cell-" + "A" * 16):
+    for name in ("exo-cell-" + "a" * 15, "exo-scratch-" + "a" * 16, "exo-scratch-" + "a" * 8, "exomem-cloud", "exo-cell-" + "A" * 16, "evm-scratch-" + "a" * 16 + "-0123abcd"):
         assert not pattern.fullmatch(name), name
+    # The runbook's canary scan defines these two patterns once and selects every namespace it reads with
+    # them (the listing, the kubelet files and the audit log), so a guarded namespace kind that the scan
+    # misses fails here, not on the node.
+    runbook = (REPO_ROOT / "docs" / "runbooks" / "cloud-operator-access.md").read_text()
+    scan = re.search(r"<!-- rehearsed: canary-scan -->\n```bash\n(.*?)\n```", runbook, flags=re.DOTALL)
+    assert scan, "no rehearsed canary-scan block in the operator access runbook"
+    assert f"\nGUARDED_NAMESPACES='{guarded}'\n" in scan.group(1)
+    assert f"\nCELL_NAMESPACES='{cells}'\n" in scan.group(1)
     binding = _find(documents, "ValidatingAdmissionPolicyBinding", "exomem-cell-connect-guard")["spec"]
     assert binding == {"policyName": "exomem-cell-connect-guard", "validationActions": ["Deny"]}
 
@@ -1238,16 +1424,19 @@ def test_artifact_broker_is_ephemeral_confined_and_activated_only_for_selected_c
     assert deployment["spec"]["strategy"] == {"type": "Recreate"}
     pod = deployment["spec"]["template"]["spec"]
     assert pod["automountServiceAccountToken"] is False
-    assert pod["volumes"] == [{"name": "tmp", "emptyDir": {"sizeLimit": "1Gi"}}]
+    assert pod["volumes"] == [{"name": "tmp", "emptyDir": {"sizeLimit": "1792Mi"}}]
     container, = pod["containers"]
     assert container["command"] == ["python", "-m", "exomem.artifact_broker"]
     assert container["securityContext"]["runAsUser"] == 1000
     assert container["securityContext"]["readOnlyRootFilesystem"] is True
     assert container["securityContext"]["capabilities"]["drop"] == ["ALL"]
     assert container["securityContext"]["allowPrivilegeEscalation"] is False
-    public_key = next(e for e in container["env"] if e["name"] == "EXOMEM_ARTIFACT_BROKER_PUBLIC_KEY")
+    public_key = next(e for e in container["env"] if e["name"] == "EVERMATTER_ARTIFACT_BROKER_PUBLIC_KEY")
     assert public_key["valueFrom"]["secretKeyRef"] == {"name": "exomem-artifact-broker-public-key", "key": "public-key"}
-    assert {e["name"] for e in container["env"]} == {"EXOMEM_ARTIFACT_BROKER_PUBLIC_KEY", "TMPDIR"}
+    assert {e["name"] for e in container["env"]} == {
+        "EVERMATTER_ARTIFACT_BROKER_PUBLIC_KEY", "TMPDIR", "EVERMATTER_ARTIFACT_BROKER_ACQUIRE_SMALL_SLOTS",
+        "EVERMATTER_ARTIFACT_BROKER_ACQUIRE_LARGE_SLOTS", "EVERMATTER_ARTIFACT_BROKER_ACQUIRE_USED_GRANTS",
+        "EVERMATTER_ARTIFACT_BROKER_ACQUIRE_SLOTS_PER_CELL"}
     service = _find(documents, "Service", "exomem-artifact-broker")["spec"]
     assert service["type"] == "ClusterIP"
     assert service["clusterIP"] == "10.43.0.25"
@@ -1257,12 +1446,25 @@ def test_artifact_broker_is_ephemeral_confined_and_activated_only_for_selected_c
     assert env["CELLCTL_ARTIFACT_BROKER_URL"] == "http://10.43.0.25:8767"
     assert env["CELLCTL_ARTIFACT_BROKER_CELL_IDS"] == '["aaaaaaaaaaaaaaaa"]'
     policies = _find(documents, "NetworkPolicy", "exomem-artifact-broker")["spec"]
-    peer, = policies["ingress"][0]["from"]
+    legacy_peer, new_peer = policies["ingress"][0]["from"]
     assert policies["ingress"][0]["ports"] == [{"protocol": "TCP", "port": 8767}]
-    assert _selects(peer["namespaceSelector"], {"exomem.io/cloud-cell": "aaaaaaaaaaaaaaaa", "kubernetes.io/metadata.name": "exo-cell-aaaaaaaaaaaaaaaa"})
-    assert not _selects(peer["namespaceSelector"], {"exomem.io/cloud-cell": "bbbbbbbbbbbbbbbb", "kubernetes.io/metadata.name": "exo-cell-bbbbbbbbbbbbbbbb"})
-    assert _selects(peer["podSelector"], {"app.kubernetes.io/name": "exomem-cell", "exomem.io/cell": "aaaaaaaaaaaaaaaa"})
-    assert not _selects(peer["podSelector"], {"app.kubernetes.io/name": "exomem-cell", "exomem.io/cell": "aaaaaaaaaaaaaaaa", "exomem.io/cell-job": "backup"})
+    assert _selects(legacy_peer["namespaceSelector"], {"exomem.io/cloud-cell": "aaaaaaaaaaaaaaaa", "kubernetes.io/metadata.name": "exo-cell-aaaaaaaaaaaaaaaa"})
+    assert not _selects(legacy_peer["namespaceSelector"], {"exomem.io/cloud-cell": "aaaaaaaaaaaaaaaa", "kubernetes.io/metadata.name": "evm-cell-aaaaaaaaaaaaaaaa"})
+    assert _selects(new_peer["namespaceSelector"], {"exomem.io/cloud-cell": "aaaaaaaaaaaaaaaa", "kubernetes.io/metadata.name": "evm-cell-aaaaaaaaaaaaaaaa"})
+    assert not _selects(new_peer["namespaceSelector"], {"exomem.io/cloud-cell": "bbbbbbbbbbbbbbbb", "kubernetes.io/metadata.name": "evm-cell-bbbbbbbbbbbbbbbb"})
+    for peer in (legacy_peer, new_peer):
+        assert _selects(peer["podSelector"], {"app.kubernetes.io/name": "exomem-cell", "exomem.io/cell": "aaaaaaaaaaaaaaaa"})
+        assert not _selects(peer["podSelector"], {"app.kubernetes.io/name": "exomem-cell", "exomem.io/cell": "aaaaaaaaaaaaaaaa", "exomem.io/cell-job": "backup"})
+    # The saturation alert (acquire-sources-from-links D11): cellctl reads the broker's /metrics and nothing else does.
+    # The metrics port is not the cells' port, so no cell policy rule opens it.
+    metrics_peer, = policies["ingress"][1]["from"]
+    assert len(policies["ingress"]) == 2 and metrics_peer == {"podSelector": {"matchLabels": {"app.kubernetes.io/name": "cellctl"}}}
+    assert policies["ingress"][1]["ports"] == [{"protocol": "TCP", "port": 8771}]
+    assert {port["containerPort"] for port in container["ports"]} == {8767, 8771}
+    assert env["CELLCTL_ARTIFACT_BROKER_METRICS_NAMESPACE"] == "exomem-cloud"
+    cellctl_to_broker = [rule for rule in _find(documents, "NetworkPolicy", "cellctl")["spec"]["egress"]
+                         if rule.get("to", [{}])[0].get("podSelector", {}).get("matchLabels") == {"app.kubernetes.io/name": "exomem-artifact-broker"}]
+    assert [rule["ports"] for rule in cellctl_to_broker] == [[{"port": 8771, "protocol": "TCP"}]]
     https, dns = policies["egress"]
     assert https["ports"] == [{"protocol": "TCP", "port": 443}]
     values = yaml.safe_load((PLATFORM_CHART / "values.yaml").read_text())
@@ -1288,12 +1490,12 @@ def test_the_fleet_switch_reaches_cellctl_and_the_gateway_and_opens_the_broker_t
     for name in ("cellctl", "exomem-cloud-gateway"):
         env = {e["name"]: e.get("value") for e in
                _find(documents, "Deployment", name)["spec"]["template"]["spec"]["containers"][0]["env"]}
-        assert env["CELLCTL_ARTIFACT_BROKER_ALL_CELLS" if name == "cellctl" else "EXOMEM_CLOUD_ARTIFACT_ALL_CELLS"] == "true"
+        assert env["CELLCTL_ARTIFACT_BROKER_ALL_CELLS" if name == "cellctl" else "EVERMATTER_CLOUD_ARTIFACT_ALL_CELLS"] == "true"
     # The canary list keeps working beside the switch.
     cellctl_env = {e["name"]: e.get("value") for e in
                    _find(documents, "Deployment", "cellctl")["spec"]["template"]["spec"]["containers"][0]["env"]}
     assert cellctl_env["CELLCTL_ARTIFACT_BROKER_CELL_IDS"] == '["aaaaaaaaaaaaaaaa"]'
-    ingress, = _find(documents, "NetworkPolicy", "exomem-artifact-broker")["spec"]["ingress"]
+    ingress, _metrics = _find(documents, "NetworkPolicy", "exomem-artifact-broker")["spec"]["ingress"]
     assert ingress["ports"] == [{"protocol": "TCP", "port": 8767}]
     peer, = ingress["from"]
     unlisted = "bbbbbbbbbbbbbbbb"
@@ -1340,9 +1542,9 @@ def test_artifact_signer_key_belongs_only_to_gateway_and_issuance_requires_broke
     documents = _helm_template(*ARTIFACT_BROKER_ARGS, "--set", "cloudGateway.artifactTransportEnabled=true")
     gateway = _find(documents, "Deployment", "exomem-cloud-gateway")["spec"]["template"]["spec"]["containers"][0]
     env = {e["name"]: e for e in gateway["env"]}
-    assert env["EXOMEM_CLOUD_ARTIFACT_TRANSPORT_ENABLED"]["value"] == "true"
-    assert env["EXOMEM_CLOUD_ARTIFACT_CELL_IDS"]["value"] == '["aaaaaaaaaaaaaaaa"]'
-    signing_key = env["EXOMEM_CLOUD_ARTIFACT_SIGNING_KEY"]["valueFrom"]["secretKeyRef"]
+    assert env["EVERMATTER_CLOUD_ARTIFACT_TRANSPORT_ENABLED"]["value"] == "true"
+    assert env["EVERMATTER_CLOUD_ARTIFACT_CELL_IDS"]["value"] == '["aaaaaaaaaaaaaaaa"]'
+    signing_key = env["EVERMATTER_CLOUD_ARTIFACT_SIGNING_KEY"]["valueFrom"]["secretKeyRef"]
     assert signing_key == {"name": "exomem-cloud-artifact-signing-key", "key": "signing-key"}
     for doc in documents:
         if doc.get("kind") == "Deployment" and doc["metadata"]["name"] != "exomem-cloud-gateway":
@@ -1370,7 +1572,7 @@ def test_uploads_are_default_off_with_no_env_signing_key_route_or_timeout() -> N
     documents = _helm_template()
     for name in ("cellctl", "exomem-cloud-gateway"):
         assert not any("UPLOAD" in key for key in _container_env(documents, name)), name
-    assert "EXOMEM_CLOUD_ARTIFACT_SIGNING_KEY" not in _container_env(documents, "exomem-cloud-gateway")
+    assert "EVERMATTER_CLOUD_ARTIFACT_SIGNING_KEY" not in _container_env(documents, "exomem-cloud-gateway")
     routes = _find(documents, "IngressRoute", "exomem-cloud-gateway")["spec"]["routes"]
     assert not any("/upload" in route["match"] or "/download" in route["match"] for route in routes)
     traefik_args = _find(documents, "Deployment", TRAEFIK)["spec"]["template"]["spec"]["containers"][0]["args"]
@@ -1385,12 +1587,12 @@ def test_one_upload_list_feeds_the_gateway_and_cellctl_and_only_the_gateway_sign
     cellctl_env = _container_env(documents, "cellctl")
     # The gateway parses a JSON array of cell IDs; cellctl reads the very same text.
     listed = '["aaaaaaaaaaaaaaaa","bbbbbbbbbbbbbbbb"]'
-    assert gateway_env["EXOMEM_CLOUD_UPLOAD_ENABLED"]["value"] == "true"
-    assert gateway_env["EXOMEM_CLOUD_UPLOAD_CELL_IDS"]["value"] == listed
+    assert gateway_env["EVERMATTER_CLOUD_UPLOAD_ENABLED"]["value"] == "true"
+    assert gateway_env["EVERMATTER_CLOUD_UPLOAD_CELL_IDS"]["value"] == listed
     assert cellctl_env["CELLCTL_UPLOAD_CELL_IDS"]["value"] == listed
     # Uploads need no artifact transport, and add none.
-    assert "EXOMEM_CLOUD_ARTIFACT_TRANSPORT_ENABLED" not in gateway_env
-    assert gateway_env["EXOMEM_CLOUD_ARTIFACT_SIGNING_KEY"]["valueFrom"]["secretKeyRef"] == {
+    assert "EVERMATTER_CLOUD_ARTIFACT_TRANSPORT_ENABLED" not in gateway_env
+    assert gateway_env["EVERMATTER_CLOUD_ARTIFACT_SIGNING_KEY"]["valueFrom"]["secretKeyRef"] == {
         "name": "exomem-cloud-artifact-signing-key", "key": "signing-key"}
     # Cells receive the public half the broker already verifies with, never the private one.
     assert cellctl_env["CELLCTL_UPLOAD_PUBLIC_KEY"]["valueFrom"]["secretKeyRef"] == {
@@ -1438,6 +1640,83 @@ def test_the_chart_env_gives_every_cell_the_proof_key_and_only_the_listed_cells_
     assert proof_keyed == dict.fromkeys(("aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb", "cccccccccccccccc"), public_key)
 
 
+# --- Resumable upload sessions: the switch, the cap and the two gateway routes ---
+
+SESSION_ARGS = (*UPLOAD_ARGS, "--set-json",
+                f'cloudGateway.uploadSessions={{"cellIds":["{UPLOAD_CELLS[0]}"],"maxGiB":10}}')
+
+
+@pytest.mark.skipif(HELM is None, reason="helm binary not on PATH")
+def test_upload_sessions_render_the_switch_the_cap_and_the_routes() -> None:
+    documents = _helm_template(*SESSION_ARGS)
+    assert _container_env(documents, "exomem-cloud-gateway")["EVERMATTER_CLOUD_UPLOAD_SESSIONS_ENABLED"]["value"] == "true"
+    cellctl_env = _container_env(documents, "cellctl")
+    assert json.loads(cellctl_env["CELLCTL_UPLOAD_SESSION_CELL_IDS"]["value"]) == [UPLOAD_CELLS[0]]
+    assert cellctl_env["CELLCTL_UPLOAD_SESSION_MAX_BYTES"]["value"] == str(10 * 2**30)
+    routes = _find(documents, "IngressRoute", "exomem-cloud-gateway")["spec"]["routes"]
+    (sessions,) = [route for route in routes if "/upload/sessions" in route["match"]]
+    assert sessions["match"] == "Host(`mcp.example.test`) && PathPrefix(`/upload/sessions`)"
+    # The trusted-ingress header only, the /upload rule's shape: no body limit or buffering.
+    assert sessions["middlewares"] == [{"name": "exomem-cloud-trusted-ingress"}]
+    assert sessions["services"] == [CLOUD_GATEWAY_SERVICE]
+
+
+@pytest.mark.skipif(HELM is None, reason="helm binary not on PATH")
+def test_upload_sessions_render_nothing_by_default() -> None:
+    documents = _helm_template(*UPLOAD_ARGS)
+    gateway_env = _container_env(documents, "exomem-cloud-gateway")
+    assert not any(name.endswith("CLOUD_UPLOAD_SESSIONS_ENABLED") for name in gateway_env)
+    cellctl_env = _container_env(documents, "cellctl")
+    assert "CELLCTL_UPLOAD_SESSION_CELL_IDS" not in cellctl_env
+    assert "CELLCTL_UPLOAD_SESSION_MAX_BYTES" not in cellctl_env
+    routes = _find(documents, "IngressRoute", "exomem-cloud-gateway")["spec"]["routes"]
+    assert not any("/upload/sessions" in route["match"] for route in routes)
+
+
+@pytest.mark.skipif(HELM is None, reason="helm binary not on PATH")
+def test_the_session_env_selects_only_the_listed_cells(monkeypatch: pytest.MonkeyPatch) -> None:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    from cellctl.main import build_cluster_config
+    from cellctl.manifests import CellManifestSpec, render_statefulset
+
+    public_key = Ed25519PrivateKey.generate().public_key().public_bytes(
+        serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo).decode("ascii")
+    env = _cellctl_env(_helm_template(*SESSION_ARGS))
+    monkeypatch.setenv("CELLCTL_B2_BUCKET_NAME", "bucket")
+    monkeypatch.setenv("CELLCTL_B2_ENDPOINT", "https://s3.example")
+    monkeypatch.setenv("CELLCTL_CELL_DATA_BACKUP_BUCKET_NAME", "backup-bucket")
+    monkeypatch.setenv("CELLCTL_CELL_DATA_STAGING_BUCKET_NAME", "staging-bucket")
+    monkeypatch.setenv("CELLCTL_CELL_DATA_ENDPOINT", "https://s3.cell-data.example")
+    monkeypatch.setenv("CELLCTL_UPLOAD_CELL_IDS", env["CELLCTL_UPLOAD_CELL_IDS"])
+    # Kubernetes resolves the secretKeyRef; the test stands in for it with a generated key.
+    monkeypatch.setenv("CELLCTL_UPLOAD_PUBLIC_KEY", public_key)
+    monkeypatch.setenv("CELLCTL_UPLOAD_SESSION_CELL_IDS", env["CELLCTL_UPLOAD_SESSION_CELL_IDS"])
+    monkeypatch.setenv("CELLCTL_UPLOAD_SESSION_MAX_BYTES", env["CELLCTL_UPLOAD_SESSION_MAX_BYTES"])
+    config = build_cluster_config()
+
+    rendered = {}
+    for cell_id in (*UPLOAD_CELLS, "cccccccccccccccc"):
+        spec = CellManifestSpec(cell_id=cell_id, image="registry.example/cell@sha256:" + "0" * 64,
+                                replicas=1, read_only=False,
+                                upload_session_max_bytes=config.upload_session_max_bytes_for_cell(cell_id))
+        pod = render_statefulset(spec)["spec"]["template"]["spec"]
+        cell_env = {e["name"]: e.get("value") for e in pod["containers"][0]["env"]}
+        rendered[cell_id] = (cell_env.get("EXOMEM_CLOUD_UPLOAD_SESSIONS"),
+                             cell_env.get("EXOMEM_UPLOAD_SESSION_MAX_BYTES"))
+    # The canary alone serves sessions; the other upload cell and a plain cell get neither setting.
+    assert rendered == {
+        "aaaaaaaaaaaaaaaa": ("1", str(10 * 2**30)),
+        "bbbbbbbbbbbbbbbb": (None, None),
+        "cccccccccccccccc": (None, None),
+    }
+    # A session cell outside the upload cells holds no upload key, so it would serve nothing: refused at start.
+    monkeypatch.setenv("CELLCTL_UPLOAD_SESSION_CELL_IDS", '["cccccccccccccccc"]')
+    with pytest.raises(ValueError, match="upload session cells"):
+        build_cluster_config()
+
+
 # --- The gateway's proof key and the control plane's operation-grant key, as cellctl holds them ---
 
 PUBLIC_KEY_SECRET = {"name": "exomem-artifact-broker-public-key", "key": "public-key"}
@@ -1459,6 +1738,15 @@ def _public_key_pem() -> str:
         serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo).decode("ascii")
 
 
+def _noncanonical_public_key_pem() -> str:
+    lines = _public_key_pem().splitlines(keepends=True)
+    alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    line = lines[1]
+    with_nonzero_padding = alphabet[alphabet.index(line[-3]) + 1]
+    lines[1] = line[:-3] + with_nonzero_padding + line[-2:]
+    return "".join(lines)
+
+
 @pytest.mark.skipif(HELM is None, reason="helm binary not on PATH")
 def test_cellctl_holds_the_proof_key_when_the_gateway_signs_artifacts_and_no_cell_serves_uploads() -> None:
     """Defect: the gateway signs proofs for every cell, but cellctl holds the key only for an upload list, so
@@ -1466,7 +1754,7 @@ def test_cellctl_holds_the_proof_key_when_the_gateway_signs_artifacts_and_no_cel
     documents = _helm_template(*ARTIFACT_BROKER_ARGS, "--set", "cloudGateway.artifactTransportEnabled=true")
     gateway_env = _container_env(documents, "exomem-cloud-gateway")
     cellctl_env = _container_env(documents, "cellctl")
-    assert "EXOMEM_CLOUD_ARTIFACT_SIGNING_KEY" in gateway_env
+    assert "EVERMATTER_CLOUD_ARTIFACT_SIGNING_KEY" in gateway_env
     assert "CELLCTL_UPLOAD_PUBLIC_KEY" in cellctl_env
     assert cellctl_env["CELLCTL_UPLOAD_PUBLIC_KEY"]["valueFrom"]["secretKeyRef"] == PUBLIC_KEY_SECRET
     # No cell serves uploads, so no cell is selected for them.
@@ -1477,7 +1765,7 @@ def test_cellctl_holds_the_proof_key_when_the_gateway_signs_artifacts_and_no_cel
 def test_cellctl_holds_no_proof_key_while_the_gateway_signs_nothing() -> None:
     """A staged broker alone changes nothing for cellctl: the key follows the gateway's private half."""
     documents = _helm_template(*ARTIFACT_BROKER_ARGS)
-    assert "EXOMEM_CLOUD_ARTIFACT_SIGNING_KEY" not in _container_env(documents, "exomem-cloud-gateway")
+    assert "EVERMATTER_CLOUD_ARTIFACT_SIGNING_KEY" not in _container_env(documents, "exomem-cloud-gateway")
     assert not any("UPLOAD" in name for name in _container_env(documents, "cellctl"))
 
 
@@ -1509,14 +1797,262 @@ def test_cellctl_gets_no_operation_grant_key_while_the_list_is_empty() -> None:
 
 
 @pytest.mark.skipif(HELM is None, reason="helm binary not on PATH")
+def test_closed_workloads_drop_every_clip_alias_that_cellctl_drops() -> None:
+    """The failure: a new alias prefix in cellctl drops that CLIP name on a face cell while
+    admission still requires it, so every face cell's StatefulSet is refused."""
+    from cellctl.setting_alias import ALIAS_PREFIXES, CANONICAL_PREFIX
+
+    documents = _helm_template(
+        *ARTIFACT_BROKER_ARGS, "--set", "cloudGateway.artifactTransportEnabled=true",
+        "--set", "cellOperations.enforcePodTemplates=true",
+        "--set", "operatorDeploy.enabled=true",
+        "--set-string", "operatorDeploy.sourceRepository=example/evermatter",
+        "--set-string", "operatorDeploy.registryReadSecretName=registry-read",
+        "--set-string", "operatorDeploy.minimumRelease=1.2.3",
+        "--set-json", f"cellOperations.proofPublicKeys={json.dumps([_public_key_pem()])}",
+        "--set-json", f"cellOperations.grantPublicKeys={json.dumps([_public_key_pem()])}",
+    )
+    policy = _find(documents, "ValidatingAdmissionPolicy", "exomem-cellctl-scope")
+    variable = next(v for v in policy["spec"]["variables"] if v["name"] == "modelEnvironmentNames")
+    expected = {prefix + "DISABLE_CLIP" for prefix in (CANONICAL_PREFIX, *ALIAS_PREFIXES)}
+    # CEL has no parser here; the filter holds only quoted setting names, so literal counting is exact.
+    assert all(f"'{name}'" in variable["expression"] for name in expected), variable["expression"]
+    assert variable["expression"].count("_DISABLE_CLIP'") == len(expected), variable["expression"]
+
+
+def test_the_chart_copy_of_the_model_environment_set_equals_cellctls() -> None:
+    """The failure: cellctl gains or drops a model setting and the chart's copy keeps the old set, so the chart
+    refuses a name cellctl accepts or renders one that cellctl refuses when it starts."""
+    from cellctl.manifests import MODEL_ENV_KEYS
+    from cellctl.setting_alias import ALIAS_PREFIXES, CANONICAL_PREFIX
+
+    copy = json.loads((PLATFORM_CHART / "files/cell-model-environment-v1.json").read_text(encoding="utf-8"))
+    assert set(copy["names"]) == MODEL_ENV_KEYS and len(copy["names"]) == len(MODEL_ENV_KEYS)
+    assert copy["canonicalPrefix"] == CANONICAL_PREFIX
+    assert tuple(copy["aliasPrefixes"]) == ALIAS_PREFIXES
+
+
+@pytest.mark.skipif(HELM is None, reason="helm binary not on PATH")
+def test_the_chart_renders_every_model_environment_name_cellctl_accepts() -> None:
+    from cellctl.manifests import MODEL_ENV_KEYS, check_model_env
+    from cellctl.setting_alias import ALIAS_PREFIXES, CANONICAL_PREFIX
+
+    # Each setting appears once, under each accepted prefix in turn: a repeat under an alias is refused elsewhere.
+    prefixes = (CANONICAL_PREFIX, *ALIAS_PREFIXES)
+    model_env = {prefixes[index % len(prefixes)] + name.removeprefix(CANONICAL_PREFIX): "1"
+                 for index, name in enumerate(sorted(MODEL_ENV_KEYS))}
+    assert {prefix for name in model_env for prefix in prefixes if name.startswith(prefix)} == set(prefixes)
+    check_model_env(model_env)
+    documents = _helm_template("--set-json", f"cellctl.modelEnvironment={json.dumps(model_env)}")
+    assert json.loads(_cellctl_env(documents)["CELLCTL_CELL_MODEL_ENV"]) == model_env
+
+
+@pytest.mark.skipif(HELM is None, reason="helm binary not on PATH")
+@pytest.mark.parametrize("name", ["EXOMEM_UNKNOWN_SETTING", "KB_MCP_UNKNOWN_SETTING", "EXOMEM_CLOUD_CELL", "exomem_whisper_model"])
+def test_the_chart_refuses_a_model_environment_name_cellctl_would_not_start_on(name: str) -> None:
+    from cellctl.manifests import check_model_env
+
+    with pytest.raises(ValueError, match="model environment"):
+        check_model_env({name: "1"})
+    result = _helm_template_result("--set-json", f"cellctl.modelEnvironment={json.dumps({name: '1'})}")
+    assert result.returncode != 0
+    assert f"cellctl.modelEnvironment may not set {name}." in result.stderr, result.stderr
+    assert "EXOMEM_WHISPER_MODEL" in result.stderr, "the message must name the names to use"
+
+
+# The cell Job roles that closed pod templates admit whatever the values are: the controller's manifest contract.
+ALWAYS_ADMITTED_JOB_ROLES = {
+    "backup", "restore", "restic-verify", "prepare", "import", "export", "export-pause", "export-pack",
+}
+
+
+@pytest.mark.skipif(HELM is None, reason="helm binary not on PATH")
+@pytest.mark.parametrize("prewarm", [True, False])
+def test_closed_workloads_admit_a_job_role_only_with_the_rules_that_pin_its_environment_and_volumes(
+    prewarm: bool,
+) -> None:
+    """The failure: a role joins the role rule with no rule that pins its environment and mounts, so a compromised
+    controller could run that Job with a forged variable or a Secret beside the writable vault."""
+    documents = _helm_template(
+        *ARTIFACT_BROKER_ARGS, "--set", "cloudGateway.artifactTransportEnabled=true",
+        "--set", "cellOperations.enforcePodTemplates=true",
+        "--set", "operatorDeploy.enabled=true",
+        "--set-string", "operatorDeploy.sourceRepository=example/evermatter",
+        "--set-string", "operatorDeploy.registryReadSecretName=registry-read",
+        "--set-string", "operatorDeploy.minimumRelease=1.2.3",
+        "--set-json", f"cellOperations.proofPublicKeys={json.dumps([_public_key_pem()])}",
+        "--set-json", f"cellOperations.grantPublicKeys={json.dumps([_public_key_pem()])}",
+        "--set", f"cellctl.cataloguePrewarm={str(prewarm).lower()}",
+    )
+    spec = _find(documents, "ValidatingAdmissionPolicy", "exomem-cellctl-scope")["spec"]
+    variables = {variable["name"]: variable["expression"] for variable in spec["variables"]}
+    # No CEL parser is available here. The role rule is the one that compares the Job label with the container
+    # name, and its role list is a closed literal of plain names.
+    (role_rule,) = [rule["expression"] for rule in spec["validations"]
+                    if "variables.labels['exomem.io/cell-job'] == variables.servingContainer.name" in rule["expression"]]
+    admitted = set(re.search(r"variables\.servingContainer\.name in \[([^\]]*)\]", role_rule)[1].replace("'", "").split(", "))
+    assert admitted == ALWAYS_ADMITTED_JOB_ROLES | ({"catalogue-build"} if prewarm else set())
+
+    roles = ALWAYS_ADMITTED_JOB_ROLES | {"catalogue-build"}
+
+    @functools.cache
+    def named_by_variable(name: str) -> frozenset[str]:
+        return named(variables[name])
+
+    def named(expression: str) -> frozenset[str]:
+        """The roles that an expression names, directly or through a variable it reads."""
+        found = {role for role in roles if f"'{role}'" in expression}
+        for name in re.findall(r"variables\.(\w+)", expression):
+            if name in variables:
+                found |= named_by_variable(name)
+        return frozenset(found)
+
+    pin_rules = [(named(rule["expression"]), rule["expression"]) for rule in spec["validations"]
+                 if rule["expression"] != role_rule]
+    for role in sorted(roles):
+        pins_environment = any(role in found and re.search(r"\.\??env\b", rule) for found, rule in pin_rules)
+        pins_volumes = any(role in found and re.search(r"volumeMounts|\.volumes\b", rule) for found, rule in pin_rules)
+        assert (pins_environment and pins_volumes) == (role in admitted), (role, pins_environment, pins_volumes)
+
+
+@pytest.mark.skipif(HELM is None, reason="helm binary not on PATH")
+def test_clone_restore_alone_drops_the_bucket_key_from_the_closed_restic_environment() -> None:
+    """The failure: cloneRestore stops meaning the fixed --from-clone command, or a duplicate variable shadows it,
+    and admission either refuses the real clone restore or admits any other restore with an empty repository."""
+    documents = _helm_template(
+        *ARTIFACT_BROKER_ARGS, "--set", "cloudGateway.artifactTransportEnabled=true",
+        "--set", "cellOperations.enforcePodTemplates=true",
+        "--set", "operatorDeploy.enabled=true",
+        "--set-string", "operatorDeploy.sourceRepository=example/evermatter",
+        "--set-string", "operatorDeploy.registryReadSecretName=registry-read",
+        "--set-string", "operatorDeploy.minimumRelease=1.2.3",
+        "--set-json", f"cellOperations.proofPublicKeys={json.dumps([_public_key_pem()])}",
+        "--set-json", f"cellOperations.grantPublicKeys={json.dumps([_public_key_pem()])}",
+    )
+    spec = _find(documents, "ValidatingAdmissionPolicy", "exomem-cellctl-scope")["spec"]
+    names = [variable["name"] for variable in spec["variables"]]
+    assert len(names) == len(set(names))
+    variables = {variable["name"]: "".join(variable["expression"].split()) for variable in spec["variables"]}
+    assert "variables.servingContainer.name=='restore'&&'--from-clone'invariables.jobCommand" in variables["cloneRestore"]
+    assert "(variables.cloneRestore?[]:['AWS_ACCESS_KEY_ID','AWS_SECRET_ACCESS_KEY'])+" in variables["resticEnvironment"]
+    credential_rule = "".join(next(
+        rule["expression"] for rule in spec["validations"]
+        if "pair its own configured repository" in rule["message"]
+    ).split())
+    assert ("variables.cloneRestore?variables.servingContainer.env.all(e,"
+            "!(e.namein['AWS_ACCESS_KEY_ID','AWS_SECRET_ACCESS_KEY'])") in credential_rule
+    assert "e.?value.orValue('')==''" in credential_rule
+
+
+def _cel_vectors(expression: str) -> list[list[str]]:
+    """The JSON list literals of a CEL expression, as data. The chart writes `&` as `\\u0026`; decoding removes the difference."""
+    decoder, vectors, index = json.JSONDecoder(), [], 0
+    while (index := expression.find('["', index)) != -1:
+        vector, index = decoder.raw_decode(expression, index)
+        vectors.append(vector)
+    return vectors
+
+
+def _cel_patterns(expression: str) -> set[str]:
+    # No CEL parser is installed here, and `.matches('<pattern>')` is the one call whose literal both copies share.
+    return set(re.findall(r"\.matches\('((?:[^'\\]|\\.)*)'\)", expression))
+
+
+@pytest.mark.skipif(HELM is None, reason="helm binary not on PATH")
+def test_the_admission_floor_vectors_equal_the_chart_literals() -> None:
+    """The failure: the chart's backup, restore or verification command, or cellctl's original-offer command, changes
+    and the copy in infra/image-admission keeps the old one. Under the floor, admission then refuses every legitimate Job."""
+    from cellctl.manifests import CellManifestSpec, render_original_offer_job
+
+    documents = _helm_template(
+        *ARTIFACT_BROKER_ARGS, "--set", "cloudGateway.artifactTransportEnabled=true",
+        "--set", "cellOperations.enforcePodTemplates=true",
+        "--set", "operatorDeploy.enabled=true",
+        "--set-string", "operatorDeploy.sourceRepository=example/evermatter",
+        "--set-string", "operatorDeploy.registryReadSecretName=registry-read",
+        "--set-string", "operatorDeploy.minimumRelease=1.2.3",
+        "--set-json", f"cellOperations.proofPublicKeys={json.dumps([_public_key_pem()])}",
+        "--set-json", f"cellOperations.grantPublicKeys={json.dumps([_public_key_pem()])}",
+    )
+    chart_rules = [_admission_expression(documents, message)
+                   for message in ("A backup Job must", "A restore Job must", "A backup verification Job must")]
+    workload = next(doc for doc in yaml.safe_load_all((REPO_ROOT / "infra/image-admission/workload-qualification.yaml")
+                                                       .read_text(encoding="utf-8")))
+    (floor_rule,) = [rule["expression"] for rule in workload["spec"]["validations"]
+                     if rule["message"].startswith("Under the backup retention floor, a container")]
+    offer = render_original_offer_job(
+        CellManifestSpec(cell_id="aaaaaaaaaaaaaaaa", image="registry.example/cell@sha256:" + "a" * 64,
+                         replicas=1, read_only=False, enforce_pod_templates=True),
+        bucket_name="bucket", endpoint="https://object-storage.example")
+    (offer_command,) = [container["command"] for container in offer["spec"]["template"]["spec"]["containers"]]
+
+    floor_vectors = _cel_vectors(floor_rule)
+    chart_vectors = [vector for rule in chart_rules for vector in _cel_vectors(rule)]
+    assert chart_vectors and all(vector in floor_vectors for vector in chart_vectors)
+    assert [vector for vector in floor_vectors if vector not in chart_vectors] == [offer_command]
+    # The chart adds the slice and deadline checks, which the credential holder's vector does not need.
+    assert set().union(*(_cel_patterns(rule) for rule in chart_rules)) <= _cel_patterns(floor_rule)
+    assert "['hourly', 'none', 'restore-point']" in floor_rule and "daily" not in floor_rule
+
+
+def test_the_settings_release_floor_equals_cellctls() -> None:
+    """The failure: cellctl starts writing EVERMATTER_ names for another release, or under another cell ID name, and
+    infra/image-admission keeps the old copy, so admission refuses a cell that reads the names or admits one that
+    does not."""
+    from cellctl.setting_alias import EMITTED_PREFIX, EVERMATTER_READERS_RELEASE, emitted_name
+
+    workload = next(doc for doc in yaml.safe_load_all((REPO_ROOT / "infra/image-admission/workload-qualification.yaml")
+                                                       .read_text(encoding="utf-8")))
+    (rule,) = [rule["expression"] for rule in workload["spec"]["validations"]
+               if rule["message"].startswith("A cell workload that names its settings EVERMATTER_")]
+    assert f"e.name == '{emitted_name('EXOMEM_CLOUD_CELL_ID', EMITTED_PREFIX)}'" in rule
+    assert f"semver('{'.'.join(map(str, EVERMATTER_READERS_RELEASE))}')" in rule
+
+
+@pytest.mark.skipif(HELM is None, reason="helm binary not on PATH")
+def test_closed_workloads_receive_both_slots_of_their_keys() -> None:
+    proof, next_proof, grant, next_grant = (_public_key_pem() for _ in range(4))
+    documents = _helm_template(
+        *ARTIFACT_BROKER_ARGS, "--set", "cloudGateway.artifactTransportEnabled=true",
+        "--set", "cellOperations.enforcePodTemplates=true",
+        "--set", "operatorDeploy.enabled=true",
+        "--set-string", "operatorDeploy.sourceRepository=example/evermatter",
+        "--set-string", "operatorDeploy.registryReadSecretName=registry-read",
+        "--set-string", "operatorDeploy.minimumRelease=1.2.3",
+        "--set-json", f"cellOperations.proofPublicKeys={json.dumps([proof, next_proof])}",
+        "--set-json", f"cellOperations.grantPublicKeys={json.dumps([grant, next_grant])}",
+    )
+    env = _container_env(documents, "cellctl")
+    assert env["CELLCTL_UPLOAD_PUBLIC_KEY"]["value"] == proof
+    assert env["CELLCTL_PROOF_NEXT_PUBLIC_KEY"]["value"] == next_proof
+    assert env["CELLCTL_GRANT_PUBLIC_KEY"]["value"] == grant
+    assert env["CELLCTL_GRANT_NEXT_PUBLIC_KEY"]["value"] == next_grant
+    assert env["CELLCTL_ENFORCE_POD_TEMPLATES"]["value"] == "true"
+    broker = _container_env(documents, "exomem-artifact-broker")
+    assert broker["EVERMATTER_ARTIFACT_BROKER_PUBLIC_KEY"]["value"] == proof
+    assert broker["EVERMATTER_ARTIFACT_BROKER_NEXT_PUBLIC_KEY"]["value"] == next_proof
+
+
+@pytest.mark.skipif(HELM is None, reason="helm binary not on PATH")
+def test_chart_refuses_a_grant_key_equal_to_the_next_proof_key() -> None:
+    proof, shared_key = (_public_key_pem() for _ in range(2))
+    result = _helm_template_result(
+        "--set-json", f"cellOperations.proofPublicKeys={json.dumps([proof, shared_key])}",
+        "--set-json", f"cellOperations.grantPublicKeys={json.dumps([shared_key.rstrip()])}",
+    )
+    assert result.returncode != 0
+    assert "cellOperations proof and grant keys must all be distinct" in result.stderr
+
+
+@pytest.mark.skipif(HELM is None, reason="helm binary not on PATH")
 @pytest.mark.parametrize("keys", [
-    pytest.param(lambda: [_public_key_pem(), _public_key_pem()], id="two keys"),
+    pytest.param(lambda: [_public_key_pem() for _ in range(3)], id="three keys"),
     pytest.param(lambda: ["not a key"], id="not a PEM"),
     pytest.param(lambda: [_ec_public_key_pem()], id="an EC key, which cellctl refuses at startup"),
+    pytest.param(lambda: [_noncanonical_public_key_pem()], id="noncanonical Base64 pad bits"),
 ])
 def test_the_operation_grant_key_list_refuses_what_cellctl_would_not_start_on(keys) -> None:
-    """The cell verifies with one key until the current-plus-next set lands, and cellctl refuses to start on a
-    key that is not an Ed25519 public key, which stops every cell's reconcile."""
+    """Refuse a key the cell cannot verify or a third key that it cannot load."""
     result = _helm_template_result("--set-json", f"cellOperations.grantPublicKeys={json.dumps(keys())}")
     assert result.returncode != 0
     assert "/cellOperations/grantPublicKeys" in result.stderr, result.stderr
@@ -1526,7 +2062,8 @@ def test_the_operation_grant_key_list_refuses_what_cellctl_would_not_start_on(ke
 def test_the_upload_route_posts_to_the_gateway_without_buffering_and_traefik_waits_for_the_body() -> None:
     documents = _helm_template(*UPLOAD_ARGS)
     routes = _find(documents, "IngressRoute", "exomem-cloud-gateway")["spec"]["routes"]
-    (upload,) = [route for route in routes if "/upload" in route["match"]]
+    # The session routes also contain "/upload"; the one-shot route is the exact Path.
+    (upload,) = [route for route in routes if "Path(`/upload`)" in route["match"]]
     assert upload["match"] == "Host(`mcp.example.test`) && Path(`/upload`) && Method(`POST`)"
     # The trusted-ingress header only: a buffering middleware would take the whole body
     # onto the edge pod before the gateway checks the handoff.
@@ -1546,16 +2083,30 @@ def test_the_download_route_reaches_the_gateway_for_selected_cells() -> None:
     assert download["services"] == [CLOUD_GATEWAY_SERVICE]
 
 
+@pytest.mark.skipif(HELM is None, reason="helm binary not on PATH")
+def test_the_import_recipient_lookup_uses_the_trusted_gateway_without_upload_enrolment() -> None:
+    routes = _find(_helm_template(), "IngressRoute", "exomem-cloud-gateway")["spec"]["routes"]
+    (recipient,) = [route for route in routes if "/import-recipient" in route["match"]]
+    assert recipient["match"] == "Host(`mcp.example.test`) && Path(`/import-recipient`) && Method(`GET`)"
+    assert recipient["middlewares"] == [{"name": "exomem-cloud-trusted-ingress"}]
+    assert recipient["services"] == [CLOUD_GATEWAY_SERVICE]
+
+
 # --- Additional hostnames: the gateway serves and accepts a second host while the first keeps working ---
 
 OLD_HOST, NEW_HOST = "mcp.example.test", "mcp.new.example.test"
-# Uploads and the functional health route are optional routes; turn both on so every route renders.
-EVERY_ROUTE_ARGS = (*UPLOAD_ARGS, "--set", "cloudIngress.functionalHealthEnabled=true")
+# Uploads, their sessions, the functional health route and the OpenAI domain challenge are optional routes;
+# turn all three on so every route renders.
+EVERY_ROUTE_ARGS = (
+    *UPLOAD_ARGS,
+    "--set", "cloudIngress.functionalHealthEnabled=true",
+    "--set-string", "cloudGateway.openaiAppsChallenge=domain-proof-test",
+)
 
 
 def _cloud_route_matches(documents: list[dict[str, Any]]) -> list[str]:
     routes = _find(documents, "IngressRoute", "exomem-cloud-gateway")["spec"]["routes"]
-    assert len(routes) == 6, "the test must cover every route the chart can render"
+    assert len(routes) == 9, "the test must cover every route the chart can render"
     return [route["match"] for route in routes]
 
 
@@ -1563,7 +2114,7 @@ def _cloud_route_matches(documents: list[dict[str, Any]]) -> list[str]:
 def test_without_additional_hostnames_every_route_matches_the_one_hostname_and_no_url_list_is_set() -> None:
     documents = _helm_template(*EVERY_ROUTE_ARGS)
     assert all(match.startswith(f"Host(`{OLD_HOST}`) && ") for match in _cloud_route_matches(documents))
-    assert "EXOMEM_CLOUD_MCP_URLS" not in _container_env(documents, "exomem-cloud-gateway")
+    assert "EVERMATTER_CLOUD_MCP_URLS" not in _container_env(documents, "exomem-cloud-gateway")
     assert _helm_template(*EVERY_ROUTE_ARGS, "--set-json", "cloudGateway.additionalHostnames=[]") == documents
 
 
@@ -1580,8 +2131,8 @@ def test_an_additional_hostname_is_routed_certified_solved_and_accepted_after_th
     assert solver["selector"]["dnsNames"] == [OLD_HOST, NEW_HOST]
     # The primary stays the one discovery offers; the list accepts both, primary first.
     env = _container_env(documents, "exomem-cloud-gateway")
-    assert env["EXOMEM_CLOUD_MCP_URL"]["value"] == f"https://{OLD_HOST}/mcp"
-    assert env["EXOMEM_CLOUD_MCP_URLS"]["value"] == f"https://{OLD_HOST}/mcp,https://{NEW_HOST}/mcp"
+    assert env["EVERMATTER_CLOUD_MCP_URL"]["value"] == f"https://{OLD_HOST}/mcp"
+    assert env["EVERMATTER_CLOUD_MCP_URLS"]["value"] == f"https://{OLD_HOST}/mcp,https://{NEW_HOST}/mcp"
 
 
 @pytest.mark.skipif(HELM is None, reason="helm binary not on PATH")
@@ -1594,6 +2145,27 @@ def test_the_site_origin_reaches_the_gateway_only_when_set_and_must_be_an_https_
     result = _helm_template_result("--set-string", "cloudGateway.siteOrigin=https://new.example.test/")
     assert result.returncode != 0
     assert "siteOrigin" in result.stderr, result.stderr
+
+
+@pytest.mark.skipif(HELM is None, reason="helm binary not on PATH")
+def test_the_openai_challenge_reaches_the_gateway_and_its_route_only_when_set() -> None:
+    # OpenAI fetches the token from the MCP host, so the gateway needs both the value and the route.
+    plain = _helm_template()
+    assert "OPENAI_APPS_CHALLENGE" not in _container_env(plain, "exomem-cloud-gateway")
+    routes = _find(plain, "IngressRoute", "exomem-cloud-gateway")["spec"]["routes"]
+    assert not any("openai-apps-challenge" in rule["match"] for rule in routes)
+    documents = _helm_template("--set-string", "cloudGateway.openaiAppsChallenge=domain-proof-test")
+    env = _container_env(documents, "exomem-cloud-gateway")
+    assert env["OPENAI_APPS_CHALLENGE"]["value"] == "domain-proof-test"
+    routes = _find(documents, "IngressRoute", "exomem-cloud-gateway")["spec"]["routes"]
+    assert any(
+        rule["match"]
+        == "Host(`mcp.example.test`) && Path(`/.well-known/openai-apps-challenge`) && (Method(`GET`) || Method(`HEAD`))"
+        for rule in routes
+    )
+    result = _helm_template_result("--set-string", "cloudGateway.openaiAppsChallenge=two words")
+    assert result.returncode != 0
+    assert "openaiAppsChallenge" in result.stderr, result.stderr
 
 
 @pytest.mark.skipif(HELM is None, reason="helm binary not on PATH")
@@ -1705,6 +2277,45 @@ def test_the_face_search_cell_list_is_validated_and_delivered_to_cellctl() -> No
     for bad in (["not-a-cell"], {"records": ["aaaaaaaaaaaaaaaa"]}):
         result = _helm_render("--set-json", "cellctl.facesHostedCellIds=" + json.dumps(bad))
         assert result.returncode != 0 and "facesHostedCellIds" in result.stderr
+
+
+@pytest.mark.skipif(HELM is None, reason="helm binary not on PATH")
+def test_the_store_migration_values_ship_dark_are_validated_and_reach_cellctl(monkeypatch) -> None:
+    """Catches a value that never reaches cellctl, so a listed canary never migrates or a listed rollback cell
+    keeps migrating, and a default that admits a cell before the operator names one or before cellctl stops
+    re-admitting a failed cell."""
+    from cellctl import main
+
+    def cellctl_env(*settings: str) -> dict[str, str]:
+        deployment = _find(_helm_template(*settings), "Deployment", "cellctl")
+        return {entry["name"]: entry.get("value")
+                for entry in deployment["spec"]["template"]["spec"]["containers"][0]["env"]
+                if entry["name"].startswith("CELLCTL_STORE_MIGRATION_")}
+
+    for name, value in {"CELLCTL_B2_BUCKET_NAME": "bucket", "CELLCTL_B2_ENDPOINT": "https://s3.example",
+                        "CELLCTL_CELL_DATA_BACKUP_BUCKET_NAME": "backup-bucket",
+                        "CELLCTL_CELL_DATA_STAGING_BUCKET_NAME": "staging-bucket",
+                        "CELLCTL_CELL_DATA_ENDPOINT": "https://s3.cell-data.example"}.items():
+        monkeypatch.setenv(name, value)
+    for name, value in cellctl_env().items():
+        monkeypatch.setenv(name, value)
+    dark = main.build_cluster_config()
+    assert (dark.store_migration_cell_ids, dark.store_migration_fleet_default,
+            dark.store_migration_rollback_cell_ids) == ((), False, ())
+
+    canary, rollback = "aaaaaaaaaaaaaaaa", "bbbbbbbbbbbbbbbb"
+    for name, value in cellctl_env("--set-json", f"cellctl.storeMigrationCellIds={json.dumps([canary])}",
+                                   "--set-json", f"cellctl.storeMigrationRollbackCellIds={json.dumps([rollback])}",
+                                   ).items():
+        monkeypatch.setenv(name, value)
+    listed = main.build_cluster_config()
+    assert (listed.store_migration_cell_ids, listed.store_migration_fleet_default,
+            listed.store_migration_rollback_cell_ids) == ((canary,), False, (rollback,))
+    # Helm refuses a true fleet default until task 7.5; test_store_migration.py keeps cellctl's own refusal.
+    for value, bad in (("storeMigrationCellIds", ["not-a-cell"]), ("storeMigrationFleetDefault", "yes"),
+                       ("storeMigrationFleetDefault", True), ("storeMigrationRollbackCellIds", [canary, canary])):
+        result = _helm_render("--set-json", f"cellctl.{value}={json.dumps(bad)}")
+        assert result.returncode != 0 and value in result.stderr, (value, result.stderr)
 
 
 @pytest.mark.skipif(HELM is None, reason="helm binary not on PATH")
@@ -1865,7 +2476,7 @@ def test_cellctl_reads_the_export_settings_the_chart_sets(monkeypatch: pytest.Mo
     deployment = _find(documents, "Deployment", "cellctl")
     env = {entry["name"]: entry.get("value") for entry in deployment["spec"]["template"]["spec"]["containers"][0]["env"]}
     for name, value in env.items():
-        if value is not None and name.startswith(("CELLCTL_", "EXOMEM_")):
+        if value is not None and name.startswith(("CELLCTL_", "EVERMATTER_")):
             monkeypatch.setenv(name, value)
     config = build_reconcile_config()
     assert (config.export_ttl, config.export_deadline) == (timedelta(hours=6), timedelta(minutes=12))
@@ -2054,6 +2665,7 @@ def test_cellctl_is_given_the_upgrade_window_and_rollout_alert_values_the_chart_
     assert thresholds.rollout_held_after == timedelta(seconds=alerts["rollout_held_warn_seconds"])
     assert thresholds.rollout_stalled_after == timedelta(seconds=alerts["rollout_stalled_warn_seconds"])
     assert thresholds.canary_wait_after == timedelta(seconds=alerts["canary_wait_warn_seconds"])
+    assert thresholds.etcd_snapshot_stale_after == timedelta(seconds=alerts["etcd_snapshot_warn_age_seconds"])
 
 
 @pytest.mark.skipif(HELM is None, reason="helm binary not on PATH")
@@ -2078,6 +2690,13 @@ def test_cellctl_is_given_the_upgrade_readiness_deadline_the_chart_sets(monkeypa
 
     changed = _cellctl_env(_helm_template("--set", "cellctl.upgradeReadyDeadlineMinutes=45"))
     assert changed[name] == "45"
+    # automate-cloud-releases D10: the rebuild cap reaches cellctl too.
+    assert build_reconcile_config().upgrade_rebuild_deadline == ReconcileConfig().upgrade_rebuild_deadline
+    rebuild = _cellctl_env(_helm_template("--set", "cellctl.upgradeRebuildDeadlineMinutes=300"))
+    assert rebuild["CELLCTL_UPGRADE_REBUILD_DEADLINE_MINUTES"] == "300"
+    refused = _helm_render("--set", "cellctl.upgradeReadyDeadlineMinutes=60",
+                           "--set", "cellctl.upgradeRebuildDeadlineMinutes=45")
+    assert refused.returncode != 0 and "upgradeRebuildDeadlineMinutes must not be below" in refused.stderr
 
 
 @pytest.mark.skipif(HELM is None, reason="helm binary not on PATH")
@@ -2160,8 +2779,8 @@ def test_media_slot_lease_holds_no_secret_reaches_nothing_and_admits_only_cell_r
     assert container["securityContext"]["readOnlyRootFilesystem"] is True
     assert all("valueFrom" not in e for e in container["env"])
     assert {e["name"]: e["value"] for e in container["env"]} == {
-        "EXOMEM_MEDIA_SLOT_POOL_MIB": "1280", "EXOMEM_MEDIA_SLOT_QUEUE_SECONDS": "60",
-        "EXOMEM_MEDIA_SLOT_MAX_JOB_SECONDS": "900", "EXOMEM_MEDIA_SLOT_MARGIN_SECONDS": "60",
+        "EVERMATTER_MEDIA_SLOT_POOL_MIB": "1280", "EVERMATTER_MEDIA_SLOT_QUEUE_SECONDS": "60",
+        "EVERMATTER_MEDIA_SLOT_MAX_JOB_SECONDS": "900", "EVERMATTER_MEDIA_SLOT_MARGIN_SECONDS": "60",
         "TMPDIR": "/tmp",
     }
     service = _find(documents, "Service", "exomem-media-slot-lease")["spec"]
@@ -2169,12 +2788,15 @@ def test_media_slot_lease_holds_no_secret_reaches_nothing_and_admits_only_cell_r
     assert service["ports"] == [{"name": "http", "port": 8768, "targetPort": "http", "protocol": "TCP"}]
     policy = _find(documents, "NetworkPolicy", "exomem-media-slot-lease")["spec"]
     assert policy["policyTypes"] == ["Ingress", "Egress"] and "egress" not in policy
-    peer, = policy["ingress"][0]["from"]
+    legacy_peer, new_peer = policy["ingress"][0]["from"]
     assert policy["ingress"][0]["ports"] == [{"protocol": "TCP", "port": 8768}]
     runtime = {"app.kubernetes.io/name": "exomem-cell", "exomem.io/cell": "aaaaaaaaaaaaaaaa"}
-    assert _selects(peer["podSelector"], runtime)
-    assert not _selects(peer["podSelector"], {**runtime, "exomem.io/cell-job": "backup"})
-    assert not _selects(peer["podSelector"], {**runtime, "exomem.io/cell": "bbbbbbbbbbbbbbbb"})
+    assert _selects(legacy_peer["namespaceSelector"], {"exomem.io/cloud-cell": "aaaaaaaaaaaaaaaa", "kubernetes.io/metadata.name": "exo-cell-aaaaaaaaaaaaaaaa"})
+    assert _selects(new_peer["namespaceSelector"], {"exomem.io/cloud-cell": "aaaaaaaaaaaaaaaa", "kubernetes.io/metadata.name": "evm-cell-aaaaaaaaaaaaaaaa"})
+    for peer in (legacy_peer, new_peer):
+        assert _selects(peer["podSelector"], runtime)
+        assert not _selects(peer["podSelector"], {**runtime, "exomem.io/cell-job": "backup"})
+        assert not _selects(peer["podSelector"], {**runtime, "exomem.io/cell": "bbbbbbbbbbbbbbbb"})
     controller = _find(documents, "Deployment", "cellctl")["spec"]["template"]["spec"]["containers"][0]
     env = {e["name"]: e.get("value") for e in controller["env"]}
     assert env["CELLCTL_MEDIA_SLOT_URL"] == "http://10.43.0.26:8768"

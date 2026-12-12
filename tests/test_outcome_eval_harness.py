@@ -49,18 +49,21 @@ from protocol.contracts import CONTRACTS_DIR, AmendmentAcknowledgmentPendingErro
 def _subscription_run(monkeypatch):
     """A shell that carries an API key or a billing declaration must not decide what these tests run on."""
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
-    monkeypatch.delenv("EXOMEM_OUTCOME_BILLING", raising=False)
+    monkeypatch.delenv("EVERMATTER_OUTCOME_BILLING", raising=False)
 
 
 # What the operator's real service and vault would put in the environment of a shell that runs the harness.
 LIVE_ENV = {
-    "EXOMEM_VAULT_PATH": "/live/vault",
-    "EXOMEM_STATE_ROOT": "/live/state",
-    "EXOMEM_CONFIG_PATH": "/live/config.json",
-    "EXOMEM_SERVICE_ENV": "/live/service.env",
-    "EXOMEM_HOOK_HOME": "/live/hook-home",
-    "EXOMEM_HOST": "live.example",
+    "EVERMATTER_VAULT_PATH": "/live/vault",
+    "EVERMATTER_STATE_ROOT": "/live/state",
+    "EVERMATTER_CONFIG_PATH": "/live/config.json",
+    "EVERMATTER_SERVICE_ENV": "/live/service.env",
+    "EVERMATTER_HOOK_HOME": "/live/hook-home",
+    "EVERMATTER_HOST": "live.example",
     "KB_VAULT_PATH": "/live/kb-vault",
+    # The names the product still reads for the same settings: a shell set up before the rename has these.
+    "EXOMEM_VAULT_PATH": "/live/earlier-vault",
+    "KB_MCP_STATE_ROOT": "/live/legacy-state",
 }
 LIVE_XDG = "/live/xdg-state"
 ENVELOPE = AgentEnvelope(executable=Path("/usr/bin/claude-under-test"), version="0.0-test")
@@ -71,7 +74,7 @@ def paths_outside(env: dict[str, str], root: Path) -> list[str]:
     return [
         f"{key}={value}"
         for key, value in env.items()
-        if key.startswith("EXOMEM_")
+        if key.startswith("EVERMATTER_")
         and Path(value).is_absolute()
         and not Path(value).is_relative_to(root)
     ]
@@ -151,7 +154,7 @@ def test_actor_environment_cannot_reach_live_state(tmp_path, monkeypatch):
     for name in ("clbench PP", "clbench P", "clbench EH", "lab WP"):
         root, envs, _servers, argv, _config = surfaces[name]
         assert "--plugin-dir" in argv, f"{name} would not load the plugin"
-        homes = [Path(env["EXOMEM_HOOK_HOME"]) for env in envs]
+        homes = [Path(env["EVERMATTER_HOOK_HOME"]) for env in envs]
         assert all(home.is_relative_to(root) for home in homes), name
         # Each question or session is a separate user session: no shared cooldown stamps.
         assert len(set(homes)) == len(homes), f"{name} shares one hook home"
@@ -852,3 +855,12 @@ def test_a_resume_with_another_product_revision_or_cli_is_refused_before_any_ses
     with pytest.raises(SystemExit, match="records cli"):
         answer_all(planted_cases(2), arm, "m", "high")
     assert launches.read_text().count("launched") == 1
+
+
+def test_the_rehearsal_loaded_scrub_clears_every_setting_prefix():
+    # mcp_session keeps its own copy because the cloud rehearsal loads it without the package.
+    from collection_ingest.mcp_session import SETTING_PREFIXES as rehearsal_prefixes
+
+    from evermatter.env_compat import SETTING_PREFIXES
+
+    assert rehearsal_prefixes == SETTING_PREFIXES

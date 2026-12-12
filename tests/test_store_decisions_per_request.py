@@ -22,20 +22,21 @@ from test_context_catalogue import _built
 from test_governance_egress import EXTERNAL, _reset_caches, write_rule, write_scope
 from test_working_set_carry import _write, seed_ordinary_notes
 
-from exomem import (
+from evermatter import (
     call_spans,
     command_surface,
     commands,
     due_state,
     lexstore,
+    memory_refs,
     structured_collections,
     working_set_index,
     working_set_runtime,
     writer_lease,
 )
-from exomem.collection_store import connection, runtime
-from exomem.governance import egress
-from exomem.governance.principal import RequestPrincipal, request_scope
+from evermatter.collection_store import connection, runtime
+from evermatter.governance import egress
+from evermatter.governance.principal import RequestPrincipal, request_scope
 
 SHARED = "Knowledge Base/Notes/Shared/quorvel-tansid-survey.md"
 PAGE_COUNT = 12
@@ -100,7 +101,8 @@ def _page_path(index: int) -> str:
 
 
 def _store_ref(index: int) -> str:
-    return f"exomem://memory/7777{index:04d}-7777-4777-8777-777777777777"
+    """The ref recall serves for one store page, in the emitted spelling."""
+    return memory_refs.memory_ref(f"7777{index:04d}-7777-4777-8777-777777777777")
 
 
 def _store_pages(root: Path, count: int = PAGE_COUNT) -> list[str]:
@@ -229,12 +231,15 @@ def test_a_command_asks_the_store_once_for_all_its_pages(
     # The body and the terminal pass each decide every page; policy withholds an external caller's
     # store pages before the terminal pass, so only its body asks.
     passes = 1 if caller == "external" else 2
-    assert [(span["count"], span["fields"]["pages"], span["fields"]["refused"], span["fields"]["wake"])
-            for span in store_spans] == [(passes, passes * count, 0, 0)]
-    # The site is the code that asked, not the plumbing between it and the store.
-    assert not store_spans[0]["name"].split("@", 1)[1].startswith(
-        ("collection_store.", "published_admission", "functools", "contextlib", "unknown")
-    )
+    # The diagnostic spans can group several calls from one site.
+    assert sum(span["count"] for span in store_spans) == passes
+    for span in store_spans:
+        fields = span["fields"]
+        assert (fields["pages"], fields["refused"], fields["wake"]) == (span["count"] * count, 0, 0)
+        # The site names the caller outside the store plumbing.
+        assert not span["name"].split("@", 1)[1].startswith(
+            ("collection_store.", "published_admission", "functools", "contextlib", "unknown")
+        )
     assert SHARED in found and "collection_store" not in warming
     if caller == "external":
         assert not found & set(pages), "the policy withholds the Records pages from this caller"
@@ -249,8 +254,8 @@ def test_a_slow_store_decision_stops_at_the_request_deadline_and_withholds_the_s
     """On a starved host each store-owned page's decision took seconds, and the decisions read beside
     the store thread ran on past the request's deadline. They stop where a queued read would, and
     the pages they had yet to decide are withheld together."""
-    from exomem import request_budget
-    from exomem.collection_store import preview
+    from evermatter import request_budget
+    from evermatter.collection_store import preview
 
     root = service.root
     _seed(root, "owner_with_policy")
@@ -287,7 +292,7 @@ def test_the_activation_door_serves_store_pages_its_short_budget_has_time_for(
 ) -> None:
     """The service's activation door runs on a few seconds. Store pages decided well inside that budget are
     served; the stop at the deadline never withholds them early."""
-    from exomem import readiness
+    from evermatter import readiness
 
     root = service.root
     _seed(root, "owner")
@@ -455,7 +460,7 @@ def test_task_context_decides_the_catalogues_store_pages_on_one_request(
 ) -> None:
     """Task context offers the catalogue pages the caller may see. Under a file policy each store page went to
     the store on a request of its own, so a catalogue with a hundred record collections queued a hundred."""
-    from exomem import context_views, working_set
+    from evermatter import context_views, working_set
 
     root = service.root
     pages = _seed(root, "owner_with_policy")
@@ -475,8 +480,8 @@ def test_pages_decided_before_the_deadline_keep_their_text_when_the_rest_are_wit
 ) -> None:
     """On a starved host one store request decides many pages, and the deadline can fall inside it. The pages it
     decided in time keep their text; only the pages it had not reached are withheld."""
-    from exomem import request_budget
-    from exomem.collection_store import preview
+    from evermatter import request_budget
+    from evermatter.collection_store import preview
 
     root = service.root
     pages = _seed(root, "owner_with_policy")

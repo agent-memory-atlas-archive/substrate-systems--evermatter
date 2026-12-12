@@ -1,10 +1,11 @@
-# exomem — multi-stage container image.
+# Evermatter — multi-stage container image.
 #
-# Four final targets share this one file:
+# Five final targets share this one file:
 #   lean (target `lean`, DEFAULT — base deps only, no torch, no model download)
 #   ml   (target `ml`   — the `embeddings` extra, CPU-only torch, no CUDA runtime)
 #   cuda (target `cuda` — the `embeddings` extra, CUDA-capable torch, CPU-default at idle)
 #   cloud (target `cloud` — Evermatter Cloud cell runtime, derived from `cell-runtime`)
+#   protected-executor (target `protected-executor` — the platform's restore-permission executor, no cell runtime)
 #
 # `lean` is intentionally the LAST stage in this file: `docker build .` / `docker
 # buildx build .` with no `--target` builds the final stage in the file, and lean
@@ -78,7 +79,7 @@ RUN uv pip install --python /app/.venv/bin/python "torch>=2.12" --index-url http
 # This is intentionally separate from `ml`: the CPU image stays portable and
 # small, while this image carries the NVIDIA/CUDA torch wheel for Linux hosts
 # that run Docker with the NVIDIA container runtime. CUDA capability still does
-# NOT imply CUDA residency: exomem's default `normal` mode selects CPU unless the
+# NOT imply CUDA residency: Evermatter's default `normal` mode selects CPU unless the
 # user opts into performance mode or an explicit CUDA device.
 ########################################################################
 FROM builder-lean AS builder-cuda
@@ -125,15 +126,15 @@ ENV HF_HOME=/opt/exomem-cloud-models \
 # The pinned multilingual export may need int8 quantization. ONNX's graph
 # builder stays in this build stage; the cloud runtime copies only its models.
 RUN uv pip install --python /app/.venv/bin/python "onnx>=1.17" \
- && EXOMEM_EMBED_BACKEND=onnx /app/.venv/bin/python -c "\
-from exomem.embeddings import MODEL_NAME; \
-from exomem import embedding_backend as backend; \
+ && EVERMATTER_EMBED_BACKEND=onnx /app/.venv/bin/python -c "\
+from evermatter.embeddings import MODEL_NAME; \
+from evermatter import embedding_backend as backend; \
 backend.load_encoder(MODEL_NAME, backend=backend.ONNX); \
 print('fetched', MODEL_NAME)" \
- && HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 EXOMEM_EMBED_BACKEND=onnx \
+ && HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 EVERMATTER_EMBED_BACKEND=onnx \
     /app/.venv/bin/python -c "\
-from exomem.embeddings import MODEL_NAME; \
-from exomem import embedding_backend as backend, recall_space; \
+from evermatter.embeddings import MODEL_NAME; \
+from evermatter import embedding_backend as backend, recall_space; \
 encoder = backend.load_encoder(MODEL_NAME, backend=backend.ONNX); \
 v = encoder.encode(['offline load gate'], batch_size=1); \
 assert v.shape == (1, recall_space.declared_dim(MODEL_NAME)), v.shape; \
@@ -276,7 +277,7 @@ RUN case "${TARGETARCH}" in \
  && apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl bzip2 \
  && rm -rf /var/lib/apt/lists/* \
- && curl -fsSL -o /tmp/restic.bz2 \
+ && curl -fsSL --retry 4 --retry-all-errors -o /tmp/restic.bz2 \
       "https://github.com/restic/restic/releases/download/v${RESTIC_VERSION}/restic_${RESTIC_VERSION}_linux_${TARGETARCH}.bz2" \
  && echo "${restic_sha256}  /tmp/restic.bz2" | sha256sum -c - \
  && bunzip2 /tmp/restic.bz2 \
@@ -310,13 +311,13 @@ LABEL org.opencontainers.image.source="https://github.com/substrate-systems/ever
 # it only applies to the long-running HTTP deployment.
 VOLUME /data
 EXPOSE 8765
-ENTRYPOINT ["exomem"]
+ENTRYPOINT ["evermatter"]
 CMD ["--transport", "http", "--port", "8765"]
 
 ########################################################################
 # Final: cuda (target `cuda`). Fresh slim base — no build tooling, no uv, no
 # source tree — just the populated venv. The image is CUDA-capable but remains
-# CPU-default at idle via exomem's mode resolver. NVIDIA_* env vars are hints
+# CPU-default at idle via Evermatter's mode resolver. NVIDIA_* env vars are hints
 # consumed by the NVIDIA container runtime; without that runtime, doctor reports
 # CUDA unavailable and the service degrades to CPU.
 ########################################################################
@@ -341,7 +342,7 @@ LABEL org.opencontainers.image.source="https://github.com/substrate-systems/ever
 # server to probe. The healthcheck lives in compose.yaml instead.
 VOLUME /data
 EXPOSE 8765
-ENTRYPOINT ["exomem"]
+ENTRYPOINT ["evermatter"]
 CMD ["--transport", "http", "--port", "8765"]
 
 ########################################################################
@@ -367,14 +368,14 @@ FROM python:3.12-slim AS cell-runtime
 COPY --from=builder-hosted /app/.venv /app/.venv
 COPY LICENSE /LICENSE
 
-ARG EXOMEM_RELEASE_BUILD_TIME
-RUN test -n "$EXOMEM_RELEASE_BUILD_TIME" \
+ARG EVERMATTER_RELEASE_BUILD_TIME
+RUN test -n "$EVERMATTER_RELEASE_BUILD_TIME" \
  && groupadd --gid 10001 exomem \
  && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin exomem
 
 ENV PATH=/app/.venv/bin:$PATH \
     EVERMATTER_HOST=0.0.0.0 \
-    EVERMATTER_RELEASE_BUILD_TIME=${EXOMEM_RELEASE_BUILD_TIME} \
+    EVERMATTER_RELEASE_BUILD_TIME=${EVERMATTER_RELEASE_BUILD_TIME} \
     HF_HOME=/opt/exomem-models \
     HF_HUB_OFFLINE=1 \
     TRANSFORMERS_OFFLINE=1 \
@@ -386,8 +387,36 @@ ENV PATH=/app/.venv/bin:$PATH \
 
 USER 10001:10001
 EXPOSE 8765
-ENTRYPOINT ["exomem"]
+ENTRYPOINT ["evermatter"]
 CMD ["--transport", "http", "--port", "8765"]
+
+########################################################################
+# The fixed pack helper runs without a tool download in the protected worker.
+########################################################################
+FROM --platform=$BUILDPLATFORM golang:1.26.5-bookworm@sha256:53eeac89074db483fdf0ab3be1df32bf6e47562263d2d0d6baa7f26acb4957dd AS export-pack-builder
+ARG TARGETOS
+ARG TARGETARCH
+ENV GOTOOLCHAIN=local
+WORKDIR /export-pack
+COPY infra/tool-versions.env /tool-versions.env
+COPY infra/cloud-export-worker/ ./
+RUN --mount=type=cache,target=/go/pkg/mod \
+    . /tool-versions.env \
+ && test "$(go env GOVERSION)" = "go${GO_VERSION}" \
+ && export CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" \
+ && go build -mod=readonly -trimpath -buildvcs=false -o /evermatter-export-pack ./cmd/export-pack \
+ && go list -mod=readonly -deps -f '{{with .Module}}{{if not .Main}}{{.Path}} {{.Dir}}{{end}}{{end}}' \
+      ./cmd/export-pack > /tmp/export-pack-modules \
+ && printf 'go %s\n' "$(go env GOROOT)" >> /tmp/export-pack-modules \
+ && sort -u /tmp/export-pack-modules | while read -r module directory; do \
+      if [ -n "$directory" ]; then \
+        for notice in LICENSE NOTICE PATENTS; do \
+          if [ -f "$directory/$notice" ]; then \
+            install -D -m644 "$directory/$notice" "/export-pack-notices/$module/$notice" || exit 1; \
+          fi; \
+        done; \
+      fi; \
+    done
 
 ########################################################################
 # Final: cloud (target `cloud`). Evermatter Cloud cell runtime (design D1/D2/D8).
@@ -415,6 +444,8 @@ CMD ["--transport", "http", "--port", "8765"]
 # image under the ValidatingAdmissionPolicy (D4, D8).
 ########################################################################
 FROM cell-runtime AS cloud
+COPY --from=export-pack-builder /evermatter-export-pack /usr/local/bin/evermatter-export-pack
+COPY --from=export-pack-builder /export-pack-notices/ /usr/share/doc/evermatter-export-pack/
 COPY --from=restic-fetch /usr/local/bin/restic /usr/local/bin/restic
 COPY --from=builder-cloud-model /opt/exomem-cloud-models /opt/exomem-models
 USER root
@@ -426,7 +457,7 @@ RUN usermod --home /data/host exomem \
 # Media engines (change `add-cloud-multimodal-processing`, design D3–D5).
 #
 # Tesseract with every script model Debian packages from tessdata, the OSD model,
-# and the language packs EXOMEM_OCR_LANGS names (`+`-separated tessdata names). A
+# and the language packs EVERMATTER_OCR_LANGS names (`+`-separated tessdata names). A
 # pack added there needs no code change: OCR reads each pack's script from its own
 # data. The same list is the default OCR reads with when a page names no script.
 #
@@ -449,11 +480,11 @@ RUN usermod --home /data/host exomem \
 # OMP_THREAD_LIMIT=1: Tesseract otherwise starts one OpenMP thread per host CPU,
 # not per cell CPU, and each thread's stack counts against the media child's
 # data-segment limit.
-ARG EXOMEM_OCR_LANGS=eng+jpn+jpn_vert+est
+ARG EVERMATTER_OCR_LANGS=eng+jpn+jpn_vert+est
 # The engines this image claims. The gate needs a passing sample of every media
 # kind they serve, so a claimed format cannot ship unproven.
-ARG EXOMEM_MEDIA_SHIPPED_ENGINES=documents,ocr,speech
-RUN packs="$(echo "${EXOMEM_OCR_LANGS}" | tr '+_' ' -' | sed 's/[^ ][^ ]*/tesseract-ocr-&/g')" \
+ARG EVERMATTER_MEDIA_SHIPPED_ENGINES=documents,ocr,speech
+RUN packs="$(echo "${EVERMATTER_OCR_LANGS}" | tr '+_' ' -' | sed 's/[^ ][^ ]*/tesseract-ocr-&/g')" \
  && apt-get update \
  && apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-osd 'tesseract-ocr-script-*' ${packs} \
  && rm -rf /var/lib/apt/lists/*
@@ -469,36 +500,52 @@ RUN --mount=type=bind,from=uv,source=/uv,target=/usr/local/bin/uv \
  && uv pip install --python /app/.venv/bin/python --no-cache --no-deps /wheels/av-*.whl \
  && uv pip check --python /app/.venv/bin/python \
  && rm /tmp/media-cpu.txt
-ENV EVERMATTER_OCR_DEFAULT_LANGS=${EXOMEM_OCR_LANGS} \
+ENV EVERMATTER_OCR_DEFAULT_LANGS=${EVERMATTER_OCR_LANGS} \
     EVERMATTER_OCR_INVENTORY=/opt/exomem-ocr/inventory.json \
     OMP_THREAD_LIMIT=1 \
     EVERMATTER_ASR_BACKEND=onnx \
-    EVERMATTER_MEDIA_BUDGETS='{"speech":{"anon_mib":1024,"vmdata_mib":4096},"clip":{"anon_mib":256,"vmdata_mib":1792}}'
+    EVERMATTER_MEDIA_BUDGETS='{"speech":{"anon_mib":1024,"vmdata_mib":5120},"clip":{"anon_mib":256,"vmdata_mib":1792}}'
 # New media artifacts only fetch their pinned publication; a cell never builds them.
 RUN HF_HUB_OFFLINE=0 python -c "\
-from exomem.media_models import ensure_media_model; \
-ensure_media_model('image'); ensure_media_model('image-query'); ensure_media_model('speech')"
+from evermatter.media_models import ensure_media_model; \
+from evermatter.face_models import DETECT, EMBED; \
+ensure_media_model('image'); ensure_media_model('image-query'); ensure_media_model('speech'); \
+ensure_media_model(DETECT); ensure_media_model(EMBED)"
 RUN --network=none python -c "\
-from exomem.clip_query import OnnxClipQueryEncoder; \
+from evermatter.clip_query import OnnxClipQueryEncoder; \
 assert OnnxClipQueryEncoder().encode(['offline query gate']).shape == (1, 512)"
 # The image tower must keep the stored vector space: with networking off, it
 # reproduces the sentence-transformers vector of a committed photograph.
 RUN --network=none \
     --mount=type=bind,source=tests/fixtures/clip,target=/clip-gate \
     python -c "\
-import json, numpy as np; from pathlib import Path; from exomem import embeddings; \
+import json, numpy as np; from pathlib import Path; from evermatter import embeddings; \
 ref = np.asarray(json.loads(Path('/clip-gate/reference.json').read_text())['vector'], dtype=np.float32); \
 vec = embeddings.embed_image(Path('/clip-gate/photo.jpg')); \
 assert type(embeddings._CLIP_MODEL).__name__ == 'OnnxClipImageEncoder'; \
 assert float(vec @ (ref / np.linalg.norm(ref))) >= 0.9999"
+# Exercise both pinned face models offline with synthetic pixels.
+RUN --network=none python -c "\
+import numpy as np; from PIL import Image; \
+from evermatter.face_models import EMBED, load; from evermatter.media_models import model_spec; \
+models = load(); models.faces(Image.new('RGB', (640, 480))); \
+size = model_spec(EMBED)['crop_size']; \
+assert models.embedder.embed_crop(np.zeros((size, size, 3), dtype=np.uint8)) is not None"
 # The support proof: with networking off, extract a real sample of every format
 # the image serves and find its phrase. A format that fails is not shipped.
 RUN --network=none \
     --mount=type=bind,source=tests/fixtures/media-samples,target=/samples \
     --mount=type=bind,source=scripts/check-media-samples.py,target=/media-gate.py \
     mkdir -p /opt/exomem-ocr \
- && HOME=/tmp python /media-gate.py /samples "${EXOMEM_MEDIA_SHIPPED_ENGINES}" \
+ && HOME=/tmp python /media-gate.py /samples "${EVERMATTER_MEDIA_SHIPPED_ENGINES}" \
  && test -s "${EVERMATTER_OCR_INVENTORY}" \
+ && find /tmp -mindepth 1 -delete
+# The speech cache proof: with networking off, the pinned decoder's KV cache
+# must give the same decode as a full recompute on a long prompt, step for step.
+RUN --network=none \
+    --mount=type=bind,source=scripts/check-speech-cache.py,target=/cache-gate.py \
+    --mount=type=bind,source=tests/fixtures/media-samples/sample.wav,target=/cache-sample.wav \
+    HOME=/tmp python /cache-gate.py /cache-sample.wav \
  && find /tmp -mindepth 1 -delete
 
 # EVERMATTER_LOG_DIR: no runtime log ever lands on the tenant volume D8 backs up,
@@ -517,8 +564,8 @@ RUN --network=none \
 # database from entering the tenant volume without changing the custody home.
 #
 # EVERMATTER_DISABLE_CLIP: the image carries the ONNX image tower and the multilingual
-# query tower. Image search stays off by default; a cell turns it on after the image
-# engine's own acceptance passes.
+# query tower. Image search stays off by default. The cell controller enables it
+# for the cell selected for hosted face search.
 ENV EVERMATTER_CONTAINER_VARIANT=cloud \
     EVERMATTER_CLOUD_RESOURCE_POLICY=service-v1 \
     EVERMATTER_RECALL_MODEL=BAAI/bge-m3 \
@@ -533,9 +580,9 @@ ENV EVERMATTER_CONTAINER_VARIANT=cloud \
 # fails the build rather than a tenant's first query. Cloud mode resolves the
 # model as a cell does; HOME and the temporary files stay in /tmp, which the
 # step empties, so the gate leaves nothing in the image.
-RUN HOME=/tmp EXOMEM_CLOUD_CELL=1 python -c "\
-from exomem.embeddings import MODEL_NAME; \
-from exomem import embedding_backend as backend, recall_space; \
+RUN HOME=/tmp EVERMATTER_CLOUD_CELL=1 python -c "\
+from evermatter.embeddings import MODEL_NAME; \
+from evermatter import embedding_backend as backend, recall_space; \
 v = backend.load_encoder(MODEL_NAME, backend=backend.ONNX).encode(['image gate'], batch_size=1); \
 assert v.shape == (1, recall_space.declared_dim(MODEL_NAME)), v.shape; \
 print('image load verified', MODEL_NAME, v.shape)" \
@@ -549,8 +596,41 @@ LABEL org.opencontainers.image.source="https://github.com/substrate-systems/ever
 # above; cellctl reads readiness from the pod's own probes, not from Docker.
 USER 10001:10001
 EXPOSE 8765
-ENTRYPOINT ["exomem"]
+ENTRYPOINT ["evermatter"]
 CMD ["--transport", "http", "--host", "0.0.0.0", "--port", "8765"]
+
+########################################################################
+# Final: protected-executor (target `protected-executor`) — the platform's
+# protected executor (contain-cloud-controller-compromise D4), entry point
+# `evermatter.cloud_executor_service`.
+#
+# It is built from the same source and the same release attestation as the cloud
+# image and holds none of the cell runtime: the base dependencies and the
+# `cloud-executor` extra (asyncpg, botocore, prometheus-client) only, so no torch, ONNX
+# runtime, model weights or media engines. It reads storage evidence from the
+# Kubernetes API, so it carries no node tooling. The user is fixed at 10001.
+########################################################################
+FROM builder-lean AS builder-protected-executor
+RUN uv sync --frozen --no-dev --no-editable --extra cloud-executor \
+ && /app/.venv/bin/python -c "import importlib.util; assert importlib.util.find_spec('torch') is None, 'torch reached the protected executor'"
+
+FROM python:3.12-slim AS protected-executor
+COPY --from=builder-protected-executor /app/.venv /app/.venv
+COPY LICENSE /LICENSE
+RUN groupadd --gid 10001 exomem \
+ && useradd --uid 10001 --gid 10001 --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin exomem
+
+ENV PATH=/app/.venv/bin:$PATH \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+LABEL org.opencontainers.image.source="https://github.com/substrate-systems/evermatter" \
+      org.opencontainers.image.licenses="FSL-1.1-ALv2 AND Apache-2.0" \
+      org.opencontainers.image.description="Evermatter Cloud protected executor (fixed UID/GID 10001, no cell runtime)"
+
+USER 10001:10001
+EXPOSE 8770 9090
+ENTRYPOINT ["python", "-m", "evermatter.cloud_executor_service"]
 
 ########################################################################
 # Final: lean (target `lean`) — the DEFAULT stage (last in this file; see
@@ -577,5 +657,5 @@ LABEL org.opencontainers.image.source="https://github.com/substrate-systems/ever
 # above; the healthcheck lives in compose.yaml.
 VOLUME /data
 EXPOSE 8765
-ENTRYPOINT ["exomem"]
+ENTRYPOINT ["evermatter"]
 CMD ["--transport", "http", "--port", "8765"]

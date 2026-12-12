@@ -15,7 +15,7 @@ import pytest
 import test_adoption_consume as consume
 from test_adoption_series import _window
 
-from exomem import (
+from evermatter import (
     cloud_import,
     export_expansion,
     export_parsers,
@@ -26,8 +26,8 @@ from exomem import (
     state_paths,
     writer_lease,
 )
-from exomem.vault import parse_frontmatter
-from exomem.vocabulary import registry
+from evermatter.vault import parse_frontmatter
+from evermatter.vocabulary import registry
 
 CHATGPT_COUNT = 40
 CLAUDE_COUNT = 6
@@ -42,7 +42,7 @@ def vault(tmp_path: Path) -> Path:
 
 @pytest.fixture(autouse=True)
 def _private_journal_folder(tmp_path, monkeypatch):
-    monkeypatch.setattr(consume.local_import, "user_state_dir", lambda name: str(tmp_path / "user-state"))
+    monkeypatch.setattr("evermatter.machine_paths.journal_home", lambda name: tmp_path / "user-state")
     yield
     writer_lease.reset_managers_for_tests()
 
@@ -125,8 +125,8 @@ def stage_export(
 
 def file_to_done(vault: Path, import_id: str, *, calls: int = 60, used: list[int] | None = None) -> dict:
     """The filer's own calls on the stage, one after another, until the stage leaves its list; the filing view after."""
-    from exomem import write_intake
-    from exomem.governance import principal as principal_module
+    from evermatter import write_intake
+    from evermatter.governance import principal as principal_module
 
     filer = import_filing.Filer(vault)
     owner = write_intake.principal_record(principal_module.owner_principal(surface="library"))
@@ -230,25 +230,20 @@ def test_a_crash_between_a_transcript_and_its_row_rewrites_the_same_file_under_t
     """Catches a resume that writes a second copy of an item whose first copy had no row yet."""
     import_id = stage_export(vault, [claude_conversation(number) for number in range(6)])
     stage = vault / "_Imports" / import_id
-    append = export_expansion._append
-    appended: list[int] = []
 
-    def crashes_before_the_fourth_row(*args, **kwargs):
-        appended.append(1)
-        if len(appended) == 4:
-            raise RuntimeError("the process died after the fourth transcript and before its row")
-        return append(*args, **kwargs)
+    def crashes_before_the_journal_write(*args, **kwargs):
+        raise RuntimeError("the process died before recording the transcripts")
 
-    monkeypatch.setattr(export_expansion, "_append", crashes_before_the_fourth_row)
+    monkeypatch.setattr(import_stage, "append_expansion_rows", crashes_before_the_journal_write)
     with pytest.raises(RuntimeError, match="the process died"):
         export_expansion.expand(vault, import_id, keep_going=lambda: True)
     written = sorted(path.name for path in (stage / "conversations items").iterdir())
-    assert len(written) == 4 and len(expansion_rows(vault, import_id)) == 3
+    assert len(written) == 6 and not expansion_rows(vault, import_id)
     monkeypatch.undo()
 
     export_expansion.expand(vault, import_id, keep_going=lambda: True)
 
-    assert set(written) <= {path.name for path in (stage / "conversations items").iterdir()}  # the fourth item kept its name
+    assert set(written) == {path.name for path in (stage / "conversations items").iterdir()}
     assert len(list((stage / "conversations items").iterdir())) == 6
     assert [row["status"] for row in expansion_rows(vault, import_id)] == ["derived"] * 6
     assert export_expansion.read(vault, import_id).files == 6

@@ -5,6 +5,7 @@ import socket
 import subprocess
 import sys
 import tomllib
+import urllib.request
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,6 +34,13 @@ def test_successful_installed_journey_preserves_read_recovery_evidence(tmp_path,
             project = tomllib.loads((e2e_product_loop.REPO_ROOT / "pyproject.toml").read_text())["project"]["name"]
             (tmp_path / "dist" / f"{project}-fixture.whl").write_bytes(b"controlled wheel boundary")
         stdout = ""
+        # The installed `init` with no layout makes a root vault, and `status` reports it: the loop checks both.
+        if command[1:2] == ["init"] and "--layout" not in command:
+            record = Path(command[command.index("--vault") + 1]) / "_Schema" / "vault-layout.yaml"
+            record.parent.mkdir(parents=True)
+            record.write_text("layout: root\nunmanaged: []\n", encoding="utf-8")
+        if command[1:2] == ["status"]:
+            stdout = json.dumps({"layout": {"layout": "root"}}) + "\n"
         if any(Path(part).name == "e2e_s1_summary_journey.py" for part in command):
             stdout = "\n".join((first, recovered, summary)) + "\n"
         return subprocess.CompletedProcess(command, 0, stdout=stdout, stderr="")
@@ -151,9 +159,9 @@ def test_clean_env_constructs_an_external_state_root(tmp_path: Path) -> None:
 
     env = e2e_product_loop._clean_env(home, vault)
 
-    assert env["EXOMEM_VAULT_PATH"] == str(vault)
-    assert env["EXOMEM_STATE_ROOT"] == str(home / "state")
-    assert Path(env["EXOMEM_STATE_ROOT"]).parent != vault
+    assert env["EVERMATTER_VAULT_PATH"] == str(vault)
+    assert env["EVERMATTER_STATE_ROOT"] == str(home / "state")
+    assert Path(env["EVERMATTER_STATE_ROOT"]).parent != vault
 
 
 def test_port_reservations_are_distinct_and_release_individually() -> None:
@@ -193,6 +201,50 @@ def test_port_reservations_close_a_socket_that_fails_to_bind(
         e2e_product_loop._reserve_port_reservations(1)
 
     assert reservation.closed
+
+
+@pytest.mark.parametrize(
+    "check_seconds",
+    [1, 6],
+    ids=["the server's exit ends the wait", "a check on the taken port outlasts the start budget"],
+)
+def test_a_server_that_loses_its_port_to_another_socket_starts_on_a_fresh_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, check_seconds: int
+) -> None:
+    # Another process can bind the port that the journey found free before the server binds it.
+    taken = socket.socket()
+    taken.bind(("127.0.0.1", 0))
+    taken.listen()
+    taken_port = taken.getsockname()[1]
+    ports = iter([taken_port, e2e_product_loop._reserve_port()])
+    monkeypatch.setattr(e2e_product_loop, "_reserve_port", lambda: next(ports))
+    log_path = tmp_path / "server.log"
+    log_path.touch()
+
+    def serves(url: str) -> bool:
+        # The socket on the taken port accepts the check's connection and never answers it.
+        with urllib.request.urlopen(url, timeout=check_seconds) as response:
+            return response.status == 200
+
+    with taken:
+        proc, url = e2e_product_loop._start_on_free_port(
+            # The exomem service logs a failed bind to its own log file, not to its output.
+            lambda port: subprocess.Popen(
+                [sys.executable, "-m", "http.server", "--bind", "127.0.0.1", str(port)],
+                cwd=tmp_path,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            ),
+            serves,
+            log=log_path,
+            timeout=5,
+            label="test server",
+        )
+        try:
+            assert url != f"http://127.0.0.1:{taken_port}"
+            assert serves(url)
+        finally:
+            e2e_product_loop._terminate(proc, 5)
 
 
 def test_records_fixture_cannot_prewrite_collection_or_source(tmp_path: Path) -> None:

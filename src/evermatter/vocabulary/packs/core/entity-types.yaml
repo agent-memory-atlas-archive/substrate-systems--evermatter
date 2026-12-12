@@ -1,0 +1,58 @@
+# The core entity types Evermatter ships. A vault extends or deprecates them in
+# `_Schema/entity-types.yaml`; it never edits this pack.
+#
+# Beyond `folder`, `optional_frontmatter` and `cue_nouns`, an entry may carry three behaviour
+# attributes, and a vault type inherits all three from its parent:
+# `claim_sections` names the H2 sections that carry a page's conclusion, lower-cased, in priority
+# order; `frontmatter_values` maps an `optional_frontmatter` field to its allowed values, which
+# `link` checks when it writes an entity page (no other writer reads them); `traits` lists closed
+# behaviours that code implements (`person`: the type's pages are people, for the relation census
+# and for name resolution). Only this pack sets `traits`.
+schema_version: 1
+registry: entity-types
+entries:
+  person:
+    label: Person
+    aliases: [people, individual, individuals, human, humans]
+    guidance: A stable person identity with reusable facts, history, or relations.
+    attributes:
+      folder: People
+      optional_frontmatter: [affiliation, relationship]
+      traits: [person]
+      cue_nouns: [person, people, individual, individuals, human, humans]
+      self_identity: true
+  organization:
+    label: Organization
+    aliases: [organizations, organisation, organisations, company, companies, institution, institutions]
+    guidance: A stable organization identity with reusable facts, history, or relations.
+    attributes:
+      folder: Organizations
+      cue_nouns: [organization, organizations, organisation, organisations, company, companies, institution, institutions]
+      self_identity: true
+  concept:
+    label: Concept
+    aliases: [concepts, idea, ideas]
+    guidance: A reusable concept that anchors conclusions across sources.
+    attributes:
+      folder: Concepts
+      optional_frontmatter: [domain]
+      cue_nouns: [concept, concepts, idea, ideas]
+  library:
+    label: Library
+    aliases: [libraries, software-library, software-libraries, package, packages]
+    guidance: A reusable software library or package with durable project context.
+    attributes:
+      folder: Libraries
+      optional_frontmatter: [language, repo, license, used_in]
+      cue_nouns: [library, libraries, software-library, software-libraries, package, packages]
+  decision:
+    label: Decision
+    aliases: [decisions, adr, adrs]
+    guidance: A durable decision whose identity is useful as a graph node.
+    attributes:
+      folder: Decisions
+      optional_frontmatter: [decided, project, decision_status]
+      claim_sections: [decision, summary]
+      frontmatter_values:
+        decision_status: [proposed, accepted, superseded]
+      cue_nouns: [decision, decisions, adr, adrs]

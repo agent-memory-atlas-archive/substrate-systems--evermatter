@@ -23,7 +23,7 @@ from pathlib import Path
 
 import pytest
 
-from exomem import freshness, lexstore
+from evermatter import freshness, lexstore
 
 
 @pytest.fixture
@@ -45,9 +45,163 @@ def live_catalogue(tmp_path: Path):
     lexstore.clear_stores()
 
 
+@pytest.mark.parametrize("recovery_ticks", [True, False], ids=["retry", "shutdown"])
+def test_catalogue_reproves_a_targeted_repair_deferred_by_a_managed_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live_catalogue, recovery_ticks: bool,
+) -> None:
+    from evermatter import managed_stop
+
+    store, changed, _ = live_catalogue
+    runtime = tmp_path.with_name(f"{tmp_path.name}-managed")
+    runtime.mkdir(mode=0o700)
+    worker = managed_stop.register_worker(
+        runtime / managed_stop.WORKER_SOCKET_NAME, repair_key=managed_stop._lexical_repair_key(tmp_path),
+    )
+    monkeypatch.setattr(managed_stop, "_worker_reservation", managed_stop.WorkerReservation(
+        runtime, worker, managed_stop.boot_identity(), managed_stop.control_group(worker.pid),
+    ))
+    rebuilds = []
+    monkeypatch.setattr(store, "rebuild_atomic", lambda: rebuilds.append(True) or False)
+
+    changed.write_text("# After\n\naftermanagedstop\n", encoding="utf-8")
+    freshness.on_files_changed(tmp_path, changed=[changed])
+    stop = managed_stop.reserve_stop(runtime, worker)
+    assert stop is not None
+    try:
+        stop.arm_dispatch()
+        lexstore.request_repair(tmp_path, deferred_paths=[changed])
+        key = tmp_path.resolve()
+        record = lexstore._managed_repair_record(key)
+        assert managed_stop.read_record(record)["lag_only"] is False
+        if recovery_ticks:
+            assert lexstore.retry_pending_repair(key)
+        else:
+            lexstore.preserve_pending_managed_repair(key)
+        assert managed_stop.read_record(record)["lag_only"] is False
+        assert lexstore.repair_progress(tmp_path) is None
+        lexstore.settle_pending_managed_repair(key)
+        assert managed_stop.read_record(record)["lag_only"] is True
+        with lexstore._REPAIRS_LOCK:
+            assert key not in lexstore._REPAIRS_IN_FLIGHT
+            lexstore._DEFERRED_UPSERTS.pop(key)
+        stop.clear()
+    finally:
+        stop.close()
+
+    lexstore.restore_managed_stop_repair(key)
+    assert lexstore.retry_pending_repair(key)
+    assert _wait_for_flight_end(tmp_path)
+    assert lexstore.search_bm25(tmp_path, "aftermanagedstop", k=3, scope="kb")
+    assert not rebuilds
+
+
+def test_managed_recovery_defers_the_stop_repair_until_the_backend_is_enabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live_catalogue,
+) -> None:
+    from evermatter import managed_stop, server_runtime
+
+    _, changed, _ = live_catalogue
+    runtime = tmp_path.with_name(f"{tmp_path.name}-managed")
+    runtime.mkdir(mode=0o700)
+    worker = managed_stop.register_worker(
+        runtime / managed_stop.WORKER_SOCKET_NAME, repair_key=managed_stop._lexical_repair_key(tmp_path),
+    )
+    monkeypatch.setattr(managed_stop, "_worker_reservation", managed_stop.WorkerReservation(
+        runtime, worker, managed_stop.boot_identity(), managed_stop.control_group(worker.pid),
+    ))
+    stop = managed_stop.reserve_stop(runtime, worker)
+    assert stop is not None
+    try:
+        stop.arm_dispatch()
+        stop.clear()
+    finally:
+        stop.close()
+    key = tmp_path.resolve()
+    record = managed_stop.lexical_repair_record(runtime, key)
+    saved = record.read_bytes()
+    changed.write_text("# After\n\naftermanagedstop\n", encoding="utf-8")
+    freshness.on_files_changed(tmp_path, changed=[changed])
+
+    claimed_while_disabled = False
+    claim_work = managed_stop.claim_work
+
+    def observe_claim():
+        nonlocal claimed_while_disabled
+        if lexstore.backend() == "python":
+            claimed_while_disabled = True
+        return claim_work()
+
+    def recovery_ticks():
+        monkeypatch.setenv("EVERMATTER_LEXICAL_BACKEND", "python")
+        yield True
+        yield True
+        assert not claimed_while_disabled
+        assert record.read_bytes() == saved
+        monkeypatch.setenv("EVERMATTER_LEXICAL_BACKEND", "auto")
+        yield True
+        yield False
+
+    ticks = recovery_ticks()
+    monkeypatch.setattr(managed_stop, "claim_work", observe_claim)
+    monkeypatch.setattr(lexstore, "wait_for_repair_request", lambda _stop, _backoff: next(ticks))
+    activation = server_runtime.LocalRuntimeActivation(tmp_path, deferred=True)
+    activation._recover_catalogue(key)
+
+    assert _wait_for_flight_end(tmp_path)
+    assert lexstore.search_bm25(tmp_path, "aftermanagedstop", k=3, scope="kb", repair=False)
+
+
+@pytest.mark.parametrize("legacy_request", [False, True], ids=["explicit-reconcile", "legacy-request"])
+def test_managed_stop_defers_an_in_place_rebuild_before_schema_setup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live_catalogue, legacy_request: bool,
+) -> None:
+    from evermatter import managed_stop
+
+    store, changed, _ = live_catalogue
+    runtime = tmp_path.with_name(f"{tmp_path.name}-managed")
+    runtime.mkdir(mode=0o700)
+    worker = managed_stop.register_worker(
+        runtime / managed_stop.WORKER_SOCKET_NAME, repair_key=managed_stop._lexical_repair_key(tmp_path),
+    )
+    monkeypatch.setattr(managed_stop, "_worker_reservation", managed_stop.WorkerReservation(
+        runtime, worker, managed_stop.boot_identity(), managed_stop.control_group(worker.pid),
+    ))
+    def setup_while_reserved(*_args):
+        pytest.fail("the deferred rebuild tried to change the live schema")
+
+    stop = managed_stop.reserve_stop(runtime, worker)
+    assert stop is not None
+    try:
+        if legacy_request:
+            assert lexstore.search_bm25(tmp_path, "beforechange", k=3, scope="kb")
+            with closing(store._connect()) as connection, connection:
+                connection.execute("UPDATE meta SET value = 'old' WHERE key = 'schema_version'")
+        changed.write_text("# After\n\naftermanagedstop\n", encoding="utf-8")
+        freshness.on_files_changed(tmp_path, changed=[changed])
+        with monkeypatch.context() as held:
+            if legacy_request:
+                held.setattr(store, "_ensure_schema", setup_while_reserved)
+                assert lexstore.search_bm25(tmp_path, "aftermanagedstop", k=3, scope="kb") is None
+            else:
+                held.setattr(store, "_connect_setup", setup_while_reserved)
+                assert lexstore.ensure_fresh(tmp_path) is False
+        stop.arm_dispatch()
+        lexstore.settle_pending_managed_repair(tmp_path)
+        key = tmp_path.resolve()
+        record = managed_stop.lexical_repair_record(runtime, key)
+        assert managed_stop.read_record(record)["lag_only"] is False
+        stop.clear()
+    finally:
+        stop.close()
+
+    assert lexstore.retry_pending_repair(key)
+    assert _wait_for_flight_end(tmp_path)
+    assert lexstore.search_bm25(tmp_path, "aftermanagedstop", k=3, scope="kb", repair=False)
+
+
 def _contend_once(monkeypatch: pytest.MonkeyPatch, store) -> None:
     """Make the foreground publication lose once without delaying its retry."""
-    from exomem.vault import VaultLockTimeout
+    from evermatter.vault import VaultLockTimeout
 
     real_lock = store._publication_lock
     contended = False
@@ -92,11 +246,11 @@ def test_busy_repair_keeps_claims_until_pending_recovery_can_apply(
     live_catalogue, lag_only: bool, busy_lock: str,
 ) -> None:
     """A still-busy barrier must preserve updates, deletions, and unavailable admission."""
-    from exomem import readiness, reserved_paths, writer_lease
+    from evermatter import readiness, reserved_paths, writer_lease
 
     store, changed, removed = live_catalogue
     key = tmp_path.resolve()
-    monkeypatch.setenv("EXOMEM_VAULT_PATH", str(tmp_path))
+    monkeypatch.setenv("EVERMATTER_VAULT_PATH", str(tmp_path))
     monkeypatch.setattr(lexstore, "_PUBLICATION_TIMEOUT_FOREGROUND", 0.01)
     monkeypatch.setattr(lexstore, "_PUBLICATION_TIMEOUT_BACKGROUND", 0.03)
     if busy_lock == "publication":
@@ -104,7 +258,7 @@ def test_busy_repair_keeps_claims_until_pending_recovery_can_apply(
     else:
         monkeypatch.setattr(writer_lease.active_manager(), "_mutation_timeout_seconds", 0.03)
         lock = reserved_paths._identity_coordination_scope(tmp_path)
-    caplog.set_level(logging.INFO, logger="exomem.lexstore")
+    caplog.set_level(logging.INFO, logger="evermatter.lexstore")
     changed.write_text("# After\n\nafterchange\n", encoding="utf-8")
     removed.unlink()
     freshness.on_files_changed(tmp_path, changed=[changed], deleted=[removed])
@@ -371,10 +525,10 @@ def test_a_page_saved_between_a_catch_up_and_its_admission_proof_costs_no_whole_
 def test_a_current_catalogue_is_not_rebuilt_when_another_proof_publishes_first(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live_catalogue
 ) -> None:
-    from exomem import readiness
+    from evermatter import readiness
 
     store, changed, _removed = live_catalogue
-    monkeypatch.setenv("EXOMEM_VAULT_PATH", str(tmp_path))
+    monkeypatch.setenv("EVERMATTER_VAULT_PATH", str(tmp_path))
     changed.write_text("# After\n\nfirstsave\n", encoding="utf-8")
     freshness.on_files_changed(tmp_path, changed=[changed])
     prove = lexstore.runtime_retrieval_catalog_proof
@@ -509,7 +663,7 @@ def test_a_catch_up_read_failure_that_is_not_source_movement_still_rebuilds(
     live_catalogue,
 ) -> None:
     """Only a source that moved is worth waiting for; any other failure keeps the full pass."""
-    caplog.set_level(logging.INFO, logger="exomem.lexstore")
+    caplog.set_level(logging.INFO, logger="evermatter.lexstore")
     store, changed, _removed = live_catalogue
     changed.write_text("# After\n\nafterchange\n", encoding="utf-8")
     freshness.on_files_changed(tmp_path, changed=[changed])
@@ -549,8 +703,8 @@ def test_a_catch_up_lock_failure_that_is_not_contention_still_rebuilds(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, live_catalogue, code: str
 ) -> None:
     """An unsafe lock or unavailable coordinator keeps the existing full-repair fallback."""
-    from exomem.cli_ops import OpError
-    from exomem.vault import VaultLockError
+    from evermatter.cli_ops import OpError
+    from evermatter.vault import VaultLockError
 
     store, changed, _removed = live_catalogue
     changed.write_text("# After\n\nafterchange\n", encoding="utf-8")
@@ -763,7 +917,7 @@ def test_a_page_saved_on_every_catch_up_step_declines_as_outpaced_and_the_full_p
     worker's full pass then publishes the catalogue. The editor stops saving
     after twelve steps, so a catch-up without that bound ends too, late.
     """
-    caplog.set_level(logging.INFO, logger="exomem.lexstore")
+    caplog.set_level(logging.INFO, logger="evermatter.lexstore")
     store, changed, _removed = live_catalogue
     changed.write_text("# After\n\nfirstsave\n", encoding="utf-8")
     freshness.on_files_changed(tmp_path, changed=[changed])
@@ -837,7 +991,7 @@ def test_a_catch_up_outpaced_by_sustained_writes_still_advances_without_a_full_p
     serves the newest page. The first round's finish line says it advanced;
     only the catch-up that reaches the registry says it is current.
     """
-    caplog.set_level(logging.INFO, logger="exomem.lexstore")
+    caplog.set_level(logging.INFO, logger="evermatter.lexstore")
     store, changed, _removed = live_catalogue
     cap = lexstore.CATALOG_FOREGROUND_DELTA_CAP
     bulk = []
@@ -1015,7 +1169,7 @@ def test_a_catch_up_that_moved_no_checkpoint_does_not_report_progress(
     catch-ups for as long as the page changes, each one moving the other
     scope. The round declines as outpaced and the full pass publishes.
     """
-    caplog.set_level(logging.INFO, logger="exomem.lexstore")
+    caplog.set_level(logging.INFO, logger="evermatter.lexstore")
     store, changed, _removed = live_catalogue
     cap = lexstore.CATALOG_FOREGROUND_DELTA_CAP
     outside = tmp_path / "Outside"
@@ -1095,7 +1249,7 @@ def test_a_scope_that_a_step_already_blessed_does_not_stall_the_round(
     steps. The stamp moves the vault scope, and the round advances without a
     full pass.
     """
-    caplog.set_level(logging.INFO, logger="exomem.lexstore")
+    caplog.set_level(logging.INFO, logger="evermatter.lexstore")
     store, changed, _removed = live_catalogue
     cap = lexstore.CATALOG_FOREGROUND_DELTA_CAP
     outside = tmp_path / "Outside"
@@ -1260,7 +1414,7 @@ def test_a_tainted_lag_over_the_foreground_cap_still_rebuilds(
     stamp a mixed target. The log names the refusal, so an operator can tell
     this full pass from one a guard forced.
     """
-    caplog.set_level(logging.INFO, logger="exomem.lexstore")
+    caplog.set_level(logging.INFO, logger="evermatter.lexstore")
     store, changed, removed = live_catalogue
     cap = lexstore.CATALOG_FOREGROUND_DELTA_CAP
     walked = [(str(changed), freshness.stat_signature(changed))]
@@ -1463,6 +1617,69 @@ def test_a_targeted_retry_that_does_not_land_still_rebuilds(
     assert store.rebuilds == 1
 
 
+def test_managed_repair_retries_a_full_escalation_when_its_record_write_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from evermatter import managed_stop
+
+    runtime = tmp_path / "managed"
+    runtime.mkdir(mode=0o700)
+    worker = managed_stop.register_worker(runtime / managed_stop.WORKER_SOCKET_NAME)
+    monkeypatch.setattr(managed_stop, "_worker_reservation", managed_stop.WorkerReservation(
+        runtime, worker, managed_stop.boot_identity(), managed_stop.control_group(worker.pid),
+    ))
+    key = tmp_path.resolve()
+    record = managed_stop.lexical_repair_record(runtime, key)
+    page = tmp_path / "Knowledge Base" / "one.md"
+    store = _FakeStore(retry_applies=False)
+    _install(monkeypatch, store)
+    rebuild_records = []
+    rebuild_atomic = store.rebuild_atomic
+
+    def rebuild():
+        rebuild_records.append(managed_stop.read_record(record))
+        return rebuild_atomic()
+
+    monkeypatch.setattr(store, "rebuild_atomic", rebuild)
+    threads = []
+    start_thread = managed_stop.WorkPermit.start_thread
+
+    def capture_thread(permit, target, *, name):
+        thread = start_thread(permit, target, name=name)
+        threads.append(thread)
+        return thread
+
+    monkeypatch.setattr(managed_stop.WorkPermit, "start_thread", capture_thread)
+    write_record = managed_stop.write_record
+
+    def fail_full_write(path, value):
+        if path == record and value["lag_only"] is False:
+            raise OSError(errno.ENOSPC, "repair record write failed")
+        write_record(path, value)
+
+    lexstore.request_repair(tmp_path, deferred_paths=[page])
+    with monkeypatch.context() as patch:
+        patch.setattr(managed_stop, "write_record", fail_full_write)
+        assert lexstore.retry_pending_repair(key)
+        threads[-1].join(20)
+        assert not threads[-1].is_alive()
+
+    assert store.retried == [[page]]
+    assert rebuild_records == []
+    assert managed_stop.read_record(record)["lag_only"] is True
+    assert not lexstore.full_rebuild_in_flight(key)
+    progress = lexstore.repair_progress(key)
+    assert progress["phase"] == "idle"
+    assert progress["last_result"] == "error"
+
+    assert lexstore.retry_pending_repair(key)
+    threads[-1].join(20)
+    assert not threads[-1].is_alive()
+    assert store.retried == [[page]]
+    assert [saved["lag_only"] for saved in rebuild_records] == [False]
+    assert not record.exists()
+
+
 def test_targeted_rows_without_current_admission_preserve_full_repair_demand(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1575,11 +1792,11 @@ def test_a_published_repair_reproves_after_another_proof_wins_admission(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A lost admission CAS must not rebuild an already-published catalogue."""
-    from exomem import readiness
+    from evermatter import readiness
 
     store = _FakeStore()
     _install(monkeypatch, store)
-    monkeypatch.setenv("EXOMEM_VAULT_PATH", str(tmp_path))
+    monkeypatch.setenv("EVERMATTER_VAULT_PATH", str(tmp_path))
     proof = lexstore.runtime_retrieval_catalog_proof
     competing_proof = True
 
@@ -1902,7 +2119,7 @@ def test_a_full_request_queued_during_contended_catch_up_keeps_its_cause(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A current checkpoint cannot cancel a genuine full request queued during a busy replay."""
-    from exomem.vault import VaultLockTimeout
+    from evermatter.vault import VaultLockTimeout
 
     class _ContendingStore(_FakeStore):
         def catch_up_lagging_delta(self) -> bool:
@@ -1956,7 +2173,7 @@ def test_the_contention_branch_hands_over_the_paths_it_deferred(
     is a `VaultLockError` catch that is easy to leave passing paths-less while
     every other test still goes green through the rebuild escalation.
     """
-    from exomem.vault import VaultLockError
+    from evermatter.vault import VaultLockError
 
     seen: list[dict] = []
     monkeypatch.setattr(

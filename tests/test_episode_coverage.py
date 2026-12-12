@@ -19,12 +19,12 @@ from pathlib import Path
 
 import pytest
 
-from exomem import commands, curation, episode_workflow
-from exomem import episode_model as model
-from exomem import schema as schema_module
-from exomem.episode_store import EpisodeStore
-from exomem.governance import egress
-from exomem.governance.principal import RequestPrincipal, owner_principal, request_scope
+from evermatter import commands, curation, episode_workflow
+from evermatter import episode_model as model
+from evermatter import schema as schema_module
+from evermatter.episode_store import EpisodeStore
+from evermatter.governance import egress
+from evermatter.governance.principal import RequestPrincipal, owner_principal, request_scope
 
 KEY = "ep-" + "c0" * 16
 INSIGHTS = "Knowledge Base/Notes/Insights"
@@ -427,7 +427,7 @@ def _withhold_notes_from(vault: Path, audience: str) -> None:
         encoding="utf-8",
     )
     egress.clear_decision_memo()
-    from exomem.governance import membership, policy
+    from evermatter.governance import membership, policy
 
     membership.clear_memo()
     policy._CACHE.clear()  # noqa: SLF001
@@ -478,7 +478,7 @@ THESIS = f"{INSIGHTS}/indigo-vat-thesis.md"
 
 
 def _seed_entity(vault: Path) -> None:
-    from exomem import curation
+    from evermatter import curation
 
     proposed = curation.propose(
         vault,
@@ -507,7 +507,7 @@ def _seed_entity(vault: Path) -> None:
     )
 
 
-def _create_thesis(vault: Path) -> dict:
+def _create_thesis(vault: Path, source_ref: str) -> dict:
     reviewed = _route(
         vault,
         "thesis",
@@ -521,6 +521,8 @@ def _create_thesis(vault: Path) -> dict:
                     "args": {
                         "title": "Indigo vat thesis",
                         "slug": "indigo-vat-thesis",
+                        # A source names its own relation, which a later leaf can accept.
+                        "sources": [source_ref],
                         "content": (
                             "## Observations\n\n- [finding] Indigo vats keep a stable warm"
                             " bath. ^indigo-vat-thesis\n\n"
@@ -537,7 +539,7 @@ def _create_thesis(vault: Path) -> dict:
 
 def _accept_link(vault: Path) -> dict:
     """A later leaf accepts a relation on the note the earlier leaf created."""
-    from exomem import deferred_index, epistemic_graph, find, index_sync, semantic_contract
+    from evermatter import deferred_index, epistemic_graph, find, index_sync, semantic_contract
 
     find.clear_cache()
     epistemic_graph.EpistemicGraphIndex(vault).rebuild_all()
@@ -546,14 +548,14 @@ def _accept_link(vault: Path) -> dict:
             break
         index_sync.drain_graph_work(vault, limit=64)
     with pytest.MonkeyPatch.context() as patch:
-        patch.delenv("EXOMEM_DISABLE_CORPUS_CACHE", raising=False)
+        patch.delenv("EVERMATTER_DISABLE_CORPUS_CACHE", raising=False)
         semantic_contract.build_corpus_context(vault)
         review = commands.op_review_memory(vault, mode="relation-queue")
     item = next(
         item
         for group in review["groups"]
         for item in group["items"]
-        if item["from"] == THESIS and item["to"] == ENTITY
+        if item["from"] == THESIS and item["method"] == "frontmatter_sources"
     )
     expected_hash = next(g["content_hash"] for g in review["groups"] if g["path"] == THESIS)
     reviewed = _route(
@@ -569,12 +571,12 @@ def _accept_link(vault: Path) -> dict:
                     "args": {
                         "ref": item["ref"],
                         "expected_hash": expected_hash,
-                        "why": "The thesis names the supplier it depends on.",
+                        "why": "The thesis is derived from the recap it cites.",
                         "expected_fingerprint": item["fingerprint"],
                     },
                 }
             ],
-            target=ENTITY,
+            target=item["to"],
         ),
     )
     executed = _resume(vault, reviewed)
@@ -584,9 +586,9 @@ def _accept_link(vault: Path) -> dict:
 
 
 def _chained(vault: Path) -> dict:
-    _record(vault)
+    recap = _record(vault)
     _seed_entity(vault)
-    _create_thesis(vault)
+    _create_thesis(vault, recap["source"]["ref"])
     return _accept_link(vault)
 
 
@@ -606,7 +608,7 @@ def test_a_relation_accepted_on_an_earlier_leafs_note_still_attests(
 
 
 def test_a_missing_receipt_breaks_the_chain(vault: Path, owner, enabled) -> None:
-    from exomem import curation
+    from evermatter import curation
 
     executed = _chained(vault)
     thesis_run = next(
@@ -622,9 +624,9 @@ def test_a_missing_receipt_breaks_the_chain(vault: Path, owner, enabled) -> None
 
 
 def test_an_unrecorded_edit_between_leaves_breaks_the_chain(vault: Path, owner, enabled) -> None:
-    _record(vault)
+    recap = _record(vault)
     _seed_entity(vault)
-    _create_thesis(vault)
+    _create_thesis(vault, recap["source"]["ref"])
     # The page changes between the two leaves, outside the episode: the later
     # leaf's recorded starting state no longer equals the earlier leaf's result.
     page = vault / THESIS
@@ -762,16 +764,17 @@ def _linked_insight(vault: Path, slug: str, memory_id: str) -> str:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         f"---\ntype: insight\nexomem_id: {memory_id}\ntitle: {slug}\nstatus: active\n"
-        "created: 2026-09-20\nupdated: 2026-09-20\nsources: []\ntags: []\n---\n\n"
-        "## Observations\n\n- [finding] Indigo vats keep a stable warm bath. ^seed\n\n"
-        f"## Relations\n\nSee [[{ENTITY.removesuffix('.md')}]].\n",
+        "created: 2026-09-20\nupdated: 2026-09-20\n"
+        # A source names its own relation; a prose link would name none, and a plan leaf cannot choose one.
+        f'sources:\n  - "[[{ENTITY.removesuffix(".md")}]]"\ntags: []\n---\n\n'
+        "## Observations\n\n- [finding] Indigo vats keep a stable warm bath. ^seed\n",
         encoding="utf-8",
     )
     return f"{INSIGHTS}/{slug}.md"
 
 
 def _relation_leaf(vault: Path, page: str) -> dict:
-    from exomem import deferred_index, epistemic_graph, find, index_sync, semantic_contract
+    from evermatter import deferred_index, epistemic_graph, find, index_sync, semantic_contract
 
     find.clear_cache()
     epistemic_graph.EpistemicGraphIndex(vault).rebuild_all()
@@ -780,7 +783,7 @@ def _relation_leaf(vault: Path, page: str) -> dict:
             break
         index_sync.drain_graph_work(vault, limit=64)
     with pytest.MonkeyPatch.context() as patch:
-        patch.delenv("EXOMEM_DISABLE_CORPUS_CACHE", raising=False)
+        patch.delenv("EVERMATTER_DISABLE_CORPUS_CACHE", raising=False)
         semantic_contract.build_corpus_context(vault)
         with request_scope(owner_principal(surface="library")):
             review = commands.op_review_memory(vault, mode="relation-queue")

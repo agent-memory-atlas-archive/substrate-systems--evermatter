@@ -9,9 +9,9 @@ from pathlib import Path
 import pytest
 import yaml
 
-from exomem import commands, entity_candidates, provenance
-from exomem import link as link_module
-from exomem.governance.principal import owner_principal, request_scope
+from evermatter import commands, entity_candidates, provenance
+from evermatter import link as link_module
+from evermatter.governance.principal import owner_principal, request_scope
 
 TODAY = dt.date(2026, 5, 25)
 
@@ -174,6 +174,99 @@ def test_link_creates_decision_entity_with_status(vault: Path) -> None:
     assert fm["decided"] == dt.date(2026, 5, 18)  # YAML parses ISO date
     assert fm["project"] == "project-alpha"
     assert fm["decision_status"] == "accepted"
+
+
+def _write_vault_types(vault: Path, types: dict) -> None:
+    path = vault / "Knowledge Base" / "_Schema" / "entity-types.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        yaml.safe_dump({"schema_version": 1, "entity_types": types}, sort_keys=False),
+        encoding="utf-8",
+    )
+
+
+def test_a_promoted_child_of_decision_validates_its_status_and_logs_its_project(
+    vault: Path,
+) -> None:
+    """A child inherits the parent's allowed `decision_status` values and the writer's project handling."""
+    _write_vault_types(
+        vault,
+        {
+            "design-decision": {
+                "folder": "DesignDecisions",
+                "label": "Design decision",
+                "aliases": [],
+                "capture_guidance": "A design decision.",
+                "parent": "decision",
+                "optional_frontmatter": ["project", "decision_status"],
+            }
+        },
+    )
+    with pytest.raises(link_module.LinkError) as refused:
+        link_module.link(
+            vault,
+            entity_type="design-decision",
+            name="Pick a queue",
+            summary="Use the broker.",
+            decision_status="maybe",
+            today=TODAY,
+        )
+    assert refused.value.code == "INVALID_LINK"
+    assert refused.value.missing == ["decision_status"]
+    assert "proposed" in refused.value.reason and "accepted" in refused.value.reason
+
+    result = link_module.link(
+        vault,
+        entity_type="design-decision",
+        name="Pick a queue",
+        summary="Use the broker.",
+        project="project-alpha",
+        decision_status="accepted",
+        today=TODAY,
+    )
+    assert _fm(vault / result.path)["decision_status"] == "accepted"
+    log = _read(vault / "Knowledge Base" / "log.md")
+    assert "project=project-alpha. decision_status=accepted." in log
+
+
+def test_a_vault_type_field_refuses_a_value_it_does_not_allow(vault: Path) -> None:
+    """A vault type's `frontmatter_values` narrows a field's accepted values and the refusal names them."""
+    _write_vault_types(
+        vault,
+        {
+            "hypothesis": {
+                "folder": "Hypotheses",
+                "label": "Hypothesis",
+                "aliases": [],
+                "capture_guidance": "A claim under test.",
+                "parent": "concept",
+                "optional_frontmatter": ["domain"],
+                "frontmatter_values": {"domain": ["physics", "chemistry"]},
+            }
+        },
+    )
+    with pytest.raises(link_module.LinkError) as refused:
+        link_module.link(
+            vault,
+            entity_type="hypothesis",
+            name="Cold fusion",
+            summary="Excess heat.",
+            domain="biology",
+            today=TODAY,
+        )
+    assert refused.value.missing == ["domain"]
+    assert "physics" in refused.value.reason and "chemistry" in refused.value.reason
+    assert not (vault / "Knowledge Base/Entities/Hypotheses/Cold fusion.md").exists()
+
+    allowed = link_module.link(
+        vault,
+        entity_type="hypothesis",
+        name="Cold fusion",
+        summary="Excess heat.",
+        domain="physics",
+        today=TODAY,
+    )
+    assert _fm(vault / allowed.path)["domain"] == "physics"
 
 
 def test_link_creates_organization_entity_from_registry(vault: Path) -> None:
@@ -422,14 +515,15 @@ def test_link_connections_normalize_and_render(vault: Path) -> None:
         today=TODAY,
     )
     text = _read(vault / result.path)
-    # Each connection rendered as a plain-link bullet; a bare name states no meaning.
-    # KB-relative inputs get promoted to full vault-rooted form. Read-only
+    # Each connection rendered as a prose link: a bare name states no relation, so no `## Relations`
+    # bullet is written. KB-relative inputs get promoted to full vault-rooted form. Read-only
     # sibling-tree references (`Reference/...`, marked readonly in _access.yaml)
     # stay vault-relative — they don't live under Knowledge Base/.
-    assert "## Relations" in text
-    assert "- links_to [[Knowledge Base/Notes/Insights/foo]]" in text
-    assert "- links_to [[Knowledge Base/Notes/Patterns/bar]]" in text
-    assert "- links_to [[Reference/Strategy]]" in text
+    assert "## Relations" not in text
+    assert "## See also" in text
+    assert "- [[Knowledge Base/Notes/Insights/foo]]" in text
+    assert "- [[Knowledge Base/Notes/Patterns/bar]]" in text
+    assert "- [[Reference/Strategy]]" in text
 
 
 def test_link_connections_use_kb_relative_form_for_nested_obsidian_root(
@@ -447,7 +541,7 @@ def test_link_connections_use_kb_relative_form_for_nested_obsidian_root(
     )
 
     text = _read(vault / result.path)
-    assert "- links_to [[Notes/Insights/foo]]" in text
+    assert "- [[Notes/Insights/foo]]" in text
     assert "[[Knowledge Base/" not in text
 
 
@@ -491,7 +585,7 @@ def _vault_bytes(vault: Path) -> dict[str, bytes]:
 
 
 def test_shared_name_distinct_identity_needs_decision_not_refusal(vault: Path) -> None:
-    from exomem import commands
+    from evermatter import commands
 
     _write_site_registry(vault)
     organization = link_module.link(
@@ -664,7 +758,7 @@ def test_distinct_decision_refuses_stale_candidate_fingerprint(vault: Path) -> N
 def test_adoption_refuses_a_shared_name_instead_of_recording_no_page(vault: Path) -> None:
     """An adoption carries no distinct decision, so a name other types carry
     refuses the apply rather than reporting success with no page."""
-    from exomem import adoption_proposals
+    from evermatter import adoption_proposals
 
     _write_site_registry(vault)
     link_module.link(

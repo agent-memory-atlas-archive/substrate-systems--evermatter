@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from exomem import observe_memory, semantic_authoring, semantic_units
+from evermatter import observe_memory, semantic_authoring, semantic_units
 
 pytestmark = pytest.mark.reads_repository_docs
 
@@ -45,8 +45,8 @@ COMPILED_DESTINATIONS = {
     "research-note": "Notes/Research",
 }
 EXPECTED_NORMATIVE_IDENTITY = (
-    12,
-    "sha256:64a50d0c7e553902cc2175ca2220406ec463b79090ab3f2e075b06d8ac2508f6",
+    13,
+    "sha256:68f1ebbbd1c228ffbc43295bfe79cddfdb9df99a61c9af3b3139d9e7e7372e3b",
 )
 PORTABLE_CORE_KEYS = [
     "action",
@@ -93,7 +93,7 @@ def test_contract_pins_exact_language_applicability_and_findings() -> None:
     contract = semantic_authoring.build_semantic_authoring_contract().as_dict()
 
     assert contract["contract_id"] == "exomem.semantic-authoring"
-    assert contract["version"] == 12
+    assert contract["version"] == 13
     assert (contract["version"], contract["content_digest"]) == (
         EXPECTED_NORMATIVE_IDENTITY
     )
@@ -201,7 +201,9 @@ def test_contract_pins_exact_language_applicability_and_findings() -> None:
             "- verdict: <epistemic outcome>",
             "- check_by: <ISO revisit date>",
             "- as_of: <ISO start date>",
+            "- as_of_precision: <day|month|year>",
             "- until: <ISO last valid date>",
+            "- until_precision: <day|month|year|on_or_before>",
         ],
         "accepted_metadata_order": "flexible while rows remain leading",
         "canonical_metadata_order": [
@@ -326,7 +328,7 @@ def test_contract_pins_exact_language_applicability_and_findings() -> None:
                 "- id: commit-to-morning-training\n"
                 "- tags: health\n"
                 "- relations: supports: "
-                "[[Knowledge Base/Notes/Health/Morning training]]\n"
+                "[[Morning training]]\n"
                 "\n"
                 "Commit to a fixed 6am training block on weekdays so consistency "
                 "compounds and health stays the durable lens for this decision.\n"
@@ -429,7 +431,7 @@ def test_concise_and_expanded_renderers_are_byte_stable_and_complete() -> None:
         "utf-8"
     )
     assert concise.startswith(
-        f"<!-- exomem-semantic-authoring:v{contract.version} " + contract.content_digest + " -->\n"
+        f"<!-- evermatter-semantic-authoring:v{contract.version} " + contract.content_digest + " -->\n"
     )
     for required in (
         "`## Observations`",
@@ -597,7 +599,7 @@ def test_contract_is_deeply_immutable_and_as_dict_is_detached() -> None:
 def test_contract_and_renderers_are_stable_across_process_hash_seeds() -> None:
     script = """
 import json
-from exomem import semantic_authoring
+from evermatter import semantic_authoring
 
 contract = semantic_authoring.get_semantic_authoring_contract()
 print(json.dumps({

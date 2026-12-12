@@ -14,9 +14,9 @@ from typing import Any
 import pytest
 from fastmcp import Client
 
-from exomem import client_artifacts, commands, sensitivity_classes, writer_lease
-from exomem import server as server_module
-from exomem.vault import content_hash, parse_frontmatter
+from evermatter import client_artifacts, commands, sensitivity_classes, writer_lease
+from evermatter import server as server_module
+from evermatter.vault import content_hash, parse_frontmatter
 
 CARD = "Test Person\nDocument number: X0000000\nIssued by the Republic of Testland.\n"
 
@@ -25,9 +25,9 @@ CARD = "Test Person\nDocument number: X0000000\nIssued by the Republic of Testla
 def agent(vault: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Callable[[str, dict[str, Any]], dict]:
     """Call a public tool the way an agent does, through the MCP server, as the vault owner."""
     monkeypatch.setattr(server_module, "load_dotenv", lambda *a, **k: None)
-    monkeypatch.setenv("EXOMEM_DISABLE_EMBEDDINGS", "1")
-    monkeypatch.setenv("EXOMEM_WRITER_LEASE_STATE_DIR", str(tmp_path / "writer-lease"))
-    monkeypatch.setenv("EXOMEM_CALL_LEDGER_DIR", str(tmp_path / "ledger"))
+    monkeypatch.setenv("EVERMATTER_DISABLE_EMBEDDINGS", "1")
+    monkeypatch.setenv("EVERMATTER_WRITER_LEASE_STATE_DIR", str(tmp_path / "writer-lease"))
+    monkeypatch.setenv("EVERMATTER_CALL_LEDGER_DIR", str(tmp_path / "ledger"))
     app = server_module.build_server(require_auth=False)
 
     def call(tool: str, arguments: dict[str, Any]) -> dict:
@@ -360,6 +360,46 @@ def test_an_episode_revision_keeps_the_class_and_a_different_declaration_is_refu
 
     assert revised["sensitivity"]["classes"] == ["identity"]
     assert _page(vault, revised["source"]["path"])[0]["sensitivity"] == ["identity"]
+
+
+@pytest.mark.usefixtures("owner_scope")
+def test_an_episode_revision_keeps_a_reverted_class_and_a_new_episode_cannot_take_it(
+    vault: Path, source_schema: Any
+) -> None:
+    """A revert that refuses the next recap of an episode whose page holds the retired class, or that
+    lets a new episode take it."""
+    from evermatter.vocabulary import registry
+
+    def overlay(status: str) -> None:
+        sensitivity_classes.registry_path(vault).write_text(
+            f"schema_version: 1\nentries:\n  legal-hold:\n    label: Legal hold\n    status: {status}\n",
+            encoding="utf-8",
+        )
+        registry.invalidate(vault)
+
+    def record(episode: str, subject: str, **more: Any) -> dict:
+        return commands.op_episode_memory(
+            vault, source_schema, action="record", episode=episode, subject=subject,
+            summary=f"{subject} done", **more,
+        )
+
+    overlay("active")
+    held = "ep-" + "b2" * 16
+    record(held, "Archive review", worked_on=["Sorted the boxes"], sensitivity=["legal-hold"])
+    overlay("deprecated")
+
+    revised = record(
+        held, "Archive review", worked_on=["Sorted the boxes", "Logged the list"], sensitivity=["legal-hold"]
+    )
+    with pytest.raises(ValueError, match=sensitivity_classes.UNKNOWN_CODE):
+        record("ep-" + "c3" * 16, "Shelf audit", worked_on=["Counted the shelves"], sensitivity=["legal-hold"])
+
+    assert revised["sensitivity"]["classes"] == ["legal-hold"]
+    assert _page(vault, revised["source"]["path"])[0]["sensitivity"] == ["legal-hold"]
+    assert not [
+        path for path in (vault / "Knowledge Base").rglob("*.md")
+        if "Counted the shelves" in path.read_text(encoding="utf-8")
+    ]
 
 
 CLINIC_MANIFEST = """---

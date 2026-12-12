@@ -9,10 +9,10 @@ from pathlib import Path
 
 import pytest
 
-from exomem import layout, note_types
-from exomem import vault as vault_module
-from exomem.layout import FixedBecause, Layout, NameClass, Placement
-from exomem.vault_store import read
+from evermatter import layout, note_types
+from evermatter import vault as vault_module
+from evermatter.layout import FixedBecause, Layout, NameClass, Placement
+from evermatter.vault_store import read
 
 KB = "Knowledge Base"
 NOTE_TYPE_OVERLAY = (
@@ -116,19 +116,19 @@ def test_schema_folder_at_the_root_without_a_record_is_refused_naming_the_record
     assert "layout: root" in refused.value.remediation
 
 
-def test_schema_folders_in_both_places_without_a_record_are_refused_naming_both_and_the_remedy(
+def test_schema_folders_in_both_places_without_a_record_read_as_nested_and_list_the_root_folder_as_a_leftover(
     tmp_path,
 ):
+    """A pending relayout has its own marker refusal, and a root vault always has its record, so this is a stray folder."""
     _write(tmp_path, "_Schema/SKILL.md")
     _write(tmp_path, f"{KB}/_Schema/SKILL.md")
 
-    with pytest.raises(layout.LayoutError) as refused:
-        layout.resolve(tmp_path)
+    resolved = layout.inspect(tmp_path)
 
-    assert refused.value.code == "LAYOUT_AMBIGUOUS"
-    assert "_Schema/" in refused.value.message and f"{KB}/_Schema/" in refused.value.message
-    assert f"_Schema/{layout.RECORD_NAME}" in refused.value.remediation
-    assert f"{KB}/_Schema/{layout.RECORD_NAME}" in refused.value.remediation
+    assert resolved.layout is Layout.NESTED
+    assert resolved.record is None
+    assert resolved.leftover_schema_folders == ("_Schema",)
+    assert layout.resolve(tmp_path) is Layout.NESTED
 
 
 def test_record_served_by_the_store_is_read_when_its_file_is_absent(tmp_path, monkeypatch):
@@ -157,6 +157,30 @@ def test_a_malformed_record_is_refused_not_read_as_nested(tmp_path):
         assert refused.value.code == "LAYOUT_RECORD_INVALID", text
 
 
+def test_an_unmanaged_entry_that_is_not_one_top_level_name_is_refused_by_name(tmp_path):
+    """An entry such as `Reference/Old` matches no top-level name, so its folder would be managed with no word."""
+    for index, entry in enumerate(["Reference/Old", ".hidden", "..", '""']):
+        vault_root = tmp_path / str(index)
+        _write(vault_root, f"_Schema/{layout.RECORD_NAME}", f"layout: root\nunmanaged: [{entry}]\n")
+
+        with pytest.raises(layout.LayoutError) as refused:
+            layout.resolve(vault_root)
+
+        assert refused.value.code == "LAYOUT_RECORD_INVALID", entry
+        assert repr(entry.strip('"')) in str(refused.value), entry
+        assert "single top-level name" in refused.value.remediation, entry
+
+
+def test_a_record_entry_that_a_later_release_owns_still_resolves(tmp_path):
+    """Refusing at resolution would stop a vault from starting after an upgrade that adds a product name an entry holds."""
+    _write(tmp_path, f"_Schema/{layout.RECORD_NAME}", "layout: root\nunmanaged: [Records, Reference]\n")
+
+    record = layout.read_record(tmp_path)
+
+    assert layout.resolve(tmp_path) is Layout.ROOT
+    assert record is not None and record.unmanaged == ("Records", "Reference")
+
+
 # --------------------------------------------------------------------------- #
 # area folders and translate_path
 # --------------------------------------------------------------------------- #
@@ -177,7 +201,8 @@ def test_a_compiled_area_loses_its_notes_parent_only_in_root():
         == layout.area_folder(entity, Layout.ROOT)
         == "Assets"
     )
-    assert layout.area_folder(note_types.shipped_registry().types["source"], Layout.ROOT) is None
+    source = note_types.shipped_registry().types["source"]
+    assert layout.area_folder(source, Layout.NESTED) == layout.area_folder(source, Layout.ROOT) == "Sources"
 
 
 def test_registry_reads_overlay_types_and_homes_as_areas(registry):
@@ -259,6 +284,16 @@ def test_unregistered_notes_folder_keeps_its_level_is_named_and_its_pages_keep_t
     assert placed.new_dir == "Notes/Scratch"
     assert placed.unregistered_folder == "Scratch"
     assert (placed.name_class, placed.fixed_because) == (NameClass.FIXED, FixedBecause.OUTSIDE_AREA)
+
+
+def test_relayout_keeps_fixed_files_in_distinct_compatibility_spelled_folders(registry):
+    paths = ("Notes/Planning（draft）/summary.md", "Notes/Planning(draft)/summary.md")
+    pages = [_place(registry, f"{KB}/{path}") for path in paths]
+
+    allocation = layout.allocate(pages)
+
+    assert not allocation.unmappable
+    assert {page.new_path for page in allocation.placed} == set(paths)
 
 
 def test_other_folders_keep_their_managed_relative_path(registry):
@@ -499,6 +534,20 @@ def test_homonyms_compare_under_case_and_unicode_form():
     )
 
     assert _names(result)["b.md"] == f"Failures/{decomposed} (2).md"
+
+
+def test_a_derived_name_yields_to_a_fixed_name_that_only_nfkc_tells_apart(registry):
+    """Every door opens `A（B）.md` as `A(B).md`, so two such names in one folder make both pages unreadable."""
+    title = "検索の気づき（RRF）"
+    derived = _place(registry, f"{KB}/Notes/Insights/a.md", title=title)
+    fixed = _fixed("z/last.md", title, new_dir="Insights")
+
+    result = layout.allocate([derived, fixed])
+
+    assert _names(result) == {
+        f"{KB}/Notes/Insights/a.md": "Insights/検索の気づき(RRF) (2).md",
+        "z/last.md": f"Insights/{title}.md",
+    }
 
 
 def test_derived_name_yields_to_a_fixed_name_whatever_the_path_order():

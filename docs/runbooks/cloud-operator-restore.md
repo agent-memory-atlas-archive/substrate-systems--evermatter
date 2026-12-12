@@ -67,7 +67,7 @@ A `forward-only-held` cell (upgrade phase `exomem.io/upgrade-phase: forward-only
 
 ## How the script runs
 
-Both tools run on the K3s server, the node that holds `/etc/rancher/k3s/k3s.yaml`, as root, from a checkout of the reviewed release. The script refuses to start on any other node. It mints break-glass with that admin kubeconfig, and it removes the scratch namespace with it even after break-glass expires. They use break-glass ([cloud operator access](cloud-operator-access.md#break-glass-mint-a-one-hour-identity)), because they read the cell's Secret and exec into cell and scratch pods, which the everyday identity cannot do. The script mints its own one-hour identity, and mints a new one when less than 20 minutes remain.
+Both tools run on the K3s server, the node that holds `/etc/rancher/k3s/k3s.yaml`, as root, from a checkout of the reviewed release. The script refuses to start on any other node. They run every read, write and log as that admin kubeconfig, including the scratch namespace's removal, which works after break-glass has expired. They use break-glass ([cloud operator access](cloud-operator-access.md#break-glass-mint-a-one-hour-identity)) for exec alone, because cell admission admits exec into cell and scratch pods only for it. The script mints its own one-hour opening with `infra/scripts/cloud_break_glass.sh`, just before its first exec. The opening names the scratch namespace while that exists. An in-place restore binds the cell's own namespace only at its first exec there, the free-space check after the scratch namespace is gone and every other check has passed, so a restore refused before then costs the tenant no restart. A drill never execs into the live cell, so its opening never reaches it. Before each exec, the script mints the next opening when the current one lapses within 15 minutes, or when it is not bound in that exec's namespace. On each round of a long wait, such as the restore Job or the cell's start, it mints the next opening for the same namespaces when the current one would lapse before the round ends. A named namespace therefore keeps a live binding, and the reaper deletes none of its pods during the run. When the run exits, it shortens each binding it made to `0s`, so the reaper restarts the cell on its next pass, while you watch, not up to 55 minutes later.
 
 The script copies its release files to `/var/lib/exomem-restore/<run ID>` and runs that copy as a transient systemd unit, `exomem-restore-<run ID>`.
 A dropped SSH session cannot interrupt it, and a later change to the checkout cannot reach it.
@@ -223,14 +223,14 @@ Delete that directory after recording the evidence. The restore Job's reason app
 
 The script leaves the cell stopped and cellctl paused when it cannot roll back, because a partly restored vault must not serve. The log then says `rollback did not run`. A run that was killed outright, by SIGKILL or a node restart, ran no recovery at all. The last `==` line in its log shows the step it reached. Such a run also leaves behind:
 
-- its break-glass kubeconfig in `/dev/shm/exomem-break-glass-<run ID>`, valid for up to an hour;
+- its break-glass kubeconfig in `/dev/shm/exomem-break-glass-<run ID>`, valid for up to an hour, and its RoleBindings, which the reaper deletes once their TTL lapses;
 - its restore Job and its helper pod `cell-restore-helper`, which the steps below delete;
 - its scratch namespace, if it stopped before the downtime.
 
 Run these steps on the K3s server, as root, in `/var/lib/exomem-restore/<run ID>`, the frozen copy of the release that the run used. The rollback takes the backed-up paths from cellctl's `BACKUP_PATHS` and runs the same `cloud_restore_volume.sh` that the script runs.
 
 1. If the log has a `serving again at` line, do not roll back: the restored cell already served. Resume cellctl with `kubectl -n exomem-cloud scale deployment cellctl --replicas=1`, then go to step 7.
-2. Mint a break-glass identity and set up `kubectl` as the import runbook's step 5 does.
+2. Mint a break-glass identity for the cell and set up `kubectl` and `opening` as the import runbook's step 5 does.
 3. Set `CELL_ID` and `RUN_ID`, the failed run's ID, then run the first block below. It stops the cell and deletes the run's restore Job and helper pod.
 4. Read the pod list that the block prints. Expect only pods in phase `Succeeded` or `Failed`. If another pod remains, wait and list again with `kubectl -n "$NS" get pods`.
 5. Run the second block. It starts a helper pod where the cell runs and moves the prior contents back. Expect `rolled back; continue`.
@@ -250,11 +250,11 @@ kubectl -n "$NS" get pods
 ```
 
 ```bash
-manifests helper-pod --context break-glass --cell-id "$CELL_ID" --name cell-restore-helper \
+manifests helper-pod --kubeconfig "$ADMIN_KUBECONFIG" --cell-id "$CELL_ID" --name cell-restore-helper \
     --field-manager cloud-operator-restore \
   && kubectl -n "$NS" wait --for=condition=Ready pod/cell-restore-helper --timeout=180s \
   && read -r -a paths <<< "$(manifests backup-paths)" \
-  && kubectl -n "$NS" exec -i cell-restore-helper -- sh -s rollback "$RUN_ID" "${paths[@]}" \
+  && opening -n "$NS" exec -i cell-restore-helper -- sh -s rollback "$RUN_ID" "${paths[@]}" \
     < infra/scripts/cloud_restore_volume.sh \
   && echo 'rolled back; continue'
 kubectl -n "$NS" delete pod cell-restore-helper --ignore-not-found --wait=true
@@ -272,80 +272,86 @@ Keep `/data/.restore-prior-<run ID>` until cellctl's next scheduled backup of th
 ## Restore one original
 
 Use this when `cell-originals-damaged` fires and the owner asks for one stored original from a backup.
-The cell's fixity check reports a `missing` original and never restores it.
-It reports `corrupt_no_copy` when no copy in the cell matches the original's SHA-256.
+The cell's fixity check restores a `missing` or damaged original from a kept copy only: an offer, or a copy that a failed repair kept.
+It reports `missing` or `corrupt_no_copy` when it has no kept copy and no candidate in the cell matches the original's SHA-256.
 The owner's attention item names the original's path, its kind, its expected SHA-256 and the candidate copies it found.
+
+The procedure offers the backup's bytes to the running cell.
+An offer Job reads one snapshot and writes one file into the cell's fixity state. It mounts no vault.
+The cell's own fixity pass then restores the original and every filing that shares its bytes.
+The cell keeps serving. The procedure needs no exec, no break-glass identity, no scratch restore and no restart.
+The cell must run a release that contains `evermatter cell-original-offer`, because the Job uses the cell's own image.
+
 The kind decides what the expected SHA-256 covers:
 
 - `file`: the file's bytes.
-- `blob`: a pool blob's decompressed member, so the check runs `gzip -dc` first.
-- `text`: the text that a Source page fences, so the check reads it with the cell's own Evermatter.
-
-The scratch restore is the reviewed way to read a snapshot without touching the cell.
-It restores the whole snapshot, so it costs the scratch restore's time and volume.
-The cell keeps serving throughout.
+- `blob`: a pool blob's decompressed member. The Job decompresses it.
+- `text`: the text that a Source page fences. The operator does not restore a `text` original, and the Job refuses it. Ask the owner to import the text again.
 
 1. Get the original's vault-relative path, kind and expected SHA-256 from the owner. Keep them out of every record.
-2. Mint a break-glass identity and set up `kubectl` as the import runbook's step 5 does.
-3. Set `CELL_ID`, `SNAPSHOT`, `ORIGINAL` (the vault-relative path), `KIND` and `EXPECTED` (the SHA-256).
-4. Set `CELLCTL_PYTHON` as the export runbook does, and run every block from the reviewed release's checkout root.
-5. Restore the snapshot into scratch, as the export runbook's "Render and apply only scratch resources" does. Expect the Job to complete.
-   The scratch volume takes the cell volume's storage class and passphrase. For a cell that the key custodian provisioned, the command copies the cell's `cell-object-store-key` Secret into the scratch namespace.
-   The Job runs `restic restore <snapshot> --target / --delete --include /data/vault --include /data/host` on the scratch volume.
-6. Set `SCRATCH` to that scratch namespace, then run the first block. Expect `hash matches the binding`.
-7. Run the second block. It writes the original outside the vault, checks its hash, then moves it into place. Expect `original restored`.
-8. Remove the scratch namespace as the export runbook's last block does.
-9. Wait for the cell's next fixity pass, up to one hour, then read the cell's readiness. Expect `originals.unresolved` one lower.
+2. Set up `kubectl` and `ADMIN_KUBECONFIG` as the export runbook's setup block does.
+3. Set `CELLCTL_PYTHON` as the export runbook does, and run every block from the reviewed release's checkout root.
+4. Set `CELL_ID`, `SNAPSHOT`, `ORIGINAL` (the vault-relative path), `KIND` (`file` or `blob`) and `EXPECTED` (the SHA-256). Choose a snapshot that holds the original.
+5. Read the cell's `originals.unresolved` and note it: `kubectl get --raw "/api/v1/namespaces/exo-cell-$CELL_ID/pods/cell-0:8766/proxy/health/ready" | "$CELLCTL_PYTHON" -I -c 'import json, sys; print("originals", json.dumps(json.load(sys.stdin).get("originals")))'`. Expect `originals` with an `unresolved` count.
+6. Run the first block. Expect `offer ready`. The block refuses inside cellctl's backup window, because the backup's prune takes restic's exclusive lock.
+7. Wait for the cell's next fixity pass, up to one hour. A pass that was already running can miss the offer, so allow a second pass.
+8. Run the second block. It removes the Job and its Secret, then prints the cell's `originals` readiness. Expect `unresolved` lower by at least one than the reading in step 5, because a shared pool object lowers it by each filing that reads it.
+9. If the count is unchanged after two passes, ask the owner for the finding's `kept_copy` route entry.
+   - `refused` with `hash_mismatch`, `not_regular` or `unreadable`: the offered copy was unusable. Run the procedure again with an offer from another snapshot.
+   - `refused` with `companion_retired` or `read_back_failed`: the filing cannot be restored this way. Record it and stop.
+   - `failed` with a code such as `OSError`: the pass could not read the offered copy into place, for example for want of space. The next pass tries again. Check the volume's free space, then wait for one more pass.
+   - `code` with a value: the copy verified, but the pass could not write it into place, for example for want of space on the volume or a busy vault. The next pass tries again. Check the volume's free space, then wait for one more pass.
+   - No `kept_copy` entry: an offer that the pass never saw, or one that the sweep removed in a tiny window. Run the procedure again.
 
-The first block defines `DIGEST`, the hash check for each kind, which both blocks run inside a pod.
-It then starts a read-only helper pod on the scratch volume and checks the restored file at `/data/vault/$ORIGINAL`.
+The first block stores the request in a Secret, so the Job's spec and log never name the path.
+The Job tries the snapshot's pool object for the digest first, then the file at the path. It keeps the first copy that hashes to the expected SHA-256.
+It prints one line: `offer ready`, or `offer refused: <code>`. Read it with `kubectl -n "exo-cell-$CELL_ID" logs job/original-offer`.
+
+- `no_matching_copy`: the snapshot holds no copy that matches. Run the second block, choose another snapshot, and run again.
+- `snapshot_unreadable`: restic cannot read the snapshot. Check `SNAPSHOT`, then check that no prune or other exclusive lock holds the repository.
+- `not_enough_space`: the cell's volume has too little free space for the copy. Grow the volume first.
+- `interrupted`: the cell's server restarted and cleared the offer's staging file. Run the Job again.
+- `invalid_request` or `unsupported_kind`: a value in step 4 is wrong. Correct it.
 
 ```bash
 : "${CELLCTL_PYTHON:?reviewed cellctl Python required}"
-: "${CELL_ID:?}" "${SCRATCH:?}" "${ORIGINAL:?}" "${KIND:?}" "${EXPECTED:?}"
-DIGEST=$(cat <<'EOF'
-case "$1" in
-  file) sha256sum -- "$2" | cut -d' ' -f1 ;;
-  blob) gzip -dc -- "$2" | sha256sum | cut -d' ' -f1 ;;
-  text) /app/.venv/bin/python -I - "$2" <<'PY'
-import hashlib, sys
-from exomem.source_coverage import fenced_capture
-text = fenced_capture(open(sys.argv[1], encoding="utf-8", newline="").read())
-print("no fenced text" if text is None else hashlib.sha256(text.encode()).hexdigest())
-PY
-  ;;
-  *) echo "unknown kind" ;;
-esac
-EOF
-)
+: "${CELL_ID:?}" "${SNAPSHOT:?}" "${ORIGINAL:?}" "${KIND:?}" "${EXPECTED:?}"
+NS="exo-cell-$CELL_ID"
 manifests() { "$CELLCTL_PYTHON" -I infra/scripts/cloud_restore_manifests.py "$@"; }
-manifests helper-pod --context break-glass --cell-id "$CELL_ID" --name original-helper \
-    --field-manager cloud-operator-restore --scratch "$SCRATCH" \
-  && kubectl -n "$SCRATCH" wait --for=condition=Ready pod/original-helper --timeout=180s \
-  && FOUND=$(kubectl -n "$SCRATCH" exec original-helper -- sh -c "$DIGEST" sh "$KIND" "/data/vault/$ORIGINAL") \
-  && [ "$FOUND" = "$EXPECTED" ] && echo 'hash matches the binding'
+wait_for_offer() {
+  local state
+  for _ in $(seq 360); do
+    state=$(kubectl -n "$NS" get job/original-offer -o jsonpath='{.status.succeeded}/{.status.failed}') || return 1
+    case "$state" in 1/*) return 0 ;; */[1-9]*) return 1 ;; esac
+    sleep 10
+  done
+  return 1
+}
+manifests outside-backup-window --kubeconfig "$ADMIN_KUBECONFIG" \
+  && OFFER_SNAPSHOT="$SNAPSHOT" OFFER_PATH="$ORIGINAL" OFFER_KIND="$KIND" OFFER_SHA256="$EXPECTED" \
+     manifests original-offer-job --kubeconfig "$ADMIN_KUBECONFIG" --cell-id "$CELL_ID" \
+       --field-manager cloud-operator-restore \
+  && wait_for_offer
+OFFERED=$?
+kubectl -n "$NS" logs job/original-offer --tail=1 2>/dev/null
+[ "$OFFERED" = 0 ]
 ```
 
-The second block streams the file into the running cell.
-It stages the bytes in `/data/.original-restore-<time>` on the same volume, outside the vault.
-It moves a damaged file at the path into that directory, never over it.
+The second block deletes the Job and the Secret that holds the request.
+Run it when the first block fails, too: it removes what the first block left, and the next run needs that.
+It then reads the readiness answer through the API server's proxy, so it opens no exec session.
+If the proxy read times out, read the count on the cell's node as [cloud dedicated host](cloud-dedicated-host.md#cell-originals-damaged) step 3 says.
 
 ```bash
+: "${CELLCTL_PYTHON:?reviewed cellctl Python required}"
+: "${CELL_ID:?}"
 NS="exo-cell-$CELL_ID"
-STAGE="/data/.original-restore-$(date -u +%Y%m%dT%H%M%SZ)"
-kubectl -n "$SCRATCH" exec original-helper -- cat -- "/data/vault/$ORIGINAL" \
-  | kubectl -n "$NS" exec -i cell-0 -c exomem -- sh -c '
-      set -eu
-      target="/data/vault/$1"; mkdir -p -- "$3/prior" "$(dirname -- "$target")"
-      cat > "$3/restored"
-      [ "$(sh -c "$4" sh "$5" "$3/restored")" = "$2" ] || { echo "hash differs; stop" >&2; exit 1; }
-      if [ -e "$target" ]; then mv -- "$target" "$3/prior/"; fi
-      mv -- "$3/restored" "$target" && echo "original restored"' sh "$ORIGINAL" "$EXPECTED" "$STAGE" "$DIGEST" "$KIND"
-kubectl -n "$SCRATCH" delete pod original-helper --ignore-not-found --wait=true
+kubectl -n "$NS" delete job/original-offer secret/original-offer --ignore-not-found --wait=true \
+  && kubectl get --raw "/api/v1/namespaces/$NS/pods/cell-0:8766/proxy/health/ready" \
+  | "$CELLCTL_PYTHON" -I -c 'import json, sys; print("originals", json.dumps(json.load(sys.stdin).get("originals")))'
 ```
 
-Keep `$STAGE` until the owner accepts the restore. Then remove it with `kubectl -n "$NS" exec cell-0 -c exomem -- rm -rf -- "$STAGE"`.
-Record the date, the cell ID, the snapshot ID and the hash check result.
+Record the date, the cell ID, the snapshot ID and the offer's outcome line.
 
 ## Record
 

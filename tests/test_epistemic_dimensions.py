@@ -11,12 +11,13 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+import yaml
 from test_connector_boundary import SCOPE
 from test_connector_boundary import configured_boundary as configured_boundary
 from test_governance_egress import _external, _reset_caches, write_rule, write_scope
 from test_private_vocabulary_instances import private_instances as private_instances
 
-from exomem import (
+from evermatter import (
     commands,
     epistemic_dimensions,
     epistemic_graph,
@@ -25,9 +26,9 @@ from exomem import (
     semantic_units,
     structured_filters,
 )
-from exomem import find as find_module
-from exomem import semantic_language_registry as language_registry
-from exomem.governance import egress, principal
+from evermatter import find as find_module
+from evermatter import semantic_language_registry as language_registry
+from evermatter.governance import egress, principal
 
 PATH = "Knowledge Base/Notes/Release outlook.md"
 
@@ -454,6 +455,54 @@ def test_a_vault_extension_edge_reaches_its_parents_dimension_through_the_graph(
     assert sorted({page for page, _kind in current}) == ["New outlook", "Old outlook"]
 
 
+def test_a_dimension_read_finds_a_vault_relation_by_the_behaviour_it_declares_itself(
+    tmp_path: Path,
+) -> None:
+    """Catches a read that selects relation keys from the shipped entries only, so a vault relation
+    that declares a behaviour its parent lacks is missing from a group's marks and counts."""
+    vault = _outlook_vault(tmp_path)
+    relations = relation_registry.merge_extension_delta(
+        {"schema_version": 1, "extensions": {}},
+        {
+            "upsert": {
+                "vault.overrules": {
+                    "parent": "relates_to",
+                    "description": "Overrules a decision",
+                    "behaviours": ["replaces"],
+                },
+                "vault.overtakes": {"parent": "supersedes", "description": "Overtakes a decision"},
+            }
+        },
+    )
+    relation_registry.save_registry(vault, relations)
+    new = vault / NEW
+    new.write_text(
+        new.read_text().replace("- supersedes [[", "- vault.overrules [["), encoding="utf-8"
+    )
+    _write(
+        vault,
+        FORECAST,
+        PAGE.format(
+            title="Forecast",
+            body="## Relations\n\n- vault.overtakes [[Knowledge Base/Notes/Old outlook]]",
+        ),
+    )
+    epistemic_graph.EpistemicGraphIndex(vault).rebuild_all()
+    find_module.clear_cache()
+    lookups = epistemic_dimensions.membership(
+        language_registry.core_registry(), relation_registry.load_registry(vault)
+    )
+
+    whole_vault = epistemic_dimensions.read_edges(vault, lookups, behaviours={"replaces"})
+    candidates = epistemic_dimensions.read_edges(
+        vault, lookups, pages=[OLD], behaviours={"replaces"}
+    )
+
+    for read in (whole_vault, candidates):
+        assert read.status == "available"
+        assert {edge.relation for edge in read.edges} == {"vault.overrules", "vault.overtakes"}
+
+
 def test_a_dimension_that_needs_edges_never_answers_empty_from_a_missing_graph(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -512,8 +561,8 @@ def test_a_vault_may_remove_its_own_dimension_and_a_filter_naming_it_lists_the_r
 ) -> None:
     """Catches a drop guard that blocks the reviewed save from removing a dimension no page
     stores, and a filter that then answers the removed name with no units instead of refusing."""
-    from exomem import commands
-    from exomem.governance.principal import library_scope
+    from evermatter import commands
+    from evermatter.governance.principal import library_scope
 
     vault = _outlook_vault(tmp_path)
     current = language_registry.load_registry(vault)
@@ -538,6 +587,23 @@ def test_a_vault_may_remove_its_own_dimension_and_a_filter_naming_it_lists_the_r
     assert "regulation" not in raised.value.expected
 
 
+def test_an_existing_filter_keeps_matching_after_its_dimension_is_deprecated(tmp_path: Path) -> None:
+    vault = _outlook_vault(tmp_path)
+    filters = {"unit.dimension": {"$eq": "regulation"}}
+    before = _recall_units(vault, filters)
+    assert before
+
+    overlay = language_registry.registry_path(vault)
+    data = yaml.safe_load(overlay.read_text(encoding="utf-8"))
+    data["dimensions"]["regulation"]["status"] = "deprecated"
+    overlay.write_text(yaml.safe_dump(data), encoding="utf-8")
+    find_module.clear_cache()
+
+    groups = []
+    assert _recall_units(vault, filters, dimension_groups_out=groups) == before
+    assert [group.key for group in groups[0].groups] == ["regulation"]
+
+
 # ---------------------------------------------------------------------------
 # The served reader: no corpus scan
 # ---------------------------------------------------------------------------
@@ -547,7 +613,7 @@ def test_a_vault_may_remove_its_own_dimension_and_a_filter_naming_it_lists_the_r
 def served_vault(tmp_path: Path, warm_managed_cell, walk_sentinel, monkeypatch):
     """The unit-edge vault, its offline answers, then the vault as the live cell serves it, with
     the scan oracle withdrawn and every enumeration of the corpus counted."""
-    from exomem.kbdir import kb_dirname
+    from evermatter.kbdir import kb_dirname
 
     vault = _unit_edges_vault(tmp_path)
     offline = {
@@ -599,7 +665,7 @@ def test_a_served_row_dimension_fills_its_limit_before_each_lane_cap(
     import numpy as np
     from test_semantic_unit_recall import _vector
 
-    from exomem import embeddings, semantic_index
+    from evermatter import embeddings, semantic_index
 
     vault = _outlook_vault(tmp_path)
     language_registry.registry_path(vault).write_text(MEASURED, encoding="utf-8")
@@ -623,7 +689,7 @@ def test_a_served_row_dimension_fills_its_limit_before_each_lane_cap(
         other = semantic_index.build_parent_index_state(vault, vault / path)
         index.upsert_semantic_units(other, np.stack([_vector(0.0, 1.0)] * len(other.occurrences)), 1.0)
     warm_managed_cell(vault)
-    monkeypatch.delenv("EXOMEM_DISABLE_EMBEDDINGS", raising=False)
+    monkeypatch.delenv("EVERMATTER_DISABLE_EMBEDDINGS", raising=False)
     monkeypatch.setattr(embeddings, "embed_texts", lambda *_a, **_k: np.stack([_vector(1.0)]))
     sentinel = walk_sentinel(vault, vault / "Knowledge Base")
 
@@ -647,7 +713,7 @@ def test_a_hybrid_dimension_search_finds_members_the_vector_ranks_last_in_one_re
     import numpy as np
     from test_semantic_unit_recall import _vector
 
-    from exomem import embeddings, semantic_index
+    from evermatter import embeddings, semantic_index
 
     vault = _outlook_vault(tmp_path)
     language_registry.registry_path(vault).write_text(MEASURED, encoding="utf-8")
@@ -669,7 +735,7 @@ def test_a_hybrid_dimension_search_finds_members_the_vector_ranks_last_in_one_re
         far = np.stack([_vector(0.0, 1.0)] * len(other.occurrences))
         index.upsert_semantic_units(other, far, 1.0)
     warm_managed_cell(vault)
-    monkeypatch.delenv("EXOMEM_DISABLE_EMBEDDINGS", raising=False)
+    monkeypatch.delenv("EVERMATTER_DISABLE_EMBEDDINGS", raising=False)
     monkeypatch.setattr(embeddings, "embed_texts", lambda *_a, **_k: np.stack([_vector(1.0)]))
     vector_reads = []
     real = find_module._vector_unit_candidates
@@ -699,7 +765,7 @@ def test_a_dimension_with_more_members_than_the_vector_bound_fills_from_its_newe
     import numpy as np
     from test_semantic_unit_recall import _vector
 
-    from exomem import embeddings, semantic_index
+    from evermatter import embeddings, semantic_index
 
     vault = _outlook_vault(tmp_path)
     language_registry.registry_path(vault).write_text(MEASURED, encoding="utf-8")
@@ -719,7 +785,7 @@ def test_a_dimension_with_more_members_than_the_vector_bound_fills_from_its_newe
         far = np.stack([_vector(0.0, 1.0)] * len(other.occurrences))
         index.upsert_semantic_units(other, far, 1.0)
     warm_managed_cell(vault)
-    monkeypatch.delenv("EXOMEM_DISABLE_EMBEDDINGS", raising=False)
+    monkeypatch.delenv("EVERMATTER_DISABLE_EMBEDDINGS", raising=False)
     monkeypatch.setattr(embeddings, "embed_texts", lambda *_a, **_k: np.stack([_vector(1.0)]))
     failed: list[str] = []
     partial: list[str] = []
@@ -745,7 +811,7 @@ def test_a_dimension_on_more_pages_than_the_vector_bound_reads_no_members_when_i
     import numpy as np
     from test_semantic_unit_recall import _vector
 
-    from exomem import embeddings, lexstore, semantic_index
+    from evermatter import embeddings, lexstore, semantic_index
 
     vault = _outlook_vault(tmp_path)
     language_registry.registry_path(vault).write_text(MEASURED, encoding="utf-8")
@@ -761,7 +827,7 @@ def test_a_dimension_on_more_pages_than_the_vector_bound_reads_no_members_when_i
         other = semantic_index.build_parent_index_state(vault, vault / path)
         index.upsert_semantic_units(other, np.stack([_vector(0.0, 1.0)] * len(other.occurrences)), 1.0)
     warm_managed_cell(vault)
-    monkeypatch.delenv("EXOMEM_DISABLE_EMBEDDINGS", raising=False)
+    monkeypatch.delenv("EVERMATTER_DISABLE_EMBEDDINGS", raising=False)
     monkeypatch.setattr(embeddings, "embed_texts", lambda *_a, **_k: np.stack([_vector(1.0)]))
     # One candidate window of a limit of 2 (20 units) bounds the member read, so 24 pages exceed it.
     monkeypatch.setattr(find_module, "_DIMENSION_MEMBER_WINDOWS", 1)
@@ -899,7 +965,7 @@ def test_a_served_search_says_when_its_dimension_check_left_fewer_hits_than_its_
 ) -> None:
     """Catches a reply that presents the units left after the check as every unit in the
     dimension, when the limit cut the ranking before the check."""
-    from exomem import commands
+    from evermatter import commands
 
     vault, _offline, _sentinel = served_vault
 
@@ -1008,7 +1074,7 @@ def test_the_report_counts_no_kind_of_another_instance_as_the_filter_does(
     """Catches a report row that counts a unit by a kind key that its page's vocabulary instance
     defines, while the filter treats that kind as the other instance's own entry: the row says 2
     where the filter returns 1."""
-    from exomem.vocabulary import instances
+    from evermatter.vocabulary import instances
 
     overlay = instances.select(vault, language_registry.CATEGORY_SPEC).overlay(vault)
     overlay.parent.mkdir(parents=True, exist_ok=True)

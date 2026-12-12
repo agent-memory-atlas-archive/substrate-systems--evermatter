@@ -10,7 +10,7 @@ from test_entity_lifecycle_surface import _hydration
 from test_vocabulary_projection import fixture_paged_origins
 from test_vocabulary_review import payload
 
-from exomem import (
+from evermatter import (
     commands,
     entity_types,
     epistemic_graph,
@@ -20,11 +20,11 @@ from exomem import (
     vocabulary_review,
     writer_lease,
 )
-from exomem.cli_ops import OpError
-from exomem.governance.principal import library_scope
-from exomem.vault import content_hash
-from exomem.vocabulary_state import VocabularyState
-from exomem.vocabulary_workflow import Evidence, WorkItem, make_item
+from evermatter.cli_ops import OpError
+from evermatter.governance.principal import library_scope
+from evermatter.vault import content_hash
+from evermatter.vocabulary_state import VocabularyState
+from evermatter.vocabulary_workflow import Evidence, WorkItem, make_item
 
 
 def _write(root: Path, path: str, content: str) -> str:
@@ -596,6 +596,7 @@ def test_a_registered_relation_the_candidate_does_not_offer_refuses_without_a_vo
                         "description": "A venue hosts a recurring event.",
                         "direction": "directed",
                         "origins": ["markdown_relation", "semantic_relation"],
+                        "endpoints": {"subject": ["entity:person"], "object": ["entity:person"]},
                     }
                 },
             },
@@ -609,7 +610,8 @@ def test_a_registered_relation_the_candidate_does_not_offer_refuses_without_a_vo
         if item["from"] == source and item["to"] == target
     )
 
-    # The registered relation declares no endpoints, so the candidate does not offer it.
+    # The registered relation joins two people, and the candidate joins two notes, so it does not offer it.
+    assert "venue.hosts" not in {option["key"] for option in candidate["options"]}
     with library_scope(), pytest.raises(OpError, match="VOCABULARY_APPLICATION_INVALID"):
         commands.op_connect_memory(
             tmp_path,
@@ -627,7 +629,7 @@ def test_curation_resume_keeps_a_vocabulary_application_open_until_all_steps_com
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # A budget too short for a second step: the call commits one step and leaves the rest to resume.
-    monkeypatch.setenv("EXOMEM_MCP_REQUEST_BUDGET_SECONDS", "1")
+    monkeypatch.setenv("EVERMATTER_MCP_REQUEST_BUDGET_SECONDS", "1")
     target = _hydration(tmp_path, identity="cobalt workshop")
     report = commands.op_review_memory(
         tmp_path, categories=["entity_recurrence"], limit=3
@@ -636,7 +638,7 @@ def test_curation_resume_keeps_a_vocabulary_application_open_until_all_steps_com
     item = VocabularyState(tmp_path).get(route["ref"])
     decision = payload(item, "enrich") | {"choice": {"canonical": target}}
     with library_scope():
-        from exomem import vocabulary_review as review
+        from evermatter import vocabulary_review as review
 
         review.decide(tmp_path, ref=item["ref"], decision=decision)
     current = VocabularyState(tmp_path).get(item["ref"])
@@ -747,7 +749,7 @@ def test_an_mcp_curation_resume_without_a_key_completes_its_vocabulary_applicati
     item = VocabularyState(tmp_path).get(route["ref"])
     decision = payload(item, "enrich") | {"choice": {"canonical": target}}
     with library_scope():
-        from exomem import vocabulary_review as review
+        from evermatter import vocabulary_review as review
 
         review.decide(tmp_path, ref=item["ref"], decision=decision)
     current = VocabularyState(tmp_path).get(item["ref"])
@@ -790,7 +792,7 @@ def test_an_mcp_curation_resume_without_a_key_completes_its_vocabulary_applicati
     )
     monkeypatch.setattr(writer_lease, "get_manager", lambda: _manager(tmp_path))
     # A budget too short for a second step: the call commits one step and leaves the rest to resume.
-    monkeypatch.setenv("EXOMEM_MCP_REQUEST_BUDGET_SECONDS", "1")
+    monkeypatch.setenv("EVERMATTER_MCP_REQUEST_BUDGET_SECONDS", "1")
     vocabulary = {
         "vocabulary_ref": current["ref"],
         "vocabulary_fingerprint": current["fingerprint"],

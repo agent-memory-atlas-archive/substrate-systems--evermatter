@@ -36,13 +36,13 @@ The trust set is:
   [key-custodian.yaml](../infra/helm/platform/templates/key-custodian.yaml);
 - the deletion-grant [contract](../infra/contracts/cell-deletion-grants-v1.json) and its two verifiers:
   [deletion_grant.py](../infra/key-custodian/src/keycustodian/deletion_grant.py) in the key custodian, and
-  [cell_deletion_grant.py](../src/exomem/cell_deletion_grant.py) in the product;
+  [cell_deletion_grant.py](../src/evermatter/cell_deletion_grant.py) in the product;
 - the key custodian, a package of its own in [infra/key-custodian](../infra/key-custodian/) with an image of
   its own.
 
 A conformance suite for the cell runtime will join the trust set. It is not built yet.
 
-The product is the server in `src/exomem/`, its tests and its release workflow.
+The product is the server in `src/evermatter/`, its tests and its release workflow.
 
 Every code link on this page goes to the trust set or the product. The rest of the platform source is still
 public, in this repository under `infra/` and in the Substrate repository, until the platform moves. This page
@@ -65,7 +65,7 @@ control that is off by default.
 - The admission policy `exomem-cellctl-isolation` in the same file refuses a cell workload in a namespace whose
   `default-deny` NetworkPolicy does not deny all traffic.
 - The cell accepts only a request that carries the cell's own bearer (`CloudCellTokenVerifier` in
-  [server_auth.py](../src/exomem/server_auth.py)).
+  [server_auth.py](../src/evermatter/server_auth.py)).
 
 **Operator's statement.**
 - cellctl gives each cell a namespace of its own, with those labels and those NetworkPolicies. The two
@@ -84,7 +84,7 @@ the cell tables. A compromise of Substrate or of that credential reaches every c
 
 **Changing.** `contain-cloud-controller-compromise` replaces the shared bearer with signed gateway proofs. The
 cell already checks those proofs, but only reports what it would refuse (`ENFORCE` in
-[cloud_containment.py](../src/exomem/cloud_containment.py)).
+[cloud_containment.py](../src/evermatter/cloud_containment.py)).
 
 ## Encryption at rest and in transit
 
@@ -93,8 +93,8 @@ encrypted in transit. Traffic from the edge to the gateway, and from the gateway
 encrypted.
 
 **Public code.** The cell encrypts each stored original before upload (`_upload_encrypted` in
-[media_store.py](../src/exomem/media_store.py)). The media edge moves only that ciphertext
-([media_edge.py](../src/exomem/media_edge.py)), and `mediaEdge.enabled` is off by default.
+[media_store.py](../src/evermatter/media_store.py)). The media edge moves only that ciphertext
+([media_edge.py](../src/evermatter/media_edge.py)), and `mediaEdge.enabled` is off by default.
 
 **Operator's statement.** No public policy limits these statements.
 - cellctl refuses to create a cell volume with an empty passphrase, except for the shared legacy class and
@@ -186,31 +186,50 @@ opt-in tenant lock under the owner's own key.
 
 ## Break-glass
 
-**Claim.** Reaching your content takes administrator access to the server, or an emergency credential
-that the procedure issues for at most an hour. The cluster does not yet enforce that limit.
+**Claim.** Reaching your content takes administrator access to the server, or an emergency credential for
+one cell that lasts at most an hour. The credential reaches only that cell and only what its role allows.
 
-**Public code.** The binding `exomem-break-glass` in
-[operator-access.yaml](../infra/helm/platform/templates/operator-access.yaml) maps the group
-`exomem:break-glass` to `cluster-admin`.
+**Public code.**
+- The role `exomem-break-glass-cell` in
+  [operator-access.yaml](../infra/helm/platform/templates/operator-access.yaml) allows exec into pods and
+  the read of a pod that exec makes first, and nothing else. It reads no Secret, lists nothing and allows no
+  pod logs.
+- No binding gives the group `exomem:break-glass` a role. Each opening binds only its own user, with a
+  RoleBinding of that role. Admission refuses a binding of any other role to a break-glass user.
+- The admission policy `exomem-break-glass-binding` in the same file admits such a RoleBinding only in one
+  cell's namespace or in a scratch namespace of that cell. The user must be named for that cell and one
+  opening, and the binding must carry a lifetime label of at most 55 minutes. Only the reaper may delete the
+  binding, except while its namespace is going away. Anyone else may only shorten the lifetime.
 
-**Operator's statement.** No standing credential carries that group. The issue procedure creates a client
-certificate that expires after one hour. The procedure sets that lifetime, and no public policy enforces it.
+**Operator's statement.** No standing credential carries that group. The issue procedure asks for a client
+certificate that lasts one hour, and refuses a certificate that lasts longer. The server's signing cap, which
+holds every certificate to that hour, is off by default. It applies from the operator window that switches pod
+traffic between nodes to the encrypted backend. The reaper in cellctl's image deletes each lapsed binding.
+Before it deletes the last binding of a namespace, it deletes every pod there, which ends the session, and the
+cell restarts once. The issue procedure, the signing cap and the reaper are not in the trust set, and no
+public policy limits them.
 
-**Check.** Read the binding.
+**Check.** Read the role and the binding policy. A new opening's certificate shows `notAfter` within one hour
+of its issue.
 
-**Limits.** An administrator can issue a longer certificate. Substrate's database credential can mint a
+**Limits.** An administrator can delete the policy, the role or the reaper, and can read a Secret with the
+server's own kubeconfig, so these limits stop accidents, not intent. An opening can exec into the cell's pods
+until its binding lapses, and a shell there sees what the pod's own environment holds. A pod then stops
+within its termination grace, which the 55-minute lifetime leaves room for inside the hour.
+Substrate's database credential can mint a
 token for any account, and Substrate's admin token can set a cell image. The cluster audit log does not
 record either Substrate request. An image change appears there only as its effect, cellctl's StatefulSet
 update.
 
-**Changing.** `make-cloud-cells-operator-resistant` adds presence-gated administrator credentials.
+**Changing.** `make-cloud-cells-operator-resistant` adds presence-gated administrator credentials. The
+signing cap shares its server restart with the backend switch of `encrypt-cloud-pod-traffic`.
 
 ## Audit logging
 
 **Claim.** The server records actions taken through the cluster, including the issue and use of the
 emergency credential. The record is not tamper-proof evidence.
 
-**Public code.** `install_hosted_log_redaction` in [privacy_log.py](../src/exomem/privacy_log.py) keeps
+**Public code.** `install_hosted_log_redaction` in [privacy_log.py](../src/evermatter/privacy_log.py) keeps
 content out of the cell's logs.
 
 **Operator's statement.** The cluster's audit policy records metadata for every request except system lease
@@ -234,7 +253,7 @@ access log.
 the service deletes it after a stated number of hours.
 
 **Public code.** The cell builds the ZIP and holds no storage credential. It uploads the ZIP to presigned
-URLs ([cloud_export.py](../src/exomem/cloud_export.py)).
+URLs ([cloud_export.py](../src/evermatter/cloud_export.py)).
 
 **Operator's statement.** cellctl stores the ZIP, signs short links and deletes every version at expiry. By
 default it keeps a ready export for 24 hours and a link for 300 seconds. A bucket rule removes a missed export
@@ -252,7 +271,7 @@ and cellctl read the retention time separately, so they can disagree.
 **Claim.** While Home's export is off, an operator runs exports. The archive is encrypted to age
 recipients that you supply.
 
-**Public code.** [cloud_operator_portability.py](../src/exomem/cloud_operator_portability.py) builds the
+**Public code.** [cloud_operator_portability.py](../src/evermatter/cloud_operator_portability.py) builds the
 archive from a restored backup. `exomem-cell-connect-guard` in
 [operator-access.yaml](../infra/helm/platform/templates/operator-access.yaml) covers export scratch
 namespaces, so a session there needs break-glass.
@@ -279,7 +298,7 @@ within about 40 days. Otherwise an operator deletes them by hand after deletion 
   [custodian.py](../infra/key-custodian/src/keycustodian/custodian.py)).
 - `verify_grant` in [deletion_grant.py](../infra/key-custodian/src/keycustodian/deletion_grant.py) accepts a
   grant only with an Ed25519 signature from a configured key, the exact claim set and a grace of at least one
-  day. The media edge has the same verifier in [cell_deletion_grant.py](../src/exomem/cell_deletion_grant.py).
+  day. The media edge has the same verifier in [cell_deletion_grant.py](../src/evermatter/cell_deletion_grant.py).
   The [contract](../infra/contracts/cell-deletion-grants-v1.json) holds the grants that both verifiers accept
   or refuse alike.
 - [cell-deletion-policy.yaml](../infra/helm/platform/templates/cell-deletion-policy.yaml) gives both executors,
@@ -320,11 +339,11 @@ key watcher; the key custodian limits the locked backups.
   reads that rule back from the provider. The age rule needs the nightly backup to run, so the key watcher
   alerts when the newest finished backup set is older than 36 hours, and when the bucket's rules change.
 - Snapshots on the server node keep copies until K3s prunes them. `node_snapshots_cleared_at` records when
-  none taken before the last live key remain.
+  none taken before the last live key remain. No public policy limits the pruning.
 - Locked backups stay about 31 days by default, plus the provider's delay, because their 30-day lock
   outlasts the 7-day grace. The bucket setting allows a lock of up to 60 days.
 - With the key custodian off, no component purges backups. An old cell's backups in the legacy bucket
-  wait for an operator to empty them.
+  wait for an operator to empty them. No public policy limits how long they stay.
 
 **Changing.** `automate-cell-storage-deletion` still needs its final live verification.
 
@@ -352,7 +371,7 @@ bucket's region is a deployment value. No public policy limits these statements.
 
 **Provenance.** [release-please.yml](../.github/workflows/release-please.yml) builds the cell image and the
 key custodian image on a release tag. It attests each image, and publishes the bundles as
-`exomem-image-*.sigstore.json` release assets. The key custodian has an image of its own from the first
+`evermatter-image-*.sigstore.json` release assets (releases before the name switch carry `exomem-image-*`). The key custodian has an image of its own from the first
 release whose tag contains `infra/key-custodian/`. An earlier release ran the key custodian from the cellctl
 image. The workflow attests the cellctl image the same way today.
 The cell image's FFmpeg and PyAV layers may come from the build cache of an earlier release. The workflow

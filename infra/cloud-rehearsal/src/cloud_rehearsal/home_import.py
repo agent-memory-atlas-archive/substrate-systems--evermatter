@@ -9,7 +9,7 @@ check compares one cell answer with what the fixture says it must be: the Source
 eligible file, with its `collection_path`, `file_modified` and origin fields), the files it listed as left
 with their reasons, and the counts, which add up to the files of the tree.
 
-The run sends the tree with `exomem cloud import --no-wait`: the CLI writes `filing: cell` and the origin into
+The run sends the tree with `evermatter cloud import --no-wait`: the CLI writes `filing: cell` and the origin into
 the stage's series file, makes no `file` call and exits. A rehearsal cell has no media store, so the tree goes
 as one import and the CLI says `cell_filing: asked`. A cell start, which the harness causes with one pod
 deletion, finds the series file and registers the stage. The restart that proves exactly-once filing is a
@@ -60,11 +60,13 @@ FILING_TIMEOUT_S = 900.0
 # A started cell registers a stage at once; a view still `unknown` after this long means it never did.
 REGISTER_TIMEOUT_S = 180.0
 POLL_SECONDS = 2.0
+# The hosted step has 110 minutes. Leave time to write the report and tear down the disposable cluster.
+MAILBOX_RUN_BUDGET_SECONDS = 100 * 60
 
 # Read in the pod from the stage's series file, with the product's own names for the file and the keys. It writes nothing.
 READ_SERIES_SCRIPT = """import json, sys
 from pathlib import Path
-from exomem import import_stage
+from evermatter import import_stage
 path = Path('/data/vault') / import_stage.STAGE_DIR / sys.argv[1] / import_stage.SERIES_FILE
 document = json.loads(path.read_text())
 print(json.dumps({'filing': document.get('filing'), 'cell_value': import_stage.FILING_CELL,
@@ -121,6 +123,8 @@ class HomeImportPlan:
     # Enough notes that filing outlasts the cell start and the first poll that sees it working, so the restart lands inside
     # it. The run 45869658005 filed 40 files before its first read; this many take minutes at the rate that run implies.
     bulk: int = 1000
+    mailbox_volume_gib: int | None = None
+    mailbox_deadline: float | None = None
 
     @property
     def root(self) -> Path:
@@ -392,6 +396,11 @@ async def send_fixture(ctx: Context, plan: HomeImportPlan, folder: Path, out: di
 
 async def run_home_import(ctx: Context, plan: HomeImportPlan) -> None:
     """The stage body: write into `report.stages["home_import"]` as it goes, so partial results survive."""
+    if plan.mailbox_volume_gib is not None:
+        from .mailbox_import import run_mailbox_import
+
+        await run_mailbox_import(ctx, plan, plan.mailbox_volume_gib)
+        return
     out = ctx.report.stages["home_import"]
     out.update({"findings": [], "verdict": None,
                 "verdict_meaning": "pass means every check held and the restart landed while the cell was filing; "

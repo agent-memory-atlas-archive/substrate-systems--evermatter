@@ -1,78 +1,60 @@
 ## ADDED Requirements
 
-### Requirement: The store sweep traverses the vault once with the shared entry rule
+### Requirement: The listing cache serves listings only when the premise is proven
 
-A store-mode sweep SHALL traverse the vault once per run, list each folder at most once, and yield the owned files and the unowned files whose rows it checks. It SHALL NOT stat a stored page's projected file outside the owned pass. Its report SHALL give the traversal's wall time and process CPU beside hashing and import, and its count of missed events. Its unowned set SHALL be what the shared entry rule admits, with no recall-policy filter.
+The listing cache SHALL serve a listing only in the `on` state. It SHALL start `unproven` for a vault, and turn `on` after a startup probe passes or after a whole comparison finds the premise holding. The probe SHALL run only in the vault's machine-local state folder, when that folder is writable and on the vault's volume. It SHALL never write into the vault. A failed probe SHALL turn the cache `off`.
 
-#### Scenario: One traversal yields the sets of today's walks
+#### Scenario: A filesystem whose folder times do not move
 
-- **WHEN** a sweep runs on a vault with dot-named folders, conflict copies, reserved families and collection layers
-- **THEN** the sweep lists each folder of the vault at most once
-- **AND** its owned set equals the owned walk's set, and its row-check set equals today's walks' set without their recall-policy filter, less symlinked and hard-linked files
+- **WHEN** the startup probe creates and removes an entry and the folder's key does not move
+- **THEN** the cache turns `off` with the probe's reason
+- **AND** every corpus read lists every folder as today
 
-#### Scenario: The report attributes the traversal
+### Requirement: A comparison turns the listing cache off on a mismatch
 
-- **WHEN** a sweep completes
-- **THEN** its report gives the wall time and process CPU of the traversal, the hashing and the import, its count of missed events, and whether it read every folder
+A comparison SHALL find a mismatch when an owned folder's names differ from its cached listing while its stats before and after the listing equal the cached key, the cached listing is not racy, and its modification time is older than the racy window. On any mismatch the cache SHALL turn `off` for that vault and record the mismatch, and every read SHALL list every folder as today. A later process SHALL honour the record: its probe alone SHALL NOT turn the cache on.
 
-### Requirement: The sweep counts the watcher's missed events
+#### Scenario: The sweep finds a frozen folder
 
-A missed event SHALL be an unowned Markdown file below a dot-named entry of an owned folder, other than the managed root, that the sweep listed with no presence row. The sweep SHALL read the presence rows after its traversal and SHALL NOT count a file that it listed less than one watcher latency before that read. A sweep that read every folder is a whole sweep.
+- **WHEN** an owned folder gains an entry without its modification time moving, and the periodic sweep lists it
+- **THEN** the comparison finds a mismatch and the cache turns `off` for that vault
+- **AND** the next corpus read lists the new entry
 
-#### Scenario: Files without lexical rows are not missed events
+#### Scenario: No probe target
 
-- **WHEN** two sweeps run over a vault whose dot-named folders below owned folders hold a non-UTF-8 file and a file that access policy keeps out of the index
-- **THEN** neither sweep counts either file as a missed event
+- **WHEN** the vault's machine-local state folder lies on another volume
+- **THEN** the cache stays `unproven` and reads list every folder as today until a whole comparison finds the premise holding
 
-### Requirement: The importer records the presence of every unowned file below an owned folder
+#### Scenario: A process without a sweep still compares
 
-The importer SHALL record a presence row for each unowned Markdown path below a dot-named entry of an owned folder, other than the managed root, whose file an `lstat` shows as a regular file, whatever its bytes, in the commit that queues its refresh. It SHALL remove the row only when the file is gone or is no longer a regular file, or when a whole sweep did not list the path. A read failure SHALL NOT remove a presence row.
+- **WHEN** no sweep has compared within one reconcile interval
+- **THEN** the next corpus read lists every owned folder and compares each with the cache
 
-#### Scenario: A file that becomes unreadable keeps its presence
+### Requirement: The sweep's owned walk feeds the cache's comparison
 
-- **WHEN** a recorded dot-named Markdown file below an owned folder becomes unreadable
-- **THEN** its presence row stays, and the next corpus read lists it
+The sweep's owned walk SHALL hand each owned folder's listing to the listing cache's comparison when one is given. The importer's judgements, rows and report SHALL NOT change.
 
-#### Scenario: A case-variant row leaves at the next sweep
+#### Scenario: The importer is unchanged
 
-- **WHEN** rows hold a path whose folder a person renamed by letter case, and the sweep reads every folder
-- **THEN** the sweep removes that path's presence, lexical and identity rows without reading the path
-- **AND** the sweep records a complete unowned sweep
+- **WHEN** a sweep runs with the cache's comparison on a vault with dot-named folders, conflict copies, reserved families and collection layers
+- **THEN** the importer's report and rows equal those of a sweep without the comparison
 
-### Requirement: The importer keeps lexical and identity rows only for files the shared entry rule admits
+### Requirement: Store status says the listing cache's state
 
-The sweep's traversal and the importer's judgement of an event SHALL keep lexical and identity rows for an unowned file only when the shared walker's entry rule admits it. A hard-linked file below an owned folder SHALL keep its presence row.
+The serving process SHALL write the listing cache's state for the vault to `store_meta` when the state changes and after each whole comparison. Store status SHALL show that record from any process: the state and its reason, the probe's outcome, the last whole comparison and mismatch, the entries held, and the as-of time. Each value SHALL show as unknown before its first measurement, never as 0. A status command SHALL NOT report its own process's cache as the vault's state.
 
-#### Scenario: Linked unowned files lose their rows
+#### Scenario: Status after a mismatch
 
-- **WHEN** a sweep or an event meets a symlinked or hard-linked unowned Markdown file
-- **THEN** the importer keeps no lexical or identity row for it
-
-### Requirement: The serving process records how it reads
-
-The serving process SHALL write its read state to `store_meta` when its watcher becomes live or stops being live, and after each whole sweep. A status command SHALL NOT report its own process's walk as the vault's read state.
-
-#### Scenario: A watcher that stops being live updates the record
-
-- **WHEN** the serving process's watcher stops being live
-- **THEN** its read-state record says that its reads walk, with the time it wrote the record
-
-### Requirement: Store status says how the serving process reads
-
-Store status SHALL show the serving process's read-state record, from any process: whether its reads serve the unowned files below owned folders from presence rows or walk, the time since which its watcher has been live, its last whole sweep's missed-event count with that sweep's time, the record's as-of time, and the time of the last full unowned sweep. Each value SHALL show as unknown before its first measurement, never as 0.
-
-#### Scenario: Status before the first sweep
-
-- **WHEN** store status runs before any sweep has completed
-- **THEN** it shows the sweep time and the missed-event count as unknown
+- **WHEN** the cache turned `off` after a mismatch
+- **THEN** status shows `off`, the mismatch as its reason, and the time of the mismatch
 
 #### Scenario: Status from the CLI names the serving process
 
-- **WHEN** a CLI process runs store status while the service's watcher is live
-- **THEN** it shows that the service's reads serve the class from presence rows, with the record's as-of time
-- **AND** it states that the CLI's own reads walk
+- **WHEN** a CLI process runs store status while the service's cache is on
+- **THEN** it shows the service's state with the record's as-of time
+- **AND** it states that the CLI's own reads start with an empty cache
 
 #### Scenario: Status when no serving process has written a record
 
-- **WHEN** store status runs and no process has written a read-state record
-- **THEN** it shows the serving process's read state as unknown
+- **WHEN** store status runs and no process has written a listing cache record
+- **THEN** it shows each value as unknown

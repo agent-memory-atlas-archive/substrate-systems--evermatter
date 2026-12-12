@@ -1,34 +1,98 @@
 ## ADDED Requirements
 
-### Requirement: A store-mode corpus read with a live watcher does not list owned folders
+### Requirement: A store-mode corpus read lists an owned folder only when its cached listing is stale
 
-In store mode, while this process's file watcher is live, a corpus read SHALL NOT list a folder that the store owns by the ownership rule, except the walk's anchor and the managed root. It SHALL list the unowned subtrees that it reaches from them, the collection layers included.
+In store mode, while the listing cache is on for the vault, a corpus read SHALL NOT list a folder that the store owns by the ownership rule unless that folder's cached listing is stale. The read SHALL stat every owned folder that it reaches, and SHALL list every folder that the store does not own, the collection layers included.
 
-#### Scenario: A store-mode find lists only the unowned part of the vault
+#### Scenario: A repeated find lists no owned folder
 
-- **WHEN** a caller runs find, with a live watcher, on store-mode vaults of two sizes that hold the same unowned files
-- **THEN** both requests make the same number of folder listings, listed entries and stats
-- **AND** neither lists an owned folder other than the anchor and the managed root
+- **WHEN** a caller runs find twice on an unchanged store-mode vault with the cache on
+- **THEN** the second request lists no owned folder and stats each owned folder that it reaches once
+- **AND** its results equal today's walk
 
-#### Scenario: An outside change in a layer shows at once
+#### Scenario: Vault size changes only the stats
 
-- **WHEN** a person creates or deletes an unowned Markdown file in a collection layer
-- **THEN** the next corpus read lists the new file and drops the deleted one
+- **WHEN** a caller runs a repeated find on store-mode vaults of two sizes that hold the same unowned files
+- **THEN** both repeated requests make the same numbers of folder listings and listed entries
 
-### Requirement: Without a live watcher a corpus read walks as today
+#### Scenario: A change in an owned folder shows at the next read
 
-The file watcher SHALL count as live only when it has an importer, its seed sweep completed and succeeded, its dispatch thread, reconcile thread and observer are alive, and the last whole periodic sweep since the seed counted no missed event. Without a live watcher, or with the rollback setting on, a store-mode corpus read SHALL walk as it does today. A file-mode corpus read SHALL walk as it does today.
+- **WHEN** a person creates, removes or renames an entry in one owned folder, or adds, removes or renames a subfolder there
+- **THEN** the next corpus read lists that folder again and no other owned folder
+- **AND** its results equal today's walk
 
-#### Scenario: Without a live watcher the read walks as today
+#### Scenario: Two changes within one timestamp tick
 
-- **WHEN** a CLI process, or a service whose watcher is disabled or has not completed its seed sweep, runs find on a store-mode vault
-- **THEN** the request walks the tree as it does today
+- **WHEN** a folder changes twice within one tick of its filesystem's timestamp, the first change before a read lists it and the second after
+- **THEN** the next corpus read lists the folder again and returns the second change
 
-#### Scenario: A watcher that drops events falls back to the walk
+### Requirement: A cached listing is stale when its key moves or it is racy
 
-- **WHEN** the watcher's threads run but it drops the event of a new dot-named Markdown file below an owned folder
-- **THEN** the next whole sweep counts the missed event
-- **AND** store-mode corpus reads walk as today until a whole sweep counts no missed event
+A cached listing SHALL be stale when the folder's device, inode or modification time differs from its key, or when the folder reports no inode. A cached listing SHALL also be stale when the folder's modification time lay within the racy window of the moment that it was listed. The racy window SHALL be the coarsest timestamp resolution of a filesystem that the service supports.
+
+#### Scenario: A replaced folder is listed again
+
+- **WHEN** a person replaces an owned folder with another folder at the same path
+- **THEN** the next corpus read lists the new folder
+- **AND** its results equal today's walk
+
+### Requirement: The listing cache keeps every entry that a caller judges
+
+The listing cache SHALL keep, for each owned folder, the name and kind of every entry that `os.scandir` reports, except a Markdown-named entry whose path the ownership rule makes a page. Each caller's entry rule SHALL judge every cached entry as it judges a listed one, with a fresh `lstat` of each folder entry and of each file entry that its name rule admits. When the fresh `lstat` and the cached kind disagree, the `lstat` SHALL decide.
+
+#### Scenario: Dot-named entries and part folders are read
+
+- **WHEN** an owned folder holds a part folder with a surplus part, an orphan part folder, a dot-named Markdown file and a hand-made dot-named folder
+- **THEN** a corpus read with a warm cache lists each of their Markdown files that today's walk lists
+
+#### Scenario: A hard link made elsewhere is refused at once
+
+- **WHEN** a Markdown file below an owned folder gains a second hard link in another folder after the cache holds its folder
+- **THEN** the next corpus read applies the caller's link-count rule to it, as today's walk does
+
+#### Scenario: A part folder follows its page's move
+
+- **WHEN** a Source page moves and the writer renames its part folder, or a kill leaves the part folder at the old path, or the new name is taken
+- **THEN** the next corpus read lists the parts where the disk holds them, as today's walk does
+
+### Requirement: A store-mode corpus read applies the caller's entry rule at every level
+
+A store-mode corpus read SHALL reach a folder only from its parent's entries, judged by the caller's entry rule as a directory, at every level. When the anchor is the vault root, the managed root SHALL pass the caller's entry rule before the read uses its cached listing. The anchor SHALL be listed with no entry test, as today, and keyed by a stat that follows a link as its listing does.
+
+#### Scenario: A refused folder refuses what lies below it
+
+- **WHEN** a folder at any level is a symlink or a junction, or on Windows a reparse point, including one that became so in place
+- **THEN** the corpus read does not use its cached listing or list it, as the caller's walk would not
+
+#### Scenario: A symlinked managed root is refused
+
+- **WHEN** the managed root of a nested vault is a symlink, or on Windows a reparse point, and the anchor is the vault root
+- **THEN** the corpus read lists nothing below it, as `walk_vault_md` would not
+
+#### Scenario: A letter-case rename lists each file once
+
+- **WHEN** a person renames a folder below the managed root by letter case on a case-folding filesystem
+- **THEN** the next corpus read lists each of its files once, under the disk's spelling
+
+### Requirement: The cache's memory is bounded
+
+The listing cache SHALL live in the process that reads. Each vault's cache SHALL hold at most a configured number of entries and SHALL evict the least recently used folder past it. A process that serves many vaults SHALL also cap the entries of all vaults together and evict the least recently read vault whole. An evicted folder SHALL be listed at its next read.
+
+#### Scenario: Eviction costs a listing, not a wrong answer
+
+- **WHEN** a vault's cache passes its cap and evicts a folder
+- **THEN** the next corpus read lists that folder again
+- **AND** its results equal today's walk
+
+### Requirement: Without the cache a corpus read walks as today
+
+When the listing cache is not on for the vault, or the rollback setting turns it off, a store-mode corpus read SHALL list every folder as it does today. A file-mode corpus read SHALL walk as it does today.
+
+#### Scenario: The rollback setting restores the walk
+
+- **WHEN** the rollback setting turns the cache off and a caller runs find on a store-mode vault
+- **THEN** the request lists every folder as it does today
+- **AND** its results equal today's walk
 
 #### Scenario: File mode keeps its walk
 
@@ -36,94 +100,28 @@ The file watcher SHALL count as live only when it has an importer, its seed swee
 - **THEN** the request walks the tree as it does today
 - **AND** its results equal the results before this change
 
-### Requirement: Presence rows serve the unowned files below owned folders
-
-While the watcher is live, a store-mode corpus read SHALL list every unowned Markdown file below an owned folder that the caller's walk would yield, whatever its bytes. It SHALL take their paths from the importer's presence rows in its store snapshot, only from below owned folders that it does not list, and SHALL read each listed file from the disk.
-
-#### Scenario: Files without lexical rows are listed
-
-- **WHEN** a dot-named folder below an owned folder holds a non-UTF-8 Markdown file, an unreadable Markdown file and a Markdown file that access policy keeps out of the index
-- **THEN** a store-mode corpus read with a live watcher lists each of them, as today's walk does
-- **AND** audit counts each of them as a link target
-
-#### Scenario: Part folders and hand-made dot entries are listed
-
-- **WHEN** an owned folder holds a part folder with a surplus part, an orphan part folder, a dot-named Markdown file and a hand-made dot-named folder
-- **THEN** a store-mode corpus read with a live watcher lists each of their Markdown files that today's walk lists
-
-#### Scenario: Edits and deletions show at once
-
-- **WHEN** a person edits or deletes a dot-named Markdown file below an owned folder
-- **THEN** the next corpus read returns the new contents, or drops the file
-
-#### Scenario: A new file shows after the importer commits
-
-- **WHEN** a person creates a dot-named Markdown file below an owned folder
-- **THEN** a corpus read does not list it until the importer commits its presence row
-- **AND** the read lists it from that commit on
-
-#### Scenario: The sweep backs up a missed event
-
-- **WHEN** the watcher misses the event of a new dot-named Markdown file below an owned folder
-- **THEN** a corpus read lists the file after the next sweep
-- **AND** that sweep counts the file as a missed event once, and later sweeps do not count it again
-
-#### Scenario: A part folder's new path lags its page's move
-
-- **WHEN** a Source page moves and the writer renames its part folder after the commit
-- **THEN** a corpus read stops listing the old part paths at once
-- **AND** it lists the new part paths once the importer records their presence
-
-### Requirement: A store-mode corpus read applies the caller's entry rule
-
-A store-mode corpus read SHALL apply the caller's walk entry rule to every entry it lists, and to every row-served path by an `lstat` of the file and of each folder from the first folder below the anchor to the file. When the anchor is the vault root, the managed root SHALL pass the caller's entry rule as a directory before any row-served path below it is listed.
-
-#### Scenario: A refused folder refuses what lies below it
-
-- **WHEN** a row-served file lies below a symlinked or junction folder, or on Windows below a reparse point
-- **THEN** the corpus read does not list it, as the caller's walk would not
-
-#### Scenario: A symlinked managed root refuses the row-served paths
-
-- **WHEN** the managed root of a nested vault is a symlink, or on Windows a reparse point, and the anchor is the vault root
-- **THEN** the corpus read lists no row-served path below it, as `walk_vault_md` would not
-
-#### Scenario: A refused file is not listed though its rows lag
-
-- **WHEN** a row-served file becomes a symlink or gains a second hard link before the importer refreshes it
-- **THEN** the corpus read does not list it
-
-### Requirement: A store-mode corpus read confirms the spelling of row-served paths
-
-When two row-served paths name one file by their `lstat` identity, or a file reports no identity, a store-mode corpus read SHALL list their topmost dot-named folder with the caller's entry rule instead of taking those paths from the rows.
-
-#### Scenario: A letter-case rename lists each file once
-
-- **WHEN** a person renames a dot-named folder below an owned folder by letter case on a case-folding filesystem, and rows hold both spellings
-- **THEN** a corpus read lists each of its files once, under the disk's spelling
-
 ### Requirement: The corpus census mirrors the store-mode read
 
-The census walks that prove a cached corpus current SHALL take the store-mode read's rule: with a live watcher they SHALL NOT list an owned folder other than the anchor and the managed root, and SHALL take the unowned files below owned folders from the same presence rows. Each census SHALL keep its own entry rule for the paths that it takes from the rows, including the identity census's reading of hard-linked files.
+The census walks that prove a cached corpus current SHALL take the same walker and listing cache as the store-mode read, each with its own entry rule. The identity census SHALL still read hard-linked files, fail closed on a file that it cannot read or decode, and refuse the census on an alias at every level, judged by a fresh `lstat`.
 
-#### Scenario: The identity census still reads a hard-linked row-served file
+#### Scenario: The census sees what the read sees
 
-- **WHEN** a dot-named folder below an owned folder holds a Markdown file with a second hard link
-- **THEN** the identity census with a live watcher reads it, as it does today
-
-#### Scenario: A new row-served file fails the cached corpus's proof
-
-- **WHEN** the importer commits a presence row for a new dot-named Markdown file below an owned folder
-- **THEN** the census no longer matches the cached corpus, and the next build reads the file
+- **WHEN** a person creates a dot-named Markdown file in an owned folder
+- **THEN** the census no longer matches the cached corpus at the next proof, and the next build reads the file
 
 ### Requirement: Every corpus walk applies the shared entry rule
 
-Every corpus walk SHALL refuse a symlinked or junction folder, a symlinked file, a file with another hard link, a conflict copy and a reserved path, at every level. On Python 3.11, which cannot detect a junction, the managed-root walks SHALL treat a junction as they do today.
+Every corpus walk SHALL refuse a symlinked or junction folder, a symlinked file, a file with another hard link, a conflict copy and a reserved path, at every level. Every walk SHALL detect a junction on every supported Python version, from the entry's reparse attributes.
 
 #### Scenario: The working-set walk does not follow a symlinked folder
 
 - **WHEN** the managed root holds a symlinked folder, a hard-linked Markdown file and a conflict copy
 - **THEN** the activation index and the context catalogue list none of them, in file mode and in store mode
+
+#### Scenario: A junction is refused on every Python version
+
+- **WHEN** a folder below the managed root is a junction on Windows
+- **THEN** every corpus walk refuses it, on each supported Python version
 
 ### Requirement: Each corpus walk keeps its own name rule
 

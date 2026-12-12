@@ -4,64 +4,51 @@ Write these tests first. Each one fails on today's code where it says so, and pa
 
 - [ ] 1.1 Extend `record_store_reads` (`tests/test_vault_store_graph_readers.py`) with `listings`, `entries` and `stats` events. Record each `os.scandir` and `os.listdir` call on a folder inside the vault and the number of entries it returns, each `os.stat` and `os.lstat` call on a path inside it, and each held-filesystem `children` or `enumerate` call, whatever the path's owner.
   - Proof: a test runs `vault.walk_vault_md` under the recorder and reads one `listings` event per folder that the walk entered, with each folder's entry count.
-- [ ] 1.2 Build one parity fixture in both managed-root layouts. It holds collection layers, a part folder with a surplus part, an orphan part folder, a raw-marked Source with its parts, a dot-named Markdown file and a hand-made dot-named folder in the managed root and in an owned folder below it, reserved families, an excluded folder, a symlinked folder, a symlinked file, a case-variant folder spelling, a conflict copy and a hard link. Add a non-UTF-8 file, an unreadable file and a file that access policy keeps out of the index, each in a dot-named folder below an owned folder. Add a junction, a reparse point and the case-variant rename in the `windows-held-filesystem` CI job.
-  - Proof: today's `walk_md`, `walk_vault_md` and `_walk_kb` each run over it, and the test records their yields as the baseline. Today's audit counts the non-UTF-8, unreadable and unindexable files as link targets.
-- [ ] 1.3 Add a parity test for every caller listed in the design's Context and for both census walks. Compare each store-mode listing, with a live watcher and without one, with today's walk minus the store-owned paths.
-  - Proof: each listing equals the expected set on the fixture of 1.2, after group 4.
-- [ ] 1.4 Add a store-mode count test: a find, an activation and an audit at two vault sizes with the same unowned files, with a live watcher.
-  - Proof: on today's code the larger vault makes more `listings` and `entries` events. After group 4 both sizes make the same numbers of all three events, and no owned folder is listed except the anchor and the managed root.
-- [ ] 1.5 Add a store-mode freshness test with no watcher: create an unowned Markdown file in a layer and outside the managed root, then delete one.
-  - Proof: the next find lists the new files and drops the deleted one, and the audit does not count the deleted file as a link target.
-- [ ] 1.6 Add a store-mode freshness test with a live watcher: create, edit, rename and delete a dot-named file below an owned folder. Then move a Source page with parts, once normally, once with a kill before the folder rename, and once with the new folder name taken.
-  - Proof: an edit and a delete show at the next read. A new file and a rename's new path show once the importer commits, and not before. Each move case reads as design D2 says. A file created with the watcher's events dropped shows after the next sweep, that sweep counts it once, and reads walk until a whole sweep counts none. A recorded file that becomes unreadable stays listed.
-- [ ] 1.7 Add a file-mode test: find, activation and audit on a file-mode vault walk as today.
-  - Proof: their `listings` events and results equal today's, except `_walk_kb`'s entry rule (D4).
+- [ ] 1.2 Build one parity fixture in both managed-root layouts with every case that design D7 lists under "Parity". Add the junction at every level, the reparse point and the case-variant rename in the `windows-held-filesystem` CI job.
+  - Proof: today's `walk_md`, `walk_vault_md`, `_walk_kb` and both census walks each run over it, and the test records their yields as the baseline.
+- [ ] 1.3 Add a parity test for every caller listed in the design's Context and for both census walks. Compare each store-mode read, on a cold and on a warm cache, with the baseline of 1.2 minus the store-owned paths, after each change that D7 lists.
+  - Proof: each read equals the baseline after group 3, including after the hard link made in another folder, the folder replaced at the same path and the racy double change.
+- [ ] 1.4 Add a store-mode count test: a find, an activation and an audit, each run twice on an unchanged vault, at two vault sizes with the same unowned files.
+  - Proof: on today's code the second run lists every owned folder. After group 3 the second run lists no owned folder, stats each owned folder once, and both sizes make the same numbers of `listings` and `entries` events. After a file is created in one owned folder, the next run lists that folder and no other owned folder.
+- [ ] 1.5 Add the self-disabling tests of design D7: a probe that fails on frozen folder times, a sweep comparison that finds a mismatch after the times freeze, a later process that honours the mismatch record, and a read that compares once an interval passed without a sweep.
+  - Proof: each test reads the state and reason that D3 names, and every read after the cache turns `off` equals today's walk.
+- [ ] 1.6 Add a file-mode test: find, activation and audit on a file-mode vault walk as today.
+  - Proof: their `listings` events and results equal today's, except `_walk_kb`'s entry rule (D5).
 
-## 2. The shared walker (D4)
+## 2. The shared walker (D5)
 
-- [ ] 2.1 Add the shared walker to `find_corpus`, with an entry rule composed of a name rule, the reserved test and a kind test, an optional prune test and row-served paths. Make `walk_md`, `walk_vault_md` and `_walk_kb` use it, each with its own name rule. Read the entry type from the listing, with `DirEntry.is_junction()` where it exists, and `lstat` only files.
-  - Proof: the baseline of 1.2 is unchanged for `walk_md` and `walk_vault_md`, including the excluded folder, and the recorder shows no `lstat` of a folder.
-- [ ] 2.2 Give `_walk_kb` the shared reserved and kind tests and the conflict-copy test, and add the conflict-copy and reserved tests to `_kb_walk_member`.
+- [ ] 2.1 Add the shared walker to `find_corpus`, with an entry rule composed of a name rule, the reserved test and a kind test, and the `skip` test. Make `walk_md`, `walk_vault_md`, `_walk_kb` and both census walks use it, each with its own entry rule. Apply the name rule first, then `lstat` each folder entry and each admitted file entry.
+  - Proof: the baseline of 1.2 is unchanged for `walk_md`, `walk_vault_md` and both census walks, including the excluded folder, and the recorder shows no `lstat` of a plain file that the name rule refuses.
+- [ ] 2.2 Add the junction test from `st_reparse_tag` to `entry_kind`, so it holds on every supported Python version.
+  - Proof: in the `windows-held-filesystem` job, `walk_md` and `_walk_kb` refuse the junction at every level on each Python version that the job runs.
+- [ ] 2.3 Give `_walk_kb` the shared reserved and kind tests and the conflict-copy test, and add the conflict-copy and reserved tests to `_kb_walk_member`.
   - Proof: on the fixture, `_walk_kb` no longer yields the symlinked, hard-linked, conflict-copy or reserved entries, in both modes.
 
-## 3. One traversal per sweep (D5)
+## 3. The listing cache (D1 to D4)
 
-- [ ] 3.1 Replace `ownership.iter_owned`, `lexstore.corpus_paths` and `_layer_pages` in the sweep with one traversal that yields D5's two sets with the shared walker's rules.
-  - Proof: a parity test on the fixture of 1.2 compares the owned set with `iter_owned`'s and the row-check set with today's minus the symlinked and hard-linked files. The recorder shows each folder listed at most once per sweep, and no stat of a stored page's file outside the owned pass.
-- [ ] 3.2 Make the importer keep lexical and identity rows for an unowned file only when the shared entry rule admits it, for an event and in the sweep. Drop the recall-candidate filter from the sweep's discovery.
-  - Proof: after a sweep, a symlinked and a hard-linked file in a layer and below an owned folder have no lexical or identity row; after an event for one, still none. The sweep finds the unindexable file and refreshes it once per bytes.
-- [ ] 3.3 Add the presence side table on the `store_path_keys` pattern. Make the importer write a presence row from one `lstat`, in the commit that queues the path's refresh, for an event and in the sweep, whatever the bytes. Remove a row only for a gone or non-regular file, or a path that a whole sweep did not list; then remove that path's lexical and identity rows without reading it.
-  - Proof: on the fixture, the presence rows equal the class after the seed sweep, including the non-UTF-8, unreadable, unindexable and hard-linked files. A read failure leaves a row. On the Windows job, the sweep after a case-variant rename removes the old spelling's rows and records a complete unowned sweep.
-- [ ] 3.4 Add the traversal's wall time and process CPU to the sweep report, beside hashing and import, the count of missed events and whether the traversal read every folder.
-  - Proof: a sweep test reads the timings. The count equals the files that the test created with the watcher's events dropped, and a second sweep counts none. Two sweeps over the non-UTF-8 and unindexable files count none.
-- [ ] 3.5 If `move-store-hot-paths-to-rust` task 3.4 has landed, run the traversal where that task runs the hashing walk, without changing its child.
-  - Proof: when that task has landed, a test shows the request process running no traversal.
+- [ ] 3.1 Add the listing cache to `find_corpus`: per owned folder, the key, the racy flag and every non-page entry's name and kind, under a per-vault entry cap and a process-wide cap with least-recently-used eviction. Make the shared walker take the cache for folders that `owns_folder` owns, in store mode, and add the rollback setting.
+  - Proof: tests 1.3 and 1.4 pass, and an eviction test shows that an evicted folder is listed again with equal output.
+- [ ] 3.2 Add the startup probe in the vault's machine-local state folder, when it is writable and on the vault's volume, and the states of design D3.
+  - Proof: the probe tests of 1.5 pass, and a vault whose state folder lies on another volume reads `unproven` with no probe target.
+- [ ] 3.3 Add the comparison: give `ownership.iter_owned` an optional listing callback, pass the cache's comparison from `file_watcher._sweep_store`, and make a read compare when no sweep compared within one reconcile interval.
+  - Proof: the comparison tests of 1.5 pass, and the importer's report and rows on the fixture equal today's.
+- [ ] 3.4 Make the serving process write the `vault_store_listing_cache` record, and add D4's line to store status.
+  - Proof: a test reads `unknown` for each value before any record, and each value with its as-of time after them. A status from a process without a watcher shows the serving process's record and states that its own reads start with an empty cache.
+- [ ] 3.5 Ship 3.1 to 3.4 first with no state serving a listing, then let the `on` state serve, as the Migration Plan says.
+  - Proof: in the first release the counts of 1.4 equal today's and status reports the cache's state; in the second they pass as 1.4 says.
 
-## 4. The pruned read (D1 to D3, D6)
-
-- [ ] 4.1 Add the live-watcher predicate to `file_watcher`: an importer, a successful seed sweep, live dispatch and reconcile threads and observer, no stop, and no missed event in the last whole periodic sweep since the seed.
-  - Proof: a test reads false before the seed completes, true after it, false after the observer stops, false after a whole sweep counts a missed event, and true again after a whole sweep counts none.
-- [ ] 4.2 Select the row-served paths from the presence table in the read's snapshot, below the anchor and below no folder that the read lists. Memoise the result per store revision, one entry per vault, in a bounded map of vaults.
-  - Proof: on the fixture, the selection equals the rule-2 class without the managed root's own dot-named entries, and a second read at the same revision runs no query.
-- [ ] 4.3 Make `corpus_sources` and `StoreCorpus.other_paths` prune at owned folders and take the row-served paths with a live watcher, applying the caller's entry rule by `lstat` of each file and each distinct folder above it, the managed root included when the anchor is the vault root. List the topmost dot-named folder instead when two row-served paths share a file identity or a file reports none. Walk as today without a live watcher. Add the setting that returns store-mode reads to today's walk.
-  - Proof: tests 1.3 to 1.6 pass, and `extraction_parts.sweep` still reports the orphan part.
-- [ ] 4.4 Give `_disk_page_census` and `_build_identity_census` the same rule, each with its own entry rule.
-  - Proof: the census parity cases of 1.3 pass, the identity census still reads the hard-linked file and fails closed on the non-UTF-8 file as today, and a new row-served file fails the cached corpus's proof.
-- [ ] 4.5 Make the serving process write the `vault_store_reads` record, and add D6's line to store status.
-  - Proof: a test reads `unknown` for each value before the first sweep and before any record, and each value with its as-of time after them. A status from a process without a watcher shows the serving process's record and states that its own reads walk.
-
-## 5. Measurement
+## 4. Measurement
 
 Measured numbers stay in the owner's private evidence.
 
-- [ ] 5.1 Add a store-mode trend to `latency-measurements.yml`: find and a sweep on the synthetic vault, today's code against the change on the same runner. It does not gate.
+- [ ] 4.1 Add a store-mode trend to `latency-measurements.yml`: a repeated find on the synthetic vault, today's code against the change on the same runner. It does not gate.
   - Proof: one nightly run reports both figures for both builds.
-- [ ] 5.2 Record, for a later proposal, whether a native sweep walker meets D5's margin on its fixture, citing the run.
+- [ ] 4.2 Record, for a later proposal, whether a native sweep walker meets D6's margin on its fixture, citing the run.
   - Proof: this task records each condition as met, not met or not yet measured.
 
-## 6. Delivery
+## 5. Delivery
 
-- [ ] 6.1 Add one user note in the pull request that ships group 4, as `user-notes/README.md` says.
+- [ ] 5.1 Add one user note in the pull request that lets the cache serve reads, as `user-notes/README.md` says.
   - Proof: the `User note decision` check passes.
-- [ ] 6.2 Archive this change with `openspec archive` once groups 1 to 5 have merged. Run the strict gate before and after.
+- [ ] 5.2 Archive this change with `openspec archive` once groups 1 to 4 have merged. Run the strict gate before and after.
   - Proof: the strict gate passes before and after the archive.

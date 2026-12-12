@@ -425,11 +425,13 @@ Run this procedure after the Cloud host move, during the approved window for one
 1. Send the approved maintenance notice to this cell’s users. Confirm the notice names the identity field and the window.
 2. Open break-glass for this cell. Confirm the currently serving pod is healthy and serves writes.
 3. In the serving container, run `python -m evermatter.cloud_identity_operator <cell-id> preview rewrite-identity`. Retain the run ID.
-4. Run `python -m evermatter.cloud_identity_operator <cell-id> status <run-id>`. Check the completed preview's mode and its planned and skipped totals.
-5. Run `python -m evermatter.cloud_identity_operator <cell-id> start rewrite-identity <run-id> --why "approved identity rename"`. Retain the write run ID.
-6. Read the write run’s status. Expect `completed`, no skipped changes or unknown outcomes, and a healthy serving pod before advancing.
+4. Run `python -m evermatter.cloud_identity_operator <cell-id> status <run-id>` until the preview completes.
+5. Add `--receipt` to the status command. Check the mode, planned and skipped totals, and `body_scan_unreadable`.
+6. If `body_scan_unreadable` is zero, run `python -m evermatter.cloud_identity_operator <cell-id> start rewrite-identity <run-id> --why "approved identity rename"`. Retain the write run ID.
+7. Read the write run's status until it ends, then read its receipt with `--receipt`.
+8. Before advancing, confirm `completed`, no skipped changes or unknown outcomes, and a healthy serving pod.
 
-If the start reply is lost, repeat the same start command to recover its receipt. If the run failed or stopped, keep its receipt and check the cell. After a stale plan, skipped pages or an incomplete run, take a fresh preview and check it before starting again. If the operator authorises rollback, use `rollback-identity` for both the preview and start.
+If the preview could not read some files, restore read access and take a fresh preview. If the start reply is lost, repeat the same start command to recover its run ID. If the run failed or stopped, keep its receipt and check the cell. After a stale plan, skipped pages or an incomplete run, take a fresh preview and check it before starting again. If the operator authorises rollback, use `rollback-identity` for both the preview and start.
 
 ## Find break-glass use in the audit log
 

@@ -398,8 +398,8 @@ def test_cell_local_control_starts_only_the_reviewed_plan_for_its_writable_cell(
     async def serving(_server):
         yield
 
-    async def request(operation: str, *, target: str = cell_id, **kwargs):
-        reader, writer = await asyncio.open_unix_connection(_address(cell_id))
+    async def request(operation: str, *, target: str = cell_id, serving_cell: str = cell_id, **kwargs):
+        reader, writer = await asyncio.open_unix_connection(_address(serving_cell))
         try:
             writer.write(json.dumps({"operation": operation, "cell_id": target, **kwargs}).encode() + b"\n")
             await writer.drain()
@@ -413,7 +413,8 @@ def test_cell_local_control_starts_only_the_reviewed_plan_for_its_writable_cell(
             while True:
                 result = await request("status", run_id=handle["run_id"])
                 if result["state"] != "running":
-                    return result
+                    assert "committed" not in result
+                    return await request("status", run_id=handle["run_id"], receipt=True)
                 await asyncio.sleep(0.05)
 
     async def scenario(client):
@@ -440,10 +441,24 @@ def test_cell_local_control_starts_only_the_reviewed_plan_for_its_writable_cell(
                 assert (await _until_terminal(client, public["run_id"]))["state"] == "completed"
             assert await request("status", run_id=public["run_id"]) == {"error": "NOT_FOUND"}
 
+            unreadable = vault / "Dashboard.md"
+            unreadable.write_bytes(b"\xff")
             first = await terminal(await request("preview", mode=REWRITE))
             assert first["state"] == "completed" and first["planned"] == 1, first
             assert first["skipped"] == 0
             assert first["mode"] == REWRITE and first["preview"] is True
+            assert first["body_scan_unreadable"] == 1
+            unreadable.unlink()
+            # A restored job store may contain a good preview from the original cell.
+            other_cell = "b" * 16
+            with monkeypatch.context() as restored_cell:
+                restored_cell.setenv("EVERMATTER_CLOUD_CELL_ID", other_cell)
+                async with identity_rewrite_listener(serving, vault, other_cell)(door):
+                    target = {"target": other_cell, "serving_cell": other_cell, "run_id": first["run_id"]}
+                    assert await request("status", **target) == {"error": "NOT_FOUND"}
+                    assert await request("start", **target, mode=REWRITE, why="complete the reviewed rename") == {
+                        "error": "NOT_FOUND",
+                    }
             refused = await request("start", mode=ROLLBACK, run_id=first["run_id"], why="complete the reviewed rename")
             assert refused == {"error": "MAINTENANCE_MODE_MISMATCH"}
             monkeypatch.setenv("EVERMATTER_CLOUD_READ_ONLY", "1")

@@ -30,9 +30,9 @@ def _address(cell_id: str) -> str:
     return f"\0evermatter-identity-rewrite-v1-{cell_id}"
 
 
-def _write_run_id(preview_run_id: str) -> str:
+def _write_run_id(cell_id: str, preview_run_id: str) -> str:
     # Use the job store's primary key so receipt recovery never scans retained history.
-    return uuid.uuid5(uuid.NAMESPACE_OID, f"{_SURFACE}:{preview_run_id}").hex
+    return uuid.uuid5(uuid.NAMESPACE_OID, f"{_SURFACE}:{cell_id}:{preview_run_id}").hex
 
 
 class IdentityRewriteControl:
@@ -79,12 +79,15 @@ class IdentityRewriteControl:
             if operation not in ("start", "status") or not isinstance(run_id, str) or not run_id:
                 raise ValueError("a start or status request needs a run ID")
             if operation == "status":
-                view = self._job_status(run_id)
+                view = self._job_status(run_id, receipt=request.get("receipt") is True)
                 result = {key: view[key] for key in (
-                    "run_id", "mode", "preview", "state", "progress", "error_code", "planned", "committed", "skipped_changed",
-                    "outcome_unknown",
+                    "run_id", "mode", "preview", "state", "progress", "error_code",
                 )}
-                report = view.get("receipt", {}).get("result") or {}
+                if "receipt" not in view:
+                    return result
+                result.update({key: view[key] for key in ("planned", "committed", "skipped_changed", "outcome_unknown")})
+                report = view["receipt"].get("result") or {}
+                result["body_scan_unreadable"] = report.get("body_scan_unreadable")
                 for key in ("skipped", "body_names_key"):
                     paths = report.get(key)
                     result[key] = None
@@ -97,7 +100,7 @@ class IdentityRewriteControl:
             why = request.get("why")
             if mode not in _MODES or not isinstance(why, str) or not why.strip():
                 raise ValueError("a start needs a rewrite or rollback mode and a reason")
-            write_run_id = _write_run_id(run_id)
+            write_run_id = _write_run_id(self._cell_id, run_id)
             try:
                 previous = self._job_status(write_run_id)
             except OpError as error:
@@ -109,19 +112,19 @@ class IdentityRewriteControl:
                 return {"run_id": write_run_id, "state": previous["state"], "started": False}
             if cloud_cell.cloud_read_only_enabled():
                 raise OpError("CLOUD_CELL_READ_ONLY", "Wait until the cell serves writes.")
-            view = self._job_status(run_id)
+            view = self._job_status(run_id, reviewed_plan=True)
             if not view["preview"] or view["state"] != maintenance_jobs.COMPLETED:
                 raise OpError("MAINTENANCE_PLAN_REQUIRED", "Use the run ID of a completed preview.")
             if mode != view["mode"]:
                 raise OpError("MAINTENANCE_MODE_MISMATCH", "Name the mode shown in the reviewed preview.")
             return self._start(
                 mode, dry_run=False, run_id=write_run_id,
-                plan_id=view["receipt"]["result"]["plan_id"], why=why.strip(),
+                plan_id=view["plan_id"], why=why.strip(),
             )
 
-    def _job_status(self, run_id: str) -> dict[str, Any]:
-        view = maintenance_jobs.job_status(self._vault_root, run_id)
-        if view["mode"] not in _MODES or view["surface"] != _SURFACE:
+    def _job_status(self, run_id: str, **options: bool) -> dict[str, Any]:
+        view = maintenance_jobs.operator_job_status(self._vault_root, run_id, self._cell_id, **options)
+        if view["mode"] not in _MODES:
             raise OpError("NOT_FOUND", "No operator identity rewrite has this run ID.")
         return view
 
@@ -141,6 +144,7 @@ class IdentityRewriteControl:
                 (self._vault_root,),
                 {"mode": mode, "dry_run": dry_run, **arguments},
                 run_id=run_id,
+                operator_cell=self._cell_id,
             )
             handle = start()
         return {key: handle[key] for key in ("run_id", "state", "started")}
@@ -166,7 +170,9 @@ def main() -> None:
     parser.add_argument("cell_id")
     operations = parser.add_subparsers(dest="operation", required=True)
     operations.add_parser("preview").add_argument("mode", choices=_MODES)
-    operations.add_parser("status").add_argument("run_id")
+    status = operations.add_parser("status")
+    status.add_argument("run_id")
+    status.add_argument("--receipt", action="store_true", help="include counts for a finished run")
     start = operations.add_parser("start")
     start.add_argument("mode", choices=_MODES)
     start.add_argument("run_id", help="the completed preview's run ID")

@@ -87,8 +87,8 @@ PREVIEW_JOB_MODES = JOB_MODES - {"collections-store"}  # nosemgrep: ep-word-set 
 #: Marks a preview in a row's flags. It is a flag, not a column, because the dedupe key already includes
 #: the flags (an identical running preview joins, a write never does) and the store needs no migration.
 _PREVIEW_FLAG = "preview"
-# Keep operator jobs apart from public jobs when their arguments otherwise match.
-_OPERATOR_JOB = "operator_job"
+# Keep the issuing cell with an operator job, including when its store is restored elsewhere.
+_OPERATOR_CELL = "operator_cell"
 MODE_STATUS = "maintenance-job"
 MODE_CANCEL = "maintenance-job-cancel"
 # Internal job mode. Access is bound to the Source preview admission proof.
@@ -543,23 +543,14 @@ def _totals(conn: sqlite3.Connection, run_id: str | None = None) -> dict[str, di
     return totals
 
 
-def _view(
-    conn: sqlite3.Connection, row: sqlite3.Row, counts: Mapping[str, int], *, full: bool
-) -> dict[str, Any]:
+def _job_metadata(row: sqlite3.Row) -> dict[str, Any]:
     mine, state_dir = _owner()
     state = _effective_state(row, mine, state_dir)
     swept = state != row["state"]
-    totals = {
-        "committed": counts.get(_COMMITTED, 0),
-        "skipped_changed": counts.get(_SKIPPED, 0),
-        # A write that was about to start in a job that is no longer running may have happened.
-        _UNKNOWN: counts.get(_PENDING, 0) if state != RUNNING else 0,
-        _PLANNED: counts.get(_PLANNED, 0),
-    }
     flags = json.loads(row["flags"])
     preview = bool(flags.pop(_PREVIEW_FLAG, False))
-    flags.pop(_OPERATOR_JOB, None)
-    view: dict[str, Any] = {
+    flags.pop(_OPERATOR_CELL, None)
+    return {
         "run_id": row["run_id"],
         "mode": row["mode"],
         "preview": preview,
@@ -577,8 +568,22 @@ def _view(
         "started_at": _iso(row["started_at"]),
         "ended_at": _iso(row["ended_at"]),
         "error_code": OWNER_GONE_CODE if swept else row["error_code"],
-        **totals,
     }
+
+
+def _view(
+    conn: sqlite3.Connection, row: sqlite3.Row, counts: Mapping[str, int], *, full: bool
+) -> dict[str, Any]:
+    view = _job_metadata(row)
+    state = view["state"]
+    totals = {
+        "committed": counts.get(_COMMITTED, 0),
+        "skipped_changed": counts.get(_SKIPPED, 0),
+        # A write that was about to start in a job that is no longer running may have happened.
+        _UNKNOWN: counts.get(_PENDING, 0) if state != RUNNING else 0,
+        _PLANNED: counts.get(_PLANNED, 0),
+    }
+    view.update(totals)
     if full and state != RUNNING:
         stored = json.loads(row["outcome"]) if row["outcome"] else {}
         entries = sum(counts.values())
@@ -605,18 +610,42 @@ def _not_found() -> OpError:
     return OpError("NOT_FOUND", "no maintenance job has this run_id", "List jobs with mode maintenance-job.")
 
 
-def job_status(vault_root: Path, run_id: str, cursor: str | None = None) -> dict[str, Any]:
-    """One job's state, or with a `cursor` one page of the paths its receipt lists."""
+@contextmanager
+def _read_job(vault_root: Path, run_id: str) -> Iterator[tuple[sqlite3.Connection, sqlite3.Row]]:
     require_owner(vault_root)
     try:
         with _LIVE_LOCK, _store(vault_root, create=False) as conn:
             row = conn.execute("SELECT * FROM jobs WHERE run_id = ?", (run_id,)).fetchone()
             if row is None or row["mode"] == _SOURCE_PREVIEW:
                 raise _not_found()
-            view = _job_view(conn, row, full=cursor is None)
-            return view if cursor is None else _page(conn, view, cursor)
+            yield conn, row
     except FileNotFoundError:
         raise _not_found() from None
+
+
+def job_status(vault_root: Path, run_id: str, cursor: str | None = None) -> dict[str, Any]:
+    """One job's state, or with a `cursor` one page of the paths its receipt lists."""
+    with _read_job(vault_root, run_id) as (conn, row):
+        view = _job_view(conn, row, full=cursor is None)
+        return view if cursor is None else _page(conn, view, cursor)
+
+
+def operator_job_status(
+    vault_root: Path, run_id: str, cell_id: str, *, receipt: bool = False, reviewed_plan: bool = False,
+) -> dict[str, Any]:
+    """Poll from the job row. Count entries only when the operator asks for a finished receipt."""
+    from . import identity_rewrite
+
+    with _read_job(vault_root, run_id) as (conn, row):
+        issuing_cell = json.loads(row["flags"]).get(_OPERATOR_CELL)
+        if row["surface"] != identity_rewrite.CLOUD_OPERATOR_SURFACE or issuing_cell != cell_id:
+            raise _not_found()
+        view = _job_metadata(row)
+        if receipt and view["state"] != RUNNING:
+            return _job_view(conn, row, full=True)
+        if reviewed_plan and view["preview"] and view["state"] == COMPLETED:
+            view["plan_id"] = json.loads(row["outcome"])["result"]["plan_id"]
+        return view
 
 
 def _entry_payload(kind: str, path: str, value: str | None, *, chunk: int | None = None) -> dict[str, Any]:
@@ -850,6 +879,7 @@ def source_preview_held_evidence(
 
 def start_leaf(
     command: Any, injected: tuple[Any, ...], kwargs: Mapping[str, Any], *, run_id: str | None = None,
+    operator_cell: str | None = None,
 ) -> Callable[..., Any]:
     """The leaf that replaces a plan-bound command's own on a request-bound surface.
 
@@ -870,7 +900,7 @@ def start_leaf(
         if arguments.get("mode") == identity_rewrite.REWRITE_MODE and is_job_write(arguments):
             # Admission must run before deduplication can return another caller's write handle.
             identity_rewrite.require_operator_start()
-        return _start(command, injected, arguments, principal, admitted_surface, run_id)
+        return _start(command, injected, arguments, principal, admitted_surface, run_id, operator_cell)
 
     return start
 
@@ -882,8 +912,9 @@ def _start(
     principal: Any,
     admitted_surface: Any,
     run_id: str | None,
+    operator_cell: str | None,
 ) -> dict[str, Any]:
-    from . import capabilities, identity_rewrite
+    from . import capabilities
 
     vault_root = Path(injected[0])
     mode = str(kwargs["mode"])
@@ -893,8 +924,8 @@ def _start(
     if preview:
         flags[_PREVIEW_FLAG] = True
     surface = admitted_surface.surface if admitted_surface is not None else SURFACE
-    if surface == identity_rewrite.CLOUD_OPERATOR_SURFACE:
-        flags[_OPERATOR_JOB] = True
+    if operator_cell is not None:
+        flags[_OPERATOR_CELL] = operator_cell
     job, started = _claim(
         vault_root,
         mode=mode,
@@ -965,7 +996,7 @@ def _claim(
                     ):
                         raise OpError("MAINTENANCE_JOB_ID_CONFLICT", "Take a fresh preview and check it before starting.")
                     conn.commit()
-                    return _job_view(conn, previous, full=False), False
+                    return _job_metadata(previous), False
             if source_preview:
                 previous = conn.execute(
                     "SELECT run_id, state FROM jobs "
@@ -981,7 +1012,7 @@ def _claim(
                     conn.commit()
                     if source_preview:
                         return {"run_id": row["run_id"], "state": RUNNING}, False
-                    return _job_view(conn, row, full=False), False
+                    return _job_metadata(row), False
             if running:
                 if source_preview:
                     from .reclassify_source import preview_warming
@@ -1032,7 +1063,7 @@ def _claim(
         if source_preview:
             return {"run_id": run_id, "state": RUNNING}, True
         row = conn.execute("SELECT * FROM jobs WHERE run_id = ?", (run_id,)).fetchone()
-        return _job_view(conn, row, full=False), True
+        return _job_metadata(row), True
 
 
 def _prune(conn: sqlite3.Connection) -> None:

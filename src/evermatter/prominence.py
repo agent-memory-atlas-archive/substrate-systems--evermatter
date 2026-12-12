@@ -176,6 +176,8 @@ _CONFIG_KEY = "prominence"
 #: bootstrap or hook channel. `evermatter setup` offers it for Claude Code and Codex
 #: (`client_config.place_learning_instruction`), the hosted-client guides show it as
 #: paste-in text, and `tests/test_prominence.py` fails when a guide's copy differs.
+#: The skills sentence sits here, not only in the server instructions, for the same
+#: reason: a chat client surfaced a fitting skill and drafted without it.
 LEARNING_INSTRUCTION = (
     "Use Evermatter as the memory for my work. Before you start a task, recall what Evermatter "
     "holds about the systems, projects or topics it touches. As you work, save each "
@@ -188,7 +190,11 @@ LEARNING_INSTRUCTION = (
     "warranty, goes in Evidence in the same turn, cited in what you write about it. "
     "Files you work on in my own repositories are not handed files. Files that hold "
     "secrets, such as keys, tokens, a .env file, a payment card number or a security code, are not kept; "
-    "ask me for a copy with the secret covered."
+    "ask me for a copy with the secret covered. "
+    "My Evermatter also keeps skills: my written procedures for tasks I repeat, such as "
+    "writing a message in my name. On every turn, when Evermatter lists a skill whose "
+    "description fits what I ask, read it and follow it before you write anything I will "
+    "see; if you cannot read it, tell me before you go on."
 )
 
 #: The activation carrier, at `balanced` and `maximal` only.

@@ -72,6 +72,13 @@ When a stored item that holds a class is removed, the store SHALL keep its class
 - **THEN** the store SHALL protect the note from the deletion transaction onwards, including when a new page takes that path before indexing
 - **AND** the store SHALL preserve unproven inheritance as unknown until the owner assesses the affected names
 
+#### Scenario: The deleted page has unchanged bytes but a pending dependency
+
+- **WHEN** a note cites an unchanged page whose source has a new class awaiting derivation
+- **AND** the owner deletes that page
+- **THEN** the store SHALL retain protection for the note even after it removes the deleted page's edges
+- **AND** the store SHALL use current claim rules even when their change has yet to reach the stored proof
+
 #### Scenario: A removed page keeps classifying the page that its own claim named
 
 - **WHEN** the owner deletes a page labelled `health` that names another page through a symmetric inheriting relation or a reverse-bound field

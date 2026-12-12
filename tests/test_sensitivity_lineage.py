@@ -500,6 +500,27 @@ def test_deletion_before_derivation_keeps_the_new_class(stored, writer, monkeypa
     assert withheld_from_external(stored, [SUMMARY]) == {SUMMARY}
 
 
+def test_deleting_a_citer_while_its_source_waits_for_indexing_keeps_the_next_citer_private(stored, writer, monkeypatch):  # noqa: F811
+    restrict_external(stored, HEALTH)
+    commit(writer, {
+        CLINIC: UNLABELLED,
+        SUMMARY: note('title: Visit Summary\ntype: note\nsources: ["[[Clinic Visit]]"]\n'),
+        DIGEST: note('title: Visit Digest\ntype: note\nsources: ["[[Visit Summary]]"]\n'),
+    })
+    with monkeypatch.context() as paused:
+        paused.setattr(derivation, "committed", lambda *_arguments: None)
+        commit(writer, {CLINIC: LABELLED})
+        assert withheld_from_external(stored, [SUMMARY, DIGEST]) == {SUMMARY, DIGEST}
+        write.commit(writer, write.StoreChange(
+            write.Origin.GOVERNED, "delete", deletes=(write.PageDelete(SUMMARY),),
+        ))
+        assert withheld_from_external(stored, [DIGEST]) == {DIGEST}
+    derivation.drain(stored, writer)
+    settle_lineage(stored, writer)
+    assert withheld_from_external(stored, [DIGEST]) == {DIGEST}
+    reads_as_fresh(stored)
+
+
 def test_replacing_a_deleted_page_before_indexing_cannot_erase_the_retired_class(stored, writer, monkeypatch):  # noqa: F811
     restrict_external(stored, HEALTH)
     commit(writer, {CLINIC: LABELLED, SUMMARY: note('type: note\nsources: ["[[Clinic Visit]]"]\n')})

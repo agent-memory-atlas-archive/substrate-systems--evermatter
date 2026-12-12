@@ -1066,17 +1066,17 @@ def commit(
         audit = _Trail(tx, revision, change, now)
         entities = name_mention_pass.entity_paths(change.page_paths)
         prior_names = name_mention_pass.canonical_name_spellings(tx, writer.root, entities)
+        if change.deletes:
+            from . import sensitivity_lineage
+
+            # Deleting a page supersedes its pending save. Retain its class evidence before the bytes disappear.
+            sensitivity_lineage.keep_deleted_inputs(tx, writer.root, (page.rel for page in change.deletes))
         for put in change.puts:
             expected = change.expect.get(put.rel) if change.relationship_change is not None else None
             _put_page(
                 tx, put, revision, audit, prepared=prepared.get(put.rel),
                 unchanged_sha256=expected.sha256 if expected is not None else None,
             )
-        if change.deletes:
-            from . import sensitivity_lineage
-
-            # Deleting a page supersedes its pending save. Retain its class evidence before the bytes disappear.
-            sensitivity_lineage.keep_deleted_inputs(tx, writer.root, (page.rel for page in change.deletes))
         for page in change.deletes:
             _delete_page(tx, page, audit)
         for move in change.moves:

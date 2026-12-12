@@ -186,7 +186,7 @@ def create_schema(conn: sqlite3.Connection, *, temp: bool = False) -> None:
         target TEXT NOT NULL,
         PRIMARY KEY(stater, lookup_key, reverse)
     ) STRICT, WITHOUT ROWID""")
-    conn.execute(f"CREATE INDEX IF NOT EXISTS {index}sensitivity_claims_key ON sensitivity_claims(lookup_key)")
+    conn.execute(f"CREATE INDEX IF NOT EXISTS {index}sensitivity_claims_key ON sensitivity_claims(lookup_key, reverse)")
     conn.execute(f"""CREATE {table} IF NOT EXISTS sensitivity_edges(
         citer INTEGER NOT NULL,
         target INTEGER NOT NULL,
@@ -531,17 +531,19 @@ def _retired_seeds(conn: sqlite3.Connection) -> set[int] | None:
         return None
     if not pending:
         return set()
-    return _retired_targets(conn, pending, limit=OVERLAY_ITEMS + 1)
+    # Limit matches before deduplication. Many names can point to the same set of citers.
+    matches = _retired_targets(conn, pending).fetchmany(OVERLAY_ITEMS + 1)
+    return None if len(matches) > OVERLAY_ITEMS else {item for (item,) in matches}
 
 
-def _retired_targets(conn: sqlite3.Connection, names: list[tuple[str, int]], *, limit: int = -1) -> set[int]:
-    return {row[0] for row in conn.execute(
-        "SELECT DISTINCT id FROM (SELECT c.stater AS id FROM json_each(?1) j CROSS JOIN sensitivity_claims c "
+def _retired_targets(conn: sqlite3.Connection, names: list[tuple[str, int]]) -> sqlite3.Cursor:
+    return conn.execute(
+        "SELECT c.stater FROM json_each(?1) j CROSS JOIN sensitivity_claims c "
         "ON c.lookup_key = j.value->>0 AND c.reverse = 0 WHERE j.value->>1 = 0 "
         "UNION ALL SELECT n.item_id FROM json_each(?1) j CROSS JOIN sensitivity_names n "
-        "ON n.lookup_key = j.value->>0 WHERE j.value->>1 = 1) LIMIT ?2",
-        (json.dumps(names), limit),
-    )}
+        "ON n.lookup_key = j.value->>0 WHERE j.value->>1 = 1",
+        (json.dumps(sorted(set(names))),),
+    )
 
 
 def _spread_removals(tx: sqlite3.Connection, budget: int) -> int:
@@ -554,7 +556,7 @@ def _spread_removals(tx: sqlite3.Connection, budget: int) -> int:
     batch = _Batch(tx)
     for cls in {row[3] for row in rows}:
         names = [(key, reverse) for key, reverse, _, held in rows if held == cls]
-        _spread(batch, cls, _retired_targets(tx, names))
+        _spread(batch, cls, {item for (item,) in _retired_targets(tx, names)})
     tx.executemany(
         f"UPDATE {RETIRED} SET pending = 0 WHERE lookup_key = ? AND reverse = ? AND name_id = ? AND class = ?", rows,
     )
@@ -729,14 +731,17 @@ def keep_deleted_inputs(tx: sqlite3.Connection, root: Path, paths: Iterable[str]
     """A deletion replaces the queued save. Keep its missing protection before losing the only copy of the input."""
     if not owner_tables_present(tx):
         return
-    wanted = json.dumps(list(paths))
-    # Only an unindexed revision needs its bytes. A queued delete can also disappear behind a new save at this path.
+    deleting = list(paths)
+    wanted = json.dumps(deleting)
+    # A pending source or a new inheritance rule can invalidate an unchanged page's proof.
+    view = overlay(tx, root, direct_source=deleting[0] if len(deleting) == 1 else None)
+    uncertain = set(deleting) if view.unsettled else view.withheld.intersection(deleting)
     rows = tx.execute(
         "SELECT p.path, i.item_id, CASE WHEN i.content IS NOT p.sha256 OR i.retired = 1 "
-        f"OR EXISTS(SELECT 1 FROM {OWED} o WHERE o.key = p.path) THEN p.body END, i.retired "
-        "FROM json_each(?) j CROSS JOIN store_pages p ON p.path = j.value "
+        "OR p.path IN (SELECT value FROM json_each(?2)) THEN p.body END, i.retired "
+        "FROM json_each(?1) j CROSS JOIN store_pages p ON p.path = j.value "
         "LEFT JOIN sensitivity_items i ON i.key = p.path",
-        (wanted,),
+        (wanted, json.dumps(sorted(uncertain))),
     )
     rules = None
     for path, item, body, retired in rows:
@@ -747,8 +752,10 @@ def keep_deleted_inputs(tx: sqlite3.Connection, root: Path, paths: Iterable[str]
             with _owner_lineage_inputs(root):
                 rules = claim_rules(root)
                 held = frozenset(sensitivity_classes.held_keys(root))
+                stored = _stored_relation_claims(tx, rules, deleting)
         parsed = _overlay_parse(path, bytes(body))
         names, claims = _pending_inputs(path, parsed, rules)
+        claims.update(stored[path])
         keys = {(name, 0) for name in names} | {(name, reverse) for name, reverse in claims if reverse}
         own = own_classes(parsed.frontmatter, held)
         classes = set(own)
@@ -757,7 +764,7 @@ def keep_deleted_inputs(tx: sqlite3.Connection, root: Path, paths: Iterable[str]
             keys.update(tx.execute(_REMOVED_NAMES, (item,)))
         classes |= _retired_classes(tx, names, claims=True)
         # A missing edge can carry an additional class. Keep uncertainty for the owner instead of losing it.
-        if (any(not reverse for _, reverse in claims)
+        if (path in uncertain or any(not reverse for _, reverse in claims)
                 or tx.execute(
                     "SELECT 1 FROM json_each(?) j CROSS JOIN sensitivity_claims c "
                     "ON c.lookup_key = j.value AND c.reverse = 1 LIMIT 1", (json.dumps(sorted(names)),),
@@ -2558,7 +2565,7 @@ def _owner_lineage_inputs(root: Path):
         yield
 
 
-def overlay(conn: sqlite3.Connection, root: Path) -> Overlay:
+def overlay(conn: sqlite3.Connection, root: Path, *, direct_source: str | None = None) -> Overlay:
     """What `conn`'s snapshot cannot prove for a filtering read under a class policy (design D5).
 
     It reads pending page derivations within `UNDERIVED_CAP` and row debt within `OVERLAY_ITEMS`. It withholds
@@ -2595,6 +2602,9 @@ def overlay(conn: sqlite3.Connection, root: Path) -> Overlay:
     linked: set[str] = set()
     pending = {path: parsed for path, parsed in derivation.underived_parsed(conn, None, _PARSE_KIND, _overlay_parse).items()
                if parsed is not None}
+    if direct_source is not None:
+        # A single deletion reads its own labels directly. Only another input can add uncertainty to those labels.
+        pending.pop(direct_source, None)
     seeds |= _pending_seeds(conn, rules, held, pending, linked, rows_pending=bool(owed_rows))
     keys = _citers(conn, seeds, OVERLAY_ITEMS + 1)
     if len(keys) > OVERLAY_ITEMS:

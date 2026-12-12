@@ -72,6 +72,9 @@ REF_KEY = "\x00ref:"
 PATH_KEY = "\x00path:"
 
 _OWNED_PAGE_DEBT = f"EXISTS(SELECT 1 FROM {OWED} WHERE key < '/' OR key >= '0')"
+#: The `item_rows` columns that a row's lineage reads (`derive_rows`, `_ROW_ORIGIN`) and that an update may change.
+_ROW_INPUTS = ("collection_id", "item_key", "row_version", "body", "view_path", "governance_json", "created_txn",
+               "updated_txn")
 
 
 def _row_has_citers(row_id: str) -> str:
@@ -178,15 +181,20 @@ def create_schema(conn: sqlite3.Connection, *, temp: bool = False) -> None:
         f"WHEN OLD.sha256 != NEW.sha256 BEGIN INSERT OR IGNORE INTO {OWED}(key) VALUES ('{BINARY_KEY}' || NEW.path); END"
     )
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'item_rows'").fetchone():
-        # Every row write, retraction and floor reprojection inserts or updates its `item_rows` row. The debt is
-        # marked `cited` when a stored edge already names the row, so the request overlay withholds its citers.
+        # A new row, a row version, a floor reprojection or a moved view owes the row. The debt is marked `cited`
+        # when a stored edge already names the row, so the request overlay withholds its citers.
         has_citers = _row_has_citers("NEW.row_id")
         merge_debt = "ON CONFLICT(key) DO UPDATE SET cited = MAX(cited, excluded.cited); END"
-        for event in ("INSERT", "UPDATE"):
-            conn.execute(
-                f"CREATE TRIGGER IF NOT EXISTS sensitivity_owed_row_{event.lower()} AFTER {event} ON item_rows "
-                f"BEGIN INSERT INTO {OWED}(key, cited) VALUES ('{ROW_KEY}' || NEW.row_id, {has_citers}) {merge_debt}"
-            )
+        owe_row = f"BEGIN INSERT INTO {OWED}(key, cited) VALUES ('{ROW_KEY}' || NEW.row_id, {has_citers}) {merge_debt}"
+        conn.execute(f"CREATE TRIGGER IF NOT EXISTS sensitivity_owed_row_insert AFTER INSERT ON item_rows {owe_row}")
+        # Only a column that `derive_rows` reads owes an update, and only when its value changes: a revision rewrites
+        # every row's metadata, and owing a row for an equal value would make a large collection wait on each one.
+        # `values_json` and `encoding` are left out: a row version fixes its payload, every payload edit writes a new
+        # version, and a storage migration that rewrites them refuses when the payload it reads back differs.
+        conn.execute(
+            f"CREATE TRIGGER IF NOT EXISTS sensitivity_owed_row_update AFTER UPDATE OF {', '.join(_ROW_INPUTS)} "
+            f"ON item_rows WHEN {' OR '.join(f'NEW.{column} IS NOT OLD.{column}' for column in _ROW_INPUTS)} {owe_row}"
+        )
         # A binding made after a row's proof owes the row again, so no check reads its lineage without its Sources.
         conn.execute(
             "CREATE TRIGGER IF NOT EXISTS sensitivity_owed_row_source AFTER INSERT ON version_source_bindings "
@@ -600,8 +608,9 @@ def _remove(batch: _Batch, key: str) -> None:
     if row is None:
         return
     item = row[0]
-    # The unknown marker is no class an item held: a later namesake's citers must not be withheld for it.
-    classes = _classes(tx, item) - {sensitivity_classes.UNKNOWN}
+    # The unknown marker retires like a class: an item whose classes were unknown may have held any class, so its
+    # citers stay withheld, and so do a later namesake's, as for any retired class.
+    classes = _classes(tx, item)
     if classes:
         tx.execute(
             f"INSERT OR IGNORE INTO {RETIRED}(lookup_key, class, reverse) SELECT n.lookup_key, c.value, 0 "
@@ -839,6 +848,19 @@ class _Collections:
         self.tx, self.rules = tx, rules
         self._held: dict[str, tuple[tuple[LinkDeclaration, ...], str | None]] = {}
         self._editions: dict[tuple[str, int], tuple[LinkDeclaration, ...] | None] = {}
+        self._floors: dict[str, list[tuple[int, tuple[str, ...]]]] = {}
+
+    def floors(self, cid: str, start: int, end: int, held: frozenset[str]) -> set[str]:
+        """The classes that the floors of manifest versions `start` up to `end` of `cid` held, read once per collection.
+
+        Every call on one instance passes the same `held`: a derivation reads one registry.
+        """
+        found = self._floors.get(cid)
+        if found is None:
+            found = self._floors[cid] = [(version, _row_own(metadata, held)) for version, metadata in self.tx.execute(
+                "SELECT manifest_version, governance_json FROM collection_manifests WHERE collection_id = ?", (cid,),
+            )]
+        return {name for version, classes in found if start <= version < end for name in classes}
 
     def of(self, cid: str) -> tuple[tuple[LinkDeclaration, ...], str | None]:
         """The inheriting link fields of collection `cid`, and the page that shows all its rows, if one does."""
@@ -1029,12 +1051,7 @@ def _derive_row(batch: _Batch, known: _Collections, held: frozenset[str], row_id
     if created_manifest is None:
         historical_floors.add(sensitivity_classes.UNKNOWN)
     else:
-        start = max(created_manifest, int(previous_manifest or 0) + 1)
-        for (metadata,) in tx.execute(
-            "SELECT governance_json FROM collection_manifests WHERE collection_id = ? "
-            "AND manifest_version >= ? AND manifest_version < ?", (cid, start, manifest),
-        ):
-            historical_floors.update(_row_own(metadata, held))
+        historical_floors |= known.floors(cid, max(created_manifest, int(previous_manifest or 0) + 1), manifest, held)
     values, body = _version_payload(tx, row_id, version, encoding, values_json, body) if fields else ({}, body)
     own = set(_row_own(governance_json, held))
     complete, refs = _source_facts(sources_complete, body)
@@ -1075,31 +1092,34 @@ def row_debt(conn: sqlite3.Connection, limit: int) -> list[int]:
     ]
 
 
+def collection_debt(conn: sqlite3.Connection, collection_id: str, limit: int) -> list[int]:
+    """The rows of `collection_id` that owe their lineage proof, at most `limit`; none in a store without lineage."""
+    if not owner_tables_present(conn):
+        return []
+    # CROSS JOIN keeps the owed keys as the outer loop: debt is drained, while a collection only grows.
+    return [row[0] for row in conn.execute(
+        f"SELECT r.row_id FROM {OWED} o CROSS JOIN item_rows r "
+        f"ON r.row_id = CAST(substr(o.key, {len(ROW_KEY) + 1}) AS INTEGER) "
+        f"WHERE o.key >= '{ROW_KEY}' AND o.key < '{ROW_KEY[:-1]}0' AND r.collection_id = ? LIMIT ?",
+        (collection_id, limit),
+    )]
+
+
 def prove_owed_rows(tx: sqlite3.Connection, root: Path, collection_id: str, limit: int) -> None:
     """Settle a restricted write's row proofs in its transaction before checking the result.
 
     Only this collection's owed rows count against `limit`, so a backlog elsewhere does not hold its writes back
     (design D4).
     """
-    if not owner_tables_present(tx):
-        return
-    # CROSS JOIN keeps the owed keys as the outer loop: debt is drained, while a collection only grows.
-    owed = [row[0] for row in tx.execute(
-        f"SELECT r.row_id FROM {OWED} o CROSS JOIN item_rows r "
-        f"ON r.row_id = CAST(substr(o.key, {len(ROW_KEY) + 1}) AS INTEGER) "
-        f"WHERE o.key >= '{ROW_KEY}' AND o.key < '{ROW_KEY[:-1]}0' AND r.collection_id = ? LIMIT ?",
-        (collection_id, limit + 1),
-    )]
+    owed = collection_debt(tx, collection_id, limit + 1)
     if not owed or len(owed) > limit:
         return  # The store thread handles a backlog outside the write's budget.
+    # A row more than one version past its proof is the tick's. Revisions are not bounded: one that changes no row
+    # input owes no row, so a row's proof may trail the manifest by many, and `_Collections.floors` reads them once.
     rows = [row[0] for row in tx.execute(
         "SELECT r.row_id FROM json_each(?) o CROSS JOIN item_rows r ON r.row_id = o.value "
-        "JOIN collections c ON c.collection_id = r.collection_id "
-        f"{_ROW_ORIGIN_JOIN}"
         f"LEFT JOIN sensitivity_items prior ON prior.key = '{ROW_KEY}' || r.row_id "
-        "WHERE r.collection_id = ? AND r.row_version - COALESCE(CAST(prior.content AS INTEGER), 0) <= 1 "
-        "AND c.manifest_version - COALESCE(CAST(substr(prior.content, NULLIF(instr(prior.content, ':'), 0) + 1) "
-        f"AS INTEGER), {_ROW_ORIGIN}) <= 1",
+        "WHERE r.collection_id = ? AND r.row_version - COALESCE(CAST(prior.content AS INTEGER), 0) <= 1",
         (json.dumps(owed), collection_id),
     )]
     if not rows:
@@ -2153,6 +2173,9 @@ def overlay(conn: sqlite3.Connection, root: Path) -> Overlay:
     """
     from . import derivation
 
+    if not owner_tables_present(conn):
+        # Before the registry: under a class policy, a store without lineage tables cannot admit it.
+        return Overlay(unsettled(conn, None), frozenset())
     with _owner_lineage_inputs(root):
         rules = claim_rules(root)
         reason = unsettled(conn, rules.digest())

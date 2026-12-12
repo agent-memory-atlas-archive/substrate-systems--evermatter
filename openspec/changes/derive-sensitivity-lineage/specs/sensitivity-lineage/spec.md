@@ -35,7 +35,12 @@ A claim SHALL be a citation through a relation whose registry entry carries the 
 
 ### Requirement: A claim names every stored item that answers to its lookup keys
 
-A claim SHALL name every stored item that answers to one of its lookup keys: the path, stem and title keys, identities, canonical references and prior paths. An ambiguous claim, a namesake and a reused path SHALL only add classes. A claim SHALL also take the classes of a matching retired name. A claim that names no stored item and no retired name SHALL give no class, and the owner's status SHALL count and list it.
+A claim SHALL name every stored item that answers to one of its lookup keys: the path, stem and title keys, identities, canonical references and prior paths. It SHALL resolve against every item and retired name, withheld ones included, and take the classes of a matching retired name. An ambiguous claim, a namesake and a reused path SHALL only add classes. A claim that names nothing SHALL give no class, and the owner's status SHALL count and list it.
+
+#### Scenario: A restricted writer cites a name that carries a withheld class
+
+- **WHEN** a restricted writer saves a row that cites a name it can guess, and a withheld item or a retired name with that name holds a class withheld from the writer
+- **THEN** the row holds that class and the write refuses, so the writer learns one bit per write about the name; the store keeps this channel, because a resolution that skipped withheld items would under-restrict the row
 
 #### Scenario: A claim written before its target exists
 
@@ -54,7 +59,7 @@ A claim SHALL name every stored item that answers to one of its lookup keys: the
 
 ### Requirement: A removed item's classes stay under its retired names
 
-When a stored item that holds a class is removed, the store SHALL keep its classes in durable store data under each of its names, as retired names, and under each name that its reverse claims named, as retired claims. An item that answers to the name of a retired claim SHALL hold its classes. No pass SHALL rebuild or prune them. A store-mode rollback SHALL keep them and export them with the audit trail, and a new migration SHALL restore them.
+When a stored item that holds a class is removed, the store SHALL keep its classes in durable store data under each of its names, as retired names, and under each name that its reverse claims named, as retired claims. The unknown marker SHALL retire like a class. An item that answers to the name of a retired claim SHALL hold its classes. No pass SHALL rebuild or prune them. A store-mode rollback SHALL keep them and export them with the audit trail, and a new migration SHALL restore them.
 
 #### Scenario: A removed source keeps classifying its citer
 
@@ -66,9 +71,14 @@ When a stored item that holds a class is removed, the store SHALL keep its class
 - **WHEN** the owner deletes a page labelled `health` that names another page through a symmetric inheriting relation or a reverse-bound field
 - **THEN** the named page keeps `health` after the recheck and an owner pass, and a later page that takes its name holds `health`
 
+#### Scenario: A removed page whose classes are unknown
+
+- **WHEN** the owner deletes a page whose label names no registered class, and a note cites it
+- **THEN** the note keeps the unknown marker after the recheck and stays withheld from filtering callers under a class policy
+
 ### Requirement: Lineage follows every change
 
-A page derivation SHALL update the lineage of each page it derives, refreshes or removes in its own transaction. It SHALL give a new class to every transitive citer in that transaction. A database trigger SHALL record lineage debt in the Records item transaction. The store thread SHALL derive the pending lineage. At every committed snapshot, every citer SHALL hold every class its target holds.
+A page derivation SHALL update the lineage of each page it derives, refreshes or removes in its own transaction. It SHALL give a new class to every transitive citer in that transaction. A database trigger SHALL record lineage debt in the Records item transaction when the write changes a value that the row's lineage reads. The store thread SHALL derive the pending lineage. At every committed snapshot, every citer SHALL hold every class its target holds.
 
 #### Scenario: A build without the page step leaves debt
 
@@ -80,9 +90,14 @@ A page derivation SHALL update the lineage of each page it derives, refreshes or
 - **WHEN** the owner moves a page that many notes cite
 - **THEN** the number of lineage rows the move writes does not grow with the citers, and every citer keeps the page's classes
 
+#### Scenario: A revision that changes no row input
+
+- **WHEN** the owner revises a collection's manifest without changing its floor, its projects, its inheriting link fields or its shared view page
+- **THEN** no row of the collection owes a lineage proof, and a later restricted update of a row proves it in its own transaction, however many revisions passed since its last proof
+
 ### Requirement: Restricted row writes check derived lineage
 
-Under a class policy, the store SHALL check a restricted row write against derived lineage before publication. In that transaction, it MAY prove the rows that the write changes when its collection's owed rows fit the bulk write limit and each needs at most one new row version and one manifest revision. The background tick SHALL settle other debt. When only waiting rows stop the write, the store SHALL refuse it with the retry outcome and say what it waits on.
+Under a class policy, the store SHALL check a restricted row write against derived lineage before publication. It SHALL prove the write's rows in its transaction when its collection's owed rows fit the bulk write limit. When only waiting rows stop the write, it SHALL refuse with the retry outcome. A write whose own changes owe more proofs than the limit, or that rows with unknown classes stop, SHALL refuse with a non-retryable error that names the owner's repair.
 
 #### Scenario: A fenced writer saves an unclassified Records row
 
@@ -91,7 +106,7 @@ Under a class policy, the store SHALL check a restricted row write against deriv
 
 #### Scenario: Another collection's backlog
 
-- **WHEN** a restricted caller appends a row while another collection's owed rows exceed the bulk write limit and the vault's lineage stays within the overlay's bound
+- **WHEN** a restricted caller appends a row while another collection's owed rows exceed the bulk write limit, the vault's lineage stays within the overlay's bound, and no row of the caller's collection cites those rows
 - **THEN** the store derives the new row's lineage in the item transaction, and the write commits
 
 #### Scenario: A backlog beyond the overlay's bound
@@ -104,10 +119,25 @@ Under a class policy, the store SHALL check a restricted row write against deriv
 - **WHEN** a restricted caller writes to a collection whose row holds a proven class that the caller may not read, while the vault's lineage is unsettled
 - **THEN** the write refuses with the content-free refusal, as it does while lineage is settled
 
-#### Scenario: The collection's own rows wait for lineage
+#### Scenario: The collection's earlier rows wait for lineage
 
-- **WHEN** a restricted caller writes to a collection whose rows wait for a lineage proof that the write cannot settle
+- **WHEN** a restricted caller writes to a collection whose rows owed a lineage proof before the write
 - **THEN** the write refuses with the retryable outcome, and the same write sent after the row tick commits
+
+#### Scenario: A restricted write owes more proofs than one write makes
+
+- **WHEN** a restricted caller's revision owes a lineage proof for more rows of its collection than the bulk write limit
+- **THEN** the write refuses at once with a non-retryable error that names the owner as the repair, the same write after the row tick refuses the same way, and the owner's same revision commits
+
+#### Scenario: A row with unknown classes
+
+- **WHEN** a restricted caller writes to a collection that holds a row whose classes are unknown, and whose known classes would not withhold it
+- **THEN** the write refuses at once with a non-retryable error that says rows of the collection come from sources the store cannot assess and names the owner's repair, and every restricted write to that collection refuses the same way until the owner repairs or retracts the row
+
+#### Scenario: A store that has yet to create its lineage tables
+
+- **WHEN** a restricted caller writes under a class policy before the owner pass creates the lineage tables
+- **THEN** the write refuses with the retryable outcome, as a filtering read does
 
 ### Requirement: A lost class is proven before it releases
 
@@ -154,7 +184,7 @@ Under a class policy, an item whose effective classes the store cannot prove at 
 
 ### Requirement: A read refuses while lineage is unsettled
 
-Under a class policy, a filtering read SHALL refuse with the retry outcome and serve no partial result while the store cannot prove lineage for the vault: a page debt row remains, the readiness mark is absent, the claim-rules digest differs, or the pending items exceed the overlay bound. A write's reply filter SHALL withhold every item instead of refusing.
+Under a class policy, a filtering read SHALL refuse with the retry outcome and serve no partial result while the store cannot prove lineage for the vault: the store has no lineage tables, a page debt row remains, the readiness mark is absent, the claim-rules digest differs, or the pending items exceed the overlay bound. A write's reply filter SHALL withhold every item instead of refusing.
 
 #### Scenario: A body edit to a hub adds no refusal
 

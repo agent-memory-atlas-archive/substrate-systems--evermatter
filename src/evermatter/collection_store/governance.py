@@ -424,36 +424,73 @@ class _StaleQueryHistoryProjection(collections.CollectionError):
     """Authentic query metadata needs a fresh read; direct callers keep the existing refusal."""
 
 
-class RowsUnproven(collections.CollectionError):
-    """A write's collection is refused only by rows whose sensitivity lineage the store has yet to prove.
+class RowRefusal(collections.CollectionError):
+    """A restricted write's collection is refused only by row lineage, for a cause that the writer may name.
 
-    It keeps the content-free refusal for every caller that reads it as one, such as the projection sweep; the
-    writer gives its caller the retry outcome instead, since the row tick proves the rows (design D4).
+    It keeps the content-free refusal for every caller that reads it as one, such as the projection sweep; a write's
+    caller gets `outcome()` instead (design D4). The manifest passed its release check first, so the cause names
+    nothing that the caller could not already read.
     """
 
-    def __init__(self, waits_on: str) -> None:
+    def __init__(self) -> None:
         super().__init__("COLLECTION_NOT_FOUND", "collection was not found")
+
+    def outcome(self) -> Exception:
+        """The error that a write's caller gets in place of this refusal; each cause defines its own."""
+        raise NotImplementedError
+
+
+class RowsUnproven(RowRefusal):
+    """Rows whose sensitivity lineage the store has yet to prove: the row tick proves them, so the write retries."""
+
+    def __init__(self, waits_on: str) -> None:
+        super().__init__()
         self.waits_on = waits_on
 
-    def busy(self):
-        """The retryable outcome that a write's caller gets in place of this refusal (design D4)."""
+    def outcome(self) -> Exception:
         return connection.busy(
             f"the store is still deciding which rows of this collection inherit a sensitivity class ({self.waits_on}); "
             "send the same write again in a moment"
         )
 
 
+class RowsUnassessed(RowRefusal):
+    """Rows whose proven classes are unknown: no tick changes them, so a retry never helps."""
+
+    def outcome(self) -> Exception:
+        return collections.CollectionError(
+            "ROW_SOURCES_UNKNOWN",
+            "rows in this collection come from sources whose sensitivity the store cannot assess, so their classes "
+            "are unknown and a caller with sensitivity limits cannot write here; the owner can run this write, or "
+            "fix or retract the items that memory settings lists as unreadable",
+            {"at": "collection", "repair": "ask the owner to run this write, or to fix or retract the items that "
+             "memory settings lists under sensitivity_lineage as unreadable", "retryable": False},
+        )
+
+
+class RowsExceedProof(RowRefusal):
+    """A write that owes a lineage proof for more rows than one write may prove, so its debt never outlives it."""
+
+    def outcome(self) -> Exception:
+        return collections.CollectionError(
+            "RESTRICTED_WRITE_TOO_LARGE",
+            "this change touches more rows than a caller with sensitivity limits can prove in one write, and a retry "
+            "would fail the same way; the owner can run it",
+            {"at": "collection", "repair": "ask the owner to run this write", "retryable": False},
+        )
+
+
 @contextmanager
-def retry_while_rows_wait_for_lineage() -> Iterator[None]:
-    """Give a write's caller the retry outcome while only rows that wait for their lineage proof refuse it.
+def row_refusal_outcomes() -> Iterator[None]:
+    """Give a write's caller the outcome of a refusal that only row lineage causes.
 
     A write path wraps its own release check in this. `require_collection` keeps the refusal, because the projection
     sweep reads it as one collection's to skip.
     """
     try:
         yield
-    except RowsUnproven as error:
-        raise error.busy() from None
+    except RowRefusal as error:
+        raise error.outcome() from None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2174,31 +2211,45 @@ class OperationAuthorization:
         return self._lineage
 
     def _refuse_rows(self, cid, state, overlay, refused) -> None:
-        """Refuse a write that rows of `cid` refuse: as `RowsUnproven` when each of them waits only for its lineage
-        proof in a store that keeps lineage, else with the content-free refusal."""
-        from ..vault_store import sensitivity_lineage
+        """Refuse a write that rows of `cid` refuse. When row lineage alone refuses each of them, the refusal names
+        that cause: `RowsUnassessed` when a row's classes are unknown, since no retry helps then, else `RowsUnproven`.
+        Any other refusal is content-free.
 
-        if (refused and self.mutation and self.include_sensitivity
-                and sensitivity_lineage.owner_tables_present(self.conn)
-                and all(self._waits_for_lineage(self._subject(cid, state, overlay, identity)) for identity in refused)):
-            raise RowsUnproven(self._lineage_gate().overlay.unsettled or "its rows wait for their lineage proof")
-        self.refuse()
+        A store without lineage tables waits like one whose lineage is unsettled: a class policy compiles only in
+        store mode, where the owner pass creates them, and a filtering read retries there too.
+        """
+        if not (refused and self.mutation and self.include_sensitivity):
+            self.refuse()
+        causes = set()
+        for identity in refused:
+            cause = self._lineage_cause(self._subject(cid, state, overlay, identity))
+            if cause is None:
+                self.refuse()
+            causes.add(cause)
+        if RowsUnassessed in causes:
+            raise RowsUnassessed()
+        raise RowsUnproven(self._lineage_gate().overlay.unsettled or "its rows wait for their lineage proof")
 
-    def _waits_for_lineage(self, subject) -> bool:
-        """Whether only a pending lineage proof refuses the row: the store has yet to prove its classes, or a pending
-        change may grow them, and the row passes with the classes it holds now. A proven unreadable class never waits.
+    def _lineage_cause(self, subject) -> type[RowRefusal] | None:
+        """Why only row lineage refuses the row, or None when the classes it holds now would withhold it anyway.
 
-        The proven classes stay the floor while a change is pending, since only a recheck shrinks them: a row that a
-        proven class withholds refuses with the content-free outcome inside an unsettled window as outside it.
+        `RowsUnassessed`: its proven classes are unknown, and no recheck changes that. `RowsUnproven`: the store has
+        yet to prove its classes, or a pending change may grow them. The proven classes stay the floor while a change
+        is pending, since only a recheck shrinks them: a row that a proven class withholds refuses with the
+        content-free outcome inside an unsettled window as outside it.
         """
         if subject is None or subject.basis.domain != "row":
-            return False
+            return None
         proven = subject.basis.subject.sensitivity
-        if proven is not None and (self._lineage_serves(subject) or sensitivity_classes.UNKNOWN in proven):
-            return False
-        floor = replace(subject.basis.subject, sensitivity=proven or ())
+        if proven is not None and sensitivity_classes.UNKNOWN in proven:
+            cause, held = RowsUnassessed, tuple(name for name in proven if name != sensitivity_classes.UNKNOWN)
+        elif proven is not None and self._lineage_serves(subject):
+            return None
+        else:
+            cause, held = RowsUnproven, proven or ()
+        floor = replace(subject.basis.subject, sensitivity=held)
         subject = replace(subject, basis=replace(subject.basis, subject=floor))
-        return self._base_decision(subject, session=False, lineage=False).level >= 6
+        return cause if self._base_decision(subject, session=False, lineage=False).level >= 6 else None
 
     def _scopes_decision(self, basis, scope_ids, *, mutation=False, capture=None, key=None,
                          granted=None) -> Decision:
@@ -2872,7 +2923,7 @@ class OperationAuthorization:
                     # that much, so the writer can give the retry outcome (design D4).
                     self._refuse_rows(cid, state, overlay, refused)
                 return ()
-            except RowsUnproven:
+            except RowRefusal:
                 raise
             except collections.CollectionError as error:
                 if error.code == CONNECTOR_LIMITED:  # The manifest, which `_release_selection` withholds.

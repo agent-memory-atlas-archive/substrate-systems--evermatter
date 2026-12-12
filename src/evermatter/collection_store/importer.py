@@ -4368,7 +4368,7 @@ def _start(root: Path, writer, collection: str, request: _Request) -> dict[str, 
     with _snapshot(writer):
         operation = writer._fresh_authorization()
         try:
-            with governance.retry_while_rows_wait_for_lineage():
+            with governance.row_refusal_outcomes():
                 operation.require_collection(cid, complete=True)
             source, sha256, size = resolve_source(root, operation, request.source_ref)
             _require_identity(writer, operation, cid, source)

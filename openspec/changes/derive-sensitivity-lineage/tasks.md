@@ -15,8 +15,9 @@
 - [x] 3.1 Create the owner object, the retired and debt tables, the triggers, the trusted views, the store-guard entries and the rollback registration.
 - [x] 3.2 Build the claims function, names, the page step, the row tick, growth, recheck, retired names and retired claims, stamps, the claim-rules digest and the readiness mark.
 - [x] 3.3 Call the page step from the derivation and the row tick from the store thread.
-  - The fenced Records append proves its collection's pending lineage in the write transaction, then repeats the release check.
+  - A restricted Records write proves the rows that it writes in its own transaction when they fit the bulk write limit, then repeats the release check.
   - While only rows that wait for their lineage proof stop the write, the write refuses with the retry outcome.
+  - A write whose own changes owe more proofs than the limit refuses with `RESTRICTED_WRITE_TOO_LARGE`, and a write that rows with unknown classes stop refuses with `ROW_SOURCES_UNKNOWN`. Neither is retryable.
 
 ## 4. Reads
 

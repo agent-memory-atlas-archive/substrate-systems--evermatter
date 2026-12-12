@@ -1151,3 +1151,145 @@ def test_a_fenced_bulk_row_that_cites_a_source_with_no_identity_is_rejected_by_n
         result = record_memory(served, "bulk_upsert", collection=CID, rows=[{"item": {"title": "Harbour follow-up"}}],
                                source=scan, on_reject="skip", why="capture", expected_container_hash=guard)
     assert [(row["outcome"], row["code"]) for row in result["rows"]] == [("rejected", "SOURCE_IDENTITY_REQUIRED")]
+
+
+TIDES_KEY = "44444444-4444-4444-8444-444444444444"
+
+
+def fenced_recorder(vault_root, tmp_path, monkeypatch):
+    """A client that the host fences from the health scope and lets write the Records collections."""
+    from granted_writer import grant_writer
+
+    from evermatter.governance.principal import OWNER_AUDIENCE
+
+    return grant_writer(vault_root, tmp_path, monkeypatch, writable_paths=["Records/**"],
+                        capture_paths=["Knowledge Base/Records/Inbox"], protected=[SCOPE_ID],
+                        assign_public_vocabulary=True)(OWNER_AUDIENCE)
+
+
+def owner_guards(store_writer, cid):
+    """A fenced writer's own inspect guards only the rows it can read, so a guard for the whole collection comes
+    from the owner."""
+    with request_scope(OWNER):
+        return store_writer.inspect_collection(cid)["lifecycle_guards"]
+
+
+def test_an_owner_revision_that_changes_no_row_input_leaves_every_row_proven(served, writer, tmp_path, monkeypatch):  # noqa: F811
+    """Defect: every manifest revision owes a lineage proof for every row of its collection, so a description edit
+    makes a large collection's rows wait, and past the overlay's bound every filtering read in the vault refuses."""
+    from test_collection_store_writer import CID, manifest_text
+
+    restrict_external(served, HEALTH)
+    recorder = fenced_recorder(served, tmp_path, monkeypatch)
+    with request_scope(OWNER):
+        tides = writer.append_record(CID, item={"title": "Tide table"}, item_key=TIDES_KEY, why="capture")
+    settle_lineage(served, writer)
+    # Two revisions leave the row's last proof two manifest versions behind.
+    for marker in ("first", "second"):
+        with request_scope(OWNER):
+            writer.revise_collection(CID, manifest_text=manifest_text().replace(
+                "title: Work", f"title: Work\ndescription: {marker} description"), why="describe",
+                **owner_guards(writer, CID))
+    assert sensitivity_lineage.row_debt(writer.connection, limit=100) == []
+
+    # A fenced update of that row proves it in its own write, however many revisions passed since its last proof.
+    with request_scope(recorder):
+        updated = writer.update_record(
+            CID, item_key=TIDES_KEY, changes={"title": "Tide tables"}, why="correct",
+            expected_container_hash=owner_guards(writer, CID)["expected_container_hash"],
+            expected_item_version=tides["after_item_hash"])
+    assert updated["outcome"] == "committed"
+
+
+def test_a_fenced_write_that_owes_more_row_proofs_than_one_write_settles_is_refused_by_name(served, writer, tmp_path, monkeypatch):  # noqa: F811
+    """Defect: a fenced revision that owes a proof for more rows than one write may prove is told to retry, and each
+    retry rolls the debt back with the write, so the store thread never proves those rows and the retry never ends."""
+    from test_collection_store_writer import CID, manifest_text
+
+    from evermatter import structured_collections
+    from evermatter.cli_ops import OpError
+    from evermatter.collection_store import writer as collection_writer
+
+    restrict_external(served, HEALTH)
+    recorder = fenced_recorder(served, tmp_path, monkeypatch)
+    with request_scope(OWNER):
+        writer.append_record(CID, item={"title": "Tide table"}, item_key=TIDES_KEY, why="capture")
+    settle_lineage(served, writer)
+    # A budget of one row stands in for a collection with more rows than one write may prove.
+    monkeypatch.setattr(collection_writer, "BULK_UPSERT_MAX_ROWS", 1)
+    # A new inheriting link field owes a proof for every row of the collection.
+    linked = manifest_text().replace(
+        "    count: {type: integer}\n", "    count: {type: integer}\n    about: {type: link, relation: cites}\n")
+
+    def fenced_revision():
+        with request_scope(recorder), pytest.raises((OpError, structured_collections.CollectionError)) as refused:
+            writer.revise_collection(CID, manifest_text=linked, why="declare a source link", **owner_guards(writer, CID))
+        return refused.value.code, (refused.value.details or {}).get("retryable")
+
+    assert fenced_revision() == ("RESTRICTED_WRITE_TOO_LARGE", False)
+    settle_lineage(served, writer)
+    assert fenced_revision() == ("RESTRICTED_WRITE_TOO_LARGE", False)
+    with request_scope(OWNER):  # the repair that the refusal names
+        revised = writer.revise_collection(CID, manifest_text=linked, why="declare a source link",
+                                           **owner_guards(writer, CID))
+    assert revised["outcome"] == "committed"
+
+
+def test_deleting_a_page_whose_classes_are_unknown_keeps_its_citers_withheld(stored, writer):  # noqa: F811
+    """Defect: deleting a page whose label cannot be read releases the notes that cite it, though they may still
+    disclose a class that the label named."""
+    restrict_external(stored, HEALTH)
+    unregistered = "Knowledge Base/Notes/Odd Label.md"
+    commit(writer, {
+        unregistered: note("title: Odd Label\ntype: note\nsensitivity: [not-a-registered-class]\n"),
+        SUMMARY: note('title: Visit Summary\ntype: note\nsources: ["[[Odd Label]]"]\n'),
+        OPEN: note("title: Harbour Walk\ntype: note\n"),
+    })
+    write.commit(writer, write.StoreChange(write.Origin.GOVERNED, "delete", deletes=(write.PageDelete(unregistered),)))
+    settle_lineage(stored, writer)
+
+    assert classes(stored, SUMMARY) == (sensitivity_classes.UNKNOWN,)
+    assert withheld_from_external(stored, [SUMMARY, OPEN]) == {SUMMARY}
+
+
+def test_a_fenced_write_to_a_collection_that_holds_a_row_with_unknown_sources_is_refused_by_name(served, writer, tmp_path, monkeypatch):  # noqa: F811
+    """Defect: once the owner saves a row whose sources the store cannot assess, every fenced write to its collection
+    is refused as "collection was not found", which names neither the cause nor the repair."""
+    from test_collection_store_writer import CID
+
+    from evermatter import structured_collections
+    from evermatter.cli_ops import OpError
+
+    restrict_external(served, HEALTH)
+    recorder = fenced_recorder(served, tmp_path, monkeypatch)
+    scan = "Knowledge Base/Sources/Clinic Scan.md"
+    # A legacy Source has readable bytes but no identity with which to bind its incarnation.
+    commit(writer, {scan: note("title: Clinic Scan\ntype: source\n")})
+    with request_scope(OWNER):
+        writer.append_record(CID, item={"title": "Unassessed follow-up"}, item_key=FOLLOW_UP, sources=(scan,),
+                             why="capture")
+    settle_lineage(served, writer)
+
+    with request_scope(recorder), pytest.raises((OpError, structured_collections.CollectionError)) as refused:
+        writer.append_record(CID, item={"title": "Tide table"}, item_key=TIDES_KEY, why="capture")
+    assert (refused.value.code, (refused.value.details or {}).get("retryable")) == ("ROW_SOURCES_UNKNOWN", False)
+
+
+def test_a_fenced_write_retries_while_the_store_has_yet_to_create_its_lineage_tables(served, writer, tmp_path, monkeypatch):  # noqa: F811
+    """Defect: before the owner pass creates the lineage tables, a filtering read answers with the retry outcome and
+    a fenced write with "collection was not found", so the writer gives up on a write that the pass makes possible."""
+    from test_collection_store_writer import CID
+
+    from evermatter.cli_ops import OpError
+
+    restrict_external(served, HEALTH)
+    recorder = fenced_recorder(served, tmp_path, monkeypatch)
+    # The store as a build without lineage left it: no lineage table and no debt trigger.
+    with writer.handle.transaction() as tx:
+        for kind, name in tx.execute("SELECT type, name FROM sqlite_master WHERE type IN ('trigger', 'table') "
+                                     "AND name LIKE 'sensitivity_%' ORDER BY type = 'table'").fetchall():
+            tx.execute(f"DROP {kind.upper()} {name}")
+
+    with request_scope(recorder), pytest.raises(OpError) as refused:
+        writer.append_record(CID, item={"title": "Tide table"}, item_key=TIDES_KEY, why="capture")
+    assert (refused.value.code, refused.value.details["status"]) == ("COLLECTION_STORE_BUSY", "retryable")

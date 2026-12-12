@@ -164,6 +164,8 @@ class CollectionWriter:
         self._bulk_inputs = None
         self._record_inputs = None
         self._record_authorization = None
+        # Each collection's owed row proofs at this mutation's start check, before its own writes owe more.
+        self._lineage_backlog: dict[str, int] = {}
 
     def _require_operation_context(self) -> None:
         self.handle.require_owner_thread()
@@ -210,9 +212,20 @@ class CollectionWriter:
     def _recheck_publication(self, cid):
         from ..vault_store import sensitivity_lineage
 
-        if self._operation.withholds_unproven_classes:
-            sensitivity_lineage.prove_owed_rows(self.connection, self.root, cid, BULK_UPSERT_MAX_ROWS)
-        self._operation.require_collection(cid, refresh=True)
+        if not self._operation.withholds_unproven_classes:
+            self._operation.require_collection(cid, refresh=True)
+            return
+        sensitivity_lineage.prove_owed_rows(self.connection, self.root, cid, BULK_UPSERT_MAX_ROWS)
+        try:
+            self._operation.require_collection(cid, refresh=True)
+        except governance.RowsUnproven:
+            before = self._lineage_backlog.get(cid)
+            if before is not None and before <= BULK_UPSERT_MAX_ROWS:
+                owed = len(sensitivity_lineage.collection_debt(self.connection, cid, before + BULK_UPSERT_MAX_ROWS + 1))
+                if owed - before > BULK_UPSERT_MAX_ROWS:
+                    # The write's own debt rolls back with it, so no tick proves it and a retry would wait forever.
+                    raise governance.RowsExceedProof() from None
+            raise
 
     def _publication_refused(self, cid):
         """Whether the write authorization refuses this collection: the check ``_precommit`` ends a publication on."""
@@ -255,6 +268,7 @@ class CollectionWriter:
                     )
                 batch = self._publication = views.PublicationBatch(self, stop=stop, defer_physical=defer_physical)
                 self._row_counts = {}
+                self._lineage_backlog = {}
                 if self._view_edit is not None and not self._view_edit.get("partial_log"):
                     # The edited bytes become canonical here, so displacing them loses nothing.
                     batch.accept(self._view_edit["path"], self._view_edit["digest"])
@@ -310,8 +324,8 @@ class CollectionWriter:
         except BaseException as error:
             if batch is not None and not batch.committed:
                 batch.rollback()
-            if isinstance(error, governance.RowsUnproven):
-                raise error.busy() from None
+            if isinstance(error, governance.RowRefusal):
+                raise error.outcome() from None
             raise
         finally:
             self._publication = None
@@ -383,8 +397,15 @@ class CollectionWriter:
     ):
         """The collection row, manifest and declared type; `action` is the writer action that asked, for a refusal's advice."""
         row = self._collection_row(selector, facade_profile=facade_profile)
-        with self._authorization() as operation, governance.retry_while_rows_wait_for_lineage():
+        with self._authorization() as operation, governance.row_refusal_outcomes():
             operation.require_collection(row["collection_id"], complete=operation.mutation)
+            cid = row["collection_id"]
+            if (operation.mutation and self._publication is not None and cid not in self._lineage_backlog
+                    and operation.withholds_unproven_classes):
+                from ..vault_store import sensitivity_lineage
+
+                self._lineage_backlog[cid] = len(sensitivity_lineage.collection_debt(
+                    self.connection, cid, BULK_UPSERT_MAX_ROWS + 1))
         manifest, declared = self._collection_manifest(row)
         profile = facade_profile or (self._facade_profile if operation.mutation else None)
         if profile is not None and not (profile == "records" and not operation.mutation) and manifest.semantic_profile != profile:

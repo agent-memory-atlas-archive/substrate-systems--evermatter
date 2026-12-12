@@ -1356,7 +1356,8 @@ def _decide_review_item(wire: dict[str, Any], ctx: Context) -> Translated:
 class MemorySettings(Wire):
     change: dict[str, Any] | None = Field(
         default=None,
-        description='Settings to change, by name, such as {"involvement": "light"}. Only when the person asks.')
+        description='Settings to change, by name, such as {"involvement": "light"}; sensitivity_lineage goes in a '
+                    'change of its own. Only when the person asks.')
     reset: list[str] | None = Field(default=None, description="Settings to return to their defaults, by name.")
     # prominence.CONTEXTS is the one list, so this field and configure_memory's cannot drift.
     context: Literal[prominence.CONTEXTS] | None = Field(

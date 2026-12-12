@@ -370,6 +370,8 @@ _CONFLICT_KEYS = {
                             ("collection_id", "generation", "field_ordinal", "format_json")),
     "version_effective": (("row_id", "row_version"),),
     "timeline_points": (("row_id", "field_path", "txn_id"),),
+    # The sensitivity lineage's assessment log (`sensitivity_lineage.ASSESSMENTS`), outside the owner object.
+    "sensitivity_assessments": (("seq",),),
 }
 
 

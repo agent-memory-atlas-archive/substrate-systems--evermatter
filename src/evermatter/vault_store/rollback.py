@@ -53,8 +53,9 @@ from .write import Origin
 #: The store-mode tables a rollback keeps: the mode row that it sets back to file, and the audit trail, which is append-only history.
 _KEPT_TABLES = ("store_mode", "store_audit")  # nosemgrep: ep-word-set -- Table names that schema 15 fixes.
 _EMPTIED_TABLES = tuple(table for table in schema.VAULT_STORE_TABLES if table not in _KEPT_TABLES)
-#: The lineage debt rows describe the store's derived rows, which the rollback drops; the retired names are
-#: durable store data and stay, as the audit trail does (`sensitivity_lineage.RETIRED`).
+#: The lineage debt rows describe the store's derived rows, which the rollback drops; the retired names, what left
+#: them and the owner's assessments are durable store data and stay, as the audit trail does
+#: (`sensitivity_lineage.RETIRED`, `RETIRED_UNKNOWN`, `ASSESSMENTS`).
 _EMPTIED_LINEAGE = (sensitivity_lineage.OWED,)
 #: How many paths a refusal names.
 _PATHS_REPORTED = 5
@@ -555,6 +556,12 @@ def _export(
         destination,
         "sensitivity-retired.jsonl",
         "".join(json.dumps(entry, sort_keys=True) + "\n" for entry in sensitivity_lineage.retired_rows(conn)).encode(),
+        durable=True,
+    )
+    projection.write_file(
+        destination,
+        "sensitivity-assessments.jsonl",
+        "".join(json.dumps(entry, sort_keys=True) + "\n" for entry in sensitivity_lineage.assessments(conn)).encode(),
         durable=True,
     )
     canonicity_rows = canonicity.rows(conn)

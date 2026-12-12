@@ -8,6 +8,7 @@ invented.
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from contextlib import closing
 
@@ -1318,7 +1319,8 @@ def test_a_removed_page_whose_label_cannot_be_read_is_listed_and_only_the_owner_
 
     with request_scope(OWNER):
         view = sensitivity_lineage.owner_view(served)
-    assert {"name": "odd label", "citers": 2} in view.get("retired_unreadable_name_items", [])
+    removed = {entry["item"]: entry for entry in view.get("retired_unreadable_items", [])}.get(odd, {})
+    assert {"name": "odd label", "citers": 2, "assessed": None} in removed.get("names", [])
 
     # A caller with limits may not decide what the removed page held: an empty list would release its citers.
     assessment = {"sensitivity_lineage": {"odd label": ["health"]}}
@@ -1334,6 +1336,88 @@ def test_a_removed_page_whose_label_cannot_be_read_is_listed_and_only_the_owner_
     assert classes(served, SUMMARY) == classes(served, later) == ("health",)
     with request_scope(OWNER):
         assert sensitivity_lineage.owner_view(served)["inheriting_unreadable"] == 0
+    reads_as_fresh(served)
+
+
+ODD = "Knowledge Base/Notes/Odd Label.md"
+CHAIN = "Knowledge Base/Notes/Chain Note.md"
+
+
+def remove_a_page_whose_label_names_no_class(served, writer):  # noqa: F811
+    restrict_external(served, HEALTH)
+    commit(writer, {
+        ODD: note("title: Odd Label\ntype: note\nsensitivity: [helth]\n"),
+        SUMMARY: note('title: Visit Summary\ntype: note\nsources: ["[[Odd Label]]"]\n'),
+        CHAIN: note('title: Chain Note\ntype: note\nsources: ["[[Visit Summary]]"]\n'),
+        OPEN: note("title: Harbour Walk\ntype: note\n"),
+    })
+    write.commit(writer, write.StoreChange(write.Origin.GOVERNED, "delete", deletes=(write.PageDelete(ODD),)))
+    settle_lineage(served, writer)
+
+
+def retired_entries(served):  # noqa: F811
+    with request_scope(OWNER):
+        return {entry["item"]: entry for entry in sensitivity_lineage.owner_view(served).get("retired_unreadable_items", [])}
+
+
+def assess(served, assigned):  # noqa: F811
+    with request_scope(OWNER):
+        memory_settings.op_memory_settings(served, change={"sensitivity_lineage": {"odd label": assigned}})
+
+
+def test_the_owner_sees_which_removed_page_left_a_name_and_what_its_label_said(served, writer):  # noqa: F811
+    """Defect: the listing gives bare names, so the owner assesses blind. It hides the removed page, its unreadable
+    label and which names that one page left."""
+    from evermatter import prominence_preferences
+    from evermatter.cli_ops import OpError
+
+    remove_a_page_whose_label_names_no_class(served, writer)
+    left = {key.removeprefix("\x00") for (key,) in writer.connection.execute(
+        "SELECT DISTINCT lookup_key FROM sensitivity_retired WHERE class = ?", (sensitivity_classes.UNKNOWN,))}
+
+    removed = retired_entries(served).get(ODD)
+    assert removed is not None and removed["label"] == ["helth"]
+    assert {name["name"] for name in removed["names"]} == left
+    assert all(name["assessed"] is None for name in removed["names"])
+
+    # An assessment releases citers, so it never shares a call with another setting that could fail after it.
+    revision = prominence_preferences.inspect(served)["revision"]
+    with request_scope(OWNER), pytest.raises(OpError) as mixed:
+        memory_settings.op_memory_settings(
+            served, change={"sensitivity_lineage": {"odd label": []}, "involvement": "light"})
+    assert mixed.value.code == memory_settings.LINEAGE_ALONE_CODE
+    settle_lineage(served, writer)
+    assert classes(served, SUMMARY) == (sensitivity_classes.UNKNOWN,)
+    assert prominence_preferences.inspect(served)["revision"] == revision
+
+
+def test_the_owner_can_redo_an_assessment_and_each_one_is_recorded(served, writer):  # noqa: F811
+    """Defect: an assessment cannot be redone. Once the owner assesses a name, a second assessment of the same name is
+    refused as unlisted, so a mistaken empty list releases its citers for good, and nothing records who decided it."""
+    remove_a_page_whose_label_names_no_class(served, writer)
+
+    assess(served, [])
+    # The citers keep the marker until the recheck lifts it: nothing is released inside the owner's call.
+    assert classes(served, SUMMARY) == classes(served, CHAIN) == (sensitivity_classes.UNKNOWN,)
+    settle_lineage(served, writer)
+    assert classes(served, SUMMARY) == classes(served, CHAIN) == ()
+
+    assess(served, ["health"])
+    settle_lineage(served, writer)
+    assert classes(served, SUMMARY) == classes(served, CHAIN) == ("health",)
+
+    assess(served, [])
+    assert classes(served, SUMMARY) == classes(served, CHAIN) == ("health",)
+    settle_lineage(served, writer)
+    assert classes(served, SUMMARY) == classes(served, CHAIN) == ()
+
+    name = next(name for name in retired_entries(served)[ODD]["names"] if name["name"] == "odd label")
+    assert name["assessed"]["classes"] == [] and name["assessed"]["by"] == OWNER.audience_id
+    recorded = [(json.loads(prior), json.loads(given), actor) for prior, given, actor in writer.connection.execute(
+        f"SELECT prior, assessed, actor FROM {sensitivity_lineage.ASSESSMENTS} WHERE lookup_key = 'odd label' ORDER BY seq")]
+    assert recorded == [([sensitivity_classes.UNKNOWN], [], OWNER.audience_id),
+                        ([], ["health"], OWNER.audience_id),
+                        (["health"], [], OWNER.audience_id)]
     reads_as_fresh(served)
 
 

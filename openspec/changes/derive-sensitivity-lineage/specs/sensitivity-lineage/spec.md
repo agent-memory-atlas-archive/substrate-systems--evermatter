@@ -78,12 +78,22 @@ When a stored item that holds a class is removed, the store SHALL keep its class
 
 ### Requirement: The owner assesses a retired name whose classes are unknown
 
-`memory_settings` SHALL list, for the owner alone, each retired name that holds the unknown marker and the number of items that take classes from it. The owner SHALL be able to set the classes of a listed name there. The store SHALL replace only the marker, SHALL give the assessed classes to the name's citers before a recheck lifts the marker, and SHALL refuse the change from any other caller.
+`memory_settings` SHALL list, for the owner alone, each removed item that left a name holding the unknown marker, with its path, its unreadable label value and its names. The owner SHALL be able to set, and later reset, the classes of a listed name there, in a change of its own. The store SHALL record each assessment, SHALL release no citer before a recheck, and SHALL refuse any other caller.
 
 #### Scenario: The owner assesses a removed page's name
 
 - **WHEN** the owner deletes a page whose label names no registered class, a later note cites its title, and the owner sets the classes of that name in `memory_settings`
-- **THEN** `memory_settings` listed the name with its citers before the change, and after the recheck the note holds exactly the assessed classes
+- **THEN** `memory_settings` listed the page's path, its label value and every name it left before the change, and after the recheck the note holds exactly the assessed classes
+
+#### Scenario: The owner corrects an assessment
+
+- **WHEN** the owner sets the classes of an assessed name again
+- **THEN** the citers keep their classes until the recheck, then hold exactly the new classes, and the store keeps a record of each assessment with its caller, time, replaced classes and assessed classes
+
+#### Scenario: An assessment sent with another setting
+
+- **WHEN** the owner sends an assessment and another setting in one `memory_settings` change
+- **THEN** the change refuses by name and writes neither
 
 #### Scenario: A restricted caller assesses a retired name
 

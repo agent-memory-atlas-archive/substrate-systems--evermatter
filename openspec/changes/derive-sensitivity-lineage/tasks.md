@@ -32,7 +32,7 @@
 
 - [x] 5.1 Refuse a non-owner removal of a class label under a class policy.
 - [x] 5.2 Report lineage state in `memory_settings`, `store-mode status`, `doctor` and `explain`, and correct the classification disclosure.
-- [x] 5.3 List each retired name that holds the unknown marker in `memory_settings`, and let the owner alone assess its classes there.
+- [x] 5.3 List each removed item that left a name holding the unknown marker in `memory_settings`, with its label value and names, and let the owner alone assess, record and reassess a name's classes there, in a change of its own.
 
 ## 6. Proof and delivery
 

@@ -51,8 +51,13 @@ TABLES = (
 )
 #: Durable store data outside the owner object: no pass rebuilds it, and a rollback keeps it. A row keeps a removed
 #: item's class under a name it answered to (`reverse` 0, a retired name) or a name its reverse claim named (`reverse` 1,
-#: a retired claim).
+#: a retired claim). `assessed` marks a class that only an owner assessment gave, which a later one may take back.
 RETIRED = "sensitivity_retired"
+#: Durable, beside `RETIRED`: for each name that a removed item left with the unknown marker, that item and its own
+#: unreadable `sensitivity` value, so the owner sees what an assessment decides (`retired_unreadable_items`).
+RETIRED_UNKNOWN = "sensitivity_retired_unknown"
+#: Durable and append-only, beside `RETIRED`: every owner assessment of a retired name (`assess_retired`).
+ASSESSMENTS = "sensitivity_assessments"
 #: Database triggers mark the pages, Records rows and binaries that need a new lineage proof.
 OWED = "sensitivity_owed"
 #: The `store_meta` keys of this module.
@@ -85,7 +90,7 @@ def _row_has_citers(row_id: str) -> str:
 
 
 def create_outside_tables(conn: sqlite3.Connection, *, temp: bool = False) -> None:
-    """Create the two tables outside the owner object, which survive a rollback and a new migration.
+    """Create the tables outside the owner object, which survive a rollback and a new migration.
 
     `temp` creates private copies that shadow the store's own tables, for a fresh derivation (`compare_with_fresh`).
     """
@@ -94,12 +99,38 @@ def create_outside_tables(conn: sqlite3.Connection, *, temp: bool = False) -> No
         lookup_key TEXT NOT NULL,
         class TEXT NOT NULL,
         reverse INTEGER NOT NULL DEFAULT 0 CHECK(reverse IN (0, 1)),
+        assessed INTEGER NOT NULL DEFAULT 0 CHECK(assessed IN (0, 1)),
         PRIMARY KEY(lookup_key, class, reverse)
+    ) STRICT, WITHOUT ROWID""")
+    # `label` is the JSON of the item's own unreadable value, or NULL; `inherited` says it held the marker only through
+    # an item it cited.
+    conn.execute(f"""CREATE {table} IF NOT EXISTS {RETIRED_UNKNOWN}(
+        lookup_key TEXT NOT NULL,
+        reverse INTEGER NOT NULL CHECK(reverse IN (0, 1)),
+        item TEXT NOT NULL,
+        label TEXT,
+        inherited INTEGER NOT NULL CHECK(inherited IN (0, 1)),
+        PRIMARY KEY(lookup_key, reverse, item)
     ) STRICT, WITHOUT ROWID""")
     conn.execute(f"""CREATE {table} IF NOT EXISTS {OWED}(
         key TEXT PRIMARY KEY,
         cited INTEGER NOT NULL DEFAULT 0 CHECK(cited IN (0, 1))
     ) STRICT, WITHOUT ROWID""")
+    if temp:
+        # A fresh derivation never assesses, so the log has no private copy.
+        return
+    # `prior` and `assessed` are JSON class lists: what the name held in place of the marker before, and after.
+    conn.execute(f"""CREATE TABLE IF NOT EXISTS {ASSESSMENTS}(
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        lookup_key TEXT NOT NULL,
+        reverse INTEGER NOT NULL CHECK(reverse IN (0, 1)),
+        prior TEXT NOT NULL,
+        assessed TEXT NOT NULL,
+        actor TEXT NOT NULL,
+        at TEXT NOT NULL
+    ) STRICT""")
+    for statement in schema._append_only_triggers(ASSESSMENTS):  # The store's one append-only guard.
+        conn.execute(statement)
 
 
 def create_schema(conn: sqlite3.Connection, *, temp: bool = False) -> None:
@@ -109,11 +140,13 @@ def create_schema(conn: sqlite3.Connection, *, temp: bool = False) -> None:
     copies of the tables and indexes, with no trigger, as `create_outside_tables` does.
     """
     table, index = ("TEMP TABLE", "temp.") if temp else ("TABLE", "")
+    # `label` keeps an own `sensitivity` value that cannot be read, so a removal can show it to the owner.
     conn.execute(f"""CREATE {table} IF NOT EXISTS sensitivity_items(
         item_id INTEGER PRIMARY KEY,
         key TEXT NOT NULL UNIQUE,
         content TEXT,
-        generation INTEGER NOT NULL DEFAULT 0
+        generation INTEGER NOT NULL DEFAULT 0,
+        label TEXT
     ) STRICT""")
     conn.execute(f"""CREATE {table} IF NOT EXISTS sensitivity_support(
         item_id INTEGER NOT NULL,
@@ -203,12 +236,15 @@ def create_schema(conn: sqlite3.Connection, *, temp: bool = False) -> None:
         )
 
 
+_ALL_TABLES = (*TABLES, OWED, RETIRED, RETIRED_UNKNOWN, ASSESSMENTS)
+
+
 def owner_tables_present(conn: sqlite3.Connection) -> bool:
     return conn.execute(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name IN "
-        f"({', '.join('?' for _ in (*TABLES, OWED, RETIRED))})",
-        (*TABLES, OWED, RETIRED),
-    ).fetchone()[0] == len(TABLES) + 2
+        f"({', '.join('?' for _ in _ALL_TABLES)})",
+        _ALL_TABLES,
+    ).fetchone()[0] == len(_ALL_TABLES)
 
 
 # ---------------------------------------------------------------------------------------------- claims and names
@@ -604,16 +640,31 @@ def _remove(batch: _Batch, key: str) -> None:
     # citers stay withheld, and so do a later namesake's, as for any retired class.
     classes = _classes(tx, item)
     if classes:
+        # A class that a removal retires is never one that a later owner assessment can take back.
         tx.execute(
-            f"INSERT OR IGNORE INTO {RETIRED}(lookup_key, class, reverse) SELECT n.lookup_key, c.value, 0 "
-            "FROM sensitivity_names n, json_each(?2) c WHERE n.item_id = ?1",
+            f"INSERT INTO {RETIRED}(lookup_key, class, reverse) SELECT n.lookup_key, c.value, 0 "
+            "FROM sensitivity_names n, json_each(?2) c WHERE n.item_id = ?1 "
+            "ON CONFLICT(lookup_key, class, reverse) DO UPDATE SET assessed = 0",
             (item, json.dumps(sorted(classes))),
         )
         # A reverse claim made whatever answers to its name a citer of this item: the removal must not release it.
         tx.execute(
-            f"INSERT OR IGNORE INTO {RETIRED}(lookup_key, class, reverse) SELECT k.lookup_key, c.value, 1 "
-            "FROM sensitivity_claims k, json_each(?2) c WHERE k.stater = ?1 AND k.reverse = 1",
+            f"INSERT INTO {RETIRED}(lookup_key, class, reverse) SELECT k.lookup_key, c.value, 1 "
+            "FROM sensitivity_claims k, json_each(?2) c WHERE k.stater = ?1 AND k.reverse = 1 "
+            "ON CONFLICT(lookup_key, class, reverse) DO UPDATE SET assessed = 0",
             (item, json.dumps(sorted(classes))),
+        )
+    if sensitivity_classes.UNKNOWN in classes:
+        label, inherited = tx.execute(
+            "SELECT label, NOT EXISTS(SELECT 1 FROM sensitivity_support WHERE item_id = ?1 AND class = ?2 "
+            f"AND basis = '{OWN}') FROM sensitivity_items WHERE item_id = ?1",
+            (item, sensitivity_classes.UNKNOWN),
+        ).fetchone()
+        tx.execute(
+            f"INSERT OR REPLACE INTO {RETIRED_UNKNOWN}(lookup_key, reverse, item, label, inherited) "
+            "SELECT lookup_key, 0, ?2, ?3, ?4 FROM sensitivity_names WHERE item_id = ?1 "
+            "UNION SELECT lookup_key, 1, ?2, ?3, ?4 FROM sensitivity_claims WHERE stater = ?1 AND reverse = 1",
+            (item, _item_label(tx, key), label, inherited),
         )
     _drop_edges(batch, "target = ?1 OR citer = ?1 OR stater = ?1", (item,))
     for table, column in (("sensitivity_claims", "stater"), ("sensitivity_names", "item_id"),
@@ -752,10 +803,19 @@ def _derive_page(batch: _Batch, rules: ClaimRules, held: frozenset[str], path: s
     if frontmatter is not None:
         claims = {**frontmatter_claims(rules, frontmatter), **parent_claims(path, frontmatter), **claims}
     _set_claims(batch, item, claims)
-    _set_own(batch, item, own_classes(frontmatter, held))
+    own = own_classes(frontmatter, held)
+    _set_own(batch, item, own)
     tx.execute(
-        "UPDATE sensitivity_items SET content = ? WHERE item_id = ?", (hashlib.sha256(body).hexdigest(), item),
+        "UPDATE sensitivity_items SET content = ?, label = ? WHERE item_id = ?",
+        (hashlib.sha256(body).hexdigest(), _unreadable_label(frontmatter, own), item),
     )
+
+
+def _unreadable_label(frontmatter: Mapping[str, Any] | None, own: tuple[str, ...]) -> str | None:
+    """The JSON of the own `sensitivity` value when that value is what cannot be read, else None."""
+    if sensitivity_classes.UNKNOWN not in own or not frontmatter or sensitivity_classes.FIELD not in frontmatter:
+        return None
+    return json.dumps(frontmatter[sensitivity_classes.FIELD], default=str)
 
 
 def stored_page_source(tx: sqlite3.Connection) -> Callable[[str], bytes | None]:
@@ -1299,9 +1359,9 @@ def retired_rows(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (RETIRED,)).fetchone() is None:
         return []
     return [
-        {"lookup_key": key, "class": cls, "reverse": reverse}
-        for key, cls, reverse in conn.execute(
-            f"SELECT lookup_key, class, reverse FROM {RETIRED} ORDER BY lookup_key, class, reverse",
+        {"lookup_key": key, "class": cls, "reverse": reverse, "assessed": bool(given)}
+        for key, cls, reverse, given in conn.execute(
+            f"SELECT lookup_key, class, reverse, assessed FROM {RETIRED} ORDER BY lookup_key, class, reverse",
         )
     ]
 
@@ -1660,40 +1720,82 @@ def claims_naming_nothing(conn: sqlite3.Connection, limit: int) -> list[dict[str
 #: The lead of the lookup keys that a ref or an exact path answers to (`REF_KEY`, `PATH_KEY`). Nobody can type it,
 #: so a listed name drops it and an assessment matches the name with and without it.
 _UNTYPED = "\x00"
-#: The refusal of an assessment that names no retired name that holds the unknown marker.
+#: The refusal of an assessment of a name that no removed item with an unreadable label left.
 NOT_LISTED_CODE = "RETIRED_NAME_NOT_LISTED"
 
 
-def retired_unreadable_names(conn: sqlite3.Connection, limit: int) -> list[dict[str, Any]]:
-    """The first `limit` retired names and claims that hold the unknown marker, most citers first.
+def _takers(conn: sqlite3.Connection, key: str, reverse: int) -> list[int]:
+    """The items that take classes from a retired name directly: the staters of a claim on a retired name
+    (`reverse` 0), or the items that answer to a retired claim (`reverse` 1)."""
+    return [row[0] for row in conn.execute(
+        "SELECT item_id FROM sensitivity_names WHERE lookup_key = ?" if reverse else
+        "SELECT DISTINCT stater FROM sensitivity_claims WHERE lookup_key = ? AND reverse = 0",
+        (key,),
+    )]
 
-    `citers` counts the items that take classes from the name directly: those that claim a retired name, and those
-    that answer to a retired claim. The owner assesses a name, as listed, with `assess_retired`.
+
+def retired_unreadable_items(conn: sqlite3.Connection, limit: int) -> list[dict[str, Any]]:
+    """The first `limit` removed items that left a name with the unknown marker, each with the names it left.
+
+    An entry gives the item as the owner reads it, `label`, its own `sensitivity` value as written when that value
+    could not be read (else None), and `inherited`, true when it held the marker only through an item it cited. Each
+    name gives `citers`, the items that take classes from it directly, and `assessed`: None while the name holds the
+    marker, else the latest assessment's classes, caller and time. Entries and names that hold the marker list first.
+    The owner assesses a name, as listed, with `assess_retired`.
     """
     if not owner_tables_present(conn):
         return []
-    rows = conn.execute(
-        "SELECT r.lookup_key, (CASE WHEN MIN(r.reverse) = 0 THEN (SELECT COUNT(DISTINCT c.stater) "
-        "FROM sensitivity_claims c WHERE c.lookup_key = r.lookup_key AND c.reverse = 0) ELSE 0 END) "
-        "+ (CASE WHEN MAX(r.reverse) = 1 THEN (SELECT COUNT(*) FROM sensitivity_names n "
-        "WHERE n.lookup_key = r.lookup_key) ELSE 0 END) AS citers "
-        f"FROM {RETIRED} r WHERE r.class = ? GROUP BY r.lookup_key ORDER BY citers DESC, r.lookup_key LIMIT ?",
-        (sensitivity_classes.UNKNOWN, limit),
-    ).fetchall()
-    return [{"name": key.removeprefix(_UNTYPED), "citers": citers} for key, citers in rows]
+    unknown = sensitivity_classes.UNKNOWN
+    marked = set(conn.execute(f"SELECT lookup_key, reverse FROM {RETIRED} WHERE class = ?", (unknown,)).fetchall())
+    latest = {(key, reverse): (seq, {"classes": json.loads(classes), "by": actor, "at": at})
+              for seq, key, reverse, classes, actor, at in conn.execute(
+                  f"SELECT seq, lookup_key, reverse, assessed, actor, at FROM {ASSESSMENTS} WHERE seq IN "
+                  f"(SELECT MAX(seq) FROM {ASSESSMENTS} GROUP BY lookup_key, reverse)")}
+    left: dict[tuple[str, int], list[tuple[str | None, str | None, bool | None]]] = {}
+    for key, reverse, item, label, inherited in conn.execute(
+        f"SELECT lookup_key, reverse, item, label, inherited FROM {RETIRED_UNKNOWN}",
+    ):
+        left.setdefault((key, reverse), []).append((item, label, bool(inherited)))
+    # One entry per removed item, and one name per spelling the owner types: a name merges its typed and untyped keys.
+    entries: dict[tuple[str | None, str | None, bool | None], dict[str, dict[str, Any]]] = {}
+    for key, reverse in marked | latest.keys():
+        held, (seq, assessment) = (key, reverse) in marked, latest.get((key, reverse), (0, None))
+        citers = len(_takers(conn, key, reverse))
+        for source in left.get((key, reverse), [(None, None, None)]):
+            spelled = key.removeprefix(_UNTYPED)
+            name = entries.setdefault(source, {}).setdefault(
+                spelled, {"name": spelled, "citers": 0, "held": False, "seq": 0, "assessed": None})
+            name["citers"] += citers
+            name["held"] |= held
+            if seq > name["seq"]:
+                name["seq"], name["assessed"] = seq, assessment
+    listed = []
+    for (item, label, inherited), names in entries.items():
+        ordered = sorted(names.values(), key=lambda name: (not name["held"], -name["citers"], name["name"]))
+        listed.append({
+            "item": item,
+            "label": None if label is None else json.loads(label),
+            "inherited": inherited,
+            "names": [{"name": name["name"], "citers": name["citers"],
+                       "assessed": None if name["held"] else name["assessed"]} for name in ordered],
+        })
+    listed.sort(key=lambda entry: (all(name["assessed"] is not None for name in entry["names"]),
+                                   -sum(name["citers"] for name in entry["names"]), entry["item"] or ""))
+    return listed[:limit]
 
 
 def assess_retired(root: Path, assessed: Mapping[str, object]) -> None:
-    """Set the classes of retired names that hold the unknown marker, as the owner assessed them.
+    """Set the classes of retired names that removed items with an unreadable label left, as the owner assessed them.
 
-    `assessed` maps a name as `retired_unreadable_names` lists it to the classes that the removed item held, an empty
-    list for none. The marker goes and the assessed classes take its place; a known class retired under the name
-    stays. Each item that takes classes from the name holds the assessed classes in this transaction, and a recheck
-    lifts the marker after it, so no citer is released before it holds them. Only the unrestricted owner may
-    assess, since an empty list releases the name's citers. A refusal writes nothing.
+    `assessed` maps a name as `retired_unreadable_items` lists it to the classes that the removed item held, an empty
+    list for none. The assessed classes replace the unknown marker, or an earlier assessment's classes; a class that a
+    removal retired under the name stays. Each item that takes classes from the name holds the assessed classes in
+    this transaction, and a recheck drops what the name no longer gives after it, so no citer is released before it
+    holds them. Each assessment appends a row to `ASSESSMENTS`. Only the unrestricted owner may assess, since an
+    empty list releases the name's citers. A refusal writes nothing.
     """
-    from ..governance import egress
-    from . import availability
+    from ..governance import egress, principal
+    from . import availability, write
 
     if egress.caller_restricted(root):
         raise sensitivity_classes.SensitivityError(
@@ -1706,40 +1808,61 @@ def assess_retired(root: Path, assessed: Mapping[str, object]) -> None:
         # File mode keeps no lineage, so no name is retired.
         raise _not_listed(next(iter(classes), ""))
     unknown = sensitivity_classes.UNKNOWN
+    actor, at = principal.effective_principal().audience_id, write.timestamp()
     with writer.handle.transaction() as tx:
         if not owner_tables_present(tx):
             raise _not_listed(next(iter(classes), ""))
         batch = _Batch(tx)
         for name, assigned in classes.items():
-            found = tx.execute(
-                f"SELECT lookup_key, reverse FROM {RETIRED} WHERE lookup_key IN (?, ?) AND class = ?",
-                (name, _UNTYPED + name, unknown),
-            ).fetchall()
+            spellings = (name, _UNTYPED + name)
+            found = sorted(set(tx.execute(
+                f"SELECT lookup_key, reverse FROM {RETIRED} WHERE lookup_key IN (?1, ?2) AND class = ?3 "
+                f"UNION SELECT lookup_key, reverse FROM {ASSESSMENTS} WHERE lookup_key IN (?1, ?2)",
+                (*spellings, unknown),
+            ).fetchall()))
             if not found:
                 raise _not_listed(name)
             for key, reverse in found:
+                # What this assessment replaces: the marker and an earlier assessment's classes, never a removal's.
+                prior = {row[0] for row in tx.execute(
+                    f"DELETE FROM {RETIRED} WHERE lookup_key = ? AND reverse = ? AND (assessed = 1 OR class = ?) "
+                    "RETURNING class",
+                    (key, reverse, unknown),
+                )}
                 tx.executemany(
-                    f"INSERT OR IGNORE INTO {RETIRED}(lookup_key, class, reverse) VALUES (?, ?, ?)",
+                    f"INSERT OR IGNORE INTO {RETIRED}(lookup_key, class, reverse, assessed) VALUES (?, ?, ?, 1)",
                     [(key, cls, reverse) for cls in assigned],
                 )
-                tx.execute(f"DELETE FROM {RETIRED} WHERE lookup_key = ? AND class = ? AND reverse = ?",
-                           (key, unknown, reverse))
-                takers = [row[0] for row in tx.execute(
-                    "SELECT item_id FROM sensitivity_names WHERE lookup_key = ?" if reverse else
-                    "SELECT DISTINCT stater FROM sensitivity_claims WHERE lookup_key = ? AND reverse = 0",
-                    (key,),
-                )]
-                for item in takers:
+                tx.execute(
+                    f"INSERT INTO {ASSESSMENTS}(lookup_key, reverse, prior, assessed, actor, at) VALUES (?, ?, ?, ?, ?, ?)",
+                    (key, reverse, json.dumps(sorted(prior)), json.dumps(sorted(assigned)), actor, at),
+                )
+                dropped = prior - set(assigned)
+                for item in _takers(tx, key, reverse):
                     _take(batch, item, assigned)
-                _recheck_later(tx, [(item, unknown) for item in takers])
+                    _recheck_later(tx, [(item, cls) for cls in dropped & _classes(tx, item)])
         _finish(batch)
 
 
 def _not_listed(name: str) -> sensitivity_classes.SensitivityError:
     return sensitivity_classes.SensitivityError(
         NOT_LISTED_CODE,
-        f"{name!r} is no name that a removed item with an unreadable label left; memory_settings lists those under "
-        "sensitivity_lineage as retired_unreadable_name_items")
+        f"no removed item with an unreadable label left the name {name!r}; memory_settings lists the names that such "
+        "items left under sensitivity_lineage as retired_unreadable_items")
+
+
+def assessments(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """Every owner assessment of a retired name, oldest first, for the export that a rollback writes beside the audit
+    trail."""
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (ASSESSMENTS,)).fetchone() is None:
+        return []
+    return [
+        {"lookup_key": key, "reverse": reverse, "prior": json.loads(prior), "assessed": json.loads(given),
+         "actor": actor, "at": at}
+        for key, reverse, prior, given, actor, at in conn.execute(
+            f"SELECT lookup_key, reverse, prior, assessed, actor, at FROM {ASSESSMENTS} ORDER BY seq",
+        )
+    ]
 
 
 def compare_with_fresh(root: Path, limit: int = 20) -> dict[str, Any]:
@@ -1771,7 +1894,8 @@ def compare_with_fresh(root: Path, limit: int = 20) -> dict[str, Any]:
         conn.execute("CREATE TEMP TABLE store_meta(key TEXT PRIMARY KEY, value TEXT)")
         conn.execute("CREATE TEMP TABLE scope_set_queue(path TEXT PRIMARY KEY)")
         conn.execute(
-            f"INSERT INTO temp.{RETIRED}(lookup_key, class, reverse) SELECT lookup_key, class, reverse FROM main.{RETIRED}",
+            f"INSERT INTO temp.{RETIRED}(lookup_key, class, reverse, assessed) "
+            f"SELECT lookup_key, class, reverse, assessed FROM main.{RETIRED}",
         )
         rebuild(conn, root)
         while rows := row_debt(conn, TICK_ITEMS):
@@ -1924,7 +2048,7 @@ def owner_view(root: Path, limit: int = 20) -> dict[str, Any] | None:
             "revision": stamp(conn, PAGES_STAMP),
             "waiting_for_indexing": None if pending.unsettled is not None else len(pending.withheld),
             "unreadable_label_items": unreadable,
-            "retired_unreadable_name_items": retired_unreadable_names(conn, limit),
+            "retired_unreadable_items": retired_unreadable_items(conn, limit),
             "claims_naming_nothing_items": claims_naming_nothing(conn, limit),
         }
 
@@ -1949,7 +2073,7 @@ def owner_sentence(view: Mapping[str, Any]) -> str | None:
     listed, repair = "the labels", ""
     if view["retired_unreadable_names"]:
         listed = "the labels, and the names that removed items with such a label left,"
-        repair = (' The owner sets the classes of each listed name with memory_settings change '
+        repair = (' The owner sets the classes of each listed name with a memory_settings change of its own, '
                   '{"sensitivity_lineage": {"<name>": ["<class>"]}}, or an empty list for none.')
     return ("Some items are withheld from connectors because their sensitivity cannot be decided yet: "
             f"{' and '.join(causes)}; memory_settings lists {listed} under sensitivity_lineage.{repair}")

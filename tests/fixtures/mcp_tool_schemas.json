@@ -989,7 +989,7 @@
       "properties": {
         "change": {
           "type": "object",
-          "description": "Settings to change, by name, such as {\"involvement\": \"light\"}. Only when the person asks."
+          "description": "Settings to change, by name, such as {\"involvement\": \"light\"}; sensitivity_lineage goes in a change of its own. Only when the person asks."
         },
         "reset": {
           "items": {

@@ -3,7 +3,9 @@
 It is the client class of a chat client that has MCP tools and the skill text but no hook surface, which is
 where an incident can happen that the Claude Code plugin's hooks would have prevented. The agent's instructions
 are the arm's Exomem skill files (the replay suite's, from the arm's scaffold) followed by the arm's server
-instructions, and nothing is injected before the turn. The server is the arm's own (``isolation.mcp_server``) on
+instructions, and nothing is injected before the turn. With ``skills=False`` (the ``openai-mcp`` client) the
+instructions are the arm's server instructions alone: a chat client that loads no skills of its own and sees
+only what the MCP server serves. The server is the arm's own (``isolation.mcp_server``) on
 the unit's own vault, so a tool call reaches nothing else. A case that names ``"transport": "http"`` is served as
 the Claude actor's is (``server.loopback_mcp``: the product's sign-in, one verified owner session), and this actor
 connects with the SDK's streamable-HTTP client, as a chat client does; only that session can hand a file's bytes
@@ -296,6 +298,7 @@ def play(
     arm_env: Mapping[str, str] | None = None,
     withhold: dict | None = None,
     mint: Callable[[dict], str] | None = None,
+    skills: bool = True,
 ) -> dict:
     """Run the case's session on the seeded vault; returns it as ``__main__.play_claude`` documents.
 
@@ -307,16 +310,21 @@ def play(
     http one; the follow-up's does not.
 
     The skill files are read at run time from the arm that is run, and ``server_instructions`` come from its
-    own server, so neither can drift from what the arm's users have.
+    own server, so neither can drift from what the arm's users have. ``skills=False`` leaves the skill files out:
+    the instructions are ``server_instructions`` as the server sends them.
     """
-    # The repository's own skill reader, so this actor and the import-guidance suites show the same text.
-    from import_guidance.runner import skill_text
-    from import_guidance.scripted_replies import REPLAY_SUITE
+    if skills:
+        # The repository's own skill reader, so this actor and the import-guidance suites show the same text.
+        from import_guidance.runner import skill_text
+        from import_guidance.scripted_replies import REPLAY_SUITE
 
-    instructions = (
-        f"{skill_text(arm, REPLAY_SUITE)}\n\n# Exomem server instructions\n\n{server_instructions}"
-    )
+        instructions = (
+            f"{skill_text(arm, REPLAY_SUITE)}\n\n# Exomem server instructions\n\n{server_instructions}"
+        )
+    else:
+        instructions = server_instructions
     record["instructions_chars"] = len(instructions)
+    record["skill_text"] = skills
     http = case.get("transport", "stdio") == "http"
     record["transport"] = "http" if http else "stdio"
     if http and mint is None:

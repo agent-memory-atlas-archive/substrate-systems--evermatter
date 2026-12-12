@@ -7,7 +7,8 @@ The cluster SHALL carry all pod traffic between nodes through flannel's `wiregua
 #### Scenario: A request crosses nodes
 
 - **WHEN** the gateway on the server forwards a request to a cell on an agent
-- **THEN** a capture on the private link shows only UDP to flannel's WireGuard port and host-network traffic to the API server (6443) and kubelet (10250), with no VXLAN packet and no plaintext HTTP
+- **THEN** a capture on the private link of the packets between the two nodes' private addresses shows only UDP to flannel's WireGuard port and host-network traffic to the API server (6443) and kubelet (10250), with no VXLAN packet and no plaintext HTTP
+- **AND** a capture inside the tunnel of the packets between the gateway's and the cell's pod IPs holds the request
 
 #### Scenario: A node sends VXLAN
 
@@ -48,5 +49,5 @@ The backend SHALL change only through a reviewed configuration change, run in an
 
 #### Scenario: Rollback
 
-- **WHEN** the operator reverts the backend change in a window
+- **WHEN** a new reviewed commit sets the backend back to `vxlan` and the operator runs it in a window
 - **THEN** pod traffic between nodes runs over VXLAN again, and the rehearsal has already run the same steps on the pinned K3s version

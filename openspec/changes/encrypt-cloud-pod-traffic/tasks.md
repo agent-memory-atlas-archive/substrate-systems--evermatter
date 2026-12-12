@@ -6,8 +6,8 @@
 
 ## 2. Production
 
-- [ ] 2.1 In an operator window, merge and run the commit that sets `wireguard-native`, before the first agent joins. When the signing cap of `make-cloud-cells-operator-resistant` task 4.8 is ready, apply it in the same window. Evidence: the outcome checks from 1.3, recorded from the live cluster, and a recall on a live cell.
-- [ ] 2.2 When the first agent joins, capture a gateway request to a cell on that agent on the private link. Evidence: the capture summary holds only WireGuard UDP to the flannel port and host-network traffic on 6443 and 10250, with no 8472 and no plaintext HTTP.
+- [ ] 2.1 In an operator window, merge and run the commit that sets `wireguard-native`, before the first agent joins. In the same window, set the signing cap of `make-cloud-cells-operator-resistant` task 4.8, `k3s_cluster_signing_duration: 1h`, in the operator's inventory group variables, as design D4 says. Evidence: the outcome checks from 1.3, recorded from the live cluster, and a recall on a live cell.
+- [ ] 2.2 When the first agent joins, capture a gateway request to a cell on that agent. Capture on the private link only the packets between the two nodes' private addresses, and inside the tunnel only the packets between the gateway's and the cell's pod IPs. The filters keep the control database and Tang traffic on the same private subnet out of the evidence. Evidence: the link capture holds only WireGuard UDP to the flannel port and host-network traffic on 6443 and 10250, with no 8472 and no plaintext HTTP, and the tunnel capture holds the request.
 
 ## 3. Claims
 

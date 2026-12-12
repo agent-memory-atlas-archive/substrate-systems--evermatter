@@ -141,6 +141,13 @@ This narrows the bootstrap sentence of "Collection store snapshots are consisten
 - **AND** recovery resumes publication before admission, including when the replica already carries the installed instance
 - **AND** the store finishes the create without replacing the live store or losing the first row
 
+#### Scenario: An adopter stops after moving the previous replica aside
+
+- **WHEN** a routine create is pending and the replica name is absent between the two renames
+- **THEN** recovery requires a ready publication for the installed adoption head and proof of the recorded predecessor
+- **AND** the publisher verifies the workspace and displaced predecessor before installing the verified stage or restoring the predecessor
+- **AND** takeover validates the resulting replica before admitting the store
+
 #### Scenario: A crash during the marker replacement
 
 - **WHEN** the service stops while it replaces the marker

@@ -416,18 +416,17 @@ def _adoption_entry(instance, parent, meta):
     }
 
 
-def installed_create(conn, local, staged, raw_marker, token):
-    """Prove an interrupted install on either side of publishing its new instance, before reporting the head."""
-    source = staged.metadata
+def installed_create(conn, facts, staged):
+    """Prove an interrupted install before recovery touches the replica or reports the new instance."""
+    local, raw_marker, token = facts["local"], facts["raw_marker"], facts["token"]
+    meta = legacy_originals.metadata(conn)
+    source = meta if staged is None else staged.metadata
     intent = source.get(authority.PENDING_CREATE)
     if (local is None or intent is None or not _kept_create(intent, raw_marker)
             or local.store_id != source[schema.META_STORE_ID]
             or local.commit_seq != int(source[schema.META_COMMIT_SEQ])
             or local.head_hash != source.get(schema.META_STORE_HEAD_HASH)):
         return False
-    keys = (authority.PENDING_CREATE, schema.META_LINEAGE, schema.META_LAST_PUBLISHED_REPLICA_SHA256,
-            schema.META_PENDING_REPLICA_PUBLICATION, schema.META_LEASE_EPOCH)
-    meta = dict(conn.execute("SELECT key,value FROM store_meta WHERE key IN (?,?,?,?,?)", keys))
     if meta.get(authority.PENDING_CREATE) != intent:
         return False
     try:
@@ -437,6 +436,19 @@ def installed_create(conn, local, staged, raw_marker, token):
         pending = json.loads(meta.get(schema.META_PENDING_REPLICA_PUBLICATION, "null"))
         digest = meta.get(schema.META_LAST_PUBLISHED_REPLICA_SHA256)
         installed_digests = replica.installed_digests(digest, pending)
+        if staged is None:
+            # With no canonical leaf, only the ready swap at this exact adoption head can restore it.
+            # The publisher still verifies the workspace, predecessor digest and staged bytes.
+            recorded = facts["recorded"]
+            return (recorded is not None and facts["local_relation"] in {"same", "ancestor"}
+                    and recorded.store_id == local.store_id == facts["marker"]["store_id"]
+                    and recorded.instance_id != local.instance_id and len(lineage) >= 2
+                    and any(entry["instance_id"] == recorded.instance_id for entry in lineage[:-1])
+                    and lineage[-1] == _adoption_entry(local.instance_id, lineage[-2]["instance_id"], meta)
+                    and digest is not None and pending is not None and pending["phase"] == "ready"
+                    and pending["store_id"] == local.store_id and pending["instance_id"] == local.instance_id
+                    and pending["commit_seq"] == local.commit_seq and pending["head_hash"] == local.head_hash
+                    and pending["lease_epoch"] == meta[schema.META_LEASE_EPOCH])
     except (KeyError, TypeError, ValueError):
         return False
     if local.instance_id != source[schema.META_INSTANCE_ID]:

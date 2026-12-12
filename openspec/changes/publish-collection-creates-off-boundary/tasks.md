@@ -70,8 +70,8 @@ Write each step's test first where the step changes logic that branches.
 
 ## 5. Measure on a production-sized store
 
-- [ ] 5.1 With the released package, on a disposable store of production size and under host load, run a routine create. Compare all bounds from the Records load target before and after the write change, on the same generated fixtures. Measure the request's whole hold and the cutover's hold under the vault boundary, each split into its parts. Measure the copy time, snapshot lifetime, log growth rate, read latency and stop hold. Record simultaneous vaults, combined log growth and available space. Keep the numbers in private evidence.
-      Verify: other writes commit during the copy, and the copy finishes well within the ceiling. The record states whether each hold stayed below the mutation timeout. The public record states only these outcomes.
+- [ ] 5.1 Before release, run a routine create with the candidate on a disposable store of production size under host load. Repeat with the released package. Compare all bounds from the Records load target before and after the write change, on the same generated fixtures. Measure the request's whole hold and the cutover's hold under the vault boundary, each split into its parts. Measure the copy time, snapshot lifetime, log growth rate, read latency and stop hold. Record simultaneous vaults, combined log growth, stage space and the available space above the deployment reserve per volume. Check the observed peak and the sum at the copy ceiling against that budget. Keep the numbers in private evidence.
+      Verify: both disk estimates fit before release, other writes commit during the copy, and the copy finishes well within the ceiling. The record states whether each hold stayed below the mutation timeout. The public record states only these outcomes.
 - [ ] 5.2 Change the ceiling if the copy did not finish well within it. If a hold did not stay below the mutation timeout, open the follow-up that the design's Risks section names.
       Verify: the ceiling's value and basis are in the code comment, and any follow-up exists.
 

@@ -1683,8 +1683,8 @@ def test_a_resent_create_does_not_hold_the_vault(service, monkeypatch):
     assert attempts == []
 
 
-@pytest.mark.parametrize("published_first", [False, True])
-def test_an_adopter_finishes_a_routine_create(service, monkeypatch, tmp_path, published_first):
+@pytest.mark.parametrize("lost_after", ["install", "displace", "publish"])
+def test_an_adopter_finishes_a_routine_create(service, monkeypatch, tmp_path, lost_after):
     """Defect: a replica published while a create was pending carries its intent, so an adopter or a restore
     refused it, or cleared the intent and admitted the collection without ever routing it."""
     root = service.root
@@ -1725,9 +1725,26 @@ def test_an_adopter_finishes_a_routine_create(service, monkeypatch, tmp_path, pu
 
         publish = replica.publish_replica
 
+        if lost_after == "displace":
+            rename = replica._Publisher.rename
+
+            def lose_target(publisher, file, leaf, **kwargs):
+                if leaf == connection.STORE_FILENAME:
+                    raise OSError("the interrupted process cannot finish the swap")
+                result = rename(publisher, file, leaf, **kwargs)
+                if "replica-aside" in leaf:
+                    raise OSError("the previous replica has moved aside")
+                return result
+
+            interrupted.setattr(replica._Publisher, "rename", lose_target)
+
         def no_report(*args, **kwargs):
-            if published_first:
-                assert publish(*args, **kwargs).status == "published"
+            if not installed_copy.is_set() and lost_after != "install":
+                result = publish(*args, **kwargs)
+                if lost_after == "displace":
+                    assert result.status == "retry_pending" and not replica.replica_path(root).exists()
+                else:
+                    assert result.status == "published"
             installed_copy.set()
             return replica.PublicationResult("retry_pending", reason="publication interrupted", stopped=True)
 
@@ -1739,6 +1756,8 @@ def test_an_adopter_finishes_a_routine_create(service, monkeypatch, tmp_path, pu
         finally:
             with suppress(OpError):
                 first.stop()
+    if lost_after == "displace":
+        assert not replica.replica_path(root).exists()
 
     adopter = adopt()
     try:

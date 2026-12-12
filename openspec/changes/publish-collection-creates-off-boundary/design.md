@@ -198,10 +198,12 @@ An adopter or a restore therefore also accepts a replica that carries a routine 
 
 Accepting the replica is not enough, because `takeover._restamp` deletes the intent on every adoption and continuation in place. Without the intent, ownership would admit the collection with no cutover, so `_require_create_file_ownership` would never run. The marker would also never gain the collection's entry, and `replica.file_writer_marker` would never relax the file fence again. So `_restamp` keeps a routine create's intent when the marker is the intent's expected marker. It still clears the intent when the marker is the intent's target, as today, and it still deletes the publication keys.
 
-A restart can find the newly installed instance before the coordinator has received its first head. The ordinary takeover checks still apply. The current epoch can match only for the same installed instance with proof of its own swap. A later epoch always refuses. Under the boundary, recovery checks the store, head, exact routine intent and expected marker. It requires one of two proofs.
+A restart can find the newly installed instance before the coordinator has received its first head. The ordinary takeover checks still apply. The current epoch can match only for the same installed instance with proof of its own swap. A later epoch always refuses. Under the boundary, recovery checks the store, head, exact routine intent and expected marker. The canonical replica supplies one of two proofs.
 
 1. Before publication, the live lineage extends the staged lineage by exactly the installed instance at that head. Its predecessor digest matches the staged bytes.
 2. After replacement, the staged and live instances and lineages agree. The last adoption is at this head. The published digest or the ready record binds the installed bytes.
+
+The canonical name can also be absent between the two renames. Only a ready publication of that exact installed instance, head and epoch can recover this gap. The local chain and adoption lineage must include the recorded predecessor. Recovery checks the creation receipt and runs the existing publisher only for that intent. It verifies the workspace identity, displaced predecessor and staged bytes before completing the swap. If the stage has gone, it can restore the verified predecessor. Neither outcome admits the store. A new takeover decision stages the resulting replica and requires one of the two proofs above.
 
 Recovery keeps the installed instance and uses normal publication recovery. A different intent, lineage or replica cannot use this route. The adoption's admission publication must be durable before admission, as for every adoption. It records the published head, epoch and intent digest that `_restamp` deleted. The intent names no store instance, so after admission the create is routine for the adopted tenure. The store thread then finishes it by D4 and D5.
 
@@ -297,7 +299,8 @@ The workflow that this change alters is a served create on a store whose copy ca
 
   This catches a create that commits while its row is refused or lost, a resend that cannot replay, and an answer that hides a committed write (D11).
 - **Records load target.** Compare the previous package and the candidate on the same generated fixtures under the shipped query profiles. Record every bound in the Records load target before and after the write change. Report any existing miss separately from a regression.
-- **Drill.** On a disposable store of production size, under host load, run a routine create. Measure:
+- **Disk budget.** Before release, measure the highest sustained write-ahead log growth rate per vault under the Records write load. Multiply each rate by the maximum snapshot lifetime. Sum the products for vaults that can copy together on each volume. Include the peak space for stages on that volume. Compare the total and the observed peak against free space after the deployment's reserve. Both must fit. If either exceeds that budget, reduce the exposure and repeat the drill before release. A timeout alone cannot bound the bytes written during it.
+- **Drill.** Run the candidate before release and verify the shipped package afterwards. On a disposable store of production size, under host load, run a routine create. Measure:
   - the request's whole hold under the vault boundary, with the share of its chain walks and its attempt;
   - the cutover's hold, with the share of its fence read, replica hash, manifest discovery and projection scan;
   - the outside copy's time against the ceiling, the snapshot lifetime and the write-ahead log's growth rate during it;
@@ -310,6 +313,6 @@ The workflow that this change alters is a served create on a store whose copy ca
 ## Risks
 
 - **A long outside copy holds one snapshot open.** The write-ahead log then grows until the copy ends, and the store thread defers truncation (D3). The ceiling bounds that time, and the copy stops at a lost lease or a stop. The drill measures the growth and the read latency.
-- **A host that serves several vaults adds up the growth.** Each vault's copy holds its own snapshot, so their write-ahead logs grow together on one disk. The ceiling bounds each one. If the drill shows that the sum matters, a follow-up limits concurrent copies on one host.
+- **A host that serves several vaults adds up the growth.** Each vault's copy holds its own snapshot, so their write-ahead logs grow together on one disk. The ceiling bounds the time each snapshot stays open. The disk budget accounts for simultaneous copies before release.
 - **The cutover's hold grows with the store and its declarations.** It copies nothing, but it hashes the replica, discovers manifests and can scan projection rows. If the drill shows a hold near the mutation timeout, the next steps are to trust the swap's verified digest while the installed file's identity and version are unchanged, and to move the ownership proofs before the boundary with a recheck of their inputs under it.
 - **Kept entries hold publication.** No copy can then cover the create, so the new collection refuses with `COLLECTION_STORE_PUBLICATION_HELD` until the owner deletes the entries. Other writes go on.

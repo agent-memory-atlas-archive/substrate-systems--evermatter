@@ -4297,8 +4297,12 @@ class StoreServer:
                 # Its requests reach this thread, which refuses them with what the create waits for.
                 self.pending_create = [{"collection_id": entry["collection_id"], "manifest_path": entry["manifest_path"]}
                                        for entry in intent["collections"]]
-            token = self.manager._fencing_token
-            if authority.routine_create(intent) and token is not None and self.runtime._admitted_token == token:
+            if authority.routine_create(intent):
+                # The takeover owns a new instance until admission. Bootstrap recovery would reject its predecessor.
+                if not self.runtime.reporting_ready(self.manager._fencing_token):
+                    with principal.library_scope():
+                        self.runtime._resolver()
+                    return IMPORT_IDLE_SECONDS
                 return self._cut_over(intent)
             if self.create_retry is not None and (wait := self.create_retry - time.monotonic()) > 0:
                 return wait

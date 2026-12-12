@@ -467,8 +467,13 @@ def _resolve(session, *, force=False):
                 else:
                     with connection.checked_sql(staged.reader, check):
                         staged.relation = {head: chain.head_relation(staged.reader, *head) for head in heads if head is not None}
-                action, reason = ((takeover.SYNC_PENDING, "the vault replica has not arrived")
-                                  if staged is None else takeover.decide(staged=staged, creating=creating is not None, **facts))
+                if staged is None and creating is not None and not isinstance(creating, takeover.Pending):
+                    # An interrupted swap can leave the verified predecessor in its workspace (D9).
+                    action, reason = "resume_adoption", "the missing replica needs proof of an interrupted swap"
+                elif staged is None:
+                    action, reason = takeover.SYNC_PENDING, "the vault replica has not arrived"
+                else:
+                    action, reason = takeover.decide(staged=staged, creating=creating is not None, **facts)
             if creating is not None and action not in {"admit", "resume_adoption"}:
                 if isinstance(creating, takeover.Pending):
                     return unresolved(creating)
@@ -1409,7 +1414,7 @@ def _settle(session, runtime, token, facts, staged, action, reason, check, *, un
     """Under the boundary: revalidate cheaply what the decision read, then apply it."""
     if action == "resume_adoption":
         with closing(connection.open_head_reader(session.path)) as conn:
-            if not takeover.installed_create(conn, facts["local"], staged, facts["raw_marker"], token):
+            if not takeover.installed_create(conn, facts, staged):
                 return takeover.BUSY, "the local create does not match an interrupted adoption"
     if action == "adopt":
         from ..vault_store import availability
@@ -1449,6 +1454,20 @@ def _settle(session, runtime, token, facts, staged, action, reason, check, *, un
         if not runtime.retire_idle_handle(drain_seconds=max(0.0, until - time.monotonic())):
             return takeover.OUTLASTED, "the live store is still borrowed"
         try:
+            if action == "resume_adoption" and staged is None:
+                # Finish only the existing swap. The next resolve must stage and validate the resulting replica.
+                if takeover.replica_watch_signature(session.root) is not None:
+                    return takeover.BUSY, "the replica reappeared during recovery"
+                if not _publication_custody(session, token):
+                    return takeover.CUSTODY_LOST, session.custody_reason
+                with session.writer(token) as writer:
+                    authority.require_intent_binding(writer.connection, authority.pending_create(writer.connection))
+                    result = replica.recover_replica(session.root, writer.handle,
+                                                     authority_check=_publication_authority(session, token),
+                                                     deadline=time.monotonic() + PUBLICATION_SECONDS)
+                if result.status == "diverged":
+                    return takeover.DIVERGED, result.reason
+                return takeover.BUSY, result.reason or "verify the recovered replica"
             if action == "adopt":
                 # The installed copy has the current schema, so the manifest records its IDs first.
                 state_migration.record_collection_store_schema(

@@ -1100,6 +1100,7 @@ def test_a_fenced_import_from_a_file_with_no_identity_is_refused_by_name(served,
 
     with request_scope(OWNER):
         owned = record_memory(served, "import", collection=CID, import_request=start)
+    # Old debt, also before class policies: under an armed connector boundary the start's status reads partial.
     assert (owned["source_ref"], owned["error"]) == (tides, None)  # the owner's start binds a job from the file
 
 
@@ -1124,3 +1125,29 @@ def test_a_fenced_append_that_cites_a_source_with_no_identity_is_refused_by_name
         writer.append_record(CID, item={"title": "Harbour follow-up"}, item_key=FOLLOW_UP, sources=(scan,),
                              why="capture")
     assert refused.value.code == "SOURCE_IDENTITY_REQUIRED"
+
+
+def test_a_fenced_bulk_row_that_cites_a_source_with_no_identity_is_rejected_by_name(served, writer, tmp_path, monkeypatch):  # noqa: F811
+    """Defect: a fenced writer's bulk upsert whose row cites a Source with no memory identity is refused whole as
+    "collection was not found", which names neither the row, the cause nor the fix."""
+    from granted_writer import grant_writer
+    from test_collection_store_writer import CID
+
+    from evermatter.governance.principal import OWNER_AUDIENCE
+    from evermatter.record_memory import record_memory
+
+    restrict_external(served, HEALTH)
+    recorder = grant_writer(served, tmp_path, monkeypatch, writable_paths=["Records/**"],
+                            capture_paths=["Knowledge Base/Records/Inbox"], protected=[SCOPE_ID],
+                            assign_public_vocabulary=True)(OWNER_AUDIENCE)
+    scan = "Knowledge Base/Sources/Clinic Scan.md"
+    commit(writer, {scan: note("title: Clinic Scan\ntype: source\n")})
+    settle_lineage(served, writer)
+    # A fenced writer's own inspect guards only the rows it can read, so the guard comes from the owner.
+    with request_scope(OWNER):
+        guard = writer.inspect_collection(CID)["lifecycle_guards"]["expected_container_hash"]
+
+    with request_scope(recorder):
+        result = record_memory(served, "bulk_upsert", collection=CID, rows=[{"item": {"title": "Harbour follow-up"}}],
+                               source=scan, on_reject="skip", why="capture", expected_container_hash=guard)
+    assert [(row["outcome"], row["code"]) for row in result["rows"]] == [("rejected", "SOURCE_IDENTITY_REQUIRED")]

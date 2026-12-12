@@ -140,7 +140,7 @@ Under a class policy, an item whose effective classes the store cannot prove at 
 #### Scenario: A restricted write that cites a file with no identity
 
 - **WHEN** a caller from whom a class policy withholds anything imports from, or cites, a file with no memory identity
-- **THEN** the write refuses at once with a non-retryable error that names the fix, and the owner's write of the same file still commits with its rows withheld from filtering callers
+- **THEN** the write, or in a bulk upsert each row that cites the file, refuses at once with a non-retryable error that names the fix, and the owner's write of the same file still commits with its rows withheld from filtering callers
 
 #### Scenario: A page whose YAML an outside edit broke
 

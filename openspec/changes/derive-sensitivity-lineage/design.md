@@ -70,7 +70,7 @@ Owed rows in another collection do not count against the write's limit. They sto
 
 These write paths give the retry outcome: Records appends, updates, deletes and bulk upserts through the collection writer, and an import start. An import job pauses host-locally as `store_unavailable` with the code `IMPORT_LINEAGE_PENDING`, its status names the lineage wait, and a later tick resumes it. Its continuation refuses with that retryable code. Collection create and migration recovery keep the content-free refusal: a created collection holds no rows yet. The projection sweep keeps it too, and skips that one collection.
 
-A row read from, or citing, a file with no memory identity has unknown classes, so a caller from whom a class policy withholds anything can never write it, and no retry helps. An import start from such a file, its continuation and batches, and a Records append or update that cites one refuse with the non-retryable `SOURCE_IDENTITY_REQUIRED`, which names the fix: the owner runs the write, or the file is saved as a Source first.
+A row read from, or citing, a file with no memory identity has unknown classes, so a caller from whom a class policy withholds anything can never write it, and no retry helps. An import start from such a file, its continuation and batches, and a Records append or update that cites one refuse with the non-retryable `SOURCE_IDENTITY_REQUIRED`, which names the fix: the owner runs the write, or the file is saved as a Source first. A bulk upsert rejects each row that cites one with the same code, as it rejects any other invalid row.
 
 ### D5. The kernel withholds what it cannot prove
 

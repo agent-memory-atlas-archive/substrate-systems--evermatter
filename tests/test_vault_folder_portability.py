@@ -189,7 +189,9 @@ def test_a_split_is_merged_into_its_canonical_spelling_and_exports(vault: Path) 
 
     preview = op_maintain_memory(vault, mode="path-variants")
     assert [split["canonical"] for split in preview["splits"]] == ["Garden"]
-    assert preview["blocked"] == [] and preview["move_count"] >= 1
+    counts = {v["name"]: v["files"] for v in preview["splits"][0]["variants"] if "files" in v}
+    assert counts == {"garden": 2}
+    assert preview["blocked"] == [] and preview["move_count"] == 1
     assert preview["folders"] == ["Knowledge Base/Evidence/garden"]
     removed = op_maintain_memory(
         vault, mode="path-variants", dry_run=False, plan_id=preview["plan_id"], why="merge the garden split"

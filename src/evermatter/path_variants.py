@@ -260,24 +260,24 @@ def _destinations(
     """Read the store's destinations in batches, then reserve both names of each pair in plan order."""
     from .move_file import _original_destination
 
-    checks: dict[str, list[str]] = {}
+    units = []
     for rel, original in candidates.items():
         rest = rel[len(split.path(name)) + 1 :]
         target = vault.respell_new_path(root, f"{split.path(split.canonical)}/{rest}", replacing=rel)
-        checks[rel] = [target]
+        unit = {"from": rel, "to": target}
         if original is not None:
-            checks[rel].append(_original_destination(rel, original, target))
-    held = view.held_pages(path for paths in checks.values() for path in paths) if view is not None else ()
-    for rel, paths in checks.items():
-        for path in paths:
+            unit["original"] = {"from": original, "to": _original_destination(rel, original, target)}
+        units.append(unit)
+    held = view.held_pages(f["to"] for unit in units for f in _members(unit)) if view is not None else ()
+    for unit in units:
+        for member in _members(unit):
+            path = member["to"]
             if path in held or os.path.lexists(root / path) or vault.vault_name_key(path) in planned:
-                yield {"path": rel, "code": "DESTINATION_TAKEN", "reason": f"{path} already exists"}
+                for source in _members(unit):
+                    yield {"path": source["from"], "code": "DESTINATION_TAKEN", "reason": f"{path} already exists"}
                 break
         else:
-            planned.update(vault.vault_name_key(path) for path in paths)
-            unit = {"from": rel, "to": paths[0]}
-            if len(paths) == 2:
-                unit["original"] = {"from": candidates[rel], "to": paths[1]}
+            planned.update(vault.vault_name_key(f["to"]) for f in _members(unit))
             yield unit
 
 
@@ -332,7 +332,8 @@ def _plan(root: Path) -> dict[str, Any]:
                         moves.append(unit)
                     else:
                         blocked.append(unit)
-                row["variants"].append({"name": name, "files": len(candidates) + len(hidden)})
+                files = len(hidden) + len(candidates) + sum(original is not None for original in candidates.values())
+                row["variants"].append({"name": name, "files": files})
             listed.append(row)
     plan_id = maintenance_jobs.plan_identity(MODE, {}, [
         *(("move", unit["from"], unit["to"]) for unit in moves),

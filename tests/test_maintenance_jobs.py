@@ -872,6 +872,15 @@ def test_a_remote_merge_of_folder_splits_runs_as_the_owners_previewed_job(server
     files = ("e.md", original.name, companion.name)
 
     async def scenario(client):
+        collision = evidence / "Garden" / companion.name
+        collision.write_text("Another page.\n")
+        handle, blocked = await _preview_job(client, {"kind": "path-variants"})
+        entries = await _receipt_entries(client, handle["run_id"])
+        assert {entry["path"] for entry in entries if entry["kind"] == "skipped"} == {
+            path.relative_to(vault).as_posix() for path in (original, companion)
+        }
+        assert blocked["receipt"]["result"]["blocked_count"] == 2
+        collision.unlink()
         handle, previewed = await _preview_job(client, {"kind": "path-variants"})
         planned = await _receipt_entries(client, handle["run_id"])
         started = await _call(client, "repair_memory", {

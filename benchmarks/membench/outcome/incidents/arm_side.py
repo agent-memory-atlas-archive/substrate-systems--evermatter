@@ -749,12 +749,16 @@ def withhold() -> dict:
 def instructions() -> dict:
     """The text the arm's own server hands every client when it connects, and its learning instruction.
 
-    The learning instruction is what a user's custom instructions hold in a client that has no ``CLAUDE.md``.
+    The learning instruction is what a user's custom instructions hold in a client that has no ``CLAUDE.md``:
+    the text setup would place at the hosted default level, or the bare learning instruction on an arm older
+    than ``user_instruction``.
     """
-    from evermatter.prominence import LEARNING_INSTRUCTION
+    from evermatter import prominence
     from evermatter.server import SERVER_INSTRUCTIONS
 
-    return {"server": SERVER_INSTRUCTIONS, "learning_instruction": LEARNING_INSTRUCTION}
+    place = getattr(prominence, "user_instruction", None)
+    text = place(prominence.default_for_surface("chatgpt")) if place else prominence.LEARNING_INSTRUCTION
+    return {"server": SERVER_INSTRUCTIONS, "learning_instruction": text}
 
 
 def sources(vault: Path) -> dict:

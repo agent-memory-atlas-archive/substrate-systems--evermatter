@@ -225,17 +225,19 @@ def _lay_instructions(monkeypatch, tmp_path: Path, case: dict) -> tuple[str, dic
     return seen["instructions"], record
 
 
-def test_a_custom_instructions_case_lays_the_arms_learning_instruction_first(monkeypatch, tmp_path: Path) -> None:
-    """A unit that dropped the learning instruction would replay a chat client without the user's custom instructions."""
+def test_a_custom_instructions_case_lays_the_arms_user_instruction_first(monkeypatch, tmp_path: Path) -> None:
+    """A unit that dropped the user's instruction would replay a chat client without its custom instructions."""
     import hashlib
 
-    from evermatter.prominence import LEARNING_INSTRUCTION
+    from evermatter import prominence
+
+    expected = prominence.user_instruction(prominence.default_for_surface("chatgpt"))
 
     case = {"id": "c", "prompt": "turn", "pass": {}, "client": "openai-mcp", "custom_instructions": True}
     laid, record = _lay_instructions(monkeypatch, tmp_path, case)
-    assert laid.startswith("# The user's custom instructions\n\n" + LEARNING_INSTRUCTION)
+    assert laid.startswith("# The user's custom instructions\n\n" + expected)
     assert "\n\n# Exomem server instructions\n\n" in laid
-    assert record["custom_instructions_sha256"] == hashlib.sha256(LEARNING_INSTRUCTION.encode()).hexdigest()
+    assert record["custom_instructions_sha256"] == hashlib.sha256(expected.encode()).hexdigest()
 
     plain, record = _lay_instructions(monkeypatch, tmp_path, {**case, "custom_instructions": False})
     assert not plain.startswith("# The user's custom instructions")

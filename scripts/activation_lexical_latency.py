@@ -44,10 +44,15 @@ Arms, contention and repeats (OpenSpec move-store-hot-paths-to-rust, group 1):
     --contention none busy1 busy2 busy4 upload2
                   background work while a shape is timed: 1, 2 or 4 busy pure-Python threads at
                   the service's GIL switch interval, or 2 threads that send generated files
-                  through the in-process upload door and count what completed or failed
+                  through the in-process upload door once at the start of each query pass
     --pairs 5     each comparison is that many A/B pairs, A the unbounded shape and B the bounded
                   one, run A,B then B,A alternately so drift lands on both. Every metric is
                   reported as min / median / max over the pairs
+
+A fresh child builds each side of a pair from the same seed. Uploads run last.
+Every timed result counts, including unavailable turns. A partial replay cannot qualify
+an engine. In the upload condition each worker must finish one upload per pass and
+overlap that pass. There is no separate cold-cache pass beside uploads.
 
 Per shape it also reports the stage's thread CPU time and voluntary context switches, and the
 time of `lexical.query` and of each of its stages (`lexical.query.admission`, `.catalogue_rows`,
@@ -55,7 +60,7 @@ time of `lexical.query` and of each of its stages (`lexical.query.admission`, `.
 records. `other` is the time left in `lexical.query` after subtracting the stages. It includes
 unit selection and SQL construction. Live calls also add other catalogue queries to that total,
 including the carry term query and its own admission check.
-A stage that a path does not run is `None`, never 0. `rss_peak_mib` is the process's peak
+A stage that a path does not run is `None`, never 0. `rss_peak_mib` is the highest child peak
 resident set. Each condition's `window` holds its UTC start and end and the host's 1-minute load
 and CPU count at both: a number measured beside other work on the host says so. Native serve share and index update cost have no native path to measure today.
 
@@ -85,6 +90,7 @@ import threading
 import time
 import urllib.parse
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, NamedTuple
@@ -438,7 +444,7 @@ class _Arm(NamedTuple):
     words: list[str]
     pages: int
     stage: Callable[[str, dict], tuple[list, str]]
-    #: Brings the catalogue level with what uploads wrote, between shapes and outside the timing.
+    #: Brings the catalogue level with what uploads wrote, between passes and outside the timing.
     settle: Callable[[], None]
     setup: dict[str, float]
     clear_term_cache: Callable[[], None] | None = None
@@ -688,22 +694,18 @@ def _store_arm(
 
 
 class _Load:
-    """Background work for the time that one shape is timed: busy threads or upload threads."""
+    """Hold busy workers across the timing or release one identical upload burst per query pass."""
 
     def __init__(self, arm: _Arm, busy: int, uploads: int, seed: int) -> None:
         self.arm, self.busy, self.uploads, self.seed = arm, busy, uploads, seed
         self.stop = threading.Event()
         self.threads: list[threading.Thread] = []
-        self.lock = threading.Lock()
         self.completed = 0
         self.failed: dict[str, int] = {}
-        self.stuck = 0
+        self.overlapping = 0
 
     def __enter__(self) -> _Load:
         self.threads = [threading.Thread(target=self._spin, daemon=True) for _ in range(self.busy)]
-        self.threads += [
-            threading.Thread(target=self._upload, daemon=True) for _ in range(self.uploads)
-        ]
         try:
             for thread in self.threads:
                 thread.start()
@@ -720,13 +722,7 @@ class _Load:
     def _stop(self) -> None:
         self.stop.set()
         for thread in self.threads:
-            if thread.ident is None:
-                continue
-            thread.join(120)
-            if thread.is_alive():
-                self.stuck += 1
-                # A late upload must finish before the caller's writer settings return.
-                print("Waiting for a slow upload or busy worker to stop", file=sys.stderr, flush=True)
+            if thread.ident is not None:
                 thread.join()
 
     def _spin(self) -> None:
@@ -736,39 +732,56 @@ class _Load:
             for _ in range(2000):
                 value = (value * 31 + 7) % 1000003
 
-    def _upload(self) -> None:
-        """Send generated files through the upload door until told to stop; count what happened."""
+    @contextlib.contextmanager
+    def burst(self, attempt: int) -> Iterator[None]:
+        if not self.uploads:
+            yield
+            return
+        ready = threading.Barrier(self.uploads + 1, timeout=120)
+        with ThreadPoolExecutor(max_workers=self.uploads) as pool:
+            sent = [
+                pool.submit(self._upload, attempt * self.uploads + index, ready)
+                for index in range(self.uploads)
+            ]
+            ready.wait()
+            start = time.perf_counter()
+            yield
+            end = time.perf_counter()
+            for future in sent:
+                began, finished, error = future.result()
+                self.overlapping += began < end and finished > start
+                if error is None:
+                    self.completed += 1
+                else:
+                    self.failed[error] = self.failed.get(error, 0) + 1
+        self.arm.settle()
+
+    def _upload(self, serial: int, ready: threading.Barrier) -> tuple[float, float, str | None]:
         from evermatter import preserve, server_transfer
         from evermatter.governance.principal import library_scope
 
+        rng = random.Random(f"{self.seed}-{serial}")
+        data = f"# Upload {serial}\n\n{' '.join(rng.choices(self.arm.words, k=UPLOAD_WORDS))}\n".encode()
         with library_scope():
-            while not self.stop.is_set():
-                # A serial that no shape repeats: the same bytes twice are one stored original.
-                serial = next(_UPLOADS)
-                rng = random.Random(f"{self.seed}-{serial}")
-                data = f"# Upload {serial}\n\n{' '.join(rng.choices(self.arm.words, k=UPLOAD_WORDS))}\n".encode()
-                try:
-                    server_transfer._preserve_under_guard(
-                        self.arm.vault,
-                        preserve.preserve_stream,
-                        scope="Harness",
-                        category="Uploads",
-                        filename=f"upload-{serial:06d}.md",
-                        stream=io.BytesIO(data),
-                        description=None,
-                        max_bytes=len(data),
-                        raw_protection=False,
-                        media_pending=True,
-                        diarize=None,
-                    )
-                    outcome = None
-                except Exception as error:  # noqa: BLE001 - counted and reported, never silent
-                    outcome = getattr(error, "code", type(error).__name__)
-                with self.lock:
-                    if outcome is None:
-                        self.completed += 1
-                    else:
-                        self.failed[str(outcome)] = self.failed.get(str(outcome), 0) + 1
+            ready.wait()
+            started = time.perf_counter()
+            try:
+                server_transfer._preserve_under_guard(
+                    self.arm.vault,
+                    preserve.preserve_stream,
+                    scope="Harness",
+                    category="Uploads",
+                    filename=f"upload-{serial:06d}.md",
+                    stream=io.BytesIO(data),
+                    description=None,
+                    max_bytes=len(data),
+                    raw_protection=False,
+                    media_pending=True,
+                    diarize=None,
+                )
+            except Exception as error:  # noqa: BLE001 - all failed attempts disqualify the measurement
+                return started, time.perf_counter(), str(getattr(error, "code", type(error).__name__))
+            return started, time.perf_counter(), None
 
     def report(self) -> dict[str, Any] | None:
         if not self.uploads:
@@ -776,7 +789,7 @@ class _Load:
         return {
             "uploads_completed": self.completed,
             "uploads_failed": dict(self.failed),
-            "stuck_threads": self.stuck,
+            "uploads_overlapping_pass": self.overlapping,
         }
 
 
@@ -788,7 +801,6 @@ class _Turn(NamedTuple):
 
 
 _TOKENS = itertools.count()
-_UPLOADS = itertools.count()
 
 
 def _measure(
@@ -825,7 +837,9 @@ def _quantiles(values: list[float], digits: int) -> tuple[float | None, float | 
     return round(percentile(values, 0.50), digits), round(percentile(values, 0.95), digits)
 
 
-def _time_shape(arm: _Arm, cases, repeat: int, *, bounded: bool) -> dict[str, Any]:
+def _time_shape(
+    arm: _Arm, cases, repeat: int, *, bounded: bool, load: _Load | None = None,
+) -> dict[str, Any]:
     from evermatter import working_set_runtime
 
     original = working_set_runtime.lexical_term_budget
@@ -833,36 +847,40 @@ def _time_shape(arm: _Arm, cases, repeat: int, *, bounded: bool) -> dict[str, An
         working_set_runtime.lexical_term_budget = lambda: None
     turns: list[_Turn] = []
     cold: list[float] = []
-    unavailable = 0
+    unavailable = cold_unavailable = 0
     first = 0
     kept: list[int] = []
     dropped: list[int] = []
     try:
         # One extra pass for the bounded shape with the term-frequency cache
         # emptied before every turn: the cost right after a publish.
-        cold_pass = bounded and arm.clear_term_cache is not None
+        cold_pass = bounded and arm.clear_term_cache is not None and not (load and load.uploads)
         for attempt in range(repeat + int(cold_pass)):
-            for turn, target in cases:
-                selection: dict = {}
-                if attempt == repeat and arm.clear_term_cache is not None:
-                    arm.clear_term_cache()
-                hits, state, measured = _measure(arm.stage, turn, selection)
-                if state != "available":
-                    # Counted and left out of the timings: a stage that answered nothing has no latency.
-                    unavailable += 1
-                    continue
-                if attempt == repeat:
-                    cold.append(measured.wall_ms)
-                    continue
-                turns.append(measured)
-                first += bool(hits) and hits[0].path == target
-                if selection:
-                    kept.append(selection["terms_kept"])
-                    dropped.append(selection["terms_dropped"])
+            with load.burst(attempt) if load else contextlib.nullcontext():
+                for turn, target in cases:
+                    selection: dict = {}
+                    if attempt == repeat and arm.clear_term_cache is not None:
+                        arm.clear_term_cache()
+                    hits, state, measured = _measure(arm.stage, turn, selection)
+                    if attempt == repeat:
+                        cold_unavailable += state != "available"
+                        cold.append(measured.wall_ms)
+                        continue
+                    turns.append(measured)
+                    if state != "available":
+                        unavailable += 1
+                        continue
+                    first += bool(hits) and hits[0].path == target
+                    if selection:
+                        kept.append(selection["terms_kept"])
+                        dropped.append(selection["terms_dropped"])
     finally:
         working_set_runtime.lexical_term_budget = original
     wall = [turn.wall_ms for turn in turns]
-    summary: dict[str, Any] = {"samples": len(turns), "unavailable": unavailable}
+    summary: dict[str, Any] = {
+        "samples": len(turns), "available": len(turns) - unavailable, "unavailable": unavailable,
+        "cold_samples": len(cold), "cold_unavailable": cold_unavailable,
+    }
     summary["p50_ms"], summary["p95_ms"] = _quantiles(wall, 1)
     summary["max_ms"] = round(max(wall), 1) if wall else None
     summary["cold_p95_ms"] = round(percentile(cold, 0.95), 1) if cold else None
@@ -909,56 +927,97 @@ def _spread(values: list[float | None]) -> dict[str, float] | None:
     }
 
 
-def _compare(
-    arm: _Arm, cases, repeat: int, pairs: int, contention: str, seed: int
-) -> dict[str, Any]:
-    """`pairs` A/B pairs under one contention condition, A the unbounded shape and B the bounded one.
-
-    Pairs alternate which shape runs first (A,B then B,A), so a drift in the machine lands on both.
-    """
+def _compare(raw: list[dict], contention: str, repeat: int) -> dict[str, Any]:
+    """Summarise every attempted turn. A failed or uncontended replay cannot select a winner."""
     busy, uploads = CONTENTIONS[contention]
-    raw: list[dict[str, Any]] = []
-    window = _host_state()
-    for pair in range(pairs):
-        order = SHAPES if pair % 2 == 0 else SHAPES[::-1]
-        record: dict[str, Any] = {"pair": pair + 1, "order": list(order), "load": {}}
-        for shape in order:
-            with _Load(arm, busy, uploads, seed) as load:
-                record[shape] = _time_shape(arm, cases, repeat, bounded=shape == "bounded")
-            if uploads:
-                arm.settle()
-            record["load"][shape] = load.report()
-        raw.append(record)
-        # A long run is hours; this line says how far it is, on stderr so `--json` stays clean.
-        print(f"  {contention}: pair {pair + 1}/{pairs} done", file=sys.stderr, flush=True)
-    spread = {
-        shape: {metric: _spread([r[shape][metric] for r in raw]) for metric in raw[0][shape]}
-        for shape in SHAPES
-    }
+    valid = True
+    for record in raw:
+        for shape in SHAPES:
+            metrics = record[shape]
+            load = record["load"][shape]
+            if metrics["unavailable"] or metrics["cold_unavailable"]:
+                valid = False
+            if uploads and (
+                load["uploads_failed"] or load["uploads_completed"] != uploads * repeat
+                or load["uploads_overlapping_pass"] != uploads * repeat
+            ):
+                valid = False
     return {
         "busy_threads": busy,
         "upload_threads": uploads,
-        "pairs": pairs,
-        # What else the machine was doing while this condition ran: a number measured beside a
-        # loaded host says so, and a reader can judge it.
-        "window": {"start": window, "end": _host_state()},
-        **spread,
+        "pairs": len(raw),
+        "complete_replay": valid,
+        "window": {
+            "start": raw[0]["window"][raw[0]["order"][0]]["start"],
+            "end": raw[-1]["window"][raw[-1]["order"][-1]]["end"],
+        },
+        **{
+            shape: {metric: _spread([r[shape][metric] for r in raw]) for metric in raw[0][shape]}
+            for shape in SHAPES
+        },
         "raw": raw,
     }
 
 
-def run(pages: int, turns: int, repeat: int, turn_words: int, seed: int, **options: Any) -> dict:
-    """Measure one arm in a fresh process, including when a test imports this module."""
+def run(
+    pages: int, turns: int, repeat: int, turn_words: int, seed: int, *,
+    contentions: tuple[str, ...] = ("none",), pairs: int = 1, **options: Any,
+) -> dict:
+    """Give each side of each pair a new interpreter, vault, catalogue and service."""
     from evermatter.env_compat import SETTING_PREFIXES
 
+    if min(turns, repeat, pairs) < 1:
+        raise ValueError("turns, repeat and pairs must be positive")
     # Ctrl-C can interrupt any join. An upload thread must never share a process with the caller's lease.
     env = {key: value for key, value in os.environ.items() if not key.startswith(SETTING_PREFIXES)}
-    settings = dict(pages=pages, turns=turns, repeat=repeat, turn_words=turn_words, seed=seed, **options)
-    child = subprocess.run(
-        [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--measure-arm"],
-        input=json.dumps(settings).encode(), env=env, stdout=subprocess.PIPE, check=True,
-    )
-    return json.loads(child.stdout)
+    # The only mutating condition runs last, even if the command line lists it first or twice.
+    ordered = sorted(dict.fromkeys(contentions), key=lambda name: CONTENTIONS[name][1])
+    settings = dict(pages=pages, turns=turns, repeat=repeat, turn_words=turn_words, seed=seed,
+                    contentions=ordered, **options)
+    records: dict[str, list[dict]] = {name: [] for name in ordered}
+    builds = []
+    outside: list[dict] = []
+    for pair in range(pairs):
+        order = SHAPES if pair % 2 == 0 else SHAPES[::-1]
+        for rows in records.values():
+            rows.append({"pair": pair + 1, "order": list(order), "load": {}, "window": {}})
+        for shape in order:
+            child = subprocess.run(
+                [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--measure-arm"],
+                input=json.dumps(dict(settings, shape=shape)).encode(), env=env, stdout=subprocess.PIPE, check=True,
+            )
+            report = json.loads(child.stdout)
+            outside.extend(report.pop("outside_reads"))
+            builds.append({"pair": pair + 1, "shape": shape, "setup_seconds": report.pop("setup_seconds"),
+                           "rss_peak_mib": report.pop("rss_peak_mib")})
+            for name, result in report.pop("conditions").items():
+                row = records[name][-1]
+                row[shape] = result["metrics"]
+                row["load"][shape] = result["load"]
+                row["window"][shape] = result["window"]
+        print(f"  pair {pair + 1}/{pairs} done", file=sys.stderr, flush=True)
+
+    conditions = {name: _compare(rows, name, repeat) for name, rows in records.items()}
+    baseline = conditions.get("none") or next(iter(conditions.values()))
+    setup = {key: statistics.median(b["setup_seconds"][key] for b in builds)
+             for key in builds[0]["setup_seconds"]}
+    return {
+        **report,
+        "pairs": pairs,
+        "builds": builds,
+        "build_seconds": setup["build_s"],
+        "setup_seconds": setup,
+        "rss_peak_mib": {
+            key: max((b["rss_peak_mib"][key] for b in builds if b["rss_peak_mib"][key] is not None), default=None)
+            for key in ("after_build", "end")
+        },
+        **{
+            shape: {metric: None if value is None else value["median"] for metric, value in baseline[shape].items()}
+            for shape in SHAPES
+        },
+        "conditions": conditions,
+        "outside_reads": outside,
+    }
 
 
 SCRATCH_PREFIX = "exomem-activation-lexical-"
@@ -976,9 +1035,8 @@ def _measure_arm(
     common: bool = False,
     arm: str = "file",
     contentions: tuple[str, ...] = ("none",),
-    pairs: int = 1,
+    shape: str,
 ) -> dict:
-    # One quiet pair unless asked: the command line asks for the measurement, five pairs under every condition.
     from evermatter import runtime_resources
 
     build = {"file": _file_arm, "store": _store_arm}[arm]
@@ -997,18 +1055,22 @@ def _measure_arm(
                 cases = build_turns(
                     built.named, turns, turn_words, seed, script=script, common=common
                 )
-                # Warm both shapes once so neither pays the first connection.
-                _time_shape(built, cases[:1], 1, bounded=False)
-                _time_shape(built, cases[:1], 1, bounded=True)
-                conditions = {
-                    name: _compare(built, cases, repeat, pairs, name, seed) for name in contentions
-                }
+                conditions = {}
+                for name in contentions:
+                    # Use the same warm-up before both shapes. Only the last condition can change the vault.
+                    _time_shape(built, cases[:1], 1, bounded=False)
+                    _time_shape(built, cases[:1], 1, bounded=True)
+                    start = _host_state()
+                    with _Load(built, *CONTENTIONS[name], seed) as load:
+                        metrics = _time_shape(built, cases, repeat, bounded=shape == "bounded", load=load)
+                    conditions[name] = {
+                        "metrics": metrics, "load": load.report(), "window": {"start": start, "end": _host_state()},
+                    }
                 peak = _peak_rss_mib()
         finally:
             os.chdir(home)
             audit.release()
-    baseline = conditions.get("none") or next(iter(conditions.values()))
-    report = {
+    return {
         "arm": arm,
         "pages": built.pages,
         "anchors": len(built.named),
@@ -1017,24 +1079,13 @@ def _measure_arm(
         "script": script,
         "shared": shared,
         "common_turn": common,
-        "pairs": pairs,
         "switch_interval_ms": round(switch_ms, 3),
-        "build_seconds": round(built.setup["build_s"], 1),
         "setup_seconds": {name: round(value, 1) for name, value in built.setup.items()},
         "rss_peak_mib": {"after_build": after_build, "end": peak},
-        # The baseline condition's median per metric: the shape this report had before it had arms.
-        **{
-            shape: {
-                metric: None if value is None else value["median"]
-                for metric, value in baseline[shape].items()
-            }
-            for shape in SHAPES
-        },
         "conditions": conditions,
         "outside_reads": audit.report(),
         "outside_reads_scope": audit.SCOPE,
     }
-    return report
 
 
 def _cell(value: dict[str, float] | None, digits: int = 1) -> str:
@@ -1072,6 +1123,8 @@ def _print_report(report: dict) -> None:
             f"\n  window {window['start']['utc']} to {window['end']['utc']}, host load (1 min) "
             f"{window['start']['load_1m']} then {window['end']['load_1m']} on {window['start']['cpus']} CPUs"
         )
+        if not condition["complete_replay"]:
+            print("  Incomplete replay. Check unanswered turns and upload overlap before comparing timings.")
         print(f"  {'':>22}  {'A':>26}  {'B':>26}")
         for label, metric, digits in _TEXT_ROWS:
             cells = [_cell(condition[shape][metric], digits) for shape in SHAPES]

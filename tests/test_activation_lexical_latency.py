@@ -81,7 +81,8 @@ def test_file_uploads_ignore_the_callers_writer_configuration(monkeypatch: pytes
 
     loads = list(report["conditions"]["upload2"]["raw"][0]["load"].values())
     assert all(not load["uploads_failed"] for load in loads), loads
-    assert sum(load["uploads_completed"] for load in loads) > 0
+    assert [load["uploads_completed"] for load in loads] == [2, 2]
+    assert len(report["builds"]) == 2
     assert os.environ["EVERMATTER_WRITER_LEASE_TOPOLOGY"] == "invalid"
 
 

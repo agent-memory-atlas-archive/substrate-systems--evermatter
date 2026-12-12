@@ -5,7 +5,7 @@ In store mode, the vault's pages, their derived rows and their admission facts l
 ## ADDED Requirements
 
 ### Requirement: One canonical store per vault
-In store mode, each vault SHALL have one SQLite database, the per-vault collection store database, that is the single source of truth for every text file a governed write commits: pages, navigation indexes, logs, compiled history and the governed schema overlay. The database SHALL hold each such file's exact bytes, its parsed frontmatter, the structured collection tables, the lexical catalogue rows, the epistemic graph rows, an audit trail and a projection manifest. Binary media SHALL stay files that the store references by path and content hash. Dataset files that the structured-collections contract keeps file-canonical, and vault content outside the managed root, SHALL stay outside the store.
+In store mode, each vault SHALL have one SQLite database, the per-vault collection store database, that is the single source of truth for every page a governed write commits: Markdown pages, navigation indexes, logs, compiled history and the governed schema overlay. The database SHALL hold each such file's exact bytes, its parsed frontmatter, the structured collection tables, the lexical catalogue rows, the epistemic graph rows, an audit trail and a projection manifest. Binary media, and machine-readable settings files outside the schema overlay such as the selected-packs manifest and the access policy file, SHALL stay files that the store references by path and content hash, and the file on disk SHALL stay the authority for their bytes. Dataset files that the structured-collections contract keeps file-canonical, and vault content outside the managed root, SHALL stay outside the store.
 
 #### Scenario: A page has one authoritative copy
 - **WHEN** a reader asks for a page in a store-mode vault
@@ -16,6 +16,12 @@ In store mode, each vault SHALL have one SQLite database, the per-vault collecti
 - **WHEN** a governed write preserves a binary Evidence file
 - **THEN** the file stays on disk and is durable before the transaction that records its path and content hash commits
 - **AND** the store records that path and hash in the same transaction as the page that cites it
+
+#### Scenario: A settings file stays canonical on disk
+- **WHEN** setup saves the selected knowledge packs in a store-mode vault
+- **THEN** the manifest file on disk holds the saved bytes, and the store records its path and content hash
+- **AND** the store holds no page for that path
+- **AND** a reader of the saved packs reads the file on disk
 
 #### Scenario: A governed move of a binary records it, then renames it
 - **WHEN** a delete, a move or a recovery in store mode moves a binary file
@@ -197,6 +203,12 @@ In store mode, Exomem SHALL write each committed file to the vault as a byte-exa
 - **AND** every projected file's bytes equal the store's bytes for that file, apart from one managed relations block
 - **AND** no temporary projection file remains
 
+#### Scenario: A watcher sees a projected block before its manifest commit
+- **WHEN** a queued write installs a page with a managed relations block and stops before recording its hash
+- **AND** the file matches the complete rendering of the still queued write
+- **THEN** the watcher, rollback preview and projector recognise that file without holding it
+- **AND** a self-consistent block alone never proves that Evermatter wrote the file
+
 #### Scenario: Exomem's own projection is not an outside edit
 - **WHEN** the watcher or reconcile sees a file whose hash equals the manifest hash
 - **THEN** Exomem treats the file as unchanged and imports nothing
@@ -223,7 +235,8 @@ In store mode, Exomem SHALL write each committed file to the vault as a byte-exa
 - **AND** a folder that holds something no queued intent moved stays
 
 ### Requirement: Outside edits return through a base-revision check
-In store mode, a file the store owns whose hash differs from the projection manifest, or a new text file of a kind the store owns, SHALL be treated as an outside edit. When the store revision of that file equals the manifest revision and no projection intent is queued for it, Exomem SHALL import the file as a governed write with outside-editor provenance. Otherwise Exomem SHALL keep the outside bytes as a held correction for review and SHALL NOT overwrite either version. An outside delete of a page SHALL become a held deletion, never a silent delete of canonical content. A binary file is canonical on disk and the store records only its hash and size, so an outside change, delete or rename of a binary SHALL import as an audited record change; Exomem SHALL hold a binary only when an Exomem delete of it is queued and the file differs.
+In store mode, Evermatter SHALL recognise the exact complete rendering of a queued page write even before the manifest records its hash.
+For other files, Evermatter SHALL treat a manifest mismatch or a new managed text file as an outside edit. When the store revision of that file equals the manifest revision and no projection intent is queued for it, Exomem SHALL import the file as a governed write with outside-editor provenance. Otherwise Exomem SHALL keep the outside bytes as a held correction for review and SHALL NOT overwrite either version. An outside delete of a page SHALL become a held deletion, never a silent delete of canonical content. A binary file is canonical on disk and the store records only its hash and size, so an outside change, delete or rename of a binary SHALL import as an audited record change; Exomem SHALL hold a binary only when an Exomem delete of it is queued and the file differs.
 
 #### Scenario: A clean outside edit imports
 - **WHEN** a person edits a projected page in Obsidian and no Exomem write to that page is pending

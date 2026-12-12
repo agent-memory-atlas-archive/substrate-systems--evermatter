@@ -42,10 +42,12 @@ _ABSTAINED = {
 _LIMIT_OUT_OF_TIME = "Memory ran out of time, so part of it was not searched."
 _LIMIT_DID_NOT_FIT = "More leads matched than this reply could hold; ask again with a larger max_chars, or use search_memory."
 _LIMIT_UNAVAILABLE = "Part of memory could not be read this time (<blocks>)."
+_LIMIT_PROFILES_UNREAD = "This message's own topics were not checked for goals; only the goals of the project you are working in were looked up."
 _LIMIT_STALE = "Recent changes may not be searchable yet."
 _LIMIT_COLLECTIONS_REACHED = "Records were not searched. <names> may hold rows for this; read them with query_records before relying on this answer."
 _LIMIT_PLANNING_REACHED = "Planning items were not read for <names>."
 _LIMIT_PLANNING_ROUTE = " Use <tool> if the answer depends on current plans."
+_LIMIT_PLANNING_AGENDA = "The agenda shows only the dated and waiting items of <names>."
 _LIMIT_INCOMPLETE_RECORDS = "Recall serves only the newest rows of the Records collections it reaches, and this recall was incomplete: check query_records before saying what the person has, bought or planned."
 _LIMIT_COLLECTIONS_UNAVAILABLE = "The list of Records collections could not be loaded; query_records lists them."
 
@@ -93,6 +95,8 @@ TOP_LEVEL_KEEP = frozenset(
         "limits",
         "next_action",
         "positions",
+        # The owner's dated agenda, which follows `positions`: its counts, rows and what it could not check.
+        "agenda",
         "stance",
         "task_context",
         "turn_slice",
@@ -172,9 +176,13 @@ ITEM_KEEP = frozenset(
         "lines",
         "state",
         "domain",
+        # The projects a profile came from: `domain_profiles.profiles[].subjects`.
+        "subjects",
         # A domain register's tied keys and the count it left out.
         "keys",
         "keys_omitted",
+        # A cited recording's timed lines, which the lead's own text leaves out.
+        "recording_passage",
     }
 )
 
@@ -263,13 +271,25 @@ def _collections_listed(packet: Mapping[str, Any]) -> bool:
     return isinstance(names, Mapping) and bool(names.get(_COLLECTION_KIND))
 
 
-def _limits(packet: Mapping[str, Any]) -> list[str]:
+def _agenda_plans(packet: Mapping[str, Any]) -> set[str] | None:
+    """The plans the agenda names. None means a compact block cannot prove which plans it read."""
+    block = packet.get("agenda")
+    if not isinstance(block, Mapping) or block.get("available", True) is False or "counts" not in block:
+        return set()
+    plans = block.get("plans")
+    if isinstance(plans, list):
+        return {str(name) for name in plans}
+    # A missing or compressed list carries no plan identities.
+    return None
+
+
+def _limits(packet: Mapping[str, Any], *, empty_turn: bool = False) -> list[str]:
     entries = _missing_entries(packet)
     reasons = {str(e.get("reason") or "") for e in entries}
 
     fired = dict.fromkeys(
-        ("out_of_time", "did_not_fit", "unavailable", "collections_unavailable", "stale", "collections_reached",
-         "planning_reached", "incomplete_records"),
+        ("out_of_time", "did_not_fit", "unavailable", "profiles_unread", "collections_unavailable", "stale",
+         "collections_reached", "planning_reached", "incomplete_records"),
         False,
     )
     abstained = bool(packet.get("abstained"))
@@ -303,6 +323,13 @@ def _limits(packet: Mapping[str, Any]) -> list[str]:
     if isinstance(generation, Mapping) and generation.get("collection_store") == _UNAVAILABLE:
         unavailable_words.append(_COLLECTION_STORE_PAGES)
     fired["unavailable"] = bool(unavailable_words) or _LANE_FAILED in reasons
+    # A known project's goals served while neither selection reading ran: the turn's own topics were never read. An
+    # empty turn selects nothing by design, so it is not a gap. Read from the full block, which compaction may drop.
+    profiles = packet.get("domain_profiles")
+    fired["profiles_unread"] = (
+        not empty_turn and isinstance(profiles, Mapping) and profiles.get("state") == "ready"
+        and profiles.get("selection") == "none"
+    )
 
     map_block = packet.get("map")
     fired["stale"] = bool(
@@ -319,13 +346,25 @@ def _limits(packet: Mapping[str, Any]) -> list[str]:
         _served_collections(packet),
     )
     planning_items = [item for item in slice_items if item.get("collection_profile") == "planning"]
-    planning = _collection_names(planning_items, set())
+    # The agenda reads only a plan's dated, waiting and ended items, so a plan it covered keeps a route to the rest,
+    # in words that do not call the items it listed unread.
+    read_by_agenda = _agenda_plans(packet)
+
     planning_tool = next((item["collection_read_tool"] for item in planning_items if item.get("collection_read_tool")), "")
-    planning_sentence = _LIMIT_PLANNING_REACHED.replace("<names>", _join_names(planning)) if planning else ""
+    if read_by_agenda is None:
+        names = _collection_names(planning_items, set())
+        planning_sentence = f"Agenda coverage for {_join_names(names)} is unclear." if names else ""
+    else:
+        planning = _collection_names([item for item in planning_items if _title(item) not in read_by_agenda], set())
+        covered = _collection_names([item for item in planning_items if _title(item) in read_by_agenda], set())
+        planning_sentence = " ".join(
+            sentence.replace("<names>", _join_names(names))
+            for sentence, names in ((_LIMIT_PLANNING_REACHED, planning), (_LIMIT_PLANNING_AGENDA, covered)) if names
+        )
     if planning_sentence and planning_tool:
         planning_sentence += _LIMIT_PLANNING_ROUTE.replace("<tool>", planning_tool)
     fired["collections_reached"] = bool(reached)
-    fired["planning_reached"] = bool(planning)
+    fired["planning_reached"] = bool(planning_sentence)
     fired["incomplete_records"] = (
         any(fired[cause] for cause in ("out_of_time", "did_not_fit", "unavailable", "collections_unavailable", "stale"))
         # A records gap means the reply reached collections whose rows it left out.
@@ -341,6 +380,7 @@ def _limits(packet: Mapping[str, Any]) -> list[str]:
             if unavailable_words
             else _LIMIT_UNAVAILABLE.replace(" (<blocks>)", "")
         ),
+        "profiles_unread": _LIMIT_PROFILES_UNREAD,
         "collections_unavailable": _LIMIT_COLLECTIONS_UNAVAILABLE,
         "stale": _LIMIT_STALE,
         "collections_reached": (
@@ -367,12 +407,8 @@ def _limits(packet: Mapping[str, Any]) -> list[str]:
 def _user_summary(packet: Mapping[str, Any], limits: list[str], *, empty_turn: bool) -> str:
     abstention = packet.get("abstention")
     if packet.get("abstained") or isinstance(abstention, Mapping):
-        if _LIMIT_OUT_OF_TIME in limits:
-            return _ABSTAINED["out_of_time"]
-        reason = str((abstention or {}).get("reason") or "")
-        if reason == "unresolved" and empty_turn:
-            return _ABSTAINED["empty_turn"]
-        return _ABSTAINED.get(reason, _ABSTAINED["other"])
+        # The agenda does not depend on the search, so a recall that abstained still says what the day holds.
+        return _abstained_summary(abstention, limits, empty_turn=empty_turn) + _agenda_line(packet)
 
     leads = _leads(packet)
     if leads:
@@ -392,7 +428,25 @@ def _user_summary(packet: Mapping[str, Any], limits: list[str], *, empty_turn: b
         summary = _SUMMARY_NONE
     if limits:
         summary += " " + _SUMMARY_INCOMPLETE
-    return summary
+    return summary + _agenda_line(packet)
+
+
+def _abstained_summary(abstention: Any, limits: list[str], *, empty_turn: bool) -> str:
+    if _LIMIT_OUT_OF_TIME in limits:
+        return _ABSTAINED["out_of_time"]
+    reason = str((abstention or {}).get("reason") or "")
+    if reason == "unresolved" and empty_turn:
+        return _ABSTAINED["empty_turn"]
+    return _ABSTAINED.get(reason, _ABSTAINED["other"])
+
+
+def _agenda_line(packet: Mapping[str, Any]) -> str:
+    """The agenda's one line of counts, which the owner's reply carries beside the leads."""
+    from . import agenda
+
+    block = packet.get("agenda")
+    line = agenda.counts_line(block) if isinstance(block, Mapping) else ""
+    return " " + line if line else ""
 
 
 def _block_unchanged(block: Any) -> bool:
@@ -407,7 +461,7 @@ def _any_unchanged(packet: Mapping[str, Any]) -> bool:
 
 def attach(packet: dict[str, Any], *, empty_turn: bool = False) -> None:
     """Set `user_summary` and `limits` on the final packet, on every door."""
-    limits = _limits(packet)
+    limits = _limits(packet, empty_turn=empty_turn)
     packet["user_summary"] = _user_summary(packet, limits, empty_turn=empty_turn)
     if limits:
         packet["limits"] = limits

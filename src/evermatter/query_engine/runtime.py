@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import sqlite3
 import threading
 import time
@@ -18,6 +19,7 @@ from ..collection_store import connection, derived_rows, governance, reader_gate
 from ..governance import membership
 from ..governance.principal import effective_principal
 from .errors import QueryError, RecordVisitLimit
+from .wire import wire_bytes  # noqa: F401  (re-exported: callers import it from here)
 
 #: Analytics sessions per store. Each holds a reader slot of the store's gate for up to two
 #: seconds, so at most one runs at a time and an interactive reader always remains.
@@ -31,18 +33,6 @@ _MAX_DECODE_BYTES = 256 * 1024
 _ADMISSION_BATCH = 4096
 #: The whole serialized v1 result, rows or groups (design §8).
 MAX_RESULT_BYTES = 64 * 1024
-
-
-def wire_bytes(value) -> int:
-    """Bytes of ``value`` as REST and the CLI's JSON output serialize a result.
-
-    Both use ``json.dumps(..., ensure_ascii=False)`` with spaced separators. MCP's
-    compact UTF-8 JSON (FastMCP's pydantic serializer) is never larger, and no
-    result transport escapes non-ASCII text. The CLI's human output re-indents a
-    result with ``indent=2`` for reading; that display, like the envelope around a
-    result, is outside the cap.
-    """
-    return len(json.dumps(value, ensure_ascii=False).encode())
 
 
 _MIB = 1024 * 1024
@@ -100,6 +90,11 @@ class Deadline:
     def elapsed_ms(self) -> float:
         """CPU milliseconds this deadline's thread has spent since it started."""
         return (time.thread_time() - self._cpu) * 1000
+
+    def charge_cpu(self, ms: float) -> None:
+        """Count CPU that a worker process spent for this call, which the thread's own clock does not see."""
+        if math.isfinite(ms) and ms > 0:
+            self._cpu -= ms / 1000
 
     def release_checkpoint(self):
         """Keep release checks within the same deadline as the query that produced the result."""
@@ -437,19 +432,23 @@ class ReadSession:
             raise QueryError("QUERY_FIELD_UNAVAILABLE")
         return selection
 
-    def selected_values(self, row_id, layout, fields, *, max_bytes, check):
-        """Selected top-level values of one admitted row under either encoding."""
+    def _selected_json_values(self, row_id, selection, *, max_bytes, check):
+        """Read a blob for a row whose collection the caller already established in this snapshot."""
         from .selected_values import read_selected_tree
 
+        # A blob handle needs the base table; ``items`` is a view, and the admitted row is current.
+        with self.connection.blobopen("item_rows", "values_json", row_id, readonly=True) as blob:
+            return read_selected_tree(blob, selection, max_bytes=max_bytes, check=check)
+
+    def selected_values(self, row_id, layout, fields, *, max_bytes, check):
+        """Selected top-level values of one admitted row under either encoding."""
         cid = layout.collection_id if layout is not None else self.connection.execute(
             "SELECT collection_id FROM items WHERE row_id=?", (row_id,)).fetchone()[0]
         fields = frozenset(fields)
         selection = self._selected_fields(cid, fields)
 
         if layout is None:
-            # A blob handle needs the base table; ``items`` is a view, and the admitted row is current.
-            with self.connection.blobopen("item_rows", "values_json", row_id, readonly=True) as blob:
-                return read_selected_tree(blob, selection, max_bytes=max_bytes, check=check)
+            return self._selected_json_values(row_id, selection, max_bytes=max_bytes, check=check)
         check()
         try:
             values = typed_storage.selected_current_values(self.connection, layout, row_id, selection,

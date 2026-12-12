@@ -57,6 +57,7 @@ from evermatter import (
     commands,
     find,
     memory_refs,
+    published_admission,
     record_governance,
     records,
     reserved_paths,
@@ -75,6 +76,7 @@ from evermatter.collection_store import (
     custody,
     importer,
     index_migrations,
+    preview,
     replica,
     runtime,
     schema,
@@ -82,8 +84,13 @@ from evermatter.collection_store import (
 from evermatter.collection_store.connection import CollectionStoreError
 from evermatter.collection_store.query_indexes import folded_index
 from evermatter.collection_store.writer import CollectionWriter
-from evermatter.governance import egress
-from evermatter.governance.principal import RequestPrincipal, owner_principal, request_scope
+from evermatter.governance import connector_boundary, egress
+from evermatter.governance.principal import (
+    RequestPrincipal,
+    local_owner_principal,
+    owner_principal,
+    request_scope,
+)
 from evermatter.lease_coordinator import SQLiteLeaseStore
 
 OWNER = owner_principal(surface="mcp")
@@ -177,6 +184,113 @@ def test_a_withheld_selection_without_a_service_is_indistinguishable_from_missin
     assert {path.relative_to(root).as_posix(): path.read_bytes() for path in root.rglob("*.md")} == before
 
 
+def test_the_owners_inventory_names_a_store_collection_that_no_service_serves(tmp_path, monkeypatch):
+    """Defect: the release pass withheld every path that the store owns while no service served it, the store
+    collection's manifest included, so the owner's inventory through a tool named neither the collection nor an
+    error."""
+    from test_governance_egress import SCOPE_ID, write_scope
+
+    root = _served_vault(tmp_path, monkeypatch)
+    with coordinator(tmp_path / "coordinator.sqlite"):
+        assert offline_create(root, tmp_path / "c.md", manifest_path(), why="new store collection") == 0
+        inventory = call(root, "record_memory", action="inspect")
+        with request_scope(OWNER):
+            leaf = record_governance.inventory_collections(root)
+            again = egress.postfilter("record_memory", inventory, root)  # the MCP layer's second pass
+        with request_scope(RequestPrincipal(audience_id="external-agent", surface="mcp")):
+            other = egress.postfilter("record_memory", leaf, root)
+        # The owner reaches the vault through a connector whose boundary denies one scope: first a scope that holds
+        # the collection, then one that does not.
+        limited = {}
+        for denied in (manifest_path().rsplit("/", 1)[0] + "/**", "Elsewhere/**"):
+            write_scope(root, paths=denied)
+            with request_scope(local_owner_principal(surface="mcp")), monkeypatch.context() as boundary:
+                boundary.setattr(connector_boundary, "snapshot", lambda *_args, **_kwargs: connector_boundary.Snapshot(
+                    revision="fixture", default_denied_scope_ids=frozenset({SCOPE_ID}), clients=(), capture_paths=(),
+                ))
+                found = record_governance.inventory_collections(root)
+                limited[denied] = egress.postfilter("record_memory", found, root)["unreadable_manifests"]
+
+    assert [(row["path"], row["error_code"]) for row in inventory["unreadable_manifests"]] == [
+        (manifest_path(), "COLLECTION_STORE_UNAVAILABLE")]
+    assert again == inventory
+    # Anyone else hears that the collection is absent, and so does the owner whose boundary leaves it out; the owner
+    # whose boundary holds it still hears that no service serves it.
+    assert other["unreadable_manifests"] == []
+    assert list(limited.values()) == [[], inventory["unreadable_manifests"]]
+
+
+@pytest.mark.parametrize("ceiling", [0, 99])
+def test_an_unserved_notice_cannot_restore_a_tombstone_or_escape_an_owner_rule(tmp_path, monkeypatch, ceiling):
+    from test_governance_egress import write_rule, write_scope
+
+    from evermatter.governance import lifecycle, policy
+
+    root = _served_vault(tmp_path, monkeypatch)
+    with coordinator(tmp_path / "coordinator.sqlite"), request_scope(OWNER):
+        assert offline_create(root, tmp_path / "c.md", manifest_path(), why="new store collection") == 0
+        sent = record_governance.inventory_collections(root)
+        assert egress.postfilter("record_memory", sent, root)["unreadable_manifests"]
+        with monkeypatch.context() as deleted:
+            deleted.setattr(lifecycle, "tombstoned_paths", lambda _: frozenset({manifest_path()}))
+            assert not egress.postfilter("record_memory", sent, root)["unreadable_manifests"]
+
+        access_file = root / "Knowledge Base" / "_access.yaml"
+        access_file.write_text("excluded:\n  - Records\n", encoding="utf-8")
+        try:
+            assert not egress.postfilter("record_memory", sent, root)["unreadable_manifests"]
+            assert not record_governance.inventory_collections(root)["unreadable_manifests"]
+        finally:
+            access_file.unlink()
+        write_scope(root, paths="**")
+        # Each case starts cold. A previous valid rule would stay active after a failed compile.
+        write_rule(root, audience="owner", ceiling=ceiling)
+        assert policy.load(root).blocked is (ceiling == 99)
+        assert not egress.postfilter("record_memory", sent, root)["unreadable_manifests"]
+
+
+def test_an_unserved_collection_notice_scrubs_its_manifest_path(tmp_path, monkeypatch):
+    from test_governance_postfilter import AWS_KEY
+
+    from evermatter.governance import scrubber
+
+    root = _served_vault(tmp_path, monkeypatch)
+    path = manifest_path().replace("/Work/", f"/{AWS_KEY}/")
+    with coordinator(tmp_path / "coordinator.sqlite"):
+        assert offline_create(root, tmp_path / "c.md", path, why="new store collection") == 0
+        inventory = call(root, "record_memory", action="inspect")
+
+    assert AWS_KEY not in str(inventory)
+    assert scrubber.NOTICE in inventory["unreadable_manifests"][0]["path"]
+
+
+@pytest.mark.parametrize(("boundary_holds_the_page", "told"), [(False, False), (True, True)])
+def test_the_owner_hears_that_the_store_withheld_a_page_inside_its_connector_boundary(
+    tmp_path, monkeypatch, boundary_holds_the_page, told,
+):
+    """Defect: an owner whose connector boundary denied any scope never heard that the store refused a command and
+    withheld its pages, also when the command named a page inside the boundary, so the page read as missing."""
+    from test_governance_egress import SCOPE_ID, write_scope
+
+    root = _served_vault(tmp_path, monkeypatch)
+    page = manifest_path().rsplit("/", 1)[0] + "/Entries/entry.md"
+    write_scope(root, paths="Elsewhere/**" if boundary_holds_the_page else manifest_path().rsplit("/", 1)[0] + "/**")
+    with (request_scope(local_owner_principal(surface="mcp")), published_admission.deciding([page, "Notes/Visible.md"]),
+          monkeypatch.context() as boundary):
+        boundary.setattr(connector_boundary, "snapshot", lambda *_args, **_kwargs: connector_boundary.Snapshot(
+            revision="fixture", default_denied_scope_ids=frozenset({SCOPE_ID}), clients=(), capture_paths=(),
+        ))
+        class Offline:
+            @staticmethod
+            def read_beside(*_args, **_kwargs):
+                raise CollectionStoreError("COLLECTION_STORE_UNAVAILABLE", "the store refused")
+
+        boundary.setattr(runtime, "projection_route", lambda _root, path: Offline if path == page else None)
+        assert preview.presentation_label(root, page) == (True, None)
+
+        assert preview.pages_unavailable(root) is told
+
+
 def test_public_progress_review_compares_file_intent_with_canonical_outcomes(service):
     """A review must reach canonical rows even when its Planning selector lives in files."""
     import yaml
@@ -258,7 +372,8 @@ def _served_vault(tmp_path, monkeypatch, c_text=None):
         records.create_collection(root, path, manifest_text(profile).replace(CID, cid),
                                   why="file fixture", scaffold=True)
     for name, value in {
-        "EVERMATTER_VAULT_PATH": str(root), "EVERMATTER_WRITER_LEASE_URL": "http://localhost",
+        "EVERMATTER_VAULT_PATH": str(root), "EVERMATTER_WRITER_LEASE_TOPOLOGY": "single-host",
+        "EVERMATTER_WRITER_LEASE_URL": "http://127.0.0.1",
         "EVERMATTER_WRITER_LEASE_VAULT_ID": "gate", "EVERMATTER_WRITER_LEASE_REPLICA_ID": "service",
         "EVERMATTER_WRITER_LEASE_TOKEN": "lease", "EVERMATTER_WRITER_LEASE_STATE_DIR": str(tmp_path / "lease-service"),
         "EVERMATTER_WRITER_LEASE_PREFERRED": "1",
@@ -384,7 +499,8 @@ def test_first_offline_collection_creation_preserves_trashed_declarations(tmp_pa
     source = tmp_path / "manifest.md"
     source.write_bytes(original)
     for name, value in {
-        "EVERMATTER_VAULT_PATH": str(root), "EVERMATTER_WRITER_LEASE_URL": "http://localhost",
+        "EVERMATTER_VAULT_PATH": str(root), "EVERMATTER_WRITER_LEASE_TOPOLOGY": "single-host",
+        "EVERMATTER_WRITER_LEASE_URL": "http://127.0.0.1",
         "EVERMATTER_WRITER_LEASE_VAULT_ID": "gate", "EVERMATTER_WRITER_LEASE_REPLICA_ID": "service",
         "EVERMATTER_WRITER_LEASE_TOKEN": "lease", "EVERMATTER_WRITER_LEASE_STATE_DIR": str(tmp_path / "lease"),
     }.items():
@@ -409,7 +525,8 @@ def test_an_offline_create_after_a_retire_enrols_the_next_fence_generation(tmp_p
     source = tmp_path / "manifest.md"
     source.write_text(sqlite_text())
     for name, value in {
-        "EVERMATTER_VAULT_PATH": str(root), "EVERMATTER_WRITER_LEASE_URL": "http://localhost",
+        "EVERMATTER_VAULT_PATH": str(root), "EVERMATTER_WRITER_LEASE_TOPOLOGY": "single-host",
+        "EVERMATTER_WRITER_LEASE_URL": "http://127.0.0.1",
         "EVERMATTER_WRITER_LEASE_VAULT_ID": "gate", "EVERMATTER_WRITER_LEASE_REPLICA_ID": "service",
         "EVERMATTER_WRITER_LEASE_TOKEN": "lease", "EVERMATTER_WRITER_LEASE_STATE_DIR": str(tmp_path / "lease"),
     }.items():
@@ -1052,6 +1169,9 @@ def test_a_served_create_that_misses_its_publication_deadline_recovers_without_a
     the service stop until an owner resumes the create, which nothing lets the owner do."""
     root = service.root
     monkeypatch.setattr(capability, "RELEASED", ON)
+    # The service backs off between failed resumes; these keep the test's waits short.
+    monkeypatch.setattr(runtime, "IMPORT_RETRY_SECONDS", 0.1)
+    monkeypatch.setattr(runtime, "CREATE_RETRY_CAP_SECONDS", 0.5)
     late = [True]  # every publication deadline has already passed when it starts, until reset
     monkeypatch.setattr(admission, "time", SimpleNamespace(
         monotonic=lambda: time.monotonic() - (31 if late[0] else 0), time=time.time, sleep=time.sleep))
@@ -1102,6 +1222,124 @@ def test_a_served_create_that_misses_its_publication_deadline_recovers_without_a
     _until(written)
     assert operational(create())["status"] == "committed" and titles(root, DAILY) == ["Daily row"]
     service.stop()  # the handoff publishes; a pending create would refuse it as FLUSH_PENDING
+
+
+def test_a_served_create_whose_copy_misses_its_deadline_backs_off_and_keeps_reads_going(service, monkeypatch):
+    """Defect: a pending create's resume whose replica copy misses its deadline is tried again a second later,
+    so the service holds the vault boundary back to back, and every read and save refuses as busy meanwhile.
+    On a host too loaded to copy the store within the fixed deadline, no resume ever finishes the create."""
+    root = service.root
+    monkeypatch.setattr(capability, "RELEASED", ON)
+    monkeypatch.setattr(runtime, "IMPORT_RETRY_SECONDS", 2.0)
+    copying = [runtime.CREATE_RETRY_CAP_SECONDS + 1]  # the seconds a copy takes: longer than any deadline, for now
+    monkeypatch.setattr(admission, "time", SimpleNamespace(
+        monotonic=lambda: time.monotonic() - copying[0], time=time.time, sleep=time.sleep))
+    resumes = []  # each resume of the create; each holds the vault boundary
+    resume = admission.resume_local
+    monkeypatch.setattr(admission, "resume_local",
+                        lambda *args, **kwargs: resumes.append(None) or resume(*args, **kwargs))
+
+    created = call(root, "record_memory", action="create", manifest_path=DAILY_PATH, manifest_text=DAILY_TEXT,
+                   why="summary", idempotency_key="daily-create", response_detail="full")
+
+    assert operational(created)["status"] == "committed"
+    assert created["warnings"][0].startswith("collection_publication_pending")
+    _until(lambda: len(resumes) >= 1, seconds=30)
+    assert titles(root, CID) == ["Canonical"]
+    with pytest.raises((OpError, CollectionStoreError)) as write:
+        call(root, "record_memory", action="append", collection=CID, item={"title": "While it waits"},
+             why="row")
+    assert write.value.code == "COLLECTION_STORE_BUSY" and "retries it in" in str(write.value)
+    with pytest.raises((OpError, CollectionStoreError)) as created_write:
+        call(root, "record_memory", action="append", collection=DAILY, item={"title": "While it waits"},
+             why="summary write")
+    assert created_write.value.code == "COLLECTION_STORE_BUSY" and "retries it in" in str(created_write.value)
+    copying[0] = admission.PUBLICATION_SECONDS + 1  # too long for the request's deadline, not for a later resume's
+
+    def written():
+        try:
+            return call(root, "record_memory", action="append", collection=DAILY, item={"title": "Daily row"},
+                        why="summary write")["outcome"] == "committed"
+        except (OpError, CollectionStoreError) as error:
+            assert error.code == "COLLECTION_STORE_BUSY", error
+            return False
+
+    _until(written, seconds=60)
+    assert authority.PENDING_CREATE not in store_meta(root)
+    assert titles(root, DAILY) == ["Daily row"]
+
+
+def test_a_served_create_refuses_before_it_writes_while_kept_entries_hold_publication(service, monkeypatch):
+    """Defect: a create commits its intent although the held publication can never carry it, and that intent
+    then turns every read and save of the vault into a busy refusal until the owner deletes the entries."""
+    root = service.root
+    monkeypatch.setattr(runtime, "PUBLISH_INTERVAL_SECONDS", 0.1)  # the next write publishes promptly
+    kept = [replica.replica_path(root).parent / f"{replica.WORKSPACE_PREFIX}{letter * 32}" for letter in "ab"]
+    for workspace in kept:
+        workspace.mkdir()
+        (workspace / "stage.sqlite").write_bytes(b"an unproved copy")
+    assert call(root, "record_memory", action="append", collection=CID, item={"title": "Before the hold"},
+                why="row")["outcome"] == "committed"
+    _until(lambda: schema.META_REPLICA_PUBLICATION_HELD in store_meta(root))
+    head = store_meta(root)[schema.META_COMMIT_SEQ]
+
+    with pytest.raises((OpError, CollectionStoreError)) as held:
+        call(root, "record_memory", action="create", manifest_path=DAILY_PATH, manifest_text=DAILY_TEXT,
+             why="summary", idempotency_key="held-create")
+
+    assert held.value.code == replica.HELD_CODE
+    assert all(workspace.name in str(held.value) for workspace in kept)
+    assert authority.PENDING_CREATE not in store_meta(root)
+    assert store_meta(root)[schema.META_COMMIT_SEQ] == head
+    assert call(root, "record_memory", action="append", collection=CID, item={"title": "After the refusal"},
+                why="row")["outcome"] == "committed"
+    for workspace in kept:
+        shutil.rmtree(workspace)
+
+
+def test_a_hold_that_begins_during_a_served_create_keeps_reads_going_and_names_the_owner_step(service):
+    """Defect: when kept entries hold the publication of a create whose intent already committed, every read
+    and save of the vault refuses as busy, "retry shortly", for as long as the owner leaves the entries."""
+    root = service.root
+    # No publication runs between these folders and the create, so the create's own publication holds first.
+    kept = [replica.replica_path(root).parent / f"{replica.WORKSPACE_PREFIX}{letter * 32}" for letter in "ab"]
+    for workspace in kept:
+        workspace.mkdir()
+        (workspace / "stage.sqlite").write_bytes(b"an unproved copy")
+
+    created = call(root, "record_memory", action="create", manifest_path=DAILY_PATH, manifest_text=DAILY_TEXT,
+                   why="summary", idempotency_key="daily-create", response_detail="full")
+
+    assert operational(created)["status"] == "committed"
+    assert created["warnings"][-1].startswith("collection_publication_held")
+    assert "retry" not in created["warnings"][-1]
+    assert authority.PENDING_CREATE in store_meta(root)
+    assert titles(root, CID) == ["Canonical"]
+    with pytest.raises((OpError, CollectionStoreError)) as write:
+        call(root, "record_memory", action="append", collection=CID, item={"title": "During the hold"},
+             why="row")
+    assert write.value.code == replica.HELD_CODE
+    assert "owner deletes" in str(write.value) and "retry" not in str(write.value)
+    with pytest.raises((OpError, CollectionStoreError)) as created_write:
+        call(root, "record_memory", action="append", collection=DAILY, item={"title": "During the hold"},
+             why="summary write")
+    assert created_write.value.code == replica.HELD_CODE
+    assert "delete them" in str(created_write.value) and "retry" not in str(created_write.value).lower()
+    for workspace in kept:
+        shutil.rmtree(workspace)
+
+    def written():
+        try:
+            return call(root, "record_memory", action="append", collection=DAILY, item={"title": "Daily row"},
+                        why="summary write")["outcome"] == "committed"
+        except (OpError, CollectionStoreError) as error:
+            # The create finishes within a tick of the deletion; until then its collection is busy or still held.
+            assert error.code in {"COLLECTION_STORE_BUSY", replica.HELD_CODE}, error
+            return False
+
+    _until(written, seconds=30)
+    assert authority.PENDING_CREATE not in store_meta(root)
+    assert titles(root, DAILY) == ["Daily row"]
 
 
 def test_unresolved_ownership_withholds_ambiguous_records_but_keeps_disjoint_notes_usable(service, tmp_path):
@@ -3572,6 +3810,8 @@ def test_pending_create_cannot_publish_over_an_arriving_file_declaration(service
         if arrival == "interrupted":
             deadline.setattr(admission, "time", SimpleNamespace(
                 monotonic=lambda: time.monotonic() - 31, time=time.time, sleep=time.sleep))
+            # The create's missed copy deadline sets one short back-off; the conflict refusals after it stay brief.
+            deadline.setattr(runtime, "IMPORT_RETRY_SECONDS", 0.1)
         else:
             original = admission._publish_current_epoch
 
@@ -4418,8 +4658,8 @@ def test_busy_public_adds_refuse_undeclared_values_without_queueing(service, mon
     ("named_by", "status", "refused"),
     [
         ("plan_id", "resolved", "INVALID_PLAN"),
-        ("plan_id", "waiting", None),
-        ("another item's plan_id", "waiting", "INVALID_PLAN"),
+        ("plan_id", "on-hold", None),
+        ("another item's plan_id", "on-hold", "INVALID_PLAN"),
         ("stale item_id", "resolved", "STALE_ITEM"),
     ],
     ids=["undefined", "removed-but-stored", "removed-and-stored-by-another-item", "undefined-by-stale-item-id"],
@@ -4439,8 +4679,8 @@ def test_a_planning_status_for_a_store_collection_is_refused_while_the_store_is_
          manifest_text=text, why="plan the releases")
     values = call(root, "schema_memory", subject="planning-values", operation="inspect")
     call(root, "schema_memory", subject="planning-values", operation="save", expected_hash=values["content_hash"],
-         proposal={"upsert": {"status.waiting": {"attributes": {"class": "open"}}}}, why="items that wait")
-    for title, stored in (("Wait on the vendor", "waiting"), ("Ship the release", "active")):
+         proposal={"upsert": {"status.on-hold": {"attributes": {"class": "open"}}}}, why="items that wait")
+    for title, stored in (("Wait on the vendor", "on-hold"), ("Ship the release", "active")):
         call(root, "plan_memory", action="add", collection=RELEASE_PLAN, why="plan it", item={
             "title": title, "kind": "outcome", "status": stored, "commitment": "committed", "horizon": "week"})
     history = call(root, "schema_memory", subject="planning-values", operation="history")

@@ -188,7 +188,7 @@ def _run_cli(argv: list[str] | None = None) -> int:
             os.environ.pop(name, None)
 
 
-#: Commands that must keep working where exomem cannot serve a vault. A user
+#: Commands that must keep working where Evermatter cannot serve a vault. A user
 #: on an unsupported platform has to be able to ask what is wrong and get an
 #: answer, so diagnosis and identification stay reachable; everything else
 #: touches a vault and would otherwise fail per-operation, deep in a write,
@@ -199,7 +199,7 @@ _PLATFORM_INDEPENDENT_COMMANDS = frozenset({"doctor", "install-info"})
 def _unsupported_platform_refusal(raw: list[str]) -> str | None:
     """One clear refusal for a host with no held-filesystem backend, or None."""
     # A bare invocation prints usage, and a bare flag identifies or explains.
-    # Neither touches a vault, and a user who cannot run exomem still needs to
+    # Neither touches a vault, and a user who cannot run Evermatter still needs to
     # be able to read what it would have done.
     if not raw or raw[0] in _PLATFORM_INDEPENDENT_COMMANDS or raw[0].startswith("-"):
         return None
@@ -256,8 +256,8 @@ def _dispatch_main(raw: list[str]) -> int:
     unread_layout = _bind_vault_flag(raw)
     if raw and raw[0] in _COMMANDS:
         return _run_command(raw[0], raw[1:], unread_layout=unread_layout)
-    # Registry-driven product operations (reads + writes): `exomem ask_memory "..."`,
-    # `exomem remember ...`, etc. Product commands take precedence over old
+    # Registry-driven product operations (reads + writes): `evermatter ask_memory "..."`,
+    # `evermatter remember ...`, etc. Product commands take precedence over old
     # short aliases when a name overlaps.
     if raw and not raw[0].startswith("-") and raw[0] in _core_op_names():
         return _core_op_main(raw)
@@ -651,19 +651,37 @@ def _sign_out_main(service: str | None) -> int:
 
 
 def _save_main(argv: list[str], *, client_factory=None, upload_transport=None) -> int:
-    """`evermatter save <link>`: fetch the media behind a link on this device and keep it as a Source."""
+    """`evermatter save <link>`: fetch the media behind a link on this device and keep it as a Source.
+
+    With `--file`, it keeps a media file that the person already holds instead, and makes no request to the link's site.
+    """
     parser = argparse.ArgumentParser(
         prog="evermatter save",
         description=(
             "Download the media behind a link on this device, with your browser login when asked, "
-            "and keep it as a Source in your personal service."
+            "and keep it as a Source in your personal service. With --file, keep the file you already hold "
+            "for the link instead; nothing is downloaded."
         ),
     )
     parser.add_argument("link", help="the post's address")
     parser.add_argument("--note", default="", help="your note, kept with the Source")
     parser.add_argument("--browser", default=None, help="read your login from this browser, as NAME or NAME:PROFILE")
     parser.add_argument("--service", default=None, help="the service's MCP URL (default: your agent client's registration)")
+    parser.add_argument("--file", default=None, help="a media file you already hold for this link; nothing is downloaded")
+    parser.add_argument("--info", default=None, help="with --file: the metadata JSON that your downloader wrote, with comments if you want them kept")
+    parser.add_argument("--kind", default=None, help="with --file: the source kind, as a slug, when the link's provider names none")
+    parser.add_argument("--discussion-scope", default=None, help="with --file: the Evidence scope for the comments, instead of the service's")
+    parser.add_argument("--discussion-category", default=None, help="with --file: the Evidence category for the comments, instead of the service's")
     args = parser.parse_args(argv)
+    needs_file = [flag for flag, value in (
+        ("--info", args.info), ("--kind", args.kind), ("--discussion-scope", args.discussion_scope),
+        ("--discussion-category", args.discussion_category)) if value]
+    if args.file and args.browser:
+        conflict = "--browser cannot be used with --file, which makes no request to the link's site; leave out --browser"
+    elif needs_file and not args.file:
+        conflict = f"{needs_file[0]} is for a file you hold; add --file PATH, or leave out {needs_file[0]}"
+    else:
+        conflict = None
 
     try:
         from . import link_save
@@ -679,10 +697,20 @@ def _save_main(argv: list[str], *, client_factory=None, upload_transport=None) -
     from . import cli_sign_in
 
     try:
-        outcome = asyncio.run(link_save.run(
-            args.link, note=args.note, browser=args.browser, service=args.service,
-            client_factory=client_factory, upload_transport=upload_transport,
-        ))
+        if conflict:
+            raise link_save.LinkSaveError("OPTION_INVALID", conflict)
+        if args.file:
+            outcome = asyncio.run(link_save.run_file(
+                args.link, media=args.file, info=args.info, kind=args.kind,
+                discussion_scope=args.discussion_scope, discussion_category=args.discussion_category,
+                note=args.note, service=args.service,
+                client_factory=client_factory, upload_transport=upload_transport,
+            ))
+        else:
+            outcome = asyncio.run(link_save.run(
+                args.link, note=args.note, browser=args.browser, service=args.service,
+                client_factory=client_factory, upload_transport=upload_transport,
+            ))
     except link_save.LinkSaveError as error:
         print(f"Not saved: {error.message}\nDiagnostics:\n  code: {error.code}", file=sys.stderr)
         return 1
@@ -1466,7 +1494,7 @@ def _tui_stdio_is_tty() -> bool:
 
 
 def _tui_main(argv: list[str]) -> int:
-    """`exomem tui` — the interactive terminal UI over the product commands.
+    """`evermatter tui` — the interactive terminal UI over the product commands.
 
     Guards run before any TUI import so a piped invocation or a lean install
     fails in milliseconds with one actionable line, never a traceback.
@@ -3923,7 +3951,7 @@ def _init_main(argv: list[str]) -> int:
     parser.add_argument(
         "--force",
         action="store_true",
-        help=f"Overlay the scaffold even if {managed_root_label()} exists (existing files kept).",
+        help="Replace the scaffold files in an existing vault.",
     )
     parser.add_argument(
         "--layout",
@@ -3935,22 +3963,31 @@ def _init_main(argv: list[str]) -> int:
 
     from . import init as init_module
     from .cli_ops import OpError
+    from .collection_store import admission
+    from .collection_store.connection import CollectionStoreError
+    from .governance.principal import library_scope
     from .vault_store import cli_fence
 
     vault = args.vault or os.environ.get("EVERMATTER_VAULT_PATH") or "."
     cli_fence.require("init", Path(vault))
     try:
-        report = init_module.init_vault(Path(vault), force=args.force, vault_layout=args.layout)
+        with library_scope():
+            report = init_module.init_vault(Path(vault), force=args.force, vault_layout=args.layout)
     except FileExistsError as e:
         print(f"evermatter init: {e}", file=sys.stderr)
         return 1
     except OpError as error:
         print(f"evermatter init: {error.message}\n{error.remediation}", file=sys.stderr)
         return 1
+    except CollectionStoreError as error:
+        print(f"evermatter init: {error}", file=sys.stderr)
+        return 1
     # In `root` the managed root is the vault root, which has no folder name to print.
     label = "vault" if report["layout"] == Layout.ROOT else managed_root_rel()
     print(f"Initialized {label} at {report['kb']}")
     print(f"  {len(report['created'])} files created + the typed folder tree.")
+    if note := admission.pending_publication_note(report.get("lease_reason")):
+        print(f"evermatter init: {note}", file=sys.stderr)
     if (storage := report.get("original_storage")) is not None:
         if storage["layout"] == "shared":
             print("  Originals are stored once, however many filings share their bytes.")
@@ -6165,7 +6202,7 @@ _COMMANDS: dict[str, Callable[[list[str]], int]] = {
     "cell-media-collect": _cell_media_collect_main,
     "cell-original-offer": _cell_original_offer_main,
     # A thin alias over the registry command, so there is exactly one leaf; the long form
-    # `exomem activate_context` keeps working.
+    # `evermatter activate_context` keeps working.
     "activate": _activate_main,
     "faces": _faces_main,
 }

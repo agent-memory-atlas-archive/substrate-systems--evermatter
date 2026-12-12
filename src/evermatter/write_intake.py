@@ -26,7 +26,7 @@ returns the same receipt and runs nothing.
 
 A save that fails for any reason other than contention stays ``failed`` with
 its refusal and its arguments until the owner dismisses it
-(``exomem intake dismiss``). An applied save keeps its compact outcome and
+(``evermatter intake dismiss``). An applied save keeps its compact outcome and
 drops its arguments; applied rows are pruned after seven days.
 """
 
@@ -2063,9 +2063,7 @@ def _apply_in_context(
     elif claim.progress is not None and not isinstance(outcome[2].get("files"), list):
         _with_store_retry(lambda: _finish_failed_pass(vault_root, claim, outcome))
     else:
-        # Only a save that names the parts it left out fails as incomplete here, and its refusal states its whole effect.
-        _with_store_retry(lambda: _finish_failed(vault_root, claim, *outcome[1:],
-                                                 effect_proved=outcome[1] == INCOMPLETE_SAVE))
+        _with_store_retry(lambda: _finish_failed(vault_root, claim, *outcome[1:]))
     if head_wait is not None and not requeued:
         head_wait.forget(claim)
 
@@ -2185,7 +2183,9 @@ def _incomplete_save(
     left_out = f"{lost} of {total} rows {'was' if lost == 1 else 'were'} not saved"
     if result.get("committed") is True:
         return {**outcome, "code": INCOMPLETE_SAVE, "message": left_out,
-                "remediation": "Fix the rows that `unapplied` names, using each row's outcome, and send only those again.",
+                # A row left out can be one that was refused or one that was never tried, which needs only a resend.
+                "remediation": ("Send again only the rows that `unapplied` names, first fixing any that its row "
+                                "outcome refused."),
                 "committed": True, "unapplied": unapplied}
     return {**outcome, "code": INCOMPLETE_SAVE, "message": f"nothing was saved; {left_out}",
             "remediation": "Fix the rejected rows that `unapplied` names, using each row's outcome, and send the save again.",
@@ -2211,7 +2211,7 @@ def _replay(vault_root: Path, claim: _Claim, *, stop: threading.Event | None = N
     in a recorded outcome and the row never stays applying behind the queue.
     """
     from . import auth_sessions, cli_ops, mutation_journal
-    from .writer_lease import StoredRefusal, parts_left_out, result_lost
+    from .writer_lease import StoredRefusal, result_lost
 
     replay = _Replay(vault_root, claim, commit_reached=claim.commit_reached, stop=stop)
     token = _REPLAY.set(replay)
@@ -2275,12 +2275,6 @@ def _replay(vault_root: Path, claim: _Claim, *, stop: threading.Event | None = N
             # The claim recorded the commit after its result was lost; no retry can recover that result.
             return (APPLIED, saved_without_reply())
         refusal = cli_ops.public_refusal(error)
-        if (left_out := parts_left_out(error)) is not None:
-            # Committed with parts left out, which a same-identity retry would turn into an unknown outcome: the save
-            # fails as incomplete with its input kept, as an applied reply that names such parts does.
-            return (FAILED, INCOMPLETE_SAVE, {**(refusal or {}), "code": INCOMPLETE_SAVE,
-                                              "cause": (refusal or {}).get("code"), "committed": True,
-                                              "unapplied": left_out})
         code = str(refusal.get("code")) if refusal else "INTERNAL"
         proved_retry = replay.proved_retry_refusal is not None and any(
             cause is replay.proved_retry_refusal for cause in mutation_journal._causes(error)
@@ -5600,8 +5594,8 @@ def read(
             summary = "Saved: the queued save was applied. Its follow-up failed."
         elif view["state"] == FAILED and row["error_code"] == INCOMPLETE_SAVE and progress is None and details:
             error = view.get("error") or {}
-            summary = (f"Partly saved: {error.get('message')}. Fix the rows that the refusal below names and send "
-                       "only those again." if error.get("committed") is True else
+            summary = (f"Partly saved: {error.get('message')}. Send again only the rows that the refusal below "
+                       "names, first fixing any it refused." if error.get("committed") is True else
                        "Nothing was saved. Fix the rejected rows that the refusal below names and send the save again.")
         elif view["state"] == FAILED and not details:
             summary = "The queued save failed. Its details are unavailable under the current access policy."

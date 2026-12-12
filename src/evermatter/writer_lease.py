@@ -1857,15 +1857,17 @@ def _lost_result_error(result: Any) -> _PostCommitOutcomeUncertain:
 
 
 def parts_unapplied(
-    unapplied: dict[str, Any], *, message: str, remediation: str, fate: str, **details: Any
+    unapplied: dict[str, Any], *, code: str, message: str, remediation: str, fate: str, **details: Any
 ) -> OpError:
     """The failure of a leaf that committed and knows which parts it did not apply, in its own words.
 
-    It is the answer `_PartialResultLost` gives, so no reader takes the call for a saved one; `details` adds the
-    leaf's next call, such as a `retry_call` that sends only the parts left out.
+    It is a `_PartialResultLost`, so no reader takes the call for a saved one and its claim records no saved state.
+    Its own `code` keeps it out of the same-identity retry that the acknowledgement code asks for: the outcome is
+    known, and `details` adds the leaf's next call, such as a `retry_call` that sends only the parts left out.
     """
     error = _PartialResultLost(unapplied)
-    error.message, error.remediation = message, remediation
+    error.code, error.message, error.remediation = code, message, remediation
+    error.args = (f"{code}: {message}",)
     error.details = {**error.details, "fate": fate, **details}
     return error
 
@@ -1892,15 +1894,6 @@ def parts_unconfirmed() -> Iterator[None]:
 def result_lost(error: BaseException) -> bool:
     """Whether `error` is a retry's answer for a save that committed and whose result no retry can recover."""
     return isinstance(error, _CommittedResultLost)
-
-
-def parts_left_out(error: BaseException) -> dict[str, Any] | None:
-    """The parts that a committed save names as not applied, when `error` is its answer (`_PartialResultLost`).
-
-    No retry under the same identity can answer such a save: its claim keeps no state for one
-    (`_persist_committed_uncertain`), so a retry ends as an unknown outcome.
-    """
-    return unapplied_projection(error.details.get("unapplied")) if isinstance(error, _PartialResultLost) else None
 
 
 def post_leaf_refusal(error: BaseException) -> BaseException:
@@ -2968,7 +2961,7 @@ class LeaseCoordinatorClient:
 
     def release_holder(self, holder_replica_id: str, fencing_token: int) -> LeaseRecord:
         """Release on behalf of ANY holder, not just this client's own
-        configured `replica_id` — the ops-only `exomem lease release`
+        configured `replica_id` — the ops-only `evermatter lease release`
         cross-device path (R6). No coordinator change needed: the server
         already keys `/release` on the body's `replica_id` + `fencing_token`
         rather than the caller's own identity (the bearer token is a single
@@ -11827,7 +11820,9 @@ def invoke_command(
                         raise
                     if detached is not None and (timeout := detached.expired_query_refusal()) is not None:
                         raise timeout
-                    result = store_preview.note_withheld_pages(command.name, result, injected[0])
+                    result = store_preview.note_withheld_pages(
+                        command.name, result, injected[0], empty_turn=not str(kwargs.get("turn") or "").strip(),
+                    )
                     if retained_report is not None:
                         retained_report.require_complete_projection(result)
                 if snapshot_release is None:

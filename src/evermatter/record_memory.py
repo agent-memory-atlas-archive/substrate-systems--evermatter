@@ -735,11 +735,13 @@ def _append_after_create(vault_root: Path, title: str, append: dict[str, Any], m
         return record_memory(vault_root, "append", collection=made["manifest_path"], **append)
     except (OpError, CollectionError) as error:
         from .mutation_terminal import unapplied_parts
+        from .write_intake import INCOMPLETE_SAVE
 
         raise writer_lease.parts_unapplied(
             unapplied_parts([0]),
+            code=INCOMPLETE_SAVE,
             message=f"the collection {title!r} was created, but its first row was not added: {error}",
-            remediation="Send retry_call as a new call: it adds only the row.",
+            remediation="Send retry_call as a new call to add the row. If it is refused, follow that refusal.",
             fate="The collection was created; its first row was not saved.",
             created_collection=made,
             retry_call={"action": "append", "collection": made["manifest_path"], **_plain_append(append)},

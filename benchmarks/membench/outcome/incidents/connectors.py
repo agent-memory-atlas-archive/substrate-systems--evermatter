@@ -56,9 +56,20 @@ class Laid:
     servers: dict[str, dict]
 
 
+def client_context(case: dict) -> str:
+    """The client's existing default, independent of the person's request and the vault's response."""
+    if name := case.get("default_connector"):
+        return f"The default memory connector for this conversation is {name}."
+    return ""
+
+
 def validate(case: dict, client_actors: tuple[str, ...]) -> None:
     """Refuse a connectors case that could not be played or graded as written."""
     connectors, rule, name = case.get("connectors"), case["pass"], case.get("id", "?")
+    if "default_connector" in case:
+        default = case["default_connector"]
+        if not isinstance(default, str) or not isinstance(connectors, dict) or default not in connectors:
+            raise SystemExit(f"case {name}: `default_connector` must name an attached connector")
     if connectors is None:
         if "connector_writes" in rule:
             raise SystemExit(f"case {name}: `connector_writes` reads a case's `connectors`")

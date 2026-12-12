@@ -333,6 +333,7 @@ CASE_KEYS = {
     "git",
     "embeddings",
     "connectors",
+    "default_connector",
 }
 
 
@@ -1803,6 +1804,10 @@ def play_claude(
     record["instruction_block"] = (
         lay_instruction_block(block, arm, level) if surface == "full" else None
     )
+    default = connectors.client_context(case)
+    if default:
+        with block.open("a", encoding="utf-8") as instructions:
+            instructions.write(f"\n\n{default}\n")
     record["hooks"] = hooks and surface == "full"
     settings = None
     if not record["hooks"]:
@@ -1810,7 +1815,7 @@ def play_claude(
         settings = root / "settings.json"
         settings.write_text(json.dumps({"disableAllHooks": True}))
     if surface == "mcp":
-        # Only the arm's MCP server: server instructions and tool descriptions, no skill and no block.
+        # No skill or plugin. The client can still have a default memory connector.
         tools = ["Read"]
         allowed = ["mcp__exomem", "Read(./**)"]
     else:
@@ -1845,7 +1850,7 @@ def play_claude(
         tools=",".join(tools),
         uses_plugin=surface == "full",
         allowed_tools=",".join(allowed),
-        uses_custom_instructions=surface == "full",
+        uses_custom_instructions=surface == "full" or bool(default),
         configure_ref="membench.outcome.incidents",
     )
 
@@ -1905,7 +1910,7 @@ def play_claude(
                     model=model,
                     max_turns=max_turns,
                     first=index == 0,
-                    append_system_prompt_file=block if surface == "full" else None,
+                    append_system_prompt_file=block if actor.uses_custom_instructions else None,
                     plugin_dir=plugin if surface == "full" else None,
                     settings_file=settings,
                 )

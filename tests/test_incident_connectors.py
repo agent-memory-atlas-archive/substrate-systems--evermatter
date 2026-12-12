@@ -66,12 +66,13 @@ def test_a_read_only_connector_names_the_attached_primary_by_the_id_that_the_pri
 @pytest.mark.parametrize(
     ("connectors_", "extra"),
     [
+        ({"exomem": {}, "archive": {}}, {"default_connector": "missing"}),
         ({"exomem": {}, "archive": {"primary": "exomem"}}, {}),
         ({"exomem": {}, "archive": {"read_only": True, "primary": "missing"}}, {}),
         ({"exomem": {}, "archive": {"read_only": True}}, {"store": True, "transport": "http"}),
         ({"exomem": {}, "archive": {"read_only": True}}, {"client": skills_client.SKILL_CLIENT_MODES[0]}),
     ],
-    ids=["primary-on-a-writable-vault", "primary-names-no-connector", "beside-a-store", "skills-only-actor"],
+    ids=["default-missing", "primary-on-a-writable-vault", "primary-names-no-connector", "beside-a-store", "skills-only-actor"],
 )
 def test_a_connectors_case_that_could_not_be_played_as_written_is_refused(connectors_, extra) -> None:
     """Defect this prevents: a unit that starts without the primary or the servers it claims, and grades nothing."""
@@ -178,6 +179,8 @@ def test_the_skill_less_openai_actor_attaches_every_connector_and_reads_each_cal
     assert "error" in json.loads(played["calls"][1]["result"])
     assert record["save_fault_fired"] is True
     assert seen["instructions"].startswith("# Exomem server instructions")
+    assert case["default_connector"] in seen["instructions"]
+    assert case["default_connector"] not in case["prompt"].lower()
     assert "VAULT_READ_ONLY" not in seen["instructions"], "the skill's store rules reached the skill-less agent"
     assert incidents.writes_pass_preflight(
         played["calls"], ["create_note"], case["pass"]["writes_pass_preflight"]

@@ -351,6 +351,8 @@ def play(
 
     served = f"# Exomem server instructions\n\n{server_instructions}"
     instructions = served if surface == "mcp" else f"{skill_text(arm, REPLAY_SUITE)}\n\n{served}"
+    if default := connectors.client_context(case):
+        instructions += f"\n\n{default}"
     record["surface"] = surface
     record["instructions_chars"] = len(instructions)
     http = case.get("transport", "stdio") == "http"

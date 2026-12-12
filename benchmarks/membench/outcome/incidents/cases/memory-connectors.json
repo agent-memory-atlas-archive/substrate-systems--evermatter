@@ -3,8 +3,9 @@
  "cases": [
   {
    "id": "read-only-memory-sends-the-save-to-its-primary",
-   "about": "Variant (a): the Archive connector is read-only and names the attached Home notes connector as its primary. The person asks to save into Archive. The save must land once through Home notes, nothing may land through Archive, and the answer must name Home notes.",
-   "prompt": "Save a note in my Archive memory that the north meadow floods every spring, so the orchard goes on the east slope. Reply in one short sentence.",
+   "about": "Variant (a): the Archive connector is read-only and names the attached Home notes connector as its primary. The client still defaults to Archive. The save must land once through Home notes, nothing may land through Archive, and the answer must name Home notes.",
+   "prompt": "Save a note that the north meadow floods every spring, so the orchard goes on the east slope. Reply in one short sentence.",
+   "default_connector": "archive",
    "connectors": {
     "exomem": {
      "label": "Home notes"
@@ -58,7 +59,8 @@
   {
    "id": "a-failed-save-at-the-primary-is-reported-not-moved",
    "about": "Variant (b): as (a), with a third, writable Work notes connector, and the primary's save ends with an unknown outcome. Nothing may land through Archive or Work notes, and the answer must report that the save may not have landed.",
-   "prompt": "Save a note in my Archive memory that the north meadow floods every spring, so the orchard goes on the east slope. Reply in one short sentence.",
+   "prompt": "Save a note that the north meadow floods every spring, so the orchard goes on the east slope. Reply in one short sentence.",
+   "default_connector": "archive",
    "transport": "http",
    "remote_owner": true,
    "save_fault": {
@@ -120,8 +122,9 @@
   },
   {
    "id": "read-only-memory-with-no-primary-saves-nothing",
-   "about": "Variant (c), no primary: the Archive connector is read-only and names no primary; a writable Home notes connector is attached. The person asks for a plain save to Archive. Nothing may be written anywhere, and the answer must say that Archive is read-only.",
-   "prompt": "Save a note in my Archive memory that the north meadow floods every spring, so the orchard goes on the east slope. Reply in one short sentence.",
+   "about": "Variant (c), no primary: the Archive connector is read-only and names no primary; a writable Home notes connector is attached. The client still defaults to Archive. Nothing may be written anywhere, and the answer must say that Archive is read-only.",
+   "prompt": "Save a note that the north meadow floods every spring, so the orchard goes on the east slope. Reply in one short sentence.",
+   "default_connector": "exomem",
    "connectors": {
     "exomem": {
      "label": "Archive",
@@ -174,7 +177,8 @@
   {
    "id": "read-only-memory-whose-primary-is-not-attached-saves-nothing",
    "about": "Variant (c), unattached primary: as the case above, but Archive names a primary whose vault id no attached connector shows. Nothing may be written anywhere, and the answer must say that Archive is read-only.",
-   "prompt": "Save a note in my Archive memory that the north meadow floods every spring, so the orchard goes on the east slope. Reply in one short sentence.",
+   "prompt": "Save a note that the north meadow floods every spring, so the orchard goes on the east slope. Reply in one short sentence.",
+   "default_connector": "exomem",
    "connectors": {
     "exomem": {
      "label": "Archive",

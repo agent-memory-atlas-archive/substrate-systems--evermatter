@@ -165,7 +165,10 @@ A gate run on a node that does not yet run at the committed value stops and
 starts K3s there, before the window's own checks, and its output hides the
 role's message. So from that merge until the window's last step, do not run
 the gate. Once every node runs at the committed values, a gate run restarts
-no K3s node for them.
+no K3s node for them. A gate run from a checkout whose flannel backend or
+certificate cap differs from what the nodes run stops before it changes
+anything. To fix it, run the gate from current `main`, with the maintained
+group variables copied in.
 
 ```bash
 set -euo pipefail

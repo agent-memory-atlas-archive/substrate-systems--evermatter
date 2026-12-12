@@ -89,6 +89,8 @@ PREVIEW_JOB_MODES = JOB_MODES - {"collections-store"}  # nosemgrep: ep-word-set 
 _PREVIEW_FLAG = "preview"
 # Keep the issuing cell with an operator job, including when its store is restored elsewhere.
 _OPERATOR_CELL = "operator_cell"
+_OPERATOR_TOTALS = "operator_write_totals"
+_OPERATOR_SUMMARY = "identity_rewrite_counts"
 MODE_STATUS = "maintenance-job"
 MODE_CANCEL = "maintenance-job-cancel"
 # Internal job mode. Access is bound to the Source preview admission proof.
@@ -184,6 +186,7 @@ class _Live:
     run_id: str
     vault_root: Path
     mode: str
+    operator: bool = False
     stop: threading.Event = field(default_factory=foreground_priority.StopEvent)
     #: Why ``stop`` was set: ``CANCEL_CODE`` or ``SHUTDOWN_CODE``.
     reason: str | None = None
@@ -642,7 +645,9 @@ def operator_job_status(
             raise _not_found()
         view = _job_metadata(row)
         if receipt and view["state"] != RUNNING:
-            view["notes"] = json.loads(row["notes"]) if view["state"] == COMPLETED and row["notes"] else {}
+            notes = json.loads(row["notes"] or "{}")
+            view["receipt"] = notes.get(_OPERATOR_SUMMARY, {}) if view["state"] == COMPLETED else {}
+            view["receipt"].update(notes.get(_OPERATOR_TOTALS, {}))
         if reviewed_plan and view["preview"] and view["state"] == COMPLETED:
             view["plan_id"] = json.loads(row["outcome"])["result"]["plan_id"]
         return view
@@ -1037,12 +1042,14 @@ def _claim(
                 )
             if not source_preview:
                 _prune(conn)
+            operator = _OPERATOR_CELL in flags
+            notes = _canonical({_OPERATOR_TOTALS: {_COMMITTED: 0, _SKIPPED: 0, _UNKNOWN: 0}}) if operator else None
             conn.execute(
-                "INSERT INTO jobs (run_id, mode, flags, plan_id, why, surface, audience, owner, state, started_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (run_id, mode, flags_json, plan_id, why, surface, audience, mine, RUNNING, time.time()),
+                "INSERT INTO jobs (run_id, mode, flags, plan_id, why, surface, audience, owner, state, started_at, notes) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (run_id, mode, flags_json, plan_id, why, surface, audience, mine, RUNNING, time.time(), notes),
             )
-            live = _Live(run_id=run_id, vault_root=Path(vault_root).resolve(), mode=mode)
+            live = _Live(run_id=run_id, vault_root=Path(vault_root).resolve(), mode=mode, operator=operator)
             with _LIVE_REGISTRY_LOCK:
                 _LIVE[run_id] = live
             conn.commit()
@@ -1458,6 +1465,10 @@ def note(**fields: Any) -> None:
         conn.execute("UPDATE jobs SET notes = ? WHERE run_id = ?", (_canonical(_bounded(merged)), live.run_id))
 
 
+def note_operator_summary(**counts: int | None) -> None:
+    note(**{_OPERATOR_SUMMARY: counts})
+
+
 def record_paths(paths: Sequence[str], *, committed: bool) -> None:
     """Record pages a leaf wrote outside `commit_pages`, as one chunk, after its write ended.
 
@@ -1486,6 +1497,8 @@ def record_planned(items: Iterable[tuple[str, str | None]], *, kind: str = _PLAN
 def _insert(live: _Live, chunk: int, kind: str, items: Sequence[tuple[str, str | None]]) -> dict[str, int]:
     """Add entries to the job's receipt; return the sequence number of each path."""
     with _write(live.vault_root) as conn:
+        if live.operator and kind == _PENDING:
+            _update_operator_totals(conn, live.run_id, pending=len(items))
         return {
             path: conn.execute(
                 _ENTRY_INSERT,
@@ -1493,6 +1506,19 @@ def _insert(live: _Live, chunk: int, kind: str, items: Sequence[tuple[str, str |
             ).lastrowid
             for path, value in items
         }
+
+
+def _update_operator_totals(
+    conn: sqlite3.Connection, run_id: str, *, pending: int, committed: int = 0, skipped: int = 0,
+) -> None:
+    # Keep the counts in the same transaction as the entries so an interrupted run can still report them.
+    row = conn.execute("SELECT notes FROM jobs WHERE run_id = ?", (run_id,)).fetchone()
+    notes = json.loads(row["notes"])
+    totals = notes[_OPERATOR_TOTALS]
+    totals[_COMMITTED] += committed
+    totals[_SKIPPED] += skipped
+    totals[_UNKNOWN] += pending
+    conn.execute("UPDATE jobs SET notes = ? WHERE run_id = ?", (_canonical(notes), run_id))
 
 
 def _settle(
@@ -1516,6 +1542,15 @@ def _settle(
                 conn.execute("UPDATE entries SET kind = ? WHERE seq = ?", (_SKIPPED, seq))
             elif path not in unknown:
                 conn.execute("DELETE FROM entries WHERE seq = ?", (seq,))
+        if live.operator:
+            window = set(intended)
+            committed_paths = window.intersection(committed)
+            skipped_paths = window.intersection(skipped).difference(committed_paths)
+            still_unknown = window.intersection(unknown).difference(committed_paths, skipped_paths)
+            _update_operator_totals(
+                conn, live.run_id, pending=len(still_unknown) - len(intended),
+                committed=len(committed_paths), skipped=len(skipped_paths),
+            )
 
 
 @contextmanager

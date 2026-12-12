@@ -24,7 +24,10 @@ _TIMEOUT = 5
 _SURFACE = identity_rewrite.CLOUD_OPERATOR_SURFACE
 _PEER_CREDENTIALS = struct.Struct("3i")
 _MODES = (identity_rewrite.REWRITE_MODE, identity_rewrite.ROLLBACK_MODE)
-_COUNTS = ("planned", "committed", "skipped_changed", "outcome_unknown", "body_scan_unreadable", "skipped", "body_names_key")
+_COUNTS = (
+    "planned", "committed", "skipped_changed", "outcome_unknown", "body_scan_unreadable", "skipped", "body_names_key",
+    "not_recorded",
+)
 
 
 def _address(cell_id: str) -> str:
@@ -84,9 +87,9 @@ class IdentityRewriteControl:
                 result = {key: view[key] for key in (
                     "run_id", "mode", "preview", "state", "progress", "error_code",
                 )}
-                if "notes" not in view:
+                if "receipt" not in view:
                     return result
-                counts = view["notes"].get("identity_rewrite_counts", {})
+                counts = view["receipt"]
                 return {**result, **{key: counts.get(key) for key in _COUNTS}}
             mode = request.get("mode")
             why = request.get("why")
@@ -130,15 +133,13 @@ class IdentityRewriteControl:
             with identity_rewrite.cloud_operator_write() if admit else nullcontext():
                 report = command.leaf(*args, **kwargs)
             # The dispatcher may compact path lists after the leaf returns. Keep these counts before that happens.
-            maintenance_jobs.note(identity_rewrite_counts={
-                "planned": len(report["would_update"]),
-                "committed": len(report["updated"]),
-                "skipped_changed": len(report.get("skipped_changed", [])),
-                "outcome_unknown": 0,
-                "body_scan_unreadable": report["body_scan_unreadable"],
-                "skipped": len(report["skipped"]),
-                "body_names_key": len(report["body_names_key"]),
-            })
+            maintenance_jobs.note_operator_summary(
+                planned=len(report["would_update"]),
+                body_scan_unreadable=report["body_scan_unreadable"],
+                skipped=len(report["skipped"]),
+                body_names_key=len(report["body_names_key"]),
+                not_recorded=report.get("not_recorded"),
+            )
             return report
 
         descriptor = capabilities.ActiveSurfaceDescriptor(_SURFACE, "full", True, (command.name,))

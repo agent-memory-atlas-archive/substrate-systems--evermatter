@@ -443,11 +443,22 @@ def test_cell_local_control_starts_only_the_reviewed_plan_for_its_writable_cell(
 
             unreadable = vault / "Dashboard.md"
             unreadable.write_bytes(b"\xff")
-            first = await terminal(await request("preview", mode=REWRITE))
+            inaccessible = vault / "Unavailable"
+            inaccessible.mkdir()
+            iterdir = Path.iterdir
+
+            def restricted_iterdir(path):
+                if path == inaccessible:
+                    raise PermissionError(path)
+                return iterdir(path)
+
+            with monkeypatch.context() as partial_scan:
+                partial_scan.setattr(Path, "iterdir", restricted_iterdir)
+                first = await terminal(await request("preview", mode=REWRITE))
             assert first["state"] == "completed" and first["planned"] == 1, first
             assert first["skipped"] == 0
             assert first["mode"] == REWRITE and first["preview"] is True
-            assert first["body_scan_unreadable"] == 1
+            assert first["body_scan_unreadable"] == 2
             unreadable.unlink()
             # A restored job store may contain a good preview from the original cell.
             other_cell = "b" * 16
@@ -472,7 +483,7 @@ def test_cell_local_control_starts_only_the_reviewed_plan_for_its_writable_cell(
                 "start", mode=REWRITE, run_id=first["run_id"], why="complete the reviewed rename",
             ))
             assert stale["error_code"] == "STALE_MAINTENANCE_PLAN"
-            assert stale["committed"] is None and stale["outcome_unknown"] is None
+            assert stale["committed"] == stale["outcome_unknown"] == 0
             assert (vault / rel).read_bytes() == original
 
             preview = await terminal(await request("preview", mode=REWRITE))
@@ -499,6 +510,12 @@ def test_cell_local_control_starts_only_the_reviewed_plan_for_its_writable_cell(
             monkeypatch.delenv("EVERMATTER_CLOUD_READ_ONLY")
             assert _keys(vault, rel) == {CURRENT: identity}
 
+            journal_path = PageJournal(vault.resolve(), identity_rewrite.RECORD_FILE).path
+            record = journal_path.read_bytes()
+            journal_path.unlink()
+            without_record = await terminal(await request("preview", mode=ROLLBACK))
+            assert without_record["planned"] == 0 and without_record["not_recorded"] >= 1
+            journal_path.write_bytes(record)
             undo = await terminal(await request("preview", mode=ROLLBACK))
             restored = await terminal(await request(
                 "start", mode=ROLLBACK, run_id=undo["run_id"], why="undo the reviewed rename",

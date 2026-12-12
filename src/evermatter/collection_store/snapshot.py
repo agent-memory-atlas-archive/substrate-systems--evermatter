@@ -19,7 +19,7 @@ from pathlib import Path
 
 from .. import held_fs, reserved_paths
 from ..cli_ops import OpError
-from . import authority, connection, legacy_originals, schema, tokens
+from . import authority, connection, legacy_originals, reader_gate, schema, tokens
 
 _PREFIX = ".exomem-collection-snapshot-"
 _TOKEN = re.compile(r"[0-9a-f]{32}", re.ASCII)
@@ -220,7 +220,8 @@ def _collection_fill(source_path: Path):
         # An expression index reads its operands' metadata from the copy's own tables, so it binds to "main".
         register_native_operands(destination, databases={FileRole.STORE: "main"})
         destination.execute("ATTACH DATABASE ? AS live", (f"{Path(source_path).resolve().as_uri()}?mode=ro",))
-        with connection.pinned_read(source_path, COPY_HOLDER), connection.checked_sql(destination, paced_check):
+        with (reader_gate.gate_for(source_path).collection_copy(check),
+              connection.pinned_read(source_path, COPY_HOLDER), connection.checked_sql(destination, paced_check)):
             destination.execute("BEGIN")
             # The first read pins one snapshot of the live store for everything below.
             found = int(destination.execute(

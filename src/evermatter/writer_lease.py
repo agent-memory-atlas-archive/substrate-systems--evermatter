@@ -1807,11 +1807,12 @@ class _PostCommitOutcomeUncertain(OpError):
     #: was claimed and its stable result ref could be resolved.
     advisory_result_ref: str | None = None
 
-    def __init__(self) -> None:
+    def __init__(
+        self, *, message: str = "the mutation committed data but its exact terminal result could not be persisted",
+        remediation: str = "Do not rerun with a new identity; reconcile and retry only with the same identity.",
+    ) -> None:
         super().__init__(
-            "MUTATION_COMMITTED_ACKNOWLEDGEMENT_UNCERTAIN",
-            "the mutation committed data but its exact terminal result could not be persisted",
-            "Do not rerun with a new identity; reconcile and retry only with the same identity.",
+            "MUTATION_COMMITTED_ACKNOWLEDGEMENT_UNCERTAIN", message, remediation,
             details={"status": "committed", "committed": True},
         )
 
@@ -9682,7 +9683,7 @@ class LeaseManager:
                     del self._store_borrowers[thread]
                 self._store_condition.notify_all()
 
-    def _renew_collection_store(self, token: int, *, due_only=False) -> None:
+    def _renew_collection_store(self, token: int, *, due_only=False) -> CollectionStoreHead | None:
         if not self.config.enabled:
             return
         with self._report_lock:
@@ -9714,6 +9715,7 @@ class LeaseManager:
                 self._note_grant(record.expires_at)
                 self._last_renew_monotonic = time.monotonic()
                 self._record_lease_op("renew", "granted")
+                return head if head is not None and record.collection_store_head == head else None
 
     def _release_unadmitted_store(self, token, *, closing, deadline=None, cancelled=None):
         """A token with no store commits to publish has no head to flush and must not hold the lease.

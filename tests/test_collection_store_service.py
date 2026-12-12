@@ -1372,6 +1372,28 @@ def test_a_routine_create_holds_only_its_own_collection(service, monkeypatch):
     _until(lambda: all(view.exists() for view in views))
 
 
+def test_a_pending_collection_does_not_disclose_its_publication_to_a_denied_reader(service, monkeypatch):
+    from test_collection_field_admission import GUEST
+    from test_governance_egress import write_rule, write_scope
+
+    root = service.root
+    late = [True]
+    monkeypatch.setattr(admission, "time", late_clock(late))
+    waiting = cutovers_wait(monkeypatch)
+    assert operational(create_daily(root))["status"] == "committed"
+    write_scope(root, paths="Records/**", default_deny=True)
+    write_rule(root, ceiling=0, audience=GUEST.audience_id)
+    command = next(command for command in commands.product_commands_for("mcp") if command.name == "record_memory")
+    replies = []
+    with request_scope(GUEST):
+        for selector in (DAILY, "99999999-9999-4999-8999-999999999999"):
+            with pytest.raises(OpError) as error:
+                writer_lease.invoke_command(command, root, action="query", collection=selector, columns=["title"])
+            replies.append(error.value.as_public_dict())
+    late[0] = waiting[0] = False
+    assert replies[0] == replies[1] and replies[0]["code"] == "COLLECTION_NOT_FOUND"
+
+
 def test_a_visible_marker_still_needs_a_durable_directory_before_cleanup(service, monkeypatch):
     """A crash after rename can lose the marker if the retry deletes the intent without flushing the directory."""
     root = service.root
@@ -1402,7 +1424,19 @@ def test_a_visible_marker_still_needs_a_durable_directory_before_cleanup(service
     assert operational(create_daily(root))["status"] == "committed"
     assert interrupted.wait(60)
     assert DAILY in routed(root) and authority.PENDING_CREATE in store_meta(root)
+    # A later publication can displace the old replica between rename and retry.
+    installed = runtime.installed_replica_sha256
+    displaced = threading.Event()
+
+    def absent(path):
+        displaced.set()
+        raise FileNotFoundError(path)
+
+    monkeypatch.setattr(runtime, "installed_replica_sha256", absent)
     allow_flush.set()
+    _until(lambda: displaced.is_set() or authority.PENDING_CREATE not in store_meta(root), seconds=60)
+    assert authority.PENDING_CREATE in store_meta(root)
+    monkeypatch.setattr(runtime, "installed_replica_sha256", installed)
     _until(lambda: authority.PENDING_CREATE not in store_meta(root), seconds=60)
     assert durable.is_set()
 

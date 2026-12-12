@@ -555,6 +555,28 @@ def ledger_rows(service) -> list[str]:
     return [row["title"] for row in served_call(service.root, "record_memory", action="query", collection="Ledger")["rows"]]
 
 
+def test_a_first_row_whose_head_cannot_be_reported_keeps_a_local_commit_without_promising_a_handoff(service, monkeypatch):
+    late, waiting = _pending(monkeypatch)
+    request = str(uuid.uuid4())
+    renew = service.manager.client.renew
+
+    def disconnected(token, **claims):
+        with closing(connection.open_reader(connection.store_path(service.root))) as reader:
+            if reader.execute("SELECT 1 FROM txns WHERE request_id = ?", (request,)).fetchone():
+                raise OSError("the coordinator is unreachable")
+        return renew(token, **claims)
+
+    with monkeypatch.context() as outage:
+        outage.setattr(service.manager.client, "renew", disconnected)
+        with pytest.raises(OpError) as lost:
+            served_ledger(service, mutation_request_id=request, idempotency_key="interrupted")
+        assert lost.value.code == "MUTATION_COMMITTED_ACKNOWLEDGEMENT_UNCERTAIN"
+    late[0] = waiting[0] = False
+    collection_id = ledger_id(service)
+    _until(lambda: collection_id in routed(service.root), seconds=60)
+    assert ledger_rows(service) == ["first"]
+
+
 def test_a_pending_create_keeps_its_first_row(service, monkeypatch):
     """Defect: the create answered pending, so the append in the same call failed after the create's commit, and
     the call reported a commit: the row was gone, and no retry of the call could add it."""
@@ -569,6 +591,14 @@ def test_a_pending_create_keeps_its_first_row(service, monkeypatch):
     first = served_ledger(service, idempotency_key="first", **request)
 
     assert first["created_collection"]["status"] == "pending"
+    # A successor must reject a stale replica even if this writer dies before its next scheduled renewal.
+    recorded = service.manager.client.status().collection_store_head
+    with closing(connection.open_reader(connection.store_path(service.root))) as reader:
+        saved = reader.execute("SELECT commit_seq FROM txns WHERE request_id = ?",
+                               (request["mutation_request_id"],)).fetchone()
+        assert saved and recorded and recorded.commit_seq >= saved[0]
+        assert reader.execute("SELECT store_head_hash FROM txns WHERE commit_seq = ?",
+                              (recorded.commit_seq,)).fetchone()[0] == recorded.head_hash
     assert first["operation"] == "append" and first["item_key"] and first["after_item_hash"]
     assert any(warning.startswith("collection_publication_pending") for warning in first["warnings"])
     # A resend is answered from the store's record of the first call, by the same identity under another key.

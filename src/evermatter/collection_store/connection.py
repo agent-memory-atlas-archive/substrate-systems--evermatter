@@ -1283,14 +1283,6 @@ def oldest_pin(path: Path) -> tuple[float, str] | None:
     return time.monotonic() - started, holder
 
 
-def holder_pinned(path: Path, holder: str) -> bool:
-    """Whether a read snapshot of the store at ``path`` named ``holder`` is open in this process, whatever its age."""
-    target = Path(path).resolve()
-    with _PINS_GUARD:
-        pins = list(_PINS.values())
-    return any(named == holder and (where == target or where.resolve() == target) for where, _, named in pins)
-
-
 def _file_identity(path: Path) -> tuple[int, int]:
     status = os.stat(path)
     return status.st_dev, status.st_ino

@@ -32,7 +32,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from .. import call_spans, foreground_priority, mutation_lock, request_budget, state_paths
-from . import connection, legacy_originals, reader_gate, replica, schema, snapshot
+from . import connection, legacy_originals, reader_gate, replica, schema
 
 logger = logging.getLogger(__name__)
 
@@ -3780,16 +3780,14 @@ class StoreServer:
             # attempt closes the gate for up to one read lifetime, so it never repeats before its backoff.
             # A collection copy's snapshot keeps its frames until the copy ends, so a truncating attempt could only
             # close the gate to new reads, once per retry; passive copies go on, and the retry stays due (D3).
-            truncating = retry_due and not small and not connection.holder_pinned(runtime.path, snapshot.COPY_HOLDER)
             with (self._competing_maintenance("checkpoint"), preview_store(self.root, runtime) as writer,
                   derivation.scope(self.root)):
                 if not small:
                     # The gate is closed for the copy alone (design D7): the writer is bound and the record is
                     # written with it open. A truncating attempt follows the passive copy of the last turn, so it
                     # copies only the frames past the oldest snapshot's mark and the commits since.
-                    with (reader_gate.gate_for(runtime.path).closed_for_copy(
-                            reader_gate.default_lifetime(), refusal=connection.copying_busy)
-                          if truncating else nullcontext()):
+                    with reader_gate.gate_for(runtime.path).checkpoint(
+                            due=retry_due, refusal=connection.copying_busy) as truncating:
                         finished, self._wal_pending = writer.handle.checkpoint_frames(passive=not truncating)
                     metrics.set_gauge("evermatter_store_wal_frames_last_copy", self._wal_pending)
                     if truncating:
@@ -4351,11 +4349,10 @@ class StoreServer:
     def _cut_over(self, intent):
         """Name a routine create's collection in the marker once the installed replica covers it (D4)."""
         from ..governance import principal
-        from . import admission, authority
+        from . import admission
 
         with connection.head_reader(self.runtime.path, self.runtime.reader_pool()) as reader:
-            due = (replica.covering_head(reader, intent) is not None
-                   or authority.intent_status(self.root, reader, intent) == "marker_admitted")
+            due = replica.covering_head(reader, intent) is not None
         if not due:
             # The publisher's copy is still on its way; the boundary is taken only once it covers the create.
             return IMPORT_IDLE_SECONDS

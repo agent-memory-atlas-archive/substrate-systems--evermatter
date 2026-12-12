@@ -268,8 +268,9 @@ def selected_writer(vault_root, selector, *, prove=None):
         if (intent is not None and intent["kind"] == authority.CREATE
                 and entry["collection_id"] in authority.intent_collection_ids(intent)):
             if authority.routine_create(intent):
-                # Name what the new collection waits for; ``unavailable`` would hide it (design D6).
-                raise admission.create_refusal(vault_root, writer.connection, _SERVING.get(Path(vault_root).resolve()))
+                # A pending collection must look absent to the same callers as a routed one.
+                with writer.read_collection(entry["collection_id"]):
+                    raise admission.create_refusal(vault_root, writer.connection, _SERVING.get(Path(vault_root).resolve()))
             # Its create finishes once the owner deletes the kept entries, or else at the serving thread's next
             # resume, also while one is copying; ``unavailable`` would read as final.
             if (held := replica.standing_hold(vault_root, writer.connection)) is not None:
@@ -1161,6 +1162,7 @@ def _pending_row_replay(vault_root, writer, prove, selector, args, refusal):
     arguments = {name: value for name, value in args.items() if name != "collection"}
     if stored["request_hash"] != request_digest("append", str(selector), CollectionWriter.append_arguments(**arguments)):
         raise collections.CollectionError("IDEMPOTENCY_KEY_REUSED", "request identity already names different arguments")
+    admission.confirm_pending_create(runtime._SERVING.get(Path(vault_root).resolve()))
     code, reason = admission.failure_reason(refusal)
     warning = runtime.publication_warning(
         reason, held=code == replica.HELD_CODE, waits=f"until it is served, this collection's requests refuse as {code}")

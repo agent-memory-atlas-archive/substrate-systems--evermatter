@@ -300,6 +300,8 @@ def create_new(session, manager, manifest_path, manifest_text, *, why, request_i
                         if runtime is not None and intent is not None and not routine:
                             runtime._admitted_token = None
         if prepared["status"] == "unavailable":
+            if routine:
+                confirm_pending_create(runtime)
             return prepared
         if routine:
             return _finish_routine(session, fence_client, fence, token)
@@ -1496,7 +1498,10 @@ def _settle(session, runtime, token, facts, staged, action, reason, check, *, un
         # A copy that only ran out of time or was cancelled leaves the replica as it was, as a hold does (D8);
         # any other retry may point at a fault that no later copy fixes.
         waits = published.status == "held" or published.status == "retry_pending" and published.stopped
-        held = (waits and action == "admit"
+        # A restore can install its new instance before ever reporting it to a fresh coordinator.
+        recorded = facts["recorded"]
+        held = (waits and action == "admit" and recorded is not None
+                and recorded.instance_id == facts["local"].instance_id
                 and not legacy_originals.replica_lacks_originals(session.root, writer.connection))
         if held:
             with manager._report_lock:
@@ -1577,13 +1582,7 @@ def _resume_locked(session, fence_client, *, preparation_token=None, on_admit=No
         if recovered["status"] == "conflict":
             return recovered
         _verify_acquisition(writer, runtime, fence, target)
-        state_migration.record_collection_store_compatibility(
-            session.root, authority_check=lambda: session.require(token),
-        )
-        if _creates_sqlite(writer, intent):
-            # Before the marker routes the collection, so no release that lacks the floor serves it.
-            state_migration.record_collections_sqlite_only(
-                session.root, authority_check=lambda: session.require(token))
+        _require_create_compatibility(session, writer, intent, token)
         try:
             _require_create_file_ownership(writer, intent)
         except CollectionStoreError as error:
@@ -1630,6 +1629,15 @@ def _resume_locked(session, fence_client, *, preparation_token=None, on_admit=No
             raise
 
 
+def _require_create_compatibility(session, writer, intent, token):
+    def check():
+        return session.require(token)
+
+    state_migration.record_collection_store_compatibility(session.root, authority_check=check)
+    if _creates_sqlite(writer, intent):
+        state_migration.record_collections_sqlite_only(session.root, authority_check=check)
+
+
 def _creates_sqlite(writer, intent):
     """Whether a pending create's committed manifest declares the sqlite strategy."""
     if intent["kind"] != authority.CREATE:
@@ -1661,10 +1669,25 @@ def create_refusal(root, conn, runtime):
     return connection.busy("this collection's publication is finishing; retry shortly")
 
 
+def confirm_pending_create(runtime):
+    """A successor must see the new head before a pending reply can acknowledge the first row."""
+    try:
+        if runtime is not None and (token := runtime._admitted_token) is not None:
+            if runtime.manager._renew_collection_store(token) is not None:
+                return
+    except Exception:  # noqa: BLE001 - a reporting failure cannot undo the local transaction
+        logger.warning("could not report a pending collection before acknowledgement", exc_info=True)
+    raise writer_lease._PostCommitOutcomeUncertain(
+        message="This store kept the collection locally but could not confirm the save with its coordinator.",
+        remediation="Keep this store available. Check the original request before retrying with the same identity.",
+    )
+
+
 def _routine_pending(runtime, result, reason, *, publication=None):
     """A routine create that the marker does not name yet: the publisher copies the store at once (D2)."""
     if runtime._publisher is not None:
         runtime._publisher.due_now()
+    confirm_pending_create(runtime)
     return {**result, "status": "pending", "reason": reason, **({"publication": publication} if publication else {})}
 
 
@@ -1692,12 +1715,7 @@ def _finish_routine(session, fence_client, fence, token):
         if recovered["status"] == "conflict":
             return recovered
         _verify_acquisition(writer, runtime, fence, target)
-        state_migration.record_collection_store_compatibility(
-            session.root, authority_check=lambda: session.require(token))
-        if _creates_sqlite(writer, intent):
-            # Before the marker routes the collection, so no release that lacks the floor serves it.
-            state_migration.record_collections_sqlite_only(
-                session.root, authority_check=lambda: session.require(token))
+        _require_create_compatibility(session, writer, intent, token)
         try:
             _require_create_file_ownership(writer, intent)
         except CollectionStoreError as error:
@@ -1745,8 +1763,7 @@ def _routine_replay(session, fence_client, manifest_path, request_id, arguments)
             operation.require_collection(intent["collection_id"], complete=True)
         finally:
             operation.close()
-        due = (replica.covering_head(reader, intent) is not None
-               or authority.intent_status(session.root, reader, intent) == "marker_admitted")
+        due = replica.covering_head(reader, intent) is not None
         head = chain.recorded_head(reader)
     result = {"status": "pending", "collection_id": intent["collection_id"], "txn_id": intent["txn_id"],
               "receipt": receipt, "head": {"commit_seq": head[0], "head_hash": head[1]}}
@@ -1823,25 +1840,28 @@ def _cut_over(session, fence_client, token, writer):
     session.require(token)
     receipt = authority.require_intent_binding(writer.connection, intent)
     target = authority.parse_marker(root, intent["target_marker"])
-    if authority.read_marker(root) != intent["target_marker"].encode():
-        head = replica.covering_head(writer.connection, intent)
-        if head is None:
-            return None
-        _require_fence(fence_client.collection_store_fence(), target)
-        if authority.read_marker(root) != intent["expected_marker"].encode():
-            raise CollectionStoreError("COLLECTION_STORE_MARKER_CONFLICT",
-                                       "the vault's collection marker changed after this collection was created")
-        instance = writer.connection.execute("SELECT value FROM store_meta WHERE key=?",
-                                             (schema.META_INSTANCE_ID,)).fetchone()[0]
-        if not holds_head(writer.connection, SimpleNamespace(**head), target["store_id"], instance):
-            raise CollectionStoreError("COLLECTION_STORE_SYNC_PENDING", "the published head is not in this store's chain")
-        try:
-            installed = installed_replica_sha256(root)
-        except FileNotFoundError:
-            installed = None
-        if installed != head["sha256"]:
-            raise CollectionStoreError("COLLECTION_STORE_SYNC_PENDING",
-                                       "the installed vault replica is not the one this store published")
+    head = replica.covering_head(writer.connection, intent)
+    if head is None:
+        return None
+    _require_fence(fence_client.collection_store_fence(), target)
+    marker = authority.read_marker(root)
+    if marker not in (intent["expected_marker"].encode(), intent["target_marker"].encode()):
+        raise CollectionStoreError("COLLECTION_STORE_MARKER_CONFLICT",
+                                   "the vault's collection marker changed after this collection was created")
+    instance = writer.connection.execute("SELECT value FROM store_meta WHERE key=?",
+                                         (schema.META_INSTANCE_ID,)).fetchone()[0]
+    if not holds_head(writer.connection, SimpleNamespace(**head), target["store_id"], instance):
+        raise CollectionStoreError("COLLECTION_STORE_SYNC_PENDING", "the published head is not in this store's chain")
+    try:
+        installed = installed_replica_sha256(root)
+    except FileNotFoundError:
+        installed = None
+    if installed != head["sha256"]:
+        raise CollectionStoreError("COLLECTION_STORE_SYNC_PENDING",
+                                   "the installed vault replica is not the one this store published")
+    # Restart can skip the request's preparation. Record the floor before routing even on that path.
+    _require_create_compatibility(session, writer, intent, token)
+    if marker == intent["expected_marker"].encode():
         _require_create_file_ownership(writer, intent)
         _replace_marker(session, token, intent["expected_marker"].encode(), intent["target_marker"].encode())
     else:

@@ -108,6 +108,8 @@ The private verification copy (`_private_copy_metadata`) passes only a deadline 
 
 A copy that stops must retire its own stage while the coordinator confirms the lease. After a lost lease, the stage stays for the next owner, whose recovery proves and retires it. A copy that stops before it writes can leave an empty stage. The stopgap's empty-stage retirement removes it, and this change states that rule as a requirement. With the ceiling in place, a stopped copy becomes the common case on a loaded host, so T3 proves that repeated stops leave no kept workspace. The limit does not grow after a failure. The publisher's existing pause between failed attempts stays.
 
+The reader gate serialises the decision to truncate with the start of a copy. A copy registers before it pins the snapshot. A checkpoint that sees an active copy runs passively. A copy that arrives after truncation has started waits for the gate to reopen and checks its deadline and cancellation while waiting.
+
 The publisher's copy registers its read snapshot with `connection.pinned_read`, under one fixed holder label. While a pin with that label is open on the store, whatever its age, the store thread does not attempt a truncating checkpoint. Such an attempt cannot finish while the snapshot holds, and each retry closes the reader gate to new reads for up to one read lifetime. Passive checkpoints go on. The checkpoint record then names the copy as the oldest reader when it is.
 
 This change builds on the stopgap's empty-stage retirement and its refusal before a create writes. If either has not merged when implementation starts, the implementation carries it.
@@ -140,7 +142,8 @@ Under the boundary, the routine cutover checks these conditions:
 2. The facts of D4 still hold. The publisher records its ready phase only inside a witnessed boundary step, so no publication can enter that phase while the cutover holds the boundary.
 3. The published head is in the live chain. `admission.holds_head` checks it with one indexed read of `txns`.
 4. The installed replica's bytes hash to the recorded digest. The cutover hashes the installed name directly. It does not call `settle_installed`, which records divergence for an absent name.
-5. `_require_create_file_ownership` still proves that the new collection's namespace is separate from every declared manifest.
+5. The cutover records the compatibility floor before it can route SQLite storage. A restart can skip the original request's preparation.
+6. Before replacing the old marker, `_require_create_file_ownership` still proves that the new collection's namespace is separate from every declared manifest.
 
 When a check fails, the cutover leaves everything unchanged and D4 checks again later. It never stops or waits for a copy, and it never records divergence. A foreign replica is still found by the publisher's next check-then-swap, which records the divergence as it does today.
 
@@ -180,6 +183,8 @@ The other operations behave as follows:
 - a cancelled snapshot (`COLLECTION_SNAPSHOT_CANCELLED`);
 - a held file copy that reaches its deadline, which each `held_fs` backend raises as `OSError` with `errno.ETIMEDOUT`;
 - the cancellation check that D3 adds to the private verification copy.
+
+The coordinator must already hold a head for this very instance. An interrupted restore can install the new identity before recording its first head. That identity still waits for publication even if takeover returns `admit`. A missing head cannot prove earlier admission.
 
 The flag comes from the `ETIMEDOUT` error number, a closed protocol value, not from the message. In `_settle`, for action `admit` only, such a `retry_pending` result admits as `held` does. Under the report lock it calls `session.require(token)` and `record_admission`. It keeps the existing guard: a replica that lacks an import original refuses. It then marks the publisher due now. The live store runs ahead of the replica, as it does between coalesced publications.
 
@@ -240,6 +245,8 @@ A resend cannot draft the create again. `automatic_collection.minimal_manifest` 
 - A create recorded without its row, which only a call before this change can leave, gets its row as a plain append.
 - When the title already resolves to the pending collection, the call is a plain append. Before D6 refuses it, a request whose identity names a committed transaction of that collection with the same request hash replays as `pending`.
 
+Before a pending reply confirms the save, the writer reports the committed head through its lease renewal. A resend that acknowledges a pending first row does the same. A restore using the same coordinator must then wait for a replica that includes the reported head. A report failure leaves the transaction local. The caller gets a committed but uncertain acknowledgement and must keep the original store available. No other store can recover an unpublished transaction if both its store and the coordinator evidence are lost.
+
 One SQLite commit holds the create and the row, so the row shares the collection's fate. Every replica that covers the create carries the row, and the crash table holds for the row with no new intent field. A restore from a replica that predates the create loses both.
 
 A Markdown collection's create never answers `pending`, so it keeps create then append, with the stopgap's answer when the append fails after the create (see Debt).
@@ -252,11 +259,11 @@ The invariant: the marker names the new collection only after the installed repl
 
 | Crash point | Marker | Installed replica | Same-host restart | Adopter or restore |
 | --- | --- | --- | --- | --- |
-| After the create commits, before any copy that includes it | lacks it | lacks it | re-admits the tenure (D7), the publisher copies, the store thread cuts over | refuses `COLLECTION_STORE_SYNC_PENDING` while the recorded head is past the replica; otherwise adopts a replica and a marker that both lack it, the A9 publish window |
+| After the create commits, before any copy that includes it | lacks it | lacks it | re-admits the tenure (D7), the publisher copies, the store thread cuts over | after acknowledgement, refuses `COLLECTION_STORE_SYNC_PENDING` until the replica covers the recorded head. Before the report, only the original store can prove the local commit |
 | During the outside copy | lacks it | the previous replica | as above; the partial stage is retired or proved as D3 says | as above |
 | After a replica that carries the create is installed, before the marker | lacks it | carries it and the intent | re-admits; the store thread waits for a copy at the new epoch, then cuts over | adopts, keeps the intent because the marker is the intent's expected marker, and finishes the create (D9) |
 | During the marker replacement | lacks it or names it, never absent | carries it | goes on from the marker that it finds | adopts and finishes, by either rule |
-| After the marker, before the intent cleanup | names it | carries it and the intent | recovery sees the marker admitted and clears the intent | adopts, because the intent's target is the marker, and clears the intent |
+| After the marker, before the intent cleanup | names it | carries it and the intent | recovery proves coverage and flushes the marker before clearing the intent | adopts, then proves coverage and flushes the installed marker before clearing the intent |
 
 A same-host restart re-admits as D8 allows: when its copy fails for a reason other than time, it refuses until a copy succeeds. The collection store GA uses one hosting node (§0 of `move-structured-collections-to-sqlite`). The adopter column applies to a restore on that node and to a later multi-host scope.
 

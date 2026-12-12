@@ -360,7 +360,8 @@ def _canonical(root, conn, placement, recorded, *, private=False, restored=None,
     if intent is not None:
         authority.require_intent_binding(conn, intent)
         participants = authority.intent_collection_ids(intent)
-        if participants - {entry["collection_id"] for entry in entries}:
+        by_id = {entry["collection_id"]: entry for entry in entries}
+        if participants - by_id.keys():
             raise unavailable()
         if intent["kind"] == authority.EXPORT:
             # Export retires the whole store; structural evidence admits none of its rows.
@@ -370,9 +371,9 @@ def _canonical(root, conn, placement, recorded, *, private=False, restored=None,
         if target["store_id"] != sid:
             raise unavailable()
         for entry in target["collections"]:
-            authority.require_selected(conn, target, entry, root=root)
+            authority.require_declaration(target, entry, by_id.get(entry["collection_id"]))
         for item in intent["collections"]:
-            entry = authority.selected_entry(root, marker, item["collection_id"])
+            entry = by_id.get(item["collection_id"])
             if entry is None or (entry["manifest_path"], entry["source_path"]) != (item["manifest_path"], item["source_path"]):
                 raise unavailable()
         status = authority.intent_status(root, conn, intent)

@@ -18,6 +18,11 @@ This narrows the bootstrap sentence of "Collection store snapshots are consisten
 
 While a routine create is pending, other writes and reads, title lookups included, SHALL go on. Requests for the new collection and another create SHALL refuse with the code of what the create waits for: `COLLECTION_STORE_BUSY` while a copy can finish, `COLLECTION_STORE_PUBLICATION_HELD` with the owner's step while kept entries hold publication, or the failed cutover's code. A served import, an export and a migration SHALL refuse before they write.
 
+#### Scenario: A reader cannot access the pending manifest
+
+- **WHEN** a caller who cannot read the manifest requests the new collection
+- **THEN** the service SHALL give the same answer as for a missing collection without disclosing publication state
+
 #### Scenario: Other writes and reads go on while a create publishes
 
 - **WHEN** a routine create is pending and its replica copy runs
@@ -120,7 +125,13 @@ This narrows the bootstrap sentence of "Collection store snapshots are consisten
 - **WHEN** the service stops after the create's transaction commits and before any replica covers it
 - **THEN** both the marker and the installed replica lack the new collection
 - **AND** a restart on the same host whose copy succeeds or runs out of time re-admits the tenure, writes to other collections commit, and the store thread finishes the create
-- **AND** an adopter on another host refuses with `COLLECTION_STORE_SYNC_PENDING` while the recorded head is past the replica, or else adopts a marker and a replica that both lack the new collection
+- **AND** a pending acknowledgement SHALL require a coordinator head covering the collection and its first row
+- **AND** a restore under that coordinator SHALL refuse with `COLLECTION_STORE_SYNC_PENDING` until the replica covers the reported head
+
+#### Scenario: The coordinator cannot confirm a pending save
+
+- **WHEN** a create commits locally and the writer cannot report its head before answering
+- **THEN** the writer SHALL report the committed but uncertain outcome and preserve the original request identity for reconciliation
 
 #### Scenario: A crash during the outside copy
 
@@ -158,6 +169,7 @@ This narrows the bootstrap sentence of "Collection store snapshots are consisten
 
 - **WHEN** the service stops after the marker names the new collection and before the intent is cleared
 - **THEN** the installed replica carries the new collection and the intent
+- **AND** recovery verifies the covering publication, installed replica digest and compatibility floor before clearing the intent
 - **AND** recovery verifies and flushes the installed marker and its directory before it clears the intent
 - **AND** a failed flush leaves the intent available to retry
 - **AND** an adopter whose marker is the intent's target adopts and clears the intent
@@ -241,9 +253,14 @@ This narrows the scenario "Interrupted replica publication is recoverable" of "C
 
 This narrows the bootstrap sentence of "Collection store snapshots are consistent and portable" for a same-instance re-admission. When its copy stops at its time limit or is cancelled, the takeover SHALL confirm the lease, admit the tenure as it does for a held publication, and mark the publisher due. Any other copy failure, an adoption, a foreign lineage, a new instance, a missing import original, divergence and lost custody SHALL still wait for durable publication.
 
+#### Scenario: An interrupted restore lacks a recorded head for its instance
+
+- **WHEN** the installed instance has no matching coordinator head and its first publication times out
+- **THEN** the service SHALL wait for publication before admitting that instance
+
 #### Scenario: A restart re-admits while the copy runs
 
-- **WHEN** the service restarts in the same store instance and the replica copy reaches the admission attempt's time limit
+- **WHEN** the service restarts in the same store instance with a recorded head for that instance and the replica copy reaches the admission attempt's time limit
 - **THEN** the tenure is admitted, writes commit, and the coalesced publisher completes the copy later
 
 #### Scenario: A copy that fails for another reason still waits

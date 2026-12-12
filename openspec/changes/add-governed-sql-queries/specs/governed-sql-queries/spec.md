@@ -191,7 +191,12 @@ The system SHALL cache only plain whole-field columns of a collection under unif
 
 ### Requirement: Results are capped and name their sources
 
-`execute` SHALL return at most 1,000 rows and 64 KiB, SHALL report `has_more` when the statement has more rows, and SHALL list the refs of the collections that it read. A single row larger than the byte cap SHALL return `QUERY_RESULT_TOO_LARGE`. One call SHALL copy under one store snapshot, and SHALL release that snapshot before the statement runs.
+`execute` SHALL return at most 1,000 rows and 64 KiB, set `has_more` for further rows and list the collection refs read. One oversized row SHALL return `QUERY_RESULT_TOO_LARGE`. Each attempt SHALL copy one snapshot and close its copy reader before execution.
+
+#### Scenario: The catalogue changes during a read beside the store thread
+
+- **WHEN** another commit changes a title before release
+- **THEN** the service checks rows and suggestions against the outer snapshot and retries within the remaining budget or withholds the answer
 
 #### Scenario: A large result
 
@@ -270,4 +275,3 @@ The release benchmark SHALL report cold and warm wall-clock p95 and refusal rate
 
 - **WHEN** the release benchmark runs the mix under mixed release
 - **THEN** it records p95 and refusal rate for each profile, cold and warm
-

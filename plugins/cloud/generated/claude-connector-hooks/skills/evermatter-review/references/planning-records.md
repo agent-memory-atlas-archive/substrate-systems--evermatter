@@ -57,6 +57,8 @@ tables and the rules, and
 whole contract. Keep the JSON grammar for paged listing, saved views and telling a null from a missing field:
 SQL reads both as NULL. The SQL mode stays off until the machine's owner turns on the setting
 `collections.sql_queries`; until then the call refuses with `QUERY_UNAVAILABLE`, so answer with the JSON grammar.
+On platforms without verified memory and file size limits, including Windows and macOS, one SQL statement can
+exhaust the service's memory.
 A result holds only the rows you may read, and it cannot show whether others exist. Never tell the user that nothing
 was withheld, and never offer a readable row as the one they asked about. When they ask for an entry that does not
 appear, say that it is not available to you.

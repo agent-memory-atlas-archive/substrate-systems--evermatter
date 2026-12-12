@@ -14,6 +14,7 @@ import difflib
 import functools
 import json
 import sqlite3
+from bisect import bisect_right
 from collections import Counter
 from collections.abc import Mapping
 from contextlib import ExitStack
@@ -61,9 +62,11 @@ def enabled() -> bool:
 
 def setting() -> dict:
     """The SQL mode's setting as the contract states it: its name, its state and how to turn it on."""
+    warning = ("" if sql_worker.ENFORCES_LIMITS else
+               " This platform lacks verified resource limits. One SQL statement can exhaust the service's memory.")
     return {"name": SETTING, "on": enabled(), "default": "off",
             "turn_on": f"The machine's owner sets {json.dumps({_SECTION: {_KEY: True}})} in this machine's "
-                       "Evermatter config file."}
+                       f"Evermatter config file.{warning}"}
 
 
 def availability_error() -> QueryError | None:
@@ -123,6 +126,12 @@ class Catalogue:
     def columns(self, name: str) -> tuple[Column, ...]:
         relation, text = self.tables[name]
         return relation.text_columns if text else relation.columns
+
+    def prefetch_manifest_subjects(self, ids: tuple[str, ...]) -> None:
+        marker = self._proof.marker
+        if marker is not None:
+            self._session._authorization.prime_manifest_subjects(
+                ids, store_id=marker["store_id"], check=self._session.check)
 
     def build(self, cid: str) -> _Built | dict | None:
         """The collection as the caller reads it: its columns, an entry saying why it is no relation, or None
@@ -305,7 +314,8 @@ class Catalogue:
 
     def _title_index(self):
         if self._titles is None:
-            self._titles = self._proof.titles_at(self._session.connection, check=self._session.check)
+            current = self._proof
+            self._titles = current.titles_at(self._session.connection, check=self._session.check)
             if self._titles is None:
                 # The queue can inherit an earlier proof after an unrelated write. Refresh against the pinned reader.
                 current = ownership.resolve(self._root, conn=self._session.connection, private=not self._production,
@@ -313,6 +323,8 @@ class Catalogue:
                 if current.binding != self._proof.binding or current.titles is None:
                     raise QueryError("QUERY_BUSY", "collection ownership changed before title resolution")
                 self._titles = current.titles
+            # A rename can introduce a collision without touching the previously selected collection.
+            store_connection.track_release_titles(self._session.connection, current)
         return self._titles
 
 
@@ -513,17 +525,23 @@ def run(writer, raw, *, production: bool) -> dict:
     limits = QueryLimits(profile=request.profile)
     # As in the JSON grammar, the ownership proof precedes the query deadline.
     proof = writer.collection_proof()
-    deadline = Deadline(limits.timeout_ms)
+    # A queue fallback runs on another thread. Its request checkpoint carries the remaining wall allowance,
+    # but its CPU clock must start on that thread.
+    inherited = runtime.current_deadline() if isinstance(writer.handle, store_connection.SnapshotHandle) else None
+    deadline = inherited or Deadline(limits.timeout_ms)
     link_text = LinkText(writer.root)
     cache = sql_copy.CopyCache(writer.handle.path)
     found = None
     phase = _RESOLVING if request.describe is None else (
         _DESCRIBING if request.describe.get("relation") is not None else _LISTING)
     try:
-        with ExitStack() as outer:
+        with ExitStack() as permits, ExitStack() as outer:
             outer.callback(cache.discard)
             worker = outer.enter_context(sql_worker.Worker(limits, deadline))
-            with store_connection.session_at_pin(writer.handle, writer.root, limits=limits, deadline=deadline) as session:
+            with store_connection.session_at_pin(
+                writer.handle, writer.root, limits=limits, deadline=deadline,
+                worker_scope=permits,
+            ) as session:
                 session.link_text = link_text
                 names = Catalogue(session, proof, root=writer.root, production=production)
                 if request.describe is not None:
@@ -540,14 +558,14 @@ def run(writer, raw, *, production: bool) -> dict:
                 sandbox = outer.enter_context(sql_copy.Sandbox(limits, deadline, worker.directory))
                 copied = {cid: sql_copy.copy(session, sandbox, need, root=writer.root, cache=cache)
                           for cid, need in found.needs.items()}
-            # The store snapshot and its reader slot are released here: the statement runs on the copies alone.
+            # Release the copy reader here. The serving snapshot still has to verify the result before disclosure.
             cache.publish(deadline)
             sources = _sources(found, copied)
             # The rows get what the head, the sources and the largest note on links shown as text leave of the
             # cap, so a page cut short says has_more instead of passing the cap once those parts join it.
             beside = wire_bytes({**head, "sources": sources}) + (LINKS_WITHOUT_PAGE_MAX_BYTES if link_text.held else 0)
             reply = {**head, **_statement(worker, sandbox, names, found, request, limits, beside=beside), "sources": sources}
-        shown_links = link_text.shown_in(reply.get("rows", ()))
+        shown_links = _shown_links(link_text, reply)
         reply = {**reply, **({"links_without_page": links_without_page(shown_links)} if shown_links else {})}
         result_size = wire_bytes(reply)
         sandbox.check_deadline()
@@ -567,6 +585,24 @@ def run(writer, raw, *, production: bool) -> dict:
         if fixed is error:
             raise
         raise fixed from error
+
+
+def _shown_links(link_text, reply):
+    if not link_text.held:
+        return ()
+    rows = reply.get("rows", ())
+    # Only declared structured columns carry projected values encoded as JSON. Expressions can be plain text.
+    structured = [i for i, column in enumerate(reply.get("columns", ())) if column["type"] in ("array", "object")]
+    values = [rows]
+    for row in rows:
+        for index in structured:
+            if isinstance(row[index], str):
+                try:
+                    values.append(json.loads(row[index]))
+                except (ValueError, RecursionError):
+                    # A compound SELECT can also return plain text in this column.
+                    continue
+    return link_text.shown_in(values)
 
 
 @dataclass(frozen=True, slots=True)
@@ -673,16 +709,17 @@ def describe(session, found: Catalogue, request: dict, deadline: Deadline) -> di
             "unavailable_relations": [], "has_more": False}
     # The reserve keeps room for the next_cursor a page that ends early adds.
     used, listed, walked = wire_bytes(page) + _RESULT_RESERVE + cursors._MAX_TOKEN_BYTES, 0, None
-    # Only this page's collections are decided and built, walking in id order from the cursor.
-    for cid in found.admitted:
-        if after is not None and cid <= after:
-            continue
+    start = 0 if after is None else bisect_right(found.admitted, after)
+    for index in range(start, len(found.admitted)):
         # A relation's cost varies with its references and the machine, so the page also ends at a share of the
         # budget, even before it lists anything: collections the caller cannot read still cost their decision,
         # and a reader who cannot read many of them gets a continuation instead of a time-limit refusal.
         if walked is not None and deadline.elapsed_ms() >= deadline.cpu_ms * _DESCRIBE_SHARE:
             page["has_more"] = True
             break
+        if (index - start) % DESCRIBE_PAGE == 0:
+            found.prefetch_manifest_subjects(found.admitted[index:index + DESCRIBE_PAGE])
+        cid = found.admitted[index]
         built = found.build(cid)
         if built is None:
             walked = cid

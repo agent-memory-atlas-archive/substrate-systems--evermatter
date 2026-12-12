@@ -912,6 +912,12 @@ class Rebuilding(Exception):
         self.recorded = state.action == "rebuilding"
 
 
+def _belongs_to(main, reader, schema):
+    owner = reader.execute(f"SELECT value FROM {schema}.derived_meta WHERE key='store_id'").fetchone()
+    return (reader.execute(f"PRAGMA {schema}.user_version").fetchone()[0] == LAYOUT
+            and owner is not None and owner == main.execute("SELECT value FROM store_meta WHERE key='store_id'").fetchone())
+
+
 def attach(conn: sqlite3.Connection, store_path: Path) -> bool:
     """Attach the derived file read-only as ``derived`` when it exists; only query readers call this."""
     found = path(store_path)
@@ -920,9 +926,7 @@ def attach(conn: sqlite3.Connection, store_path: Path) -> bool:
     try:
         conn.execute("ATTACH DATABASE ? AS derived", (f"{found.resolve().as_uri()}?mode=ro",))
         conn.execute("SELECT 1 FROM derived.derived_collections LIMIT 1")
-        owner = conn.execute("SELECT value FROM derived.derived_meta WHERE key='store_id'").fetchone()
-        if conn.execute("PRAGMA derived.user_version").fetchone()[0] != LAYOUT or owner is None or owner != \
-                conn.execute("SELECT value FROM main.store_meta WHERE key='store_id'").fetchone():
+        if not _belongs_to(conn, conn, "derived"):
             raise sqlite3.DatabaseError("the derived file has another layout or belongs to another store")
     except sqlite3.DatabaseError:
         # An unreadable projection, or another layout's or store's, reads as absent; the writer's
@@ -945,11 +949,44 @@ def row_source(conn: sqlite3.Connection, collection_id: str, *, attached: bool) 
         return STORE
     if not state.serves or goal is None:
         raise Rebuilding(state)
-    applied, progress = conn.execute(
-        "SELECT c.applied_seq,p.record_json FROM derived.derived_collections c LEFT JOIN derived.derived_progress p "
-        "ON p.collection_id=c.collection_id WHERE c.collection_id=?", (collection_id,)).fetchone()
     layout = goal.reads("derived")
-    return RowSource(layout.items, "derived", layout, _json([applied, progress]))
+    return RowSource(layout.items, "derived", layout, _position(conn, "derived", collection_id))
+
+
+def _position(reader, schema, cid):
+    applied, progress = reader.execute(
+        f"SELECT c.applied_seq,p.record_json FROM {schema}.derived_collections c LEFT JOIN {schema}.derived_progress p "
+        "ON p.collection_id=c.collection_id WHERE c.collection_id=?", (cid,)).fetchone()
+    return _json([applied, progress])
+
+
+def positions_current(main, store_path: Path, positions: dict[str, str | None]) -> bool:
+    """Recheck open import members without attaching another database to the guarded release reader."""
+    from .. import request_budget
+
+    if not positions:
+        return True
+    found = path(store_path)
+    if not found.is_file():
+        return all(position is None for position in positions.values())
+    try:
+        with closing(sqlite3.connect(f"{found.resolve().as_uri()}?mode=ro", uri=True, timeout=0)) as reader:
+            reader.execute("BEGIN")
+            if not _belongs_to(main, reader, "main"):
+                return False
+            for cid, expected in positions.items():
+                request_budget.checkpoint()
+                goal = target(main, cid)
+                if goal is None:
+                    return False
+                state = assess(main, reader, "main", cid, goal.contract)
+                if state.action == "empty" and expected is None:
+                    continue
+                if not state.serves or _position(reader, "main", cid) != expected:
+                    return False
+            return True
+    except sqlite3.Error:
+        return False
 
 
 def rebuilds_pending(store_path: Path) -> bool:

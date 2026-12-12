@@ -3293,7 +3293,18 @@ def a_collection_with_title_lookup(root):
         "  details: [count]\nitem_schema:")
     call(root, "record_memory", action="create", manifest_path=manifest_path().replace("Work", "Titled"),
          manifest_text=text, why="a collection with title lookup")
-    call(root, "record_memory", action="append", collection=TITLED, item={"title": "Lead"}, why="a first row")
+
+    # A served create may answer pending; its collection refuses as busy, before any write, until it is ready.
+    def first_row():
+        try:
+            call(root, "record_memory", action="append", collection=TITLED, item={"title": "Lead"}, why="a first row")
+        except OpError as error:
+            if error.code != "COLLECTION_STORE_BUSY":
+                raise
+            return False
+        return True
+
+    _until(first_row, seconds=60)
 
 
 def test_a_title_lookup_reads_again_when_a_commit_lands_before_its_session(service, monkeypatch):

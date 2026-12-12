@@ -244,15 +244,19 @@ def selected_writer(vault_root, selector, *, prove=None):
     if entry is None:
         return None
     if entry["collection_id"] not in proof.admitted:
-        from . import authority, replica, served_import
+        from . import admission, authority, replica, served_import
+        from .runtime import _SERVING
 
         intent = authority.pending_create(writer.connection)
         if served_import.finishing(intent, entry["collection_id"]):
             raise served_import.finishing_refusal()
-        if (intent is not None and entry["collection_id"] in authority.intent_collection_ids(intent)
-                and (held := replica.standing_hold(vault_root, writer.connection)) is not None):
-            # Its create finishes only after the owner's step, so the retry that ``unavailable`` asks for never helps.
-            raise CollectionStoreError(replica.HELD_CODE, f"this collection's create cannot finish while replica {held}")
+        if intent is not None and entry["collection_id"] in authority.intent_collection_ids(intent):
+            if authority.routine_create(intent):
+                # Name what the new collection waits for; ``unavailable`` would hide it (design D6).
+                raise admission.create_refusal(vault_root, writer.connection, _SERVING.get(Path(vault_root).resolve()))
+            if (held := replica.standing_hold(vault_root, writer.connection)) is not None:
+                # Its create finishes only after the owner's step, so the retry that ``unavailable`` asks for never helps.
+                raise CollectionStoreError(replica.HELD_CODE, f"this collection's create cannot finish while replica {held}")
         raise ownership.unavailable()
     return writer
 
@@ -840,11 +844,17 @@ def dispatch(
         writer = binding[1]
         writer._require_operation_context()
         return True, title_lookup.lookup(writer, values, private=not binding[2])
+    if action == "created_with_row":
+        writer = binding[1]
+        writer._require_operation_context()
+        return True, _created_with_row(writer, values["request_id"])
     # nosemgrep: ep-word-membership -- These are the facade actions bound to the two row writer methods.
     if action in {"append", "add", "update", "triage"}:
         save = _prepare_row_save(vault_root, binding, profile, action, values)
         if save is None:
             return False, None
+        if isinstance(save, _Replayed):
+            return True, save.reply
         _writer, method, collection, args = save
         return True, _mutate(vault_root, method, collection, **args)
     writer = binding[1]
@@ -1064,13 +1074,88 @@ def _dispatch_arguments(vault_root, binding, action, values, prove, *, released_
     return {name: value for name, value in values.items() if value is not None}
 
 
+@dataclass(frozen=True)
+class _Replayed:
+    """A row save that the store answers from its record of the request's earlier commit, without a writer call."""
+
+    reply: Any
+
+
+def _created_with_row(writer, request_id):
+    """The collection that `add_record` with `new_collection` under ``request_id`` created, by indexed reads (D11).
+
+    None when the store holds no create under the request's step identity. Otherwise the collection's id, manifest
+    path and natural key, and the collection and request hash of the transaction under ``request_id`` itself: the
+    first row, or None for a create recorded without its row.
+    """
+    import json
+
+    from ..writer_lease import step_request_id
+
+    with writer.read_snapshot(mutation=True):
+        created = writer.request_receipt(step_request_id(request_id, "create"))
+        if created is None:
+            return None
+        row = writer.request_receipt(request_id)
+        path, natural_key = writer.connection.execute(
+            "SELECT c.manifest_path, m.natural_key_json FROM collections c JOIN collection_manifests m "
+            "ON m.collection_id = c.collection_id AND m.manifest_version = c.manifest_version WHERE c.collection_id = ?",
+            (created["collection_id"],),
+        ).fetchone()
+    return {"collection_id": created["collection_id"], "manifest_path": path,
+            "natural_key": None if natural_key is None else json.loads(natural_key),
+            "row": None if row is None else {"collection_id": row["collection_id"], "request_hash": row["request_hash"]}}
+
+
+def _pending_row_replay(vault_root, writer, prove, selector, args, refusal):
+    """A resent first row of a collection that its routine create still holds back, answered as `pending` (D6, D11).
+
+    It replays only a request whose identity names a committed transaction of that collection with the same
+    request hash, and refuses another under that identity as the writer's own request check does. None otherwise,
+    and the caller refuses with ``refusal``.
+    """
+    from .. import mutation_terminal, writer_lease
+    from . import admission, authority, replica, runtime
+    from .writer import CollectionWriter, request_digest
+
+    request_id = writer_lease.active_mutation_request_id()
+    entry = prove().selected(vault_root, selector)
+    intent = authority.pending_create(writer.connection)
+    if (request_id is None or entry is None or not authority.routine_create(intent)
+            or entry["collection_id"] not in authority.intent_collection_ids(intent)):
+        return None
+    writer._require_operation_context()
+    with writer.read_snapshot(mutation=True):
+        stored = writer.request_receipt(request_id)
+    if stored is None or stored["collection_id"] != entry["collection_id"]:
+        return None
+    arguments = {name: value for name, value in args.items() if name != "collection"}
+    if stored["request_hash"] != request_digest("append", str(selector), CollectionWriter.append_arguments(**arguments)):
+        raise collections.CollectionError("IDEMPOTENCY_KEY_REUSED", "request identity already names different arguments")
+    code, reason = admission.failure_reason(refusal)
+    warning = runtime.publication_warning(
+        reason, held=code == replica.HELD_CODE, waits=f"until it is served, this collection's requests refuse as {code}")
+    receipt = stored["receipt"]
+    return mutation_terminal._CanonicalRequestReplay({**receipt, "warnings": [*receipt.get("warnings", ()), warning]})
+
+
 def _prepare_row_save(vault_root, binding, profile, action, values, *, released_manifest=None):
-    """Check the route and select its writer call without invoking it."""
+    """Check the route and select its writer call without invoking it, or answer a replay that needs none."""
     writer = binding[1]
     prove = _prover(vault_root, writer, binding)
     args = _dispatch_arguments(vault_root, binding, action, values, prove, released_manifest=released_manifest)
     selector = args.get("collection", args.get("manifest_path"))
-    if prove().marker is not None and (selector is None or selected_writer(vault_root, selector, prove=prove) is None):
+    from ..cli_ops import OpError
+
+    try:
+        unserved = prove().marker is not None and (
+            selector is None or selected_writer(vault_root, selector, prove=prove) is None)
+    # A pending collection's refusal is an OpError when it is COLLECTION_STORE_BUSY (`connection.busy`).
+    except (CollectionStoreError, OpError) as refusal:
+        if action != "append" or (replay := _pending_row_replay(vault_root, writer, prove, selector, args, refusal)) is None:
+            raise
+        return _Replayed(replay)
+    if unserved:
         return None
     writer._require_operation_context()
     writer._facade_profile = profile
@@ -1097,7 +1182,7 @@ def row_save_refusal(vault_root, profile, action, values, *, released_manifest) 
     if binding is None or not _bound_to(binding, vault_root):
         return None
     save = _prepare_row_save(vault_root, binding, profile, action, values, released_manifest=released_manifest)
-    if save is None:
+    if save is None or isinstance(save, _Replayed):
         return None
     writer, method, collection, args = save
     try:

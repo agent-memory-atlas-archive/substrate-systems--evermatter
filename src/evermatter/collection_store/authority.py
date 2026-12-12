@@ -590,6 +590,17 @@ def first_import_fence_matches(intent, target, fence):
     return matching and (not fence.enrolled or fence.capability == target["collection_store_fence"]["capability"])
 
 
+def routine_create(intent):
+    """Whether ``intent`` is a create that adds one collection to a store that a marker already names.
+
+    Such a create neither starts a store instance or lineage nor supersedes one, so a tenure that
+    admitted its store under an enrolled fence keeps that admission while it publishes; the caller
+    checks the tenure and the fence. The intent names no instance, so an adopting tenure inherits it.
+    """
+    return (intent is not None and intent["kind"] == CREATE and intent["expected_marker"] is not None
+            and intent.get("supersedes") is None)
+
+
 def marker_status(writer, intent):
     return intent_status(writer.root, writer.connection, intent)
 

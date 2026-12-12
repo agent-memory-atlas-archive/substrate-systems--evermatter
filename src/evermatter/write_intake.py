@@ -2063,7 +2063,9 @@ def _apply_in_context(
     elif claim.progress is not None and not isinstance(outcome[2].get("files"), list):
         _with_store_retry(lambda: _finish_failed_pass(vault_root, claim, outcome))
     else:
-        _with_store_retry(lambda: _finish_failed(vault_root, claim, *outcome[1:]))
+        # Only a save that names the parts it left out fails as incomplete here, and its refusal states its whole effect.
+        _with_store_retry(lambda: _finish_failed(vault_root, claim, *outcome[1:],
+                                                 effect_proved=outcome[1] == INCOMPLETE_SAVE))
     if head_wait is not None and not requeued:
         head_wait.forget(claim)
 
@@ -2209,7 +2211,7 @@ def _replay(vault_root: Path, claim: _Claim, *, stop: threading.Event | None = N
     in a recorded outcome and the row never stays applying behind the queue.
     """
     from . import auth_sessions, cli_ops, mutation_journal
-    from .writer_lease import StoredRefusal, result_lost
+    from .writer_lease import StoredRefusal, parts_left_out, result_lost
 
     replay = _Replay(vault_root, claim, commit_reached=claim.commit_reached, stop=stop)
     token = _REPLAY.set(replay)
@@ -2273,6 +2275,12 @@ def _replay(vault_root: Path, claim: _Claim, *, stop: threading.Event | None = N
             # The claim recorded the commit after its result was lost; no retry can recover that result.
             return (APPLIED, saved_without_reply())
         refusal = cli_ops.public_refusal(error)
+        if (left_out := parts_left_out(error)) is not None:
+            # Committed with parts left out, which a same-identity retry would turn into an unknown outcome: the save
+            # fails as incomplete with its input kept, as an applied reply that names such parts does.
+            return (FAILED, INCOMPLETE_SAVE, {**(refusal or {}), "code": INCOMPLETE_SAVE,
+                                              "cause": (refusal or {}).get("code"), "committed": True,
+                                              "unapplied": left_out})
         code = str(refusal.get("code")) if refusal else "INTERNAL"
         proved_retry = replay.proved_retry_refusal is not None and any(
             cause is replay.proved_retry_refusal for cause in mutation_journal._causes(error)

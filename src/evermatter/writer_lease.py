@@ -1732,12 +1732,21 @@ def log_active_mutation_phase(phase: str, **fields: Any) -> None:
     )
 
 
-def mark_active_mutation_committed() -> None:
-    """Mark that the current canonical writer crossed its durable commit boundary."""
+def mark_active_mutation_committed(*, requested: bool = False) -> None:
+    """Mark that the current canonical writer crossed its durable commit boundary.
+
+    A commit inside a `mutation_step` is the command's own only when ``requested`` says so, as when a new
+    collection's create commits the call's first row in its transaction.
+    """
     if _ACTIVE_MUTATION_TRACE.get() is not None:
         _ACTIVE_MUTATION_COMMITTED.set(True)
-        if not _ACTIVE_MUTATION_STEP.get():
+        if requested or not _ACTIVE_MUTATION_STEP.get():
             _ACTIVE_REQUESTED_COMMIT.set(True)
+
+
+def active_requested_commit() -> bool:
+    """Whether this invocation already made the commit its caller asked for; see `mark_active_mutation_committed`."""
+    return _ACTIVE_REQUESTED_COMMIT.get()
 
 
 @contextmanager
@@ -1847,6 +1856,20 @@ def _lost_result_error(result: Any) -> _PostCommitOutcomeUncertain:
     return _PostCommitOutcomeUncertain() if unapplied is None else _PartialResultLost(unapplied)
 
 
+def parts_unapplied(
+    unapplied: dict[str, Any], *, message: str, remediation: str, fate: str, **details: Any
+) -> OpError:
+    """The failure of a leaf that committed and knows which parts it did not apply, in its own words.
+
+    It is the answer `_PartialResultLost` gives, so no reader takes the call for a saved one; `details` adds the
+    leaf's next call, such as a `retry_call` that sends only the parts left out.
+    """
+    error = _PartialResultLost(unapplied)
+    error.message, error.remediation = message, remediation
+    error.details = {**error.details, "fate": fate, **details}
+    return error
+
+
 @contextmanager
 def parts_unconfirmed() -> Iterator[None]:
     """Run a leaf that can commit some of its parts and not others, such as a batch that skips rejected rows.
@@ -1869,6 +1892,15 @@ def parts_unconfirmed() -> Iterator[None]:
 def result_lost(error: BaseException) -> bool:
     """Whether `error` is a retry's answer for a save that committed and whose result no retry can recover."""
     return isinstance(error, _CommittedResultLost)
+
+
+def parts_left_out(error: BaseException) -> dict[str, Any] | None:
+    """The parts that a committed save names as not applied, when `error` is its answer (`_PartialResultLost`).
+
+    No retry under the same identity can answer such a save: its claim keeps no state for one
+    (`_persist_committed_uncertain`), so a retry ends as an unknown outcome.
+    """
+    return unapplied_projection(error.details.get("unapplied")) if isinstance(error, _PartialResultLost) else None
 
 
 def post_leaf_refusal(error: BaseException) -> BaseException:
@@ -10310,6 +10342,11 @@ def active_mutation_request_id() -> str | None:
     return trace[0] if trace is not None else None
 
 
+def step_request_id(request_id: str, step: str) -> str:
+    """The identity of the earlier transaction ``step`` of the command ``request_id`` (`mutation_step`)."""
+    return f"{request_id}:{step}"
+
+
 @contextmanager
 def mutation_step(step: str) -> Iterator[None]:
     """Run an earlier store transaction of a command that commits more than one, under `<request id>:<step>`.
@@ -10322,7 +10359,7 @@ def mutation_step(step: str) -> Iterator[None]:
     if trace is None:
         yield
         return
-    token = _ACTIVE_MUTATION_TRACE.set((f"{trace[0]}:{step}", trace[1], trace[2]))
+    token = _ACTIVE_MUTATION_TRACE.set((step_request_id(trace[0], step), trace[1], trace[2]))
     step_token = _ACTIVE_MUTATION_STEP.set(True)
     try:
         yield
@@ -11167,7 +11204,8 @@ def _worker_write_reply(
     def unavailable_reason(failure):
         return failure.reason if isinstance(failure, TerminalReadUnavailable) else None
 
-    def withheld(failure, *, committed, advisory_ref=None, canonical_request_id=request_id, nothing_to_keep=False):
+    def withheld(failure, *, committed, advisory_ref=None, canonical_request_id=request_id, nothing_to_keep=False,
+                 unapplied=None):
         reason = (
             failure.reason
             if isinstance(failure, TerminalReadUnavailable)
@@ -11187,6 +11225,10 @@ def _worker_write_reply(
             details["diagnostics"] = {"terminal_fallback": fallback}
         if committed is True:
             reply = {**details, "committed": True}
+            if unapplied is not None:
+                # Counts and positions only, so no page text: the intake fails the save as incomplete with its input
+                # instead of settling it applied, which would drop the parts that the commit left out.
+                reply["unapplied"] = unapplied
             try:
                 server.manager.idempotency.record_terminal_withheld(canonical_request_id, reason)
             except (OSError, sqlite3.Error, RuntimeError) as error:
@@ -11246,7 +11288,8 @@ def _worker_write_reply(
             if committed is False and not isinstance(failure, TerminalReadUnavailable):
                 # A filter fault fails each retry the same way. Use the store-thread behavior.
                 raise
-            return withheld(failure, committed=committed)
+            left_out = leaf_error.details.get("unapplied") if isinstance(leaf_error, OpError) else None
+            return withheld(failure, committed=committed, unapplied=unapplied_projection(left_out))
         raise
     deferred = terminal.advice if isinstance(terminal, _WorkerTerminal) else None
     #: The stored outcome with this save's advice in it, once the worker has built it.

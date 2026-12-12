@@ -337,9 +337,21 @@ def replica_adoptability(metadata, raw_marker, *, intent_only=False):
     if intent is not None and intent.get("kind") == authority.EXPORT:
         # Only the owner's export may finish the collections' departure from this store.
         return EXPORTING, "the vault replica carries an unfinished export; finish it with `evermatter collections export`"
-    if intent is not None and intent["target_marker"].encode() != raw_marker:
+    if (intent is not None and intent["target_marker"].encode() != raw_marker
+            and not _kept_create(metadata[authority.PENDING_CREATE], raw_marker)):
         return SYNC_PENDING, "the vault replica carries an unfinished create"
     return None
+
+
+def _kept_create(raw_intent, raw_marker):
+    """Whether an adopted tenure keeps and finishes the stored intent ``raw_intent``: a routine create that the marker
+    has not named yet.
+
+    The replica carries the create's transaction, because the intent commits with it, and the intent names no
+    store instance, so the adopted tenure cuts it over as its own (design D9).
+    """
+    intent = authority.parse_pending_create(raw_intent)
+    return authority.routine_create(intent) and intent["expected_marker"].encode() == raw_marker
 
 
 def decide(*, marker, raw_marker, recorded, local, local_relation, staged, token):
@@ -391,11 +403,11 @@ def decide(*, marker, raw_marker, recorded, local, local_relation, staged, token
     return "adopt", "the vault replica carries the recorded head"
 
 
-def _restamp(conn, staged, token, local_meta):
+def _restamp(conn, staged, token, local_meta, raw_marker):
     """Write a new tenure: its instance, lineage entry and the replica bytes it continues from.
 
     ``local_meta`` is the store-mode marker of the live store that this tenure continues or
-    replaces.
+    replaces. ``raw_marker`` is the vault's marker, which decides whether a create's intent stays.
     """
     meta = staged.metadata
     instance = str(uuid.uuid4())
@@ -413,8 +425,13 @@ def _restamp(conn, staged, token, local_meta):
     for key, value in values.items():
         conn.execute("INSERT INTO store_meta(key,value) VALUES (?,?) "
                      "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, value))
+    intent = conn.execute("SELECT value FROM store_meta WHERE key=?", (authority.PENDING_CREATE,)).fetchone()
+    # Without its intent the routine create's collection would count as admitted with no cutover, so no
+    # ownership check would run and the marker would never name it (design D9).
+    kept = intent is not None and _kept_create(intent[0], raw_marker)
     for key in _DROPPED:
-        conn.execute("DELETE FROM store_meta WHERE key=?", (key,))
+        if not (kept and key == authority.PENDING_CREATE):
+            conn.execute("DELETE FROM store_meta WHERE key=?", (key,))
     from ..vault_store import marker
 
     # A takeover decides no store-mode marker: the tenure publishes the newest decision that either
@@ -428,7 +445,7 @@ def continue_in_place(writer, staged, token):
     from ..vault_store import marker
 
     with writer.handle.transaction() as conn:
-        return _restamp(conn, staged, token, marker.read_meta(conn))
+        return _restamp(conn, staged, token, marker.read_meta(conn), authority.read_marker(writer.root))
 
 
 def install(session, staged, token, check):
@@ -440,7 +457,7 @@ def install(session, staged, token, check):
     with closing(sqlite3.connect(session.path.parent / staged.leaf, isolation_level=None)) as conn:
         check()
         conn.execute("BEGIN IMMEDIATE")
-        identity = _restamp(conn, staged, token, local_meta)
+        identity = _restamp(conn, staged, token, local_meta, authority.read_marker(session.root))
         conn.execute("COMMIT")
     replace_live(session, staged.leaf, check)
     return identity

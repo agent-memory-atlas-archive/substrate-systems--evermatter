@@ -1058,10 +1058,11 @@ def reader_snapshot(path: Path, *, busy_timeout_ms: int = BUSY_TIMEOUT_MS):
         conn.close()
 
 
-# What every schema version keeps unchanged: the store's metadata and the columns of its commit chain.
+# What every schema version keeps unchanged: the store's metadata and the columns of its commit chain,
+# with its key, so a pending create's commit sequence reads by its transaction id.
 _HEAD_COLUMNS = {
     "store_meta": frozenset({"key", "value"}),
-    "txns": frozenset({"commit_seq", "event_hash", "store_head_hash"}),  # nosemgrep: ep-word-set -- chain columns
+    "txns": frozenset({"txn_id", "commit_seq", "event_hash", "store_head_hash"}),  # nosemgrep: ep-word-set -- chain columns
 }
 _HEAD_ACTIONS = frozenset({sqlite3.SQLITE_SELECT, sqlite3.SQLITE_TRANSACTION, sqlite3.SQLITE_FUNCTION})
 
@@ -1280,6 +1281,14 @@ def oldest_pin(path: Path) -> tuple[float, str] | None:
         return None
     started, holder = min(held)
     return time.monotonic() - started, holder
+
+
+def holder_pinned(path: Path, holder: str) -> bool:
+    """Whether a read snapshot of the store at ``path`` named ``holder`` is open in this process, whatever its age."""
+    target = Path(path).resolve()
+    with _PINS_GUARD:
+        pins = list(_PINS.values())
+    return any(named == holder and (where == target or where.resolve() == target) for where, _, named in pins)
 
 
 def _file_identity(path: Path) -> tuple[int, int]:

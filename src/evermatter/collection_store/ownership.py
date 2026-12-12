@@ -262,11 +262,15 @@ def _canonical(root, conn, placement, recorded, *, private=False, restored=None,
                check=None, empty_only=False):
     if check is not None:
         check()
+    intent = None
     if check is not None or empty_only:
         if conn.execute("SELECT 1 FROM store_meta WHERE key=?", (authority.PENDING_CREATE,)).fetchone():
             if empty_only:
                 return None
-            raise unavailable()
+            intent = authority.pending_create(conn)
+            if intent["kind"] != authority.CREATE:
+                # A migration or an export moves collections between authorities, which a bounded read cannot prove.
+                raise unavailable()
     if empty_only and (private or recorded):
         # A nonempty store keeps per-path admission. It needs no declaration scan for this shortcut.
         if conn.execute("SELECT 1 FROM collections LIMIT 1").fetchone():
@@ -280,7 +284,8 @@ def _canonical(root, conn, placement, recorded, *, private=False, restored=None,
     else:
         meta = legacy_originals.metadata(conn)
     sid, instance = meta[schema.META_STORE_ID], meta[schema.META_INSTANCE_ID]
-    intent = authority.pending_create(conn) if check is None and not empty_only else None
+    if check is None and not empty_only:
+        intent = authority.pending_create(conn)
     active = False
     fence = None
     required = None

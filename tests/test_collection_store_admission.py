@@ -550,12 +550,13 @@ def test_lost_namespace_custody_preserves_routing_and_pending_create(producer, m
         return result
 
     monkeypatch.setattr(replica, "publish_replica", replace_namespace)
-    with pytest.raises(connection.CollectionStoreError, match="CUSTODY_REQUIRED"):
-        admission.create_new(
-            session, manager, manifest_path().replace("Work", "Next"),
-            manifest_text().replace(CID, "33333333-3333-4333-8333-333333333333"),
-            why="second collection", request_id="next", scaffold=False, fence_client=operator,
-        )
+    # A routine create's failed cutover answers pending with its cause and checks again later (design D5).
+    result = admission.create_new(
+        session, manager, manifest_path().replace("Work", "Next"),
+        manifest_text().replace(CID, "33333333-3333-4333-8333-333333333333"),
+        why="second collection", request_id="next", scaffold=False, fence_client=operator,
+    )
+    assert result["status"] == "pending" and "CUSTODY_REQUIRED" in result["reason"], result
     assert marker.read_bytes() == before
     assert not (session.root / manifest_path().replace("Work", "Next")).exists()
     with connection.open_reader(session.path) as reader:

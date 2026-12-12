@@ -615,13 +615,17 @@ def _query_output_format(output_format: str | None) -> str | None:
 
 
 def _append_creating(vault_root: Path, values: dict[str, Any], declared: dict[str, Any]) -> dict[str, Any]:
-    """`add_record` with `new_collection` for a title that names no collection: create it from the row, then append.
+    """`add_record` with `new_collection` for a title that names no collection: create it from the row, with the row.
 
-    Both steps are the ordinary commands: the automatic create, whose bounds all hold, and the append.
+    The create is the ordinary automatic create, whose bounds all hold. It takes a derived request identity
+    (`writer_lease.mutation_step`), because the store keeps one transaction per identity; the row keeps the call's own.
     The row is checked against the drafted collection first, so a refused row leaves no empty collection.
-    The create takes a derived request identity, because the store keeps one transaction per identity and the
-    append keeps the call's own. A call that fails after the create is reported committed-uncertain by the writer
-    lease, and its retry finds the collection and appends the row.
+
+    A store collection's create commits the row in its own SQLite transaction (design D11), so every answer after
+    that commit covers both: the row's receipt, marked `pending` while the collection is not served yet. A resend
+    under the same identity is found before anything is drafted, because a new draft would carry a new collection id.
+    A Markdown collection's create runs before a plain append; a failure of that append after the create answers
+    committed and names the row as not applied, with the plain append that adds it as `retry_call`.
     """
     for name in ("held", "expected_container_hash", "delivery", "item_key"):
         if values[name] is not None:
@@ -637,6 +641,12 @@ def _append_creating(vault_root: Path, values: dict[str, Any], declared: dict[st
     item, body = values["item"], values["body"]
     if not isinstance(item, Mapping):
         raise CollectionError("INVALID_ITEM", "item must be an object")
+    append = {"item": item, "why": values["why"], "body": body, "hold": values["hold"],
+              "effective_at": values["effective_at"]}
+    request_id = writer_lease.active_mutation_request_id()
+    resent = _resent_creating(root, request_id, append, natural_key)
+    if resent is not None:
+        return resent
     draft = automatic_collection.minimal_manifest(root, title, item, natural_key)
     manifest = structured_collections.parse_manifest_bytes(
         root, root / draft.manifest_path, draft.manifest_text.encode("utf-8")
@@ -650,8 +660,14 @@ def _append_creating(vault_root: Path, values: dict[str, Any], declared: dict[st
         if manifest.storage.strategy != structured_collections.SQLITE_STORAGE:
             raise timeline.unavailable()
         timeline.stated(values["effective_at"], now=dt.datetime.now(dt.UTC))
+    first = None
+    if manifest.storage.strategy == structured_collections.SQLITE_STORAGE:
+        from .collection_store.writer import CollectionWriter
+
+        first = automatic_collection.FirstRow(manifest.path, CollectionWriter.append_arguments(
+            **_plain_append(append)), request_id)
     try:
-        with writer_lease.mutation_step("create"):
+        with writer_lease.mutation_step("create"), automatic_collection.carrying(first):
             created = record_memory(
                 vault_root, "create", manifest_path=draft.manifest_path, manifest_text=draft.manifest_text,
                 why=values["why"], automatic=True,
@@ -671,12 +687,63 @@ def _append_creating(vault_root: Path, values: dict[str, Any], declared: dict[st
         "collection_id": created["collection_id"], "title": title, "manifest_path": draft.manifest_path,
         "natural_key": list(draft.natural_key), "fields": list(draft.fields),
     }
-    appended = record_memory(
-        vault_root, "append", collection=draft.manifest_path, item=item, why=values["why"], body=body,
-        hold=values["hold"], effective_at=values["effective_at"],
-    )
+    if first is not None and first.reply is not None:
+        # A store create answers its marker status; any other than `marker_admitted` is still finishing (D11).
+        if created.get("status") != "marker_admitted":
+            made["status"] = "pending"
+        appended = first.reply
+    else:
+        appended = _append_after_create(vault_root, title, append, made)
     warnings = [*created.get("warnings", ()), *appended.get("warnings", ())]
     return {**appended, "automatic": True, "created_collection": made, **({"warnings": warnings} if warnings else {})}
+
+
+def _plain_append(append: Mapping[str, Any]) -> dict[str, Any]:
+    """The arguments that the facade's plain append hands the store for ``append``: it drops each omitted one."""
+    return {name: value for name, value in append.items() if value is not None}
+
+
+def _resent_creating(root: Path, request_id: str | None, append: Mapping[str, Any], natural_key: list[str]):
+    """The answer to a resend of an `add_record` with `new_collection` whose create the store holds, else None (D11).
+
+    The store finds the create under the call's step identity by indexed reads. The resend answers through the plain
+    append, which replays the first row, as `pending` while the collection is not served yet. A create recorded
+    without its row, which only a release before the first row joined the create can leave, gets the row that way.
+    """
+    if request_id is None:
+        return None
+    from .collection_store import preview
+    from .collection_store.writer import CollectionWriter, request_digest
+
+    selected, created = preview.dispatch(root, "records", "created_with_row", {"request_id": request_id})
+    if not selected or created is None:
+        return None
+    row = created["row"]
+    digest = request_digest("append", created["manifest_path"], CollectionWriter.append_arguments(**_plain_append(append)))
+    if created["natural_key"] != list(natural_key) or (
+            row is not None and (row["collection_id"] != created["collection_id"] or row["request_hash"] != digest)):
+        raise CollectionError("IDEMPOTENCY_KEY_REUSED", "request identity already names different arguments")
+    return record_memory(root, "append", collection=created["manifest_path"], **append)
+
+
+def _append_after_create(vault_root: Path, title: str, append: dict[str, Any], made: dict[str, Any]) -> dict[str, Any]:
+    """The plain append of a row whose collection's create committed without it, as a Markdown create does.
+
+    The create is already committed, so a failure here answers committed and names the row as not applied.
+    """
+    try:
+        return record_memory(vault_root, "append", collection=made["manifest_path"], **append)
+    except (OpError, CollectionError) as error:
+        from .mutation_terminal import unapplied_parts
+
+        raise writer_lease.parts_unapplied(
+            unapplied_parts([0]),
+            message=f"the collection {title!r} was created, but its first row was not added: {error}",
+            remediation="Send retry_call as a new call: it adds only the row.",
+            fate="The collection was created; its first row was not saved.",
+            created_collection=made,
+            retry_call={"action": "append", "collection": made["manifest_path"], **_plain_append(append)},
+        ) from error
 
 
 def _current_manifest(

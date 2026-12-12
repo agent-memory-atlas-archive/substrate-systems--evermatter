@@ -511,11 +511,8 @@ def run_remote_setup(
     if shared_auth:
         try:
             shared = storage_endpoint(writer_url) == storage_endpoint(storage_url)
-        except ValueError:
-            print_fn(
-                "setup --remote: use an HTTP or HTTPS OAuth storage URL with an optional path. "
-                "Remove user information, queries and fragments. No changes were written."
-            )
+        except ValueError as error:
+            print_fn(f"setup --remote: {error} No changes were written.")
             return 2
         storage_credential = _existing("EVERMATTER_OAUTH_STORAGE_TOKEN").strip()
         if not shared and not storage_credential:

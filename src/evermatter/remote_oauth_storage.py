@@ -23,21 +23,23 @@ def storage_endpoint(url: str) -> tuple[str, str, int | None, bytes]:
     from urllib.parse import urlsplit
 
     base = url.strip()
-    parts = urlsplit(base)
-    if not parts.hostname or parts.username is not None or "?" in base or "#" in base:
-        raise ValueError("Expected a coordinator HTTP origin and optional path prefix")
-    # HTTPX normalises dot segments after the state client appends its route.
     try:
+        parts = urlsplit(base)
+        if not parts.hostname or parts.username is not None or "?" in base or "#" in base:
+            raise ValueError
+        # HTTPX normalises dot segments after the state client appends its route.
         request = httpx.URL(f"{base.rstrip('/')}/v1/state")
-    except httpx.InvalidURL:
-        raise ValueError("Invalid OAuth storage URL") from None
-    if request.scheme not in {"http", "https"} or not request.host:
-        raise ValueError("Expected a coordinator HTTP origin and optional path prefix")
-    # Never resolve a hostname to share a credential. DNS can point distinct services at one address.
-    host = request.host
-    if ":" in host:
-        host = str(ip_address(host))
-    return request.scheme, host, request.port, request.raw_path
+        if request.scheme not in {"http", "https"} or not request.host:
+            raise ValueError
+        # Never resolve a hostname to share a credential. DNS can point distinct services at one address.
+        host = request.host
+        if ":" in host:
+            host = str(ip_address(host))
+        return request.scheme, host, request.port, request.raw_path
+    except (ValueError, httpx.InvalidURL):
+        # A parser error can quote user information from the authority in startup logs.
+        raise ValueError("Set EVERMATTER_OAUTH_STORAGE_URL to an HTTP or HTTPS base without credentials, "
+                         "query or fragment.") from None
 
 
 def configured_storage_url() -> str:

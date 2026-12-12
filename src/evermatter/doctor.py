@@ -3658,11 +3658,8 @@ def _check_ha_auth_probes(*, prefix: str = "ha.auth") -> list[DoctorCheck]:
 
     try:
         storage_endpoint(url)
-    except ValueError:
-        return [_check(
-            f"{prefix}.storage_credential", "fail", "The OAuth storage URL is invalid.",
-            "Set EVERMATTER_OAUTH_STORAGE_URL to an HTTP or HTTPS base without credentials, query or fragment.",
-        )]
+    except ValueError as error:
+        return [_check(f"{prefix}.storage_credential", "fail", "The OAuth storage URL is invalid.", str(error))]
     checks: list[DoctorCheck] = []
     try:
         anonymous_status, _ = _probe_state(url, namespace, None)

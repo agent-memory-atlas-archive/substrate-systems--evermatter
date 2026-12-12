@@ -32,11 +32,18 @@ def test_percentile_is_nearest_rank() -> None:
     assert harness.percentile([], 0.95) == 0.0
 
 
-def test_the_harness_reports_both_shapes(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_harness_reports_both_shapes_after_reclaiming_a_stale_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    stale = tmp_path / (harness.SCRATCH_PREFIX + "abandoned")
+    stale.mkdir()
+    os.utime(stale, (1, 1))
     for key in ("EVERMATTER_STATE_ROOT", "EVERMATTER_WRITER_LEASE_STATE_DIR", "EVERMATTER_DISABLE_EMBEDDINGS"):
         monkeypatch.setenv(key, "")
     report = harness.run(pages=160, turns=3, repeat=1, turn_words=150, seed=4)
 
+    assert not stale.exists()
     assert report["pages"] == 160
     assert set(report) >= {"unbounded", "bounded"}
     bounded = report["bounded"]

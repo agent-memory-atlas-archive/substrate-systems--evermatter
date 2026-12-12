@@ -961,6 +961,9 @@ def run(pages: int, turns: int, repeat: int, turn_words: int, seed: int, **optio
     return json.loads(child.stdout)
 
 
+SCRATCH_PREFIX = "exomem-activation-lexical-"
+
+
 def _measure_arm(
     pages: int,
     turns: int,
@@ -979,7 +982,7 @@ def _measure_arm(
     from evermatter import runtime_resources
 
     build = {"file": _file_arm, "store": _store_arm}[arm]
-    with scratch_root.scratch_root("exomem-activation-lexical-") as base:
+    with scratch_root.scratch_root(SCRATCH_PREFIX) as base:
         audit = ReadAudit()
         audit.confine(base)
         interval, home = sys.getswitchinterval(), os.getcwd()
@@ -1144,6 +1147,9 @@ if __name__ == "__main__":
         for name in tuple(os.environ):
             if name.startswith(SETTING_PREFIXES):
                 del os.environ[name]
-        print(json.dumps(_measure_arm(**json.load(sys.stdin))))
+        # Scratch cleanup can print diagnostics. The parent reads one JSON document from stdout.
+        with contextlib.redirect_stdout(sys.stderr):
+            report = _measure_arm(**json.load(sys.stdin))
+        print(json.dumps(report))
     else:
         raise SystemExit(main())

@@ -17,7 +17,7 @@ from types import SimpleNamespace
 import pytest
 from recall_parity import capture, packet, private, sampling, scoring
 
-from exomem import query_log
+from evermatter import query_log
 
 
 class _Hit:
@@ -29,9 +29,9 @@ def _write_log(directory: Path, rows: list[tuple[str, str]], monkeypatch) -> Pat
     """Write queries.jsonl with the product's own writer, so the shape is the producer's."""
 
     with monkeypatch.context() as patch:
-        patch.delenv("EXOMEM_DISABLE_EMBEDDINGS", raising=False)
-        patch.delenv("EXOMEM_DISABLE_QUERY_LOG", raising=False)
-        patch.setenv("EXOMEM_LOG_DIR", str(directory))
+        patch.delenv("EVERMATTER_DISABLE_EMBEDDINGS", raising=False)
+        patch.delenv("EVERMATTER_DISABLE_QUERY_LOG", raising=False)
+        patch.setenv("EVERMATTER_LOG_DIR", str(directory))
         for query, outcome in rows:
             query_log.log_find_call(
                 query=query,
@@ -138,6 +138,45 @@ def test_private_directory_inside_another_work_tree_must_be_git_ignored(tmp_path
     for tracked_place in (repo, repo / "src", repo / "not-ignored" / "run"):
         with pytest.raises(private.PrivateDirError, match="not git-ignored"):
             private.private_root(tracked_place)
+
+
+def test_private_directory_below_a_bare_repo_checks_the_enclosing_checkout(tmp_path):
+    repo = tmp_path / "outer"
+    bare = repo / "inner.git"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+
+    with pytest.raises(private.PrivateDirError, match="not git-ignored"):
+        private.private_root(bare / "private")
+
+
+def test_ignored_private_directory_inside_a_tracked_submodule_is_allowed(tmp_path):
+    repo = tmp_path / "outer"
+    submodule = repo / "inner"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "init", "-q", str(submodule)], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},inner"],
+        check=True,
+    )
+    (submodule / ".gitignore").write_text("private/\n", encoding="utf-8")
+
+    assert private.private_root(submodule / "private" / "run") == submodule / "private" / "run"
+
+
+def test_a_deeper_gitlink_does_not_exempt_the_enclosing_checkout(tmp_path):
+    repo = tmp_path / "outer"
+    checkout = repo / "inner"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "init", "-q", str(checkout)], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "update-index", "--add", "--cacheinfo", f"160000,{'1' * 40},inner/deeper"],
+        check=True,
+    )
+    (checkout / ".git" / "info" / "exclude").write_text("private/\n", encoding="utf-8")
+
+    with pytest.raises(private.PrivateDirError, match="not git-ignored"):
+        private.private_root(checkout / "private" / "run")
 
 
 class _Client:

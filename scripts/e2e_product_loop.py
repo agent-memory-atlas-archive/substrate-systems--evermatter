@@ -21,12 +21,13 @@ import traceback
 import urllib.error
 import urllib.request
 from collections import deque
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
-from exomem import recall_summary
-from exomem.env_compat import SETTING_PREFIXES
+from evermatter import context_refs, recall_summary
+from evermatter.env_compat import SETTING_PREFIXES
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(Path(__file__).resolve().parent) not in sys.path:
@@ -164,13 +165,13 @@ _STORE_OPERATOR_TOKEN = "e2e-store-operator-token"
 def _store_mode_env(home: Path, rig: _StoreRig) -> dict[str, str]:
     """The writer lease that store mode needs, on the arm's loopback coordinator."""
     return {
-        "EXOMEM_WRITER_LEASE_TOPOLOGY": "single-host",
-        "EXOMEM_WRITER_LEASE_URL": rig.coordinator_url,
-        "EXOMEM_WRITER_LEASE_VAULT_ID": _LEASE_VAULT_ID,
-        "EXOMEM_WRITER_LEASE_REPLICA_ID": "store-journey",
-        "EXOMEM_WRITER_LEASE_TOKEN": _LEASE_TOKEN,
-        "EXOMEM_WRITER_LEASE_TTL": str(_LEASE_TTL),
-        "EXOMEM_WRITER_LEASE_STATE_DIR": str(home / "lease"),
+        "EVERMATTER_WRITER_LEASE_TOPOLOGY": "single-host",
+        "EVERMATTER_WRITER_LEASE_URL": rig.coordinator_url,
+        "EVERMATTER_WRITER_LEASE_VAULT_ID": _LEASE_VAULT_ID,
+        "EVERMATTER_WRITER_LEASE_REPLICA_ID": "store-journey",
+        "EVERMATTER_WRITER_LEASE_TOKEN": _LEASE_TOKEN,
+        "EVERMATTER_WRITER_LEASE_TTL": str(_LEASE_TTL),
+        "EVERMATTER_WRITER_LEASE_STATE_DIR": str(home / "lease"),
     }
 
 
@@ -192,28 +193,28 @@ def _clean_env(home: Path, vault: Path) -> dict[str, str]:
         {
             "HOME": str(home),
             "FASTMCP_HOME": str(home / "fastmcp"),
-            "EXOMEM_VAULT_PATH": str(vault),
-            "EXOMEM_DISABLE_EMBEDDINGS": "1",
-            "EXOMEM_DISABLE_MEDIA_EXTRACTION": "1",
-            "EXOMEM_DISABLE_CLIP": "1",
-            "EXOMEM_DISABLE_RELEVANCE_CHECK": "1",
-            "EXOMEM_DISABLE_QUERY_LOG": "1",
-            "EXOMEM_DISABLE_RANKING_CONFIG": "1",
-            "EXOMEM_DISABLE_WARMUP": "1",
-            "EXOMEM_DISABLE_FILE_WATCHER": "1",
-            "EXOMEM_DISABLE_MODE_WATCH": "1",
-            "EXOMEM_CONFIG_PATH": str(home / "exomem-config.json"),
-            "EXOMEM_STATE_ROOT": str(home / "state"),
+            "EVERMATTER_VAULT_PATH": str(vault),
+            "EVERMATTER_DISABLE_EMBEDDINGS": "1",
+            "EVERMATTER_DISABLE_MEDIA_EXTRACTION": "1",
+            "EVERMATTER_DISABLE_CLIP": "1",
+            "EVERMATTER_DISABLE_RELEVANCE_CHECK": "1",
+            "EVERMATTER_DISABLE_QUERY_LOG": "1",
+            "EVERMATTER_DISABLE_RANKING_CONFIG": "1",
+            "EVERMATTER_DISABLE_WARMUP": "1",
+            "EVERMATTER_DISABLE_FILE_WATCHER": "1",
+            "EVERMATTER_DISABLE_MODE_WATCH": "1",
+            "EVERMATTER_CONFIG_PATH": str(home / "exomem-config.json"),
+            "EVERMATTER_STATE_ROOT": str(home / "state"),
             # Logs are the one piece of process state `resolve_log_dir()` puts
             # somewhere machine-global rather than under HOME (#569), so
             # isolating HOME is not enough: an installed server started here
-            # opens the same `exomem.log` as any exomem service already running
+            # opens the same `exomem.log` as any Evermatter service already running
             # on this machine, and on Windows the second opener gets EACCES and
             # the whole run dies at `initialize` with "Connection closed". CI
             # never sees it because nothing else is running there; a developer
             # box running the service sees it every time. Isolate the log root
             # for the same reason the vault and config are isolated.
-            "EXOMEM_LOG_DIR": str(home / "logs"),
+            "EVERMATTER_LOG_DIR": str(home / "logs"),
             "PYTHONUTF8": "1",
         }
     )
@@ -467,7 +468,7 @@ def _installed_records_summary_enabled(
 ) -> bool:
     result = _run(
         [str(python), "-c",
-         "import json; from exomem.collection_store.capability import records_summary_enabled; "
+         "import json; from evermatter.collection_store.capability import records_summary_enabled; "
          "print(json.dumps(records_summary_enabled()))"],
         env=env, cwd=cwd, timeout=60,
     )
@@ -685,7 +686,7 @@ def _operator_graph_snapshot(vault: Path) -> dict[str, Any]:
     Observation failure must not replace the workflow's original exception.
     """
     try:
-        from exomem import epistemic_graph, graph_sync
+        from evermatter import epistemic_graph, graph_sync
 
         facts: dict[str, Any] = {"acknowledgement": "not_observed"}
         # Managed readers initialize maintenance; use the fixed protocol's pure parsers and limits.
@@ -858,13 +859,13 @@ def _server_side_graph_state() -> str:
     Read-only, best-effort, and never raises: a diagnostic that can fail the
     run it is explaining is worse than no diagnostic.
     """
-    vault = os.environ.get("EXOMEM_VAULT_PATH")
+    vault = os.environ.get("EVERMATTER_VAULT_PATH")
     if not vault:
-        return "EXOMEM_VAULT_PATH unset; no server-side state read"
+        return "EVERMATTER_VAULT_PATH unset; no server-side state read"
     root = Path(vault)
     facts: list[str] = []
     try:
-        from exomem import graph_sync
+        from evermatter import graph_sync
 
         facts.append(f"graph_sync.status={graph_sync.status(root)!r}")
         # The status string is lossy in exactly the place that matters.
@@ -878,7 +879,7 @@ def _server_side_graph_state() -> str:
     except Exception as error:  # noqa: BLE001 - diagnostics never fail the run
         facts.append(f"graph_sync.status unavailable ({error!r})")
     try:
-        from exomem import freshness
+        from evermatter import freshness
 
         # The term that fences every reader. If this is true, no reader sees
         # the graph until something clears it, and the only thing that does is
@@ -887,14 +888,14 @@ def _server_side_graph_state() -> str:
     except Exception as error:  # noqa: BLE001
         facts.append(f"external_pending unavailable ({error!r})")
     try:
-        from exomem import deferred_index
+        from evermatter import deferred_index
 
         queued = deferred_index.list_graph_paths(root)
         facts.append(f"graph_queue_depth={len(queued)} sample={queued[:5]!r}")
     except Exception as error:  # noqa: BLE001
         facts.append(f"graph queue unavailable ({error!r})")
     try:
-        from exomem import mode
+        from evermatter import mode
 
         # Recovery cadence. A deadline shorter than this cannot observe a
         # recovery that only the periodic pass performs, so the interval
@@ -2139,8 +2140,8 @@ def _owner_cli(
     """
     run_env = dict(env)
     if operator:
-        run_env["EXOMEM_LEASE_COORDINATOR_OPERATOR_TOKEN"] = _STORE_OPERATOR_TOKEN
-    term = float(run_env.get("EXOMEM_WRITER_LEASE_TTL") or _LEASE_TTL)
+        run_env["EVERMATTER_LEASE_COORDINATOR_OPERATOR_TOKEN"] = _STORE_OPERATOR_TOKEN
+    term = float(run_env.get("EVERMATTER_WRITER_LEASE_TTL") or _LEASE_TTL)
     deadline = time.monotonic() + term * 3 + 10
     retries = 0
     while True:
@@ -2241,7 +2242,7 @@ def _require_store_mode(args: argparse.Namespace, env: dict[str, str]) -> None:
         return
     with _step("the vault is in store mode", fatal=True):
         done = _owner_cli(
-            Path(args.python), env, Path(args.work), "-m", "exomem", "store-mode", "status",
+            Path(args.python), env, Path(args.work), "-m", "evermatter", "store-mode", "status",
             "--vault", args.vault, timeout=args.request_timeout,
         )  # fmt: skip
         result = _owner_json(done, "store-mode status")
@@ -2256,7 +2257,7 @@ def _installed_stdio(args: argparse.Namespace) -> int:
     work = Path(args.work)
     home = Path(args.home)
     # The installed journey takes the shipped default packet mode:
-    # `_clean_env` strips every EXOMEM_* setting.
+    # `_clean_env` strips every EVERMATTER_* setting.
     env = _clean_env(home, vault)
     state: dict[str, Any] = {}
     state["vault"] = str(vault)
@@ -2299,7 +2300,7 @@ def _installed_stdio(args: argparse.Namespace) -> int:
                 part=part,
             )
         )
-    from exomem import epistemic_graph, memory_refs
+    from evermatter import epistemic_graph, memory_refs
 
     _section("host work between sessions")
     reconcile_snapshots: dict[str, Any] = {}
@@ -2585,7 +2586,8 @@ def _studio_and_review_checks(base_url: str, *, token: str, timeout: float) -> N
     missing = required_sections - set(context)
     if missing:
         raise RuntimeError(f"review_item_context omitted sections: {sorted(missing)}")
-    if not str(context["target"].get("ref", "")).startswith(("exomem://", "vault://")):
+    schemes = tuple(f"{scheme}://" for scheme in context_refs.SCHEMES)
+    if not str(context["target"].get("ref", "")).startswith((*schemes, "vault://")):
         raise RuntimeError("review_item_context target lost its canonical reference")
     if not isinstance(context["truncation"], list):
         raise RuntimeError("review_item_context truncation is not an explicit list")
@@ -2732,74 +2734,136 @@ def _reserve_port_reservations(count: int) -> list[socket.socket]:
     return reservations
 
 
+#: Fresh ports that one loopback server start tries. A port that ``_reserve_port`` found free can be
+#: bound by another socket before the server binds it, and the server then exits during startup.
+_PORT_ATTEMPTS = 3
+
+
+def _start_on_free_port(
+    launch: Callable[[int], subprocess.Popen],
+    ready: Callable[[str], bool],
+    *,
+    log: Path,
+    timeout: float,
+    label: str,
+) -> tuple[subprocess.Popen, str]:
+    """Start a loopback server with ``launch(port)``, wait until ``ready(base_url)``, return both.
+
+    ``launch`` sends the server's output to ``log``. A server that exits during startup while
+    another socket holds its port starts again on a fresh port, also when a ready check that waited
+    on that socket used up the start budget. Any other failure stops the server and raises.
+    """
+    for attempt in range(1, _PORT_ATTEMPTS + 1):
+        port = _reserve_port()
+        url = f"http://127.0.0.1:{port}"
+        proc = launch(port)
+        try:
+            _wait_http_ready(
+                lambda url=url: ready(url),
+                proc=proc,
+                deadline=time.monotonic() + timeout,
+                log=log,
+                label=label,
+            )
+            return proc, url
+        except (RuntimeError, TimeoutError):
+            exited = proc.poll() is not None
+            if attempt < _PORT_ATTEMPTS and exited and _port_is_held(port):
+                print(f"product-e2e: {label} lost port {port}; starting on another", flush=True)
+                continue
+            _terminate(proc, 5)
+            raise
+        except BaseException:
+            _terminate(proc, 5)
+            raise
+    raise AssertionError("the last attempt returns or raises")
+
+
+def _lease_coordinator_ready(url: str) -> bool:
+    lease = f"{url}/v1/vaults/{_LEASE_VAULT_ID}/lease"
+    return _http_json(lease, token=_LEASE_TOKEN, timeout=1.0)[0] == 200
+
+
+def _port_is_held(port: int) -> bool:
+    """Whether another socket holds ``port`` now, so a server cannot bind it.
+
+    The check binds the port instead of reading the server's output, because the Evermatter service
+    logs a failed bind to its own log file.
+    """
+    probe = socket.socket()
+    try:
+        # Bind with asyncio's server default, so the probe meets the conflict that the server met.
+        if os.name == "posix" and sys.platform != "cygwin":
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        probe.bind(("127.0.0.1", port))
+    except OSError:
+        return True
+    finally:
+        probe.close()
+    return False
+
+
 def _installed_auth_required_records_refusal(args: argparse.Namespace) -> None:
     """Start the installed auth-required HTTP server and verify its ingress boundary."""
     vault = Path(args.vault)
     work = Path(args.work)
     home = Path(args.home)
-    port = _reserve_port()
-    base_url = f"http://127.0.0.1:{port}"
     env = _clean_env(home, vault)
     env.update(
         {
-            "EXOMEM_BASE_URL": base_url,
             "GITHUB_CLIENT_ID": "e2e-github-client-id",
             "GITHUB_CLIENT_SECRET": "e2e-github-client-secret",
-            "EXOMEM_GITHUB_USERNAME": "e2e-github-user",
-            "EXOMEM_GITHUB_USER_ID": "123456",
-            "EXOMEM_JWT_SIGNING_KEY": "e2e-jwt-signing-key",
+            "EVERMATTER_GITHUB_USERNAME": "e2e-github-user",
+            "EVERMATTER_GITHUB_USER_ID": "123456",
+            "EVERMATTER_JWT_SIGNING_KEY": "e2e-jwt-signing-key",
         }
     )
     server_log = work / "auth-required-http-server.log"
     with server_log.open("w", encoding="utf-8") as log:
-        proc = subprocess.Popen(
-            [
-                args.python,
-                "-m",
-                "exomem",
-                "--transport",
-                "http",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(port),
-            ],
-            cwd=work,
-            env=env,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            text=True,
+
+        def launch(port: int) -> subprocess.Popen:
+            return subprocess.Popen(
+                [
+                    args.python,
+                    "-m",
+                    "evermatter",
+                    "--transport",
+                    "http",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(port),
+                ],
+                cwd=work,
+                env={**env, "EVERMATTER_BASE_URL": f"http://127.0.0.1:{port}"},
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+
+        def refuses_unauthenticated_reads(base_url: str) -> bool:
+            _assert_unauthenticated_records_refusal(base_url, args.request_timeout)
+            _assert_unauthenticated_planning_refusal(base_url, args.request_timeout)
+            return True
+
+        proc, _ = _start_on_free_port(
+            launch,
+            refuses_unauthenticated_reads,
+            log=server_log,
+            timeout=args.request_timeout,
+            label="auth-required HTTP server",
         )
         clean_shutdown = False
-        try:
-            deadline = time.monotonic() + args.request_timeout
-            while True:
-                if proc.poll() is not None:
-                    raise RuntimeError(
-                        f"auth-required HTTP server exited during startup ({proc.returncode}):\n"
-                        + server_log.read_text(encoding="utf-8")[-4000:]
-                    )
-                try:
-                    _assert_unauthenticated_records_refusal(base_url, args.request_timeout)
-                    _assert_unauthenticated_planning_refusal(base_url, args.request_timeout)
-                    break
-                except urllib.error.URLError:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(
-                            "auth-required HTTP server did not become ready before timeout"
-                        ) from None
-                    time.sleep(0.1)
-        finally:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=args.request_timeout)
-                    clean_shutdown = True
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-                    proc.wait(timeout=5)
-            else:
-                clean_shutdown = proc.returncode == 0
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=args.request_timeout)
+                clean_shutdown = True
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        else:
+            clean_shutdown = proc.returncode == 0
         if not clean_shutdown:
             raise RuntimeError(
                 "auth-required HTTP server did not shut down cleanly:\n"
@@ -2812,49 +2876,35 @@ def _installed_http(args: argparse.Namespace) -> int:
     work = Path(args.work)
     home = Path(args.home)
     env = _clean_env(home, vault)
-    env["EXOMEM_REST_API_KEY"] = "e2e-rest-key"
+    env["EVERMATTER_REST_API_KEY"] = "e2e-rest-key"
     _require_store_mode(args, env)
-    port = _reserve_port()
-    base_url = f"http://127.0.0.1:{port}"
     server_log = work / "http-server.log"
     with server_log.open("w", encoding="utf-8") as log:
-        proc = subprocess.Popen(
-            [
-                args.python,
-                args.http_server,
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(port),
-            ],
-            cwd=work,
-            env=env,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            text=True,
-        )
+        proc: subprocess.Popen | None = None
+        served: dict[str, Any] = {}
+
+        def serves_openapi(url: str) -> bool:
+            status, served["openapi"] = _http_json(f"{url}/api/openapi.json", timeout=1.0)
+            return status == 200
+
         clean_shutdown = False
         try:
             with _step("HTTP server starts and serves OpenAPI", fatal=True):
-                deadline = time.monotonic() + args.request_timeout
-                while True:
-                    if proc.poll() is not None:
-                        raise RuntimeError(
-                            f"HTTP server exited during startup ({proc.returncode}):\n"
-                            + server_log.read_text(encoding="utf-8")[-4000:]
-                        )
-                    try:
-                        status, openapi = _http_json(
-                            f"{base_url}/api/openapi.json",
-                            timeout=1.0,
-                        )
-                        if status == 200:
-                            break
-                    except (OSError, ValueError, json.JSONDecodeError):
-                        pass
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError("HTTP server did not become ready before timeout")
-                    time.sleep(0.1)
+                proc, base_url = _start_on_free_port(
+                    lambda port: subprocess.Popen(
+                        [args.python, args.http_server, "--host", "127.0.0.1", "--port", str(port)],
+                        cwd=work,
+                        env=env,
+                        stdout=log,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                    ),
+                    serves_openapi,
+                    log=server_log,
+                    timeout=args.request_timeout,
+                    label="HTTP server",
+                )
+                openapi = served["openapi"]
 
             with _step("OpenAPI lists the traversal, subject and proposal parameters"):
                 serialized_openapi = json.dumps(openapi, sort_keys=True)
@@ -2908,7 +2958,8 @@ def _installed_http(args: argparse.Namespace) -> int:
             with _step("MCP over HTTP initializes"):
                 asyncio.run(_initialize_http_mcp(base_url, args.request_timeout))
         finally:
-            if proc.poll() is None:
+            # A start that failed has already stopped its server.
+            if proc is not None and proc.poll() is None:
                 proc.terminate()
                 try:
                     proc.wait(timeout=args.request_timeout)
@@ -2916,7 +2967,7 @@ def _installed_http(args: argparse.Namespace) -> int:
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait(timeout=5)
-            else:
+            elif proc is not None:
                 clean_shutdown = proc.returncode == 0
         with _step("HTTP server shuts down cleanly"):
             if not clean_shutdown:
@@ -2940,13 +2991,13 @@ def _lease_replica_env(
     home: Path, vault: Path, *, replica_id: str, coord_url: str, state_dir: Path
 ) -> dict[str, str]:
     env = _clean_env(home, vault)
-    env["EXOMEM_REST_API_KEY"] = "e2e-rest-key"
-    env["EXOMEM_WRITER_LEASE_URL"] = coord_url
-    env["EXOMEM_WRITER_LEASE_VAULT_ID"] = _LEASE_VAULT_ID
-    env["EXOMEM_WRITER_LEASE_REPLICA_ID"] = replica_id
-    env["EXOMEM_WRITER_LEASE_TOKEN"] = _LEASE_TOKEN
-    env["EXOMEM_WRITER_LEASE_TTL"] = str(_LEASE_TTL)
-    env["EXOMEM_WRITER_LEASE_STATE_DIR"] = str(state_dir)
+    env["EVERMATTER_REST_API_KEY"] = "e2e-rest-key"
+    env["EVERMATTER_WRITER_LEASE_URL"] = coord_url
+    env["EVERMATTER_WRITER_LEASE_VAULT_ID"] = _LEASE_VAULT_ID
+    env["EVERMATTER_WRITER_LEASE_REPLICA_ID"] = replica_id
+    env["EVERMATTER_WRITER_LEASE_TOKEN"] = _LEASE_TOKEN
+    env["EVERMATTER_WRITER_LEASE_TTL"] = str(_LEASE_TTL)
+    env["EVERMATTER_WRITER_LEASE_STATE_DIR"] = str(state_dir)
     return env
 
 
@@ -2986,32 +3037,13 @@ def _installed_lease(args: argparse.Namespace) -> int:
     work = Path(args.work)
     home = Path(args.home)
     timeout = args.request_timeout
-    reservations = _reserve_port_reservations(3)
-    coordinator_reservation, replica_a_reservation, replica_b_reservation = reservations
-    coord_port = int(coordinator_reservation.getsockname()[1])
-    port_a = int(replica_a_reservation.getsockname()[1])
-    port_b = int(replica_b_reservation.getsockname()[1])
-    # The store-mode arm's vault is bound to its one coordinator, so both replicas use that one.
-    coord_url = (
-        f"http://127.0.0.1:{coord_port}" if _STORE_RIG is None else _STORE_RIG.coordinator_url
-    )
-    url_a = f"http://127.0.0.1:{port_a}"
-    url_b = f"http://127.0.0.1:{port_b}"
 
     _require_store_mode(args, _clean_env(home, vault))
     coord_env = _clean_env(home, vault)
-    coord_env["EXOMEM_LEASE_COORDINATOR_DB"] = str(work / "writer-leases.sqlite")
-    coord_env["EXOMEM_LEASE_COORDINATOR_TOKEN"] = _LEASE_TOKEN
-    env_a = _lease_replica_env(
-        home, vault, replica_id="replica-a", coord_url=coord_url, state_dir=work / "lease-a"
-    )
-    env_b = _lease_replica_env(
-        home, vault, replica_id="replica-b", coord_url=coord_url, state_dir=work / "lease-b"
-    )
+    coord_env["EVERMATTER_LEASE_COORDINATOR_DB"] = str(work / "writer-leases.sqlite")
+    coord_env["EVERMATTER_LEASE_COORDINATOR_TOKEN"] = _LEASE_TOKEN
 
     coord_log = work / "coordinator.log"
-    log_a = work / "replica-a.log"
-    log_b = work / "replica-b.log"
     procs: list[subprocess.Popen] = []
     handles = []
     try:
@@ -3020,62 +3052,65 @@ def _installed_lease(args: argparse.Namespace) -> int:
             if _STORE_RIG is None:
                 coord_handle = coord_log.open("w", encoding="utf-8")
                 handles.append(coord_handle)
-                coordinator_reservation.close()
-                coordinator = subprocess.Popen(
-                    [
-                        args.python,
-                        "-m",
-                        "exomem.lease_coordinator",
-                        "--host",
-                        "127.0.0.1",
-                        "--port",
-                        str(coord_port),
-                        "--database",
-                        str(work / "writer-leases.sqlite"),
-                    ],
-                    cwd=work,
-                    env=coord_env,
-                    stdout=coord_handle,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                )
-                procs.append(coordinator)
-                lease_status_url = f"{coord_url}/v1/vaults/{_LEASE_VAULT_ID}/lease"
-                _wait_http_ready(
-                    lambda: _http_json(lease_status_url, token=_LEASE_TOKEN, timeout=1.0)[0] == 200,
-                    proc=coordinator,
-                    deadline=time.monotonic() + timeout,
+                coordinator, coord_url = _start_on_free_port(
+                    lambda port: subprocess.Popen(
+                        [
+                            args.python,
+                            "-m",
+                            "evermatter.lease_coordinator",
+                            "--host",
+                            "127.0.0.1",
+                            "--port",
+                            str(port),
+                            "--database",
+                            str(work / "writer-leases.sqlite"),
+                        ],
+                        cwd=work,
+                        env=coord_env,
+                        stdout=coord_handle,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                    ),
+                    _lease_coordinator_ready,
                     log=coord_log,
+                    timeout=timeout,
                     label="lease coordinator",
                 )
+                procs.append(coordinator)
+            else:
+                # The store-mode arm binds its vault to its one coordinator; both replicas use it.
+                coord_url = _STORE_RIG.coordinator_url
 
-            for url, env, log, handle_label, reservation in (
-                (url_a, env_a, log_a, port_a, replica_a_reservation),
-                (url_b, env_b, log_b, port_b, replica_b_reservation),
-            ):
+            replica_urls = []
+            for replica_id, state_dir in (("replica-a", "lease-a"), ("replica-b", "lease-b")):
+                env = _lease_replica_env(
+                    home,
+                    vault,
+                    replica_id=replica_id,
+                    coord_url=coord_url,
+                    state_dir=work / state_dir,
+                )
+                log = work / f"{replica_id}.log"
                 handle = log.open("w", encoding="utf-8")
                 handles.append(handle)
-                reservation.close()
-                replica = subprocess.Popen(
-                    [
-                        args.python, args.http_server,
-                        "--host", "127.0.0.1", "--port", str(handle_label),
-                    ],
-                    cwd=work,
-                    env=env,
-                    stdout=handle,
-                    stderr=subprocess.STDOUT,
-                    text=True,
+                replica, replica_url = _start_on_free_port(
+                    lambda port, env=env, handle=handle: subprocess.Popen(
+                        [args.python, args.http_server, "--host", "127.0.0.1", "--port", str(port)],
+                        cwd=work,
+                        env=env,
+                        stdout=handle,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                    ),
+                    lambda url: _http_json(f"{url}/api/openapi.json", timeout=1.0)[0] == 200,
+                    log=log,
+                    timeout=timeout,
+                    label=f"lease {replica_id}",
                 )
                 procs.append(replica)
-                _wait_http_ready(
-                    lambda u=url: _http_json(f"{u}/api/openapi.json", timeout=1.0)[0] == 200,
-                    proc=replica,
-                    deadline=time.monotonic() + timeout,
-                    log=log,
-                    label=f"lease replica on {handle_label}",
-                )
+                replica_urls.append(replica_url)
             replica_a, replica_b = procs[-2], procs[-1]
+            url_a, url_b = replica_urls
 
         def _remember(url: str, title: str) -> tuple[int, dict[str, Any]]:
             return _http_json(
@@ -3179,8 +3214,6 @@ def _installed_lease(args: argparse.Namespace) -> int:
             _terminate(proc, 5)
         for handle in handles:
             handle.close()
-        for reservation in reservations:
-            reservation.close()
     failed = _JOURNAL is not None and _JOURNAL.failed
     print(json.dumps({"success": not failed, "transport": "lease", "takeover": True}))
     return 0
@@ -3339,37 +3372,37 @@ def _store_mode_rig(home: Path, vault: Path, python: Path, work: Path, timeout: 
 
     Yields the rig that every child process of the arm receives.
     """
-    reservation = _reserve_port_reservations(1)[0]
-    port = int(reservation.getsockname()[1])
-    url = f"http://127.0.0.1:{port}"
     env = _clean_env(home, vault)
-    env["EXOMEM_LEASE_COORDINATOR_DB"] = str(work / "store-leases.sqlite")
-    env["EXOMEM_LEASE_COORDINATOR_TOKEN"] = _LEASE_TOKEN
-    env["EXOMEM_LEASE_COORDINATOR_OPERATOR_TOKEN"] = _STORE_OPERATOR_TOKEN
+    env["EVERMATTER_LEASE_COORDINATOR_DB"] = str(work / "store-leases.sqlite")
+    env["EVERMATTER_LEASE_COORDINATOR_TOKEN"] = _LEASE_TOKEN
+    env["EVERMATTER_LEASE_COORDINATOR_OPERATOR_TOKEN"] = _STORE_OPERATOR_TOKEN
     log_path = work / "store-coordinator.log"
     with log_path.open("w", encoding="utf-8") as log:
-        reservation.close()
-        coordinator = subprocess.Popen(
-            [
-                str(python), "-m", "exomem.lease_coordinator",
-                "--host", "127.0.0.1", "--port", str(port),
-                "--database", str(work / "store-leases.sqlite"),
-            ],
-            cwd=work,
-            env=env,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            text=True,
-        )  # fmt: skip
+        coordinator, url = _start_on_free_port(
+            lambda port: subprocess.Popen(
+                [
+                    str(python),
+                    "-m",
+                    "evermatter.lease_coordinator",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(port),
+                    "--database",
+                    str(work / "store-leases.sqlite"),
+                ],
+                cwd=work,
+                env=env,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                text=True,
+            ),
+            _lease_coordinator_ready,
+            log=log_path,
+            timeout=timeout,
+            label="store-mode lease coordinator",
+        )
         try:
-            lease_url = f"{url}/v1/vaults/{_LEASE_VAULT_ID}/lease"
-            _wait_http_ready(
-                lambda: _http_json(lease_url, token=_LEASE_TOKEN, timeout=1.0)[0] == 200,
-                proc=coordinator,
-                deadline=time.monotonic() + timeout,
-                log=log_path,
-                label="store-mode lease coordinator",
-            )
             yield _StoreRig(coordinator_url=url)
         finally:
             _terminate(coordinator, timeout)
@@ -3447,11 +3480,34 @@ def _orchestrate(args: argparse.Namespace) -> int:
         )
         run_phase(
             "vault initialization",
-            [str(executable), "init", "--vault", str(vault)],
+            # Nested: the journeys name the wrapper; the older reader reads only nested vaults.
+            [str(executable), "init", "--vault", str(vault), "--layout", "nested"],
             env=env,
             cwd=work,
             timeout=30,
         )
+        # The product default: `init` with no layout flag makes a root vault,
+        # which the nested journeys above never reach.
+        root_vault = tmp / "root-vault"
+        run_phase(
+            "default layout initialization",
+            [str(executable), "init", "--vault", str(root_vault)],
+            env=env,
+            cwd=work,
+            timeout=30,
+        )
+        record = (root_vault / "_Schema" / "vault-layout.yaml").read_text(encoding="utf-8")
+        if record.splitlines()[0] != "layout: root" or (root_vault / "Knowledge Base").exists():
+            raise RuntimeError(f"installed init made no root vault by default: {record!r}")
+        reported = run_phase(
+            "default layout status",
+            [str(executable), "status", "--vault", str(root_vault), "--json"],
+            env=env,
+            cwd=work,
+            timeout=30,
+        )
+        if json.loads(reported.stdout.strip().splitlines()[-1])["layout"]["layout"] != "root":
+            raise RuntimeError(f"installed status did not report root: {reported.stdout[-1000:]}")
         initially_enabled = _installed_records_summary_enabled(python, env=env, cwd=work)
         print(
             f"product-e2e: installed wheel={wheels[-1].name} "
@@ -3663,10 +3719,10 @@ def main() -> int:
     parser.add_argument("--executable", default="")
     parser.add_argument("--python", default=sys.executable)
     parser.add_argument(
-        "--older-python", default=os.environ.get("EXOMEM_TEST_OLDER_READER_PYTHON", "")
+        "--older-python", default=os.environ.get("EVERMATTER_TEST_OLDER_READER_PYTHON", "")
     )
     parser.add_argument(
-        "--compatible-python", default=os.environ.get("EXOMEM_TEST_COMPATIBLE_PYTHON", ""),
+        "--compatible-python", default=os.environ.get("EVERMATTER_TEST_COMPATIBLE_PYTHON", ""),
         help="the earlier wheel installation for SQLite rollback qualification",
     )
     parser.add_argument("--http-server", default="")

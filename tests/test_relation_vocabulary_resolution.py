@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from exomem import memory_schema, relation_registry, relation_vocabulary
+from evermatter import memory_schema, relation_registry, relation_vocabulary
 
 
 def _proposal(**extensions):
@@ -41,9 +41,9 @@ def test_resolver_returns_complete_core_and_honest_outcomes() -> None:
     vocabulary = {item["key"]: item for item in result["core_vocabulary"]}
     assert len(vocabulary) == len(relation_registry.core_registry().core)
     assert vocabulary["part_of"]["inverse"] == "contains"
-    # The generic relation is not an honest outcome for new authoring: a plain link is.
-    assert set(result["honest_outcomes"]) == {"plain_link", "no_edge"}
-    assert relation_registry.link_relation_key() in result["honest_outcomes"]["plain_link"]
+    # Neither the generic relation nor a plain link is an honest outcome for new authoring: a prose link is.
+    assert set(result["honest_outcomes"]) == {"prose_link", "no_edge"}
+    assert "prose link" in result["honest_outcomes"]["prose_link"]
     assert result["honest_outcomes"]["no_edge"] == "available when no durable relationship is established"
     assert result["selected_relation"] is None
     assert result["proposed_relation"] is None
@@ -65,7 +65,7 @@ def test_resolver_refuses_invalid_limit() -> None:
 def test_indexed_observations_page_in_sql_with_exact_offset_metadata(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from exomem import epistemic_graph
+    from evermatter import epistemic_graph
 
     connection = sqlite3.connect(":memory:")
     connection.execute(
@@ -150,7 +150,7 @@ def test_indexed_observations_page_in_sql_with_exact_offset_metadata(
 def test_indexed_observations_use_canonical_unbounded_separator_normalization(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from exomem import epistemic_graph
+    from evermatter import epistemic_graph
 
     connection = sqlite3.connect(":memory:")
     connection.execute(

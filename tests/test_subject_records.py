@@ -20,9 +20,10 @@ from test_governance_egress import _external, write_rule, write_scope
 from test_page_citations import publish
 from test_working_set_index import _seed_structure
 
-from exomem import (
+from evermatter import (
     commands,
     lexstore,
+    memory_refs,
     page_citations,
     read_next_action,
     record_governance,
@@ -30,10 +31,10 @@ from exomem import (
     subject_records,
     working_set,
 )
-from exomem import structured_collections as collections
-from exomem.collection_store import connection, typed_storage
-from exomem.governance.principal import owner_principal, request_scope
-from exomem.query_engine import runtime
+from evermatter import structured_collections as collections
+from evermatter.collection_store import connection, typed_storage
+from evermatter.governance.principal import owner_principal, request_scope
+from evermatter.query_engine import runtime
 
 LEDGER = "a1a1a1a1-0000-4000-8000-00000000a1a1"
 MARA = "b2b2b2b2-0000-4000-8000-00000000b2b2"
@@ -44,7 +45,9 @@ QUIN = "f6f6f6f6-0000-4000-8000-00000000f6f6"
 # Two ids for a second collection: one sorts before the ledger's, one after.
 VISITS = "09090909-0000-4000-8000-000000000909"
 LATE_VISITS = "f9f9f9f9-0000-4000-8000-00000000f9f9"
-MARA_REF, IVEL_REF, PELL_REF = f"exomem://memory/{MARA}", f"exomem://memory/{IVEL}", f"exomem://memory/{PELL}"
+# Refs in the emitted spelling, as recall serves them; rows that spell a link `exomem://` stand
+# for legacy rows.
+MARA_REF, IVEL_REF, PELL_REF = map(memory_refs.memory_ref, (MARA, IVEL, PELL))
 TURN = "what does Mara owe me"
 AMOUNT_MEANS = "Positive: they owe me. Negative: I owe them."
 FIELDS = ("    label: {type: string, required: true}\n"
@@ -95,7 +98,7 @@ def add(store, label, person_ref, amount, status, day, note, who=None):
 
 def build(store, monkeypatch, layout="sqlite", rows=ROWS, subject=SUBJECT, ready=True, fields=FIELDS):
     monkeypatch.setattr(connection, "store_path", lambda root: store.handle.path)
-    monkeypatch.setenv("EXOMEM_DISABLE_EMBEDDINGS", "1")
+    monkeypatch.setenv("EVERMATTER_DISABLE_EMBEDDINGS", "1")
     _seed_structure(store.root)
     person(store.root, "Mara Quillon", MARA)
     person(store.root, "Ivel Brask", IVEL)
@@ -146,8 +149,9 @@ def test_a_turn_naming_a_person_and_the_ledger_gets_their_sums_unknowns_and_newe
     packet = _activate(store.root, turn=TURN)
     [entry] = blocks(packet)
     assert entry["anchor"]["ref"] == MARA_REF and entry["anchor"]["title"] == "Mara Quillon"
-    assert entry["collection"] == {"ref": f"exomem://memory/{LEDGER}", "title": "Tab"}
-    assert entry["method"] == {"title": "Keeping the tab", "read_ref": f"exomem://memory/{METHOD}"}
+    assert entry["collection"] == {"ref": memory_refs.memory_ref(LEDGER), "title": "Tab"}
+    method_ref = memory_refs.memory_ref(METHOD)
+    assert entry["method"] == {"title": "Keeping the tab", "read_ref": method_ref}
     assert entry["measure"] == {"field": "amount", "description": AMOUNT_MEANS}
     assert entry["state"] == "ready"
     assert list(entry)[0] == "summary"
@@ -169,6 +173,42 @@ def test_a_turn_naming_a_person_and_the_ledger_gets_their_sums_unknowns_and_newe
     assert lead(packet, MARA_REF)["cited_by_count"] == 4 and "cited_by" not in lead(packet, MARA_REF)
     assert "subject_records" not in packet.get("task_context", {})
     assert packet["budget"]["used_chars"] <= packet["budget"]["limit_chars"]
+
+
+def test_a_total_past_the_integer_range_refuses_the_pair(store, monkeypatch, corpus_cache_on):
+    build(store, monkeypatch, rows=(
+        ("r1", MARA_REF, 2**63 - 1, "settled", "2026-11-01", "largest integer"),
+        ("r2", MARA_REF, 1, "provisional", "2026-11-02", "one more"),
+    ))
+
+    packet = _activate(store.root, turn=TURN)
+    [entry] = blocks(packet)
+    assert entry["state"] == "unavailable" and entry["reason"]
+    assert "total" not in entry and "by_state" not in entry
+    assert "state" not in packet["subject_records"]
+
+
+def test_an_integer_that_json_extract_would_round_refuses_the_pair(store, monkeypatch, corpus_cache_on):
+    build(store, monkeypatch, layout="markdown-items", rows=(
+        ("r1", MARA_REF, 2**63, "settled", "2026-11-01", "out-of-range integer"),
+        ("r2", MARA_REF, 1, "provisional", "2026-11-02", "one more"),
+    ))
+
+    [entry] = blocks(_activate(store.root, turn=TURN))
+    assert entry["state"] == "unavailable" and entry["reason"]
+    assert "total" not in entry and "by_state" not in entry
+
+
+def test_distinct_integer_states_that_sqlite_would_merge_refuse_the_pair(store, monkeypatch, corpus_cache_on):
+    fields = FIELDS.replace("type: enum, enum: [settled, provisional]", "type: integer")
+    build(store, monkeypatch, layout="markdown-items", fields=fields, rows=(
+        ("r1", MARA_REF, 10, 2**63, "2026-11-01", "first state"),
+        ("r2", MARA_REF, 20, 2**63 + 1, "2026-11-02", "second state"),
+    ))
+
+    [entry] = blocks(_activate(store.root, turn=TURN))
+    assert entry["state"] == "unavailable" and entry["reason"]
+    assert "total" not in entry and "by_state" not in entry
 
 
 @pytest.mark.parametrize("layout", ["sqlite", "markdown-items"], ids=["typed rows", "json rows"])
@@ -216,8 +256,8 @@ def test_a_long_measure_description_is_cut_so_the_sums_still_fit(store, monkeypa
 
 def _hook():
     """The hook as Claude Code runs it: a standalone script, loaded from the file the plugin ships."""
-    spec = importlib.util.spec_from_file_location("exomem_retrieve_nudge_subject_records_under_test",
-                                                  Path(subject_records.__file__).parent / "_hooks/exomem_retrieve_nudge.py")
+    spec = importlib.util.spec_from_file_location("evermatter_retrieve_nudge_subject_records_under_test",
+                                                  Path(subject_records.__file__).parent / "_hooks/evermatter_retrieve_nudge.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
@@ -361,6 +401,30 @@ def test_a_turn_that_touches_no_ledger_holds_back_no_room(world):
     assert subject_records.reserve(world.root, "what is Mara reading", 5700) == 0
     assert subject_records.reserve(world.root, TURN, 5700) == int(5700 * subject_records.RESERVE_SHARE)
     assert subject_records.reserve(world.root, TURN, 2000) == subject_records.RESERVE_FLOOR
+
+
+def test_a_turn_that_touches_no_ledgers_claims_admits_no_collection(world, monkeypatch):
+    """Every turn asks for a reserve, so a turn no ledger claims must not pay for a ledger's admission."""
+    statements = []
+    opened = runtime.read_session
+
+    @contextlib.contextmanager
+    def traced(*args, **kwargs):
+        with opened(*args, **kwargs) as session:
+            session.connection.set_trace_callback(statements.append)
+            yield session
+
+    monkeypatch.setattr(runtime, "read_session", traced)
+
+    def statements_per_call():
+        statements.clear()
+        assert subject_records.reserve(world.root, "what is Mara reading", 5700) == 0
+        return [sql for sql in statements if not sql.startswith("PRAGMA")]  # the session's own bookkeeping
+
+    # The second call is the steady cost: the first may read a manifest it has not seen. What is left is the
+    # catalogue: the link fields and the manifests that declare `subject`, with no collection admitted.
+    statements_per_call()
+    assert len(statements_per_call()) == 2
 
 
 def test_the_sums_read_the_store_twice_however_many_rows_cite_the_person(world, monkeypatch):
@@ -552,7 +616,8 @@ def test_a_collection_that_cannot_be_admitted_leaves_the_other_ledgers_served(wo
     with request_scope(owner_principal()):
         block = subject_records.summaries(world.root, [(MARA_REF, "Mara Quillon")], TURN)
     [entry] = block.entries
-    assert entry["collection"]["ref"] == f"exomem://memory/{LEDGER}" and entry["state"] == "ready"
+    assert entry["collection"]["ref"] == memory_refs.memory_ref(LEDGER)
+    assert entry["state"] == "ready"
     assert entry["total"] == {"sum": 80, "rows": 4}
     assert block.state == {}
 

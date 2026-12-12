@@ -27,7 +27,7 @@ only when you pass it in `categories`, for example `list_review_items(categories
 - **Unregistered project key** — pages with a `project:` or `projects:` value that is not in `_Schema/project-keys.yaml`. It catches drift from `files.create` writes that bypass the auto-register flow. Propose: fix the value with `edit_note(action="set_fields", fields={...})`, or register the new key as [writing](writing.md#research-scope-keys) says.
 - **Graph drift** (`graph_drift`) — derived `.graph.sqlite` state that is missing, stale, disabled or schema-incompatible. Propose: run `maintenance.reconcile` to rebuild or refresh the sidecar. When graph indexing is disabled, the check is a read-only no-op that reports availability instead of loading optional dependencies.
 - **Embedding drift** — sidecar rows older than the file on disk, which usually means an out-of-band editor edit that bypassed Evermatter's writer hooks. Propose: run `maintenance.reconcile` (incremental, stale rows only), or `maintenance.fix` with `rebuild_embeddings=true` (full wipe and rebuild).
-- **Stale review** (`stale_review`) — active compiled conclusions (research-note, insight, pattern, failure, entity) that are all three: old (frontmatter `updated` or `created` beyond `EVERMATTER_STALE_AGE_DAYS`, default 365), rarely surfaced by search (appearances in `logs/queries.jsonl` `top_k` at most `EVERMATTER_STALE_MAX_ACCESS`, default 1), and low in inbound links (wikilink in-degree at most `EVERMATTER_STALE_MAX_INBOUND`, default 1). A measurement-only review queue at `info`. It surfaces candidates, with `meta` (`age_days`, `age_bucket`, `inbound_count`, `access_count`), for you to judge. It never decays, down-ranks, hides or moves anything, and search ordering is unchanged. All three signals come from what the Knowledge Base already records, with no new sidecar. The gate is an AND filter, not a score. `EVERMATTER_DISABLE_RELEVANCE_CHECK` gates the access signal. When the query log is unavailable, that conjunct is dropped: absence is unknown, never a fabricated zero, and the gate falls back to age and low inbound links. The scope is a conclusion type in the read-write tree. It excludes readonly trees, append-only `Sources/` and `Evidence/`, superseded and archived pages, index files, and hubs and snapshots. Propose: confirm it is still true (keep), `supersede_note`, or archive.
+- **Stale review** (`stale_review`) — active compiled conclusions (research-note, insight, pattern, failure, entity) that are all three: old (frontmatter `updated` or `created` beyond `EVERMATTER_STALE_AGE_DAYS`, default 365), rarely surfaced by search (appearances in `logs/queries.jsonl` `top_k` at most `EVERMATTER_STALE_MAX_ACCESS`, default 1), and low in inbound links (wikilink in-degree at most `EVERMATTER_STALE_MAX_INBOUND`, default 1). A measurement-only review queue at `info`. It surfaces candidates, with `meta` (`age_days`, `age_bucket`, `inbound_count`, `access_count`), for you to judge. It never decays, down-ranks, hides or moves anything, and search ordering is unchanged. All three signals come from what the vault already records, with no new sidecar. The gate is an AND filter, not a score. `EVERMATTER_DISABLE_RELEVANCE_CHECK` gates the access signal. When the query log is unavailable, that conjunct is dropped: absence is unknown, never a fabricated zero, and the gate falls back to age and low inbound links. The scope is a conclusion type in the read-write tree. It excludes readonly trees, append-only `Sources/` and `Evidence/`, superseded and archived pages, index files, and hubs and snapshots. Propose: confirm it is still true (keep), `supersede_note`, or archive.
 - **Prediction window** (`prediction_window`) — a semantic unit whose authored `check_by` date has arrived or passed with nothing recorded against it. A unit is surfaced when its `check_by` is on or before today, it carries no `verdict:`, and it carries no outbound relation of kind `supports`, `contradicts`, `resolves` or `evidenced_by`. Any governed unit kind with a `check_by` counts, not only `## Prediction`: an authored due date is a due date. Clear it by recording a categorical `verdict:` on the unit (`confirmed`, `refuted`, `qualified`, `inconclusive`, `abandoned`), by attaching the evidence that settles it with one of those four relations, or by moving `check_by` out if the question is still open. The check never judges whether the prediction held: the `verdict:` is yours to write. Resolution is unit-local: only a `verdict` or a relation on the unit itself clears it, so evidence on another page does not. Record the judgement on the prediction. Pages with `status` of `superseded`, `archived`, `draft`, `dropped` or `planned` are out of rotation. A measurement-only queue at `info`, ordered most-overdue-first, with each due unit as its own review item. The unit's fingerprint identifies it, so editing a prediction resurfaces it instead of reusing an earlier decision. Unlike the unfinished-experiments queue, this one is part of the default review surface: an obligation nobody is shown is one nobody meets.
 - **Question aging** (`question_aging`) — a governed question unit (a `## Open Question` block, or any unit whose resolved category is `question`) on an active page, with an authored date at least 30 days old, no `verdict:` and no answering relation of kind `supports`, `contradicts`, `resolves` or `evidenced_by` on the unit itself. The unit-local rule is the one the prediction window uses, for the same reason. The 30 days is a number this system chose, not one you declared, so a finding is a review candidate and never a defect. An open question is a legitimate long-lived state, and leaving it open is a valid answer. Measurement-only at `info`, ordered oldest-first, each unit its own review item identified by its fingerprint. The threshold is invented, so the category is opt-in: a tuning decision never displaces authored work on the daily queue. Propose: answer it with a categorical `verdict:` on the unit, attach what settles it with one of those four relations, or leave it open.
 - **Note cohesion** (`note_cohesion`) — a compiled page that has reached a size step: 9 semantic units, then 14, 21, 32 and so on, each step the previous one times 1.5 rounded up. Hubs (`hub` or `snapshot` tag), Sources, `index.md` and `log.md` are never asked. The steps are a number this system chose, so a finding is a question and never a defect: the item states the counts and asks whether the page answers more than one independent question. Read the page and answer, with [writing](writing.md#answering-a-structure-suggestion). Measurement-only at `info`, one item per page. It is opt-in, and it is also served as a backlog in due-state, after dated obligations.
@@ -85,6 +85,40 @@ A `VIEW_INVALID` edit kept in place, or a `VIEW_DELETED` view, resolves when the
 view or when you discard it. Discarding an invalid view that is still in place renders the view from the store
 again.
 
+## Outside name advice
+
+`outside_name_advice` lists outside edits in a store-mode vault that use a spelling the vault does not register. An
+outside edit is one that a person makes to the vault's files with another editor. The import keeps the person's bytes
+and records one item per path and suggested spelling. Each finding is `info` and carries `meta.advice_kind` (`folder`
+or `vocabulary`), `meta.suggested_spelling` and `meta.term`. The category is part of the default review surface. An
+item closes by itself when the page is gone, or when the page no longer uses the unregistered spelling.
+
+1. Show the owner the page, the spelling it uses and the registered spelling.
+2. If the advice is `folder` and the owner agrees, move the page to the registered folder spelling.
+3. If the advice is `vocabulary`, ask the owner to decide the term: use the registered spelling, or register the new term.
+4. If the owner keeps their own spelling, dismiss the item and leave the page as it is.
+
+## Collection import gaps
+
+`collection_import_gaps` lists held files that the service's import of a file collection did not take. Only a
+store-mode vault imports in the service. The files stay on disk, and only the owner's acknowledgement closes the
+item. Each finding carries `meta.collection_id` and the held files in `paths`. A connector surface names no path in
+the sentence; `evermatter store-mode status` names them on the host. The category is part of the default review
+surface. An unreadable store reports the category's coverage as unknown, never as empty.
+
+1. Show the owner the held files and ask whether any of them belongs in the collection.
+2. With the owner's agreement, use `add_record` or `add_plan_item` to save a new item.
+3. For an existing item, use `query_records` or `query_plan_items` to get its current ID.
+4. Use that ID with `edit_record` or `edit_plan_item`.
+5. Confirm each requested save before closing the gap.
+6. Once the owner accepts the disposition, call `inspect_memory(operation="maintenance.collections")` for the acknowledgement hint.
+7. Call `manage_memory(operation="maintenance.collections")` with the acknowledgement arguments below.
+
+In `arguments`, copy `collection` and `plan_id` from the hint. Set `dry_run=false` and `acknowledge_skipped=true`.
+Give the reason for the acknowledgement in `why`.
+
+The acknowledgement leaves the held files on disk.
+
 ## Duplicate content and source URLs
 
 Both categories are opt-in. The default audit and the default review surface skip them, and every finding is
@@ -135,17 +169,44 @@ folders, preview the merge with `maintenance.path_variants` ([vault care](vault-
 a group with a file in it is renamed by hand. Names equal only after NFKC folding and dropping separators
 are candidates (`info`) for a human call; nothing merges them.
 
+## Owner identity
+
+`owner_identity` (run by default) reports two or more live pages that carry the owner's own mark (the
+`self` field). The finding (`warn`) names every page, and none of them is the owner's page until one is
+chosen. Ask the owner which page is theirs, then clear the mark on each page they say is not theirs with
+`edit_memory`. A second finding names any page that carries the mark on an entity type that cannot hold it
+(only a type that sets `self_identity` can); such a page claims nothing. The check reads the stored catalogue
+and reports coverage `unknown` when it cannot say yet; that is not a clean result.
+
 ## Skills
 
 `skill_findings` (run by default, owner only) reports the owner's skills that are not served as written. It lists the
-catalogue's skill pages and opens only the live skills' pages, and it reports only: no finding blocks a write, a turn or
-the catalogue.
+catalogue's skill pages and opens only the live skills' pages and folders, and it reports only: no finding blocks a
+write, a turn or the catalogue.
 Each kind has `meta.class`, and a kind lists at most 50 findings, then one `omitted` finding with the count.
 
 - `broken_link` (`warn`): a live skill's text links a page whose last path segment is `SKILL`, and that page does not
   exist or is switched off. `meta.cause` says which. Propose: link the skill's current page, or remove the link. A
   link by bare title that names no page is normal and is not reported.
 - `duplicate_name` (`warn`): two or more live skills share a `name`. Propose: give each its own name.
+- `invalid_name` (`warn`): a live skill's `name` is outside the Agent Skills format (1 to 64 lowercase letters, digits
+  and single hyphens), so a client that lists skills over MCP does not show it. Recall and `read_page` still offer it.
+  Propose: rename it, such as `plan-a-trip`.
+- `long_description` (`warn`): a live skill's `description` is longer than the format's 1,024 characters, so recall
+  offers only its first 1,024. `meta.chars` gives the length. Propose: keep what the skill does and when to use it,
+  and move the rest into its steps.
+- `large_folder` (`warn`): a live skill's folder passes the skills extension's limits of 512 files, `SKILL.md`
+  included, and 16 MiB, so a client that lists skills over MCP does not show it. Recall and `read_page` still offer
+  it. Propose: move the files the skill does not need out of its folder.
+- `client_limit`: a live skill a Claude client does not load, or more live skills than the 100 one lists per
+  server. `meta.limit` says which client limit. `skills_per_server` (`warn`) holds on every client. `text_file`
+  (100 KB of text a file), `skill_bytes` (400 KB of scanned text a skill) and `unsupported_file` (an archive or
+  another binary, or text in a `dist/` folder inside the skill) are `info`: they hold only on a scanned connector,
+  such as a Directory connector on claude.ai, and a server added with `claude mcp add` loads the skill. The file types
+  the client names as unscanned, such as PNG, SVG and PDF, and dependency lock files count nothing. The limits are the
+  client's own, below the extension's, and they move with the client's documentation. Recall and `read_page` still
+  offer the skill. Propose: shrink the file, move what the skill does not need out of its folder, or switch skills
+  off by their status.
 - `missing_fields` (`warn`): a `SKILL.md` page outside Sources and Evidence has no text `name` and text
   `description`, so it is no skill. A write that leaves a page like that says so on its receipt.
 - `not_checked` (`info`): skill pages that changed since the catalogue last read them. Run the audit again later.

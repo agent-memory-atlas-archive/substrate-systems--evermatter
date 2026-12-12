@@ -21,6 +21,7 @@ from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
+import test_governance_active_tuple as active
 from hard_kill import KILLED, kill_self
 from test_collection_store_migration import (
     MIGRATE,
@@ -33,8 +34,8 @@ from test_collection_store_migration import (
 from test_collection_store_s1_gate import _until
 from test_managed_collections_migration import OPERATOR_SECRET, coordinator_url  # noqa: F401
 
-from exomem import __main__ as cli
-from exomem import (
+from evermatter import __main__ as cli
+from evermatter import (
     deferred_index,
     epistemic_graph,
     find,
@@ -48,12 +49,12 @@ from exomem import (
     state_paths,
     writer_lease,
 )
-from exomem import vault as pages
-from exomem.collection_store import capability, connection, custody, replica, schema
-from exomem.collection_store.writer import CollectionWriter
-from exomem.governance import page_admission
-from exomem.governance.principal import library_scope
-from exomem.vault_store import (
+from evermatter import vault as pages
+from evermatter.collection_store import capability, connection, custody, replica, schema
+from evermatter.collection_store.writer import CollectionWriter
+from evermatter.governance import page_admission
+from evermatter.governance.principal import library_scope
+from evermatter.vault_store import (
     derivation,
     migrate,
     mode,
@@ -76,18 +77,18 @@ REPLICA_DIRECTORY = "Knowledge Base/_Collections"
 
 def _lease_environment(tmp_path, url):
     return {
-        "EXOMEM_VAULT_PATH": str(tmp_path / "vault"),
-        "EXOMEM_WRITER_LEASE_URL": url,
-        "EXOMEM_WRITER_LEASE_TOPOLOGY": "single-host",
-        "EXOMEM_WRITER_LEASE_VAULT_ID": "store-mode",
-        "EXOMEM_WRITER_LEASE_REPLICA_ID": "service",
-        "EXOMEM_WRITER_LEASE_TOKEN": "lease",
-        "EXOMEM_WRITER_LEASE_STATE_DIR": str(tmp_path / "lease-service"),
-        "EXOMEM_WRITER_LEASE_PREFERRED": "1",
+        "EVERMATTER_VAULT_PATH": str(tmp_path / "vault"),
+        "EVERMATTER_WRITER_LEASE_URL": url,
+        "EVERMATTER_WRITER_LEASE_TOPOLOGY": "single-host",
+        "EVERMATTER_WRITER_LEASE_VAULT_ID": "store-mode",
+        "EVERMATTER_WRITER_LEASE_REPLICA_ID": "service",
+        "EVERMATTER_WRITER_LEASE_TOKEN": "lease",
+        "EVERMATTER_WRITER_LEASE_STATE_DIR": str(tmp_path / "lease-service"),
+        "EVERMATTER_WRITER_LEASE_PREFERRED": "1",
         # Long enough that a loaded runner's late renewal does not let a live owner's lease
         # expire, which fences the owner's own step with WRITER_FENCED. An owner that a test
         # kills, whose hand-back it breaks or whose lease it lets lapse takes SHORT_LEASE_TTL.
-        "EXOMEM_WRITER_LEASE_TTL": "10",
+        "EVERMATTER_WRITER_LEASE_TTL": "10",
     }
 
 
@@ -97,13 +98,13 @@ SHORT_LEASE_TTL = "3"
 
 
 @pytest.fixture
-def vault(tmp_path, monkeypatch, coordinator_url, capsys):  # noqa: F811
+def vault(tmp_path, monkeypatch, coordinator_url, capsys, request):  # noqa: F811
     """A file-mode vault with built indexes, a collection store, and a single-host lease the owner can take."""
-    monkeypatch.setenv("EXOMEM_STATE_ROOT", str(tmp_path / "state"))
+    monkeypatch.setenv("EVERMATTER_STATE_ROOT", str(tmp_path / "state"))
     monkeypatch.delenv(OPERATOR, raising=False)
     monkeypatch.delenv(custody.SYNC_ROOTS_ENV, raising=False)
-    monkeypatch.setattr("exomem.records._capture_sweep_carrier", lambda *a, **kw: None)
-    monkeypatch.setattr("exomem.records._due_state_carrier", lambda *a, **kw: None)
+    monkeypatch.setattr("evermatter.records._capture_sweep_carrier", lambda *a, **kw: None)
+    monkeypatch.setattr("evermatter.records._due_state_carrier", lambda *a, **kw: None)
     for name, value in _lease_environment(tmp_path, coordinator_url).items():
         monkeypatch.setenv(name, value)
     monkeypatch.setattr(capability, "RELEASED", RELEASED)
@@ -111,7 +112,7 @@ def vault(tmp_path, monkeypatch, coordinator_url, capsys):  # noqa: F811
         # Qualify the real NTFS migration path beyond the shipped platform refusal.
         monkeypatch.setattr(capability, "sys", SimpleNamespace(platform="linux"))
     with library_scope():
-        root = legacy_vault(tmp_path / "vault")
+        root = legacy_vault(tmp_path / "vault", **getattr(request, "param", {}))
         (root / ALPHA).write_text(
             "---\ntitle: Alpha\ntype: note\n---\n# Alpha\n\nThe lighthouse keeper logs the tide in [[Beta]].\n"
         )
@@ -137,7 +138,7 @@ def build_indexes(root):
 
 
 def store_mode(root, *arguments, operator=True):
-    """`exomem store-mode ...`, the operator credential set only for the command that applies."""
+    """`evermatter store-mode ...`, the operator credential set only for the command that applies."""
     with pytest.MonkeyPatch.context() as shell:
         if operator:
             shell.setenv(OPERATOR, OPERATOR_SECRET)
@@ -209,8 +210,9 @@ def test_a_migration_stores_every_file_and_the_rows_equal_the_sidecars_and_no_va
     assert migrate_apply(vault) == 0
     applied = printed(capsys)
     assert applied["status"] == "migrated" and applied["pages"] == len(expected)
+    assert applied["reference_sidecar"] == {"checked": True, "differing_rows": 0, "tables": {}}
     assert mode.store_mode_active(vault)
-    with closing(connection.open_reader(connection.store_path(vault))) as store:
+    with closing(connection.open_reader(connection.store_path(vault), governed=False)) as store:
         assert dict(store.execute("SELECT path, body FROM store_pages")) == expected
         assert store.execute("SELECT path, sha256, size FROM store_binaries").fetchall() == [
             (DIAGRAM, hashlib.sha256(DIAGRAM_BYTES).hexdigest(), len(DIAGRAM_BYTES))
@@ -240,13 +242,38 @@ def test_a_migration_stores_every_file_and_the_rows_equal_the_sidecars_and_no_va
     with closing(connection.open_reader(connection.store_path(vault))) as store:
         added = {name for (name,) in store.execute("SELECT name FROM store_mode_objects")}
     assert added, "migration must have recorded the objects it added for this check to mean anything"
-    with closing(connection.open_reader(replica.replica_path(vault))) as copy:
+    with closing(connection.open_reader(replica.replica_path(vault), governed=False)) as copy:
         names = {name for (name,) in copy.execute("SELECT name FROM sqlite_master")}
         assert not names & added
         assert all(
             copy.execute(f"SELECT count(*) FROM {table}").fetchone() == (0,)
             for table in schema.VAULT_STORE_TABLES
             if table in names
+        )
+
+
+def test_a_migration_without_prior_indexes_builds_its_rows_cold(vault, capsys):
+    """An export moved to a fresh machine has no lexical or graph sidecar; migration derives both."""
+    lexstore.lexical_path(vault).unlink()
+    epistemic_graph.sidecar_path(vault).unlink()
+
+    assert store_mode(vault, "migrate", "--dry-run", operator=False) == 0
+    report = printed(capsys)
+    assert report["cold_build"]["sidecars"] == ["graph", "lexical"]
+
+    assert migrate_apply(vault) == 0
+    applied = printed(capsys)
+    assert applied["status"] == "migrated"
+    assert mode.store_mode_active(vault)
+    with closing(connection.open_reader(connection.store_path(vault), governed=False)) as store:
+        assert store.execute("SELECT COUNT(*) FROM store_pages").fetchone()[0] > 0
+        assert store.execute("SELECT COUNT(*) FROM pages").fetchone()[0] > 0
+        assert store.execute("SELECT COUNT(*) FROM graph_edges").fetchone()[0] > 0
+        assert store.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone() == (
+            str(lexstore.SCHEMA_VERSION),
+        )
+        assert store.execute("SELECT value FROM graph_meta WHERE key='schema_version'").fetchone() == (
+            str(epistemic_graph.SCHEMA_VERSION),
         )
 
 
@@ -271,7 +298,7 @@ def test_a_migration_reads_the_files_once_for_link_and_admission_rows_and_stores
     expected = tmp_path / "expected.sqlite"
     verify.derive_expected(vault, expected)
     with closing(sqlite3.connect(expected)) as derived, closing(
-        connection.open_reader(connection.store_path(vault))
+        connection.open_reader(connection.store_path(vault), governed=False)
     ) as store:
         for table in ("inbound_links", "inbound_sources", "page_admission"):
             assert table_rows(store, table) == table_rows(derived, table)
@@ -342,7 +369,7 @@ def test_a_graph_sidecar_edge_to_a_page_that_left_the_catalogue_is_replaced_by_t
     expected = tmp_path / "expected.sqlite"
     verify.derive_expected(vault, expected)
     with closing(sqlite3.connect(expected)) as derived, closing(
-        connection.open_reader(connection.store_path(vault))
+        connection.open_reader(connection.store_path(vault), governed=False)
     ) as store:
         for table in ("graph_nodes", "graph_edges", "graph_parent_refs", "graph_dependencies"):
             assert table_rows(store, table) == table_rows(derived, table)
@@ -351,21 +378,80 @@ def test_a_graph_sidecar_edge_to_a_page_that_left_the_catalogue_is_replaced_by_t
         ).fetchall()
 
 
-def test_an_identity_row_that_differs_from_its_page_refuses_the_migration_and_names_the_table(
-    vault, capsys
+def test_a_stale_reference_sidecar_is_replaced_by_the_files_rows_and_reported(
+    vault, capsys, tmp_path
 ):
-    """A migration that copies a reference index that no longer matches the pages and calls it proven."""
+    """A migration that refuses, or copies a stale row, because the reference sidecar kept what its page no longer gives."""
     with closing(sqlite3.connect(memory_refs.sidecar_path(vault))) as references:
         with references:
             references.execute(
                 "UPDATE identities SET raw_id = 'planted' WHERE path = ?", (ALPHA,)
             )
-    objects = store_objects(vault)
-    assert migrate_apply(vault) == 1
-    error = capsys.readouterr().err
-    assert "VAULT_STORE_VERIFICATION_FAILED" in error and "identities" in error and ALPHA in error
-    assert store_objects(vault) == objects
-    assert not mode.store_mode_active(vault)
+            references.execute(
+                "INSERT INTO prior_paths(prior_path, path, prior_stem) VALUES (?, ?, ?)",
+                ("Knowledge Base/Notes/Old Alpha.md", ALPHA, "old alpha"),
+            )
+
+    assert migrate_apply(vault) == 0, capsys.readouterr().err
+
+    applied = printed(capsys)
+    assert applied["status"] == "migrated"
+    stale = applied["reference_sidecar"]
+    assert stale["checked"] is True
+    # The planted identity row and the derived one each stand on one side only; the planted prior path stands on one.
+    assert stale["differing_rows"] == 3
+    assert stale["tables"]["identities"] == {"rows": 2, "keys": [ALPHA]}
+    assert stale["tables"]["prior_paths"]["rows"] == 1
+    _assert_reference_rows_equal_a_fresh_derivation(vault, tmp_path)
+    with closing(connection.open_reader(connection.store_path(vault))) as store:
+        assert not store.execute("SELECT 1 FROM identities WHERE raw_id = 'planted'").fetchall()
+
+
+@pytest.mark.parametrize(
+    ("state", "reason"),
+    [("absent", "is missing"), ("older-version", "is at version"), ("corrupt", "is unreadable")],
+)
+def test_an_absent_or_outdated_reference_sidecar_neither_refuses_nor_fails_the_migration_and_is_reported_as_not_checked(
+    vault, capsys, tmp_path, state, reason
+):
+    """A migration that refuses before it stages, because a reference sidecar that it no longer reads is not there."""
+    path = memory_refs.sidecar_path(vault)
+    if state in ("absent", "corrupt"):
+        for leftover in path.parent.glob(f"{path.name}*"):
+            leftover.unlink()
+        if state == "corrupt":
+            path.write_bytes(b"not a database")
+    else:
+        with closing(sqlite3.connect(path)) as references:
+            with references:
+                references.execute(
+                    "UPDATE ref_meta SET value = ? WHERE key = 'schema_version'",
+                    (str(memory_refs.SCHEMA_VERSION - 1),),
+                )
+
+    assert store_mode(vault, "migrate", "--dry-run", operator=False) == 0, capsys.readouterr().err
+    dry_run = printed(capsys)["reference_sidecar"]
+    assert dry_run["checked"] is False and "apply" in dry_run
+    assert migrate_apply(vault) == 0, capsys.readouterr().err
+
+    applied = printed(capsys)
+    assert applied["status"] == "migrated"
+    assert applied["reference_sidecar"]["checked"] is False
+    assert reason in applied["reference_sidecar"]["reason"]
+    assert "differing_rows" not in applied["reference_sidecar"]
+    _assert_reference_rows_equal_a_fresh_derivation(vault, tmp_path)
+
+
+def _assert_reference_rows_equal_a_fresh_derivation(root, tmp_path):
+    """The store's reference rows equal what the owners derive from the files now, and are not empty."""
+    expected = tmp_path / "expected.sqlite"
+    verify.derive_expected(root, expected)
+    with closing(sqlite3.connect(expected)) as derived, closing(
+        connection.open_reader(connection.store_path(root))
+    ) as store:
+        for table in ("identities", "prior_paths"):
+            assert table_rows(store, table) == table_rows(derived, table)
+        assert table_rows(store, "identities"), "the store must hold identities for this check to mean anything"
 
 
 def test_a_file_edited_between_staging_and_install_refuses_the_migration(
@@ -404,7 +490,7 @@ def _migrate_and_die(environment, released, migration_platform):
     migrate._recheck_files = die  # runs after the rows are copied and before the commit
     with library_scope():
         cli._store_mode_main(
-            ["migrate", "--vault", environment["EXOMEM_VAULT_PATH"], "--apply", "--why", "kill"]
+            ["migrate", "--vault", environment["EVERMATTER_VAULT_PATH"], "--apply", "--why", "kill"]
         )
     os._exit(0)
 
@@ -418,7 +504,7 @@ def test_a_kill_during_the_install_leaves_file_mode_and_either_command_reruns_cl
     child = multiprocessing.get_context("spawn").Process(
         target=_migrate_and_die,
         args=(
-            {**os.environ, OPERATOR: OPERATOR_SECRET, "EXOMEM_WRITER_LEASE_TTL": SHORT_LEASE_TTL},
+            {**os.environ, OPERATOR: OPERATOR_SECRET, "EVERMATTER_WRITER_LEASE_TTL": SHORT_LEASE_TTL},
             RELEASED,
             capability.sys.platform,
         ),
@@ -463,7 +549,7 @@ def test_a_rollback_returns_every_find_and_graph_answer_that_the_vault_gave_befo
     assert len(file_links) == 1
 
     def check_stored_links():
-        with closing(connection.open_reader(connection.store_path(vault))) as store:
+        with closing(connection.open_reader(connection.store_path(vault), governed=False)) as store:
             assert table_rows(store, "graph_unit_links") == file_links
 
     def answers():
@@ -523,7 +609,7 @@ def test_a_migration_strips_projected_relationship_text_before_indexing(vault):
     ))
     build_indexes(vault)
     assert migrate_apply(vault) == 0
-    with closing(connection.open_reader(connection.store_path(vault))) as store:
+    with closing(connection.open_reader(connection.store_path(vault), governed=False)) as store:
         assert store.execute("SELECT body FROM store_pages WHERE path=?", (ALPHA,)).fetchone() == (source,)
         assert b"luminous decorative trident" not in str(store.execute(
             "SELECT * FROM pages WHERE path=?", (ALPHA,),
@@ -533,8 +619,8 @@ def test_a_migration_strips_projected_relationship_text_before_indexing(vault):
 def test_fresh_migration_refuses_a_marker_free_projection_with_a_portable_relationship(vault, capsys):
     from test_vault_store_readers import EXTERNAL, restrict_external
 
-    from exomem import commands
-    from exomem.governance.principal import request_scope
+    from evermatter import commands
+    from evermatter.governance.principal import request_scope
 
     source = b"# Alpha\n\n- [rule] Check the tide. ^tide\n"
     target = b"# Beta\n\n- [rule] Light the lamp. ^lamp\n"
@@ -644,7 +730,7 @@ def test_a_rollback_and_remigration_preserve_relationship_ids_and_an_unresolved_
             write.Origin.GOVERNED, "Replace the desk page with a different identity.",
             puts=(write.PagePut(replaced_target, replaced_body),),
         ))
-    if previous := os.environ.get("EXOMEM_TEST_PREVIOUS_SCHEMA_PYTHON"):
+    if previous := os.environ.get("EVERMATTER_TEST_PREVIOUS_SCHEMA_PYTHON"):
         _previous_release_refuses_relationships(previous, vault, tmp_path)
     export = tmp_path / "export-relations"
     assert rollback_apply(vault, export) == 0, capsys.readouterr().err
@@ -681,10 +767,10 @@ def test_a_rollback_and_remigration_preserve_relationship_ids_and_an_unresolved_
     fresh = tmp_path / "restored" / "vault"
     shutil.copytree(vault, fresh, ignore=shutil.ignore_patterns("_Collections"))
     (fresh / BETA).write_bytes(target.replace(b" ^lamp", b""))
-    monkeypatch.setenv("EXOMEM_STATE_ROOT", str(fresh.parent / "state"))
+    monkeypatch.setenv("EVERMATTER_STATE_ROOT", str(fresh.parent / "state"))
     for name, value in _lease_environment(fresh.parent, coordinator_url).items():
         monkeypatch.setenv(name, value)
-    monkeypatch.setenv("EXOMEM_WRITER_LEASE_VAULT_ID", "restored-store-mode")
+    monkeypatch.setenv("EVERMATTER_WRITER_LEASE_VAULT_ID", "restored-store-mode")
     with pytest.MonkeyPatch.context() as shell:
         shell.setenv(OPERATOR, OPERATOR_SECRET)
         assert cli._collections_main(["migrate", "--vault", str(fresh), "--apply"]) == 0, capsys.readouterr().err
@@ -734,7 +820,7 @@ def test_a_rollback_and_remigration_preserve_relationship_ids_and_an_unresolved_
     assert b"Incoming supports for page: 1" in projected
     assert relationship_files.strip_block(projected) == page_body
     assert (fresh / replaced_target).read_bytes() == replaced_body
-    with closing(connection.open_reader(connection.store_path(fresh))) as store:
+    with closing(connection.open_reader(connection.store_path(fresh), governed=False)) as store:
         assert store.execute(
             "SELECT id,source_unit_id,target_unit_id FROM store_relationships ORDER BY id",
         ).fetchall() == [
@@ -747,7 +833,7 @@ def test_a_rollback_and_remigration_preserve_relationship_ids_and_an_unresolved_
         assert store.execute(
             "SELECT parent_path,anchor FROM store_unit_ids WHERE id='lamp-id'",
         ).fetchone() == (BETA, "lamp")
-    from exomem import audit
+    from evermatter import audit
 
     with library_scope():
         report = audit.audit(fresh, categories=[audit.RELATIONSHIP_ORPHAN])
@@ -760,6 +846,7 @@ def _previous_release_refuses_relationships(previous, vault, tmp_path):
     env = os.environ | {OPERATOR: OPERATOR_SECRET}
     launch = subprocess.run(
         [previous, "-I", "-c", "from pathlib import Path\nimport sys\n"
+         # Release boundary: the published release it runs has no evermatter package; the D5 removal review flips it.
          "from exomem import state_migration\n"
          "root = Path(sys.argv[1])\n"
          "assert sys.argv[2] in state_migration.unrecognized_compatibility_ids(root)\n"
@@ -770,6 +857,7 @@ def _previous_release_refuses_relationships(previous, vault, tmp_path):
     assert launch.returncode and "StateMigrationManifestError" in launch.stderr, launch.stderr
     refused = tmp_path / "older-rollback"
     rollback = subprocess.run(
+        # Release boundary: the published release it runs has no evermatter package; the D5 removal review flips it.
         [previous, "-I", "-m", "exomem", "store-mode", "rollback", "--apply", "--export-to", str(refused),
          "--why", "compatibility drill", "--vault", str(vault)],
         env=env, capture_output=True, text=True, timeout=30, check=False,
@@ -779,8 +867,8 @@ def _previous_release_refuses_relationships(previous, vault, tmp_path):
 
 
 def test_rollback_rewrites_writable_alias_links_and_remigration_restores_identity(vault, tmp_path, capsys):
-    from exomem import audit, context_refs
-    from exomem.vault_store import alias_portability, unit_anchors
+    from evermatter import audit, context_refs
+    from evermatter.vault_store import alias_portability, unit_anchors
 
     destination = "Knowledge Base/Notes/Compass.md"
     protected = "Knowledge Base/Notes/Guide.md"
@@ -847,8 +935,8 @@ def test_rollback_rewrites_writable_alias_links_and_remigration_restores_identit
 
 
 def test_rollback_rewrites_a_plain_alias_link_when_the_matching_embed_needs_repair(vault, tmp_path, capsys):
-    from exomem import context_refs
-    from exomem.vault_store import alias_portability, unit_anchors
+    from evermatter import context_refs
+    from evermatter.vault_store import alias_portability, unit_anchors
 
     destination = "Knowledge Base/Notes/Compass.md"
     authored = b"# Alpha\n\nSee [[Beta#^old]].\n\n![[Beta#^old]]\n"
@@ -883,7 +971,7 @@ def test_rollback_rewrites_a_plain_alias_link_when_the_matching_embed_needs_repa
     assert json.loads(remaining) == {"path": ALPHA, "target": "Beta#^old", "reason": "no writable block name"}
 
 
-def test_a_rollback_export_names_the_page_that_a_moved_page_came_from(vault, tmp_path):
+def test_a_rollback_export_names_the_page_that_a_moved_page_came_from(vault, tmp_path, capsys):
     """An export that drops the source of a move cannot say where a page came from."""
     assert migrate_apply(vault) == 0
     moved = "Knowledge Base/Notes/Moved.md"
@@ -896,6 +984,10 @@ def test_a_rollback_export_names_the_page_that_a_moved_page_came_from(vault, tmp
             ),
         )
     assert rollback_apply(vault, tmp_path / "export") == 0
+    receipt = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert receipt["migration_loss"] == (
+        "A fresh migration of this export starts a new audit trail and carries no held corrections."
+    )
     audit = [
         json.loads(line) for line in (tmp_path / "export/audit.jsonl").read_text().splitlines()
     ]
@@ -927,7 +1019,7 @@ def test_a_person_edit_made_after_the_migration_blocks_the_rollback_until_it_is_
 def test_rollback_exports_an_unrecorded_relations_file_and_refuses_a_later_save(
     vault, capsys, tmp_path, monkeypatch,
 ):
-    from exomem.vault_store import projection
+    from evermatter.vault_store import projection
 
     assert migrate_apply(vault) == 0
     queue_change(vault, relationship_change=relationships.Change(
@@ -991,7 +1083,7 @@ def test_rollback_exports_an_unrecorded_relations_file_and_refuses_a_later_save(
 def test_rollback_exports_unadmitted_relations_without_restoring_them(
     vault, capsys, tmp_path, monkeypatch, coordinator_url, observe,  # noqa: F811
 ):
-    from exomem.vault_store import importer
+    from evermatter.vault_store import importer
 
     source_path = ALPHA
     if not observe:
@@ -1029,7 +1121,7 @@ def test_rollback_exports_unadmitted_relations_without_restoring_them(
     assert file.read_bytes() == on_disk
 
     if observe and os.name == "posix":
-        from exomem import _held_fs_posix
+        from evermatter import _held_fs_posix
 
         racing = tmp_path / "racing"
         latest = outside.replace(b"outside-edge", b"racing-edge")
@@ -1067,16 +1159,16 @@ def test_rollback_exports_unadmitted_relations_without_restoring_them(
 
     fresh = tmp_path / "restored" / "vault"
     shutil.copytree(vault, fresh, ignore=shutil.ignore_patterns("_Collections"))
-    monkeypatch.setenv("EXOMEM_STATE_ROOT", str(fresh.parent / "state"))
+    monkeypatch.setenv("EVERMATTER_STATE_ROOT", str(fresh.parent / "state"))
     for name, value in _lease_environment(fresh.parent, coordinator_url).items():
         monkeypatch.setenv(name, value)
-    monkeypatch.setenv("EXOMEM_WRITER_LEASE_VAULT_ID", "restored-store-mode")
+    monkeypatch.setenv("EVERMATTER_WRITER_LEASE_VAULT_ID", "restored-store-mode")
     with pytest.MonkeyPatch.context() as shell:
         shell.setenv(OPERATOR, OPERATOR_SECRET)
         assert cli._collections_main(["migrate", "--vault", str(fresh), "--apply"]) == 0, capsys.readouterr().err
     build_indexes(fresh)
     assert migrate_apply(fresh) == 0, capsys.readouterr().err
-    with closing(connection.open_reader(connection.store_path(fresh))) as reader:
+    with closing(connection.open_reader(connection.store_path(fresh), governed=False)) as reader:
         assert table_rows(reader, "store_unit_ids") == []
         assert table_rows(reader, "store_relationships") == []
         assert reader.execute("SELECT 1 FROM store_manifest WHERE path = ?", (custody_path,)).fetchone() is None
@@ -1118,7 +1210,7 @@ def test_rollback_drains_queued_relationships_with_recoverable_custody(vault, ca
 
             injection.setattr(projector, "_rename", block_install)
         else:
-            from exomem import _held_fs_posix
+            from evermatter import _held_fs_posix
 
             rename_noreplace = _held_fs_posix._rename_noreplace
 
@@ -1234,7 +1326,7 @@ def test_rollback_retries_an_interrupted_final_export(vault, capsys, tmp_path, m
 
 
 def test_rollback_retries_after_installing_a_canonical_orphan_sidecar(vault, capsys, tmp_path, monkeypatch):
-    from exomem.vault_store import projection
+    from evermatter.vault_store import projection
 
     assert migrate_apply(vault) == 0
     queue_change(vault, relationship_change=relationships.Change(
@@ -1479,7 +1571,7 @@ def _rollback_and_die(environment, released, export):
     os.environ.update(environment)
     records._capture_sweep_carrier = records._due_state_carrier = lambda *a, **kw: None
     capability.RELEASED = released
-    from exomem.vault_store import projector
+    from evermatter.vault_store import projector
 
     record = projector.Projector._record_projected
     recorded = []
@@ -1493,7 +1585,7 @@ def _rollback_and_die(environment, released, export):
     projector.Projector._record_projected = die_on_the_second
     with library_scope():
         cli._store_mode_main([
-            "rollback", "--vault", environment["EXOMEM_VAULT_PATH"], "--apply",
+            "rollback", "--vault", environment["EVERMATTER_VAULT_PATH"], "--apply",
             "--export-to", export, "--why", "kill",
         ])
     os._exit(0)
@@ -1508,7 +1600,7 @@ def test_a_rollback_killed_while_it_projects_is_finished_by_the_next_run(vault, 
     child = multiprocessing.get_context("spawn").Process(
         target=_rollback_and_die,
         args=(
-            {**os.environ, OPERATOR: OPERATOR_SECRET, "EXOMEM_WRITER_LEASE_TTL": SHORT_LEASE_TTL},
+            {**os.environ, OPERATOR: OPERATOR_SECRET, "EVERMATTER_WRITER_LEASE_TTL": SHORT_LEASE_TTL},
             RELEASED,
             str(tmp_path / "killed"),
         ),
@@ -1545,7 +1637,7 @@ def test_an_offline_step_right_after_a_cli_write_command_starts_at_once(vault, c
     import subprocess
 
     reconciled = subprocess.run(
-        [sys.executable, "-m", "exomem", "maintain", "--reconcile", "--json"],
+        [sys.executable, "-m", "evermatter", "maintain", "--reconcile", "--json"],
         env=os.environ.copy(), capture_output=True, text=True, timeout=300,
     )
     assert reconciled.returncode == 0, reconciled.stdout[-2000:] + reconciled.stderr[-2000:]
@@ -1558,10 +1650,36 @@ def test_a_migration_without_a_single_host_lease_refuses_before_it_takes_any_lea
     vault, capsys, monkeypatch
 ):
     """A migration under a lease that can move to another host, where the store's pages have no replica story yet."""
-    monkeypatch.delenv("EXOMEM_WRITER_LEASE_TOPOLOGY")
+    monkeypatch.delenv("EVERMATTER_WRITER_LEASE_TOPOLOGY")
     assert migrate_apply(vault) == 1
     assert "VAULT_STORE_MULTI_HOST" in capsys.readouterr().err
     assert not mode.store_mode_active(vault)
+
+
+def test_a_vault_with_an_enrolled_governance_catalog_refuses_the_migration_and_stays_in_file_mode(
+    vault, capsys, monkeypatch, tmp_path
+):
+    """A migration that moves an enrolled governance catalog into store mode, where nothing repairs a
+    catalog publication that fails after a commit, or that changes a vault byte before it refuses."""
+    now = int(time.time())
+    active._write_workspace(vault, active._documents(ceiling=2))
+    enrolled = active._migrate_with_projection_items(
+        vault, items=((BETA, (vault / BETA).read_text(encoding="utf-8")),), now=now
+    )
+    active._configure_custody(
+        monkeypatch,
+        tmp_path / "custody",
+        activation_epoch=1,
+        activation_state_digest=enrolled.activation_state_digest,
+        now=now,
+    )
+    before = vault_bytes(vault)
+
+    assert migrate_apply(vault) == 1
+
+    assert "VAULT_STORE_GOVERNANCE_CATALOG" in capsys.readouterr().err
+    assert mode.state(vault) == mode.FILE_MODE
+    assert vault_bytes(vault) == before
 
 
 def _stored_page(root, rel, body, *, held=None):
@@ -1699,7 +1817,7 @@ def test_a_migration_catches_up_graph_work_that_a_stopped_service_left_queued(va
     assert applied["graph_catch_up"]["receipts"] == queued
     assert applied["graph_catch_up"]["left"] == 0
     assert not deferred_index.graph_queue_pending(vault)
-    with closing(connection.open_reader(connection.store_path(vault))) as store:
+    with closing(connection.open_reader(connection.store_path(vault), governed=False)) as store:
         assert store.execute(
             "SELECT count(*) FROM graph_nodes WHERE node_key = ?", (f"file:{GAMMA}",)
         ).fetchone() == (1,)
@@ -1833,3 +1951,100 @@ def test_a_change_journal_that_cannot_be_created_leaves_the_derivation_going(vau
         assert reader.execute(journal).fetchall() == []
         # The drain derived the page: a failed batch would leave its intent queued for a retry.
         assert reader.execute("SELECT count(*) FROM store_derivation_queue WHERE path = ?", (ALPHA,)).fetchone() == (0,)
+
+
+def lexical_structure(root, rel):
+    with sidecar(lexstore.lexical_path(root)) as lexical:
+        (structure,) = lexical.execute("SELECT structure_json FROM pages WHERE path = ?", (rel,)).fetchone()
+    return json.loads(structure)
+
+
+def test_a_page_that_a_tool_wrote_in_file_mode_migrates_without_a_rebuild(vault, capsys):
+    """The tool's incremental lexical row omits a field that the files' derivation records, so verification refuses
+    a vault that nothing has changed since its own writes."""
+    from evermatter import commands
+
+    created = commands.op_remember(
+        vault, title="Quokka census", status="draft",
+        content="## Observations\n\n- [finding] The quokka population grew near [[Alpha]].\n",
+        summary="A census finding for the test rig.",
+    )["path"]
+    stop_writer()  # the write took the lease as a service would; the owner's step needs it back
+    assert type(lexical_structure(vault, created)["source_body_start"]) is int
+    capsys.readouterr()
+    assert migrate_apply(vault) == 0, capsys.readouterr().err
+
+
+
+
+def test_the_lexical_repair_reparses_a_row_that_an_earlier_release_wrote_without_its_body_offset(
+    vault, capsys, monkeypatch
+):
+    """Migration's repair must fix legacy rows even with a current checkpoint or a reusable catalogue."""
+    from dataclasses import replace
+
+    from evermatter import commands, semantic_index
+
+    reused = semantic_index.from_semantic_page_state
+    with monkeypatch.context() as earlier_release:
+        # The earlier release's reused parse carried no body offset.
+        earlier_release.setattr(
+            semantic_index, "from_semantic_page_state",
+            lambda *a, **kw: replace(reused(*a, **kw), source_body_start=None),
+        )
+        created = commands.op_remember(
+            vault, title="Quokka census", status="draft",
+            content="## Observations\n\n- [finding] The quokka population grew near [[Alpha]].\n",
+            summary="A census finding for the test rig.",
+        )["path"]
+        stop_writer()
+    assert lexical_structure(vault, created)["source_body_start"] is None
+    capsys.readouterr()
+    assert migrate_apply(vault) == 1
+    assert "VAULT_STORE_VERIFICATION_FAILED" in capsys.readouterr().err
+
+    store = lexstore.get_store(vault)
+    copy_of_live = type(store)._reuse_live_catalog
+    reuses: list[str] = []
+
+    def recording_reuse(self, *args, **kwargs):
+        counts, basis = copy_of_live(self, *args, **kwargs)
+        reuses.append(basis)
+        return counts, basis
+
+    monkeypatch.setattr(type(store), "_reuse_live_catalog", recording_reuse)
+    assert store.rebuild_atomic()
+    assert reuses == ["current"], "the repair must start from a copy of the live search index"
+    assert type(lexical_structure(vault, created)["source_body_start"]) is int
+    assert migrate_apply(vault) == 0, capsys.readouterr().err
+
+
+def test_maintain_reconcile_repairs_an_earlier_body_offset_even_with_a_current_checkpoint(vault, capsys, monkeypatch):
+    """A warm reconcile repairs legacy offsets without scanning all page JSON on every later run."""
+    assert lexstore.refresh(vault) == lexstore.REFRESH_CURRENT
+    structure = lexical_structure(vault, ALPHA)
+    assert type(structure["source_body_start"]) is int
+    structure["source_body_start"] = None
+    with closing(sqlite3.connect(lexstore.lexical_path(vault))) as reader, reader:
+        reader.execute("UPDATE pages SET structure_json = ? WHERE path = ?", (json.dumps(structure), ALPHA))
+
+    assert cli._simple_maintain_main(["--reconcile", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["data"]["lexical_status"] == "current"
+    assert type(lexical_structure(vault, ALPHA)["source_body_start"]) is int
+
+    store = lexstore.get_store(vault)
+    connect = type(store)._connect_setup
+    queries = []
+
+    def trace(self):
+        conn = connect(self)
+        conn.set_trace_callback(queries.append)
+        return conn
+
+    monkeypatch.setattr(type(store), "_connect_setup", trace)
+    assert cli._simple_maintain_main(["--reconcile", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["data"]["lexical_status"] == "current"
+    assert not [query for query in queries if query.startswith("SELECT path") and "structure_json" in query]
+
+    stop_writer()
+    assert migrate_apply(vault) == 0, capsys.readouterr().err

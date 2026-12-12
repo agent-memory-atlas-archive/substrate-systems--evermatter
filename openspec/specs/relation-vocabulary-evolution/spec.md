@@ -33,22 +33,30 @@ The system SHALL expose one read-only relation-intent resolution operation throu
 ### Requirement: Honest generic and abstaining outcomes remain first-class
 
 Guidance SHALL tell the caller to choose the most specific truthful registered relation.
-When none fits, the caller SHALL propose a durable recurring relation type, write a plain link where the plain-link predicate allows it, or author no edge.
-Guidance SHALL NOT suggest the generic relation for new authoring.
+When none fits, the caller SHALL propose a durable recurring relation type, keep the link in prose between two pages that are not both entities, or author no edge.
+Guidance SHALL NOT suggest the generic relation or the plain link for new authoring.
 Resolution SHALL NOT turn topical proximity into directional meaning, require a proposal for every connection, or use a vocabulary-diversity quota.
 
 #### Scenario: Legitimately generic connection stays generic
 - **WHEN** two notes have a durable connection but the available evidence supports no more specific semantic claim
-- **THEN** the resolver presents the plain link as the honest last resort
-- **AND** it emits no requirement to create a new relation and does not present the generic relation
-
-#### Scenario: Two people get no plain-link last resort
-- **WHEN** two person entities have a durable connection that no listed relation expresses
-- **THEN** guidance names the relation proposal route and no edge as the outcomes, and does not present the plain link
+- **THEN** guidance names the prose link as the honest last resort
+- **AND** it emits no requirement to create a new relation and does not present the generic relation or the plain link
 
 #### Scenario: A relation that no registered one expresses is proposed
 - **WHEN** an agent can state a truthful relation that no registered relation expresses
-- **THEN** guidance names the relation proposal route before the plain link
+- **THEN** guidance names the relation proposal route before the prose link
+
+#### Scenario: Two people get no plain-link last resort
+- **WHEN** two person entities have a durable connection that nothing says how
+- **THEN** guidance names the relation proposal route and no edge as the outcomes, and tells the agent to say so to the user
+
+#### Scenario: A relation stated in passing is recorded
+- **WHEN** the user says how two people relate while asking for something else, such as "I talked to Dana, who is Sam's wife"
+- **THEN** guidance tells the agent to record that relation as a typed edge in the same turn, within the engagement level
+
+#### Scenario: Two names together are not a relation
+- **WHEN** the user only puts two names together, such as "Dana and Sam both came"
+- **THEN** guidance tells the agent to write no relation between them
 
 #### Scenario: Topical proximity does not become a directional claim
 - **WHEN** two notes discuss the same topic without evidence of support, causation, implementation, or another directional relation
@@ -182,12 +190,16 @@ Identical bullets SHALL be refused once.
 - **THEN** the write commits and the page holds that relation
 
 #### Scenario: A plain link commits
-- **WHEN** the agent repeats a refused note-to-note write with the plain link in place of the generic relation
+- **WHEN** the agent repeats a refused write with the plain link in place of the generic relation, and the target does not resolve
+- **THEN** the write commits
+
+#### Scenario: A prose link commits in place of the generic relation
+- **WHEN** the agent repeats a refused note-to-note write with the edge removed and the link kept in the body
 - **THEN** the write commits
 
 #### Scenario: An entity edge is refused the same way
 - **WHEN** a write adds a generic relation that touches an entity
-- **THEN** it is refused with the same code, with the plain-link route only where the plain-link predicate allows it
+- **THEN** it is refused with the same code and no plain-link route
 
 #### Scenario: An edit that leaves a legacy generic edge alone commits
 - **WHEN** a page already holds a generic relation and an edit adds no generic relation
@@ -207,16 +219,16 @@ Identical bullets SHALL be refused once.
 
 ### Requirement: The refusal menu ranks admissible relations from registry data and usage
 
-One producer SHALL build the menu of specific relations for every surface that offers one in place of the generic relation.
-A relation SHALL be admissible when it is active, is not generic, is allowed in the page's scope, and fits the pages' declared endpoints where it declares any.
-A relation that declares no endpoints and inherits none SHALL be admissible for every pair.
+One producer SHALL build the menu of specific relations for every surface that offers one instead of the generic relation.
+A relation SHALL be admissible when it is active, not generic, allowed in the page's scope, and fits the pages' declared endpoints; a relation that declares and inherits no endpoints fits every pair.
 Admissible relations SHALL rank by these keys in order:
 1. own endpoints naming both pages, then endpoints admitting them via `entity:*` or a parent;
-2. a relation the vault already authors between pages of the same note types, most used first, not counting generic relations or the plain link;
-3. an extension before a core relation;
-4. the registry's order.
+2. a tie to the subject page's domains (`vocabulary-promotion`);
+3. a relation the vault already authors between pages of the same note types, most used first, not counting generic relations or the plain link;
+4. an extension before a core relation;
+5. the registry's order.
 The menu SHALL hold at most eight relations, stable per edge, a `fallback` one last.
-The usage count SHALL be computed in memory from the corpus the write already holds, counting only facts whose pages the writer may see.
+Usage SHALL be counted in memory from the corpus the write holds, over only the facts whose pages the writer may see.
 
 #### Scenario: A relation the vault already uses for the pair ranks first
 - **WHEN** the vault authors one admissible relation between notes of the two note types more often than another
@@ -230,16 +242,20 @@ The usage count SHALL be computed in memory from the corpus the write already ho
 - **WHEN** an extension and a core relation tie on the earlier keys
 - **THEN** the extension is listed first
 
+#### Scenario: A dentistry page sees health relations first
+- **WHEN** an agent writes a relation from a page with `topics: [dentistry]`, whose parent domain is `health`, and `prescribes` and `treats` share the first key while only `prescribes` is tied to `health` and `treats` has more usage
+- **THEN** the menu lists `prescribes` before `treats`
+
 ### Requirement: Generators leave relation choice to the agent
 
 A relation candidate that observes only similarity or co-participation SHALL name no relation and no bullet.
-It SHALL carry the ranked specific relations, and the plain link where the plain-link predicate allows it.
+It SHALL carry the ranked specific relations and no plain link where the plain-link predicate refuses it.
 Accepting it SHALL require a `requested_relation` naming one of those, and SHALL refuse a missing choice or the generic relation with `RELATION_CHOICE_REQUIRED`.
 Compile proposals, question-pair suggestions and upkeep link proposals SHALL carry the same choice.
 
 #### Scenario: A generated candidate does not choose a relation implicitly
 - **WHEN** a generator finds two notes that share a source, a question or a resolution target
-- **THEN** its output carries the ranked options and the plain link and names no relation
+- **THEN** its output carries the ranked options, no plain link, and names no relation
 
 #### Scenario: A candidate between two people offers no plain link
 - **WHEN** a generator finds two person entities that share a source
@@ -252,68 +268,42 @@ Compile proposals, question-pair suggestions and upkeep link proposals SHALL car
 #### Scenario: An upkeep proposal still offers the pair and needs a choice
 - **WHEN** two notes with no authored relation share a source
 - **THEN** the upkeep link proposal for the pair is offered
-- **AND** its route carries `choose` with the ranked options and the plain link, and leaves `requested_relation` for the agent to fill
+- **AND** its route carries `choose` with the ranked options and no plain link, and leaves `requested_relation` for the agent to fill
 
 #### Scenario: Accepting with a chosen relation commits
-- **WHEN** an agent accepts the candidate with an offered relation or with an allowed plain link
+- **WHEN** an agent accepts the candidate with an offered relation
 - **THEN** the page holds one bullet with that relation to the target
-
-### Requirement: A write that adds a plain link between two entities is refused
-
-A governed live write SHALL refuse before commit with `UNTYPED_ENTITY_RELATION_REFUSED` when it adds a plain link that the plain-link predicate does not allow.
-Such a link SHALL be an added relation with the `plain_link` behaviour, written as a `## Relations` bullet or a semantic relation.
-The barrier SHALL keep the generic-relation refusal's scope and exemptions.
-It SHALL read only declared data: behaviours, the fact's origin and note-type roles.
-
-#### Scenario: A plain link between two people is refused
-- **WHEN** a create or an edit adds `- links_to [[Other Person]]` under `## Relations` of a person entity, and the target is a person entity
-- **THEN** the write is refused with `UNTYPED_ENTITY_RELATION_REFUSED` and the page is unchanged
-
-#### Scenario: A plain link between any two entities is refused
-- **WHEN** a write adds a plain link from a person entity to an organization entity, or between two concept entities
-- **THEN** the write is refused with `UNTYPED_ENTITY_RELATION_REFUSED`, its routes are the specific and propose routes, and its remediation says to leave the edge out when the evidence does not say how the two relate
-
-#### Scenario: A body wikilink between two entities commits
-- **WHEN** an edit adds `[[Other Person]]` in the prose of a person entity
-- **THEN** the barrier does not refuse the write
-
-#### Scenario: A plain link from a note to an entity commits
-- **WHEN** a write adds `- links_to [[Some Person]]` under `## Relations` of a compiled note
-- **THEN** the barrier does not refuse the write
-
-#### Scenario: An edit that leaves a legacy plain link between entities alone commits
-- **WHEN** an entity page already holds a plain link to another entity and an edit adds no new one
-- **THEN** the edit commits and the legacy edge is unchanged
-
-#### Scenario: A draft and a bulk import stay writable
-- **WHEN** a draft page, or an `adoption_compile` write, adds a plain link between two people
-- **THEN** the barrier does not refuse the write
 
 ### Requirement: The plain link is offered only where it stays writable
 
 One predicate SHALL decide whether the plain link answers an edge.
-It SHALL refuse it for any two entity pages, and allow it for every other pair.
+It SHALL refuse it for any two resolved pages.
 A target that the writer cannot see or that does not resolve SHALL keep the plain link, so both states SHALL give the same result.
-Every surface that offers the plain link SHALL offer it only where the predicate allows it.
+No surface SHALL offer the plain link where the predicate refuses it.
 
 #### Scenario: A withheld entity target reads as an absent one
-- **WHEN** a restricted writer adds a plain link from a person to a person page it cannot see
+- **WHEN** a restricted writer adds a plain link to a page it cannot see
 - **THEN** the write observes the same result as a plain link to a page that does not exist
 
 #### Scenario: A prose link between two people is accepted only as a named relation
 - **WHEN** an agent accepts, without naming a relation, a queue item for a body wikilink from one person entity to another
 - **THEN** the call is refused with `RELATION_CHOICE_REQUIRED` and the person relations, and accepting it with one of them writes that relation
 
+#### Scenario: A prose link between two notes is accepted only as a named relation
+- **WHEN** an agent accepts, without naming a relation, a queue item for a body wikilink between two compiled notes
+- **THEN** the call is refused with `RELATION_CHOICE_REQUIRED` and the ranked options, and no candidate offers the plain link
+
 #### Scenario: Accepting a candidate with a refused plain link
-- **WHEN** an agent accepts a relation candidate between two people with the plain link
-- **THEN** the call is refused with `UNTYPED_ENTITY_RELATION_REFUSED`, the ranked options and no plain link, and the page is unchanged
+- **WHEN** an agent accepts a relation candidate between two resolved pages with the plain link
+- **THEN** the call is refused with the plain-link refusal for that pair, the ranked options and no plain link, and the page is unchanged
 
 ### Requirement: Relation refusals carry ranked options and exact routes
 
-A `GENERIC_RELATION_REFUSED` or `UNTYPED_ENTITY_RELATION_REFUSED` refusal SHALL carry up to eight ranked specific relations, each with its key, label, description and parent, and a route to the full list.
-An option whose key a vault alias shadows SHALL carry the spelling to `write`.
-It SHALL carry the exact retry, `propose-relation` and `save-relations` calls, and the plain-link edge only where the predicate allows it.
-Its code, reason and remediation SHALL agree on the routes it offers.
+A `GENERIC_RELATION_REFUSED`, `PLAIN_LINK_REFUSED`, `UNTYPED_ENTITY_RELATION_REFUSED` or `FALLBACK_RELATION_NEEDS_REVIEW` refusal SHALL rank up to eight options with key, label, description and parent. It SHALL give a route to the full list and exact retry, propose and save calls. A shadowed key SHALL spell out what to write. It SHALL offer prose unless both pages are entities and omit a refused plain link. Its code, reason, remediation and routes SHALL agree.
+
+#### Scenario: An option carries what the agent needs to write it
+- **WHEN** a refusal lists an option whose key a vault alias shadows
+- **THEN** the option carries its key, label, description, parent and the spelling to `write`, and the retry uses a placeholder key
 
 #### Scenario: The untyped-entity refusal offers no plain link
 - **WHEN** a write is refused with `UNTYPED_ENTITY_RELATION_REFUSED`
@@ -327,9 +317,13 @@ Its code, reason and remediation SHALL agree on the routes it offers.
 - **WHEN** a write adds a generic relation between two person entities
 - **THEN** the refusal is `GENERIC_RELATION_REFUSED` with the specific and propose routes and no plain-link route
 
-### Requirement: A retry between two entities names no default relation
+#### Scenario: A generic edge between two notes names the prose link
+- **WHEN** a write adds a generic relation between two notes
+- **THEN** the refusal is `GENERIC_RELATION_REFUSED` with the specific, propose and prose-link routes and no plain-link route
 
-Between two entities, the specific route SHALL name a placeholder key, not a listed relation, and SHALL tell the writer to use the listed relation that the evidence states.
+### Requirement: A retry names no default relation
+
+For every pair of pages, the specific route SHALL name a placeholder key, not a listed relation, and SHALL tell the writer to use the listed relation that the evidence states.
 
 #### Scenario: A retry between two things names no default claim
 - **WHEN** a plain link between two entities of a vault-defined equipment type is refused
@@ -338,3 +332,118 @@ Between two entities, the specific route SHALL name a placeholder key, not a lis
 #### Scenario: A retry between two people names no default either
 - **WHEN** a plain link between two person entities is refused
 - **THEN** the retry names a placeholder key, not `kin_of`
+
+#### Scenario: A retry between two notes names no default either
+- **WHEN** a plain link or a generic relation between two notes is refused
+- **THEN** the retry names a placeholder key, not `supports`
+
+### Requirement: A write that adds a plain link between two pages is refused
+
+With the generic-relation scope and exemptions, governed live writes SHALL refuse added plain links only where the plain-link predicate refuses them. The barrier SHALL read declared plain-link behaviour, edge origin and endpoint roles. It SHALL return `UNTYPED_ENTITY_RELATION_REFUSED` between two writer-visible entities and `PLAIN_LINK_REFUSED` otherwise. The barrier SHALL permit prose links. The semantic write contract SHALL determine which prose links count for connectivity.
+
+#### Scenario: A plain link between two notes is refused with the prose-link route
+- **WHEN** a create or an edit adds `- links_to [[Other Note]]` under `## Relations` of a compiled note, and the target is a compiled note
+- **THEN** the write is refused with `PLAIN_LINK_REFUSED`, the ranked options, and the specific, propose and prose-link routes
+- **AND** the page is unchanged
+
+#### Scenario: A related entry between two notes is refused the same way
+- **WHEN** a compiled note adds a `related:` frontmatter entry that names another compiled note
+- **THEN** the write is refused with `PLAIN_LINK_REFUSED`
+
+#### Scenario: A plain link from a note to an entity is refused
+- **WHEN** a write adds `- links_to [[Some Person]]` under `## Relations` of a compiled note
+- **THEN** the write is refused with `PLAIN_LINK_REFUSED`
+
+#### Scenario: A prose link commits and connects the page
+- **WHEN** a new compiled note links another resolved compiled note only in its prose
+- **THEN** the barrier does not refuse the write, and the link counts for the rule that a new page connects to the vault
+
+#### Scenario: A prose link to a collection does not count for connectivity
+- **WHEN** the only link in a new compiled note is a prose link to a collection manifest
+- **THEN** the link does not satisfy the connectivity rule, as the semantic write contract requires
+
+#### Scenario: An edit that keeps a legacy plain link commits
+- **WHEN** a page already holds a plain link and an edit adds no new one
+- **THEN** the edit commits and the legacy edge is unchanged
+
+#### Scenario: A body wikilink between two entities commits
+- **WHEN** an edit adds `[[Other Person]]` in the prose of a person entity
+- **THEN** the barrier does not refuse the write
+
+#### Scenario: A plain link between two people is refused
+- **WHEN** an edit adds `- links_to [[Other Person]]` under `## Relations` of a person entity, and the target is a person entity
+- **THEN** the write is refused with `UNTYPED_ENTITY_RELATION_REFUSED` and the page is unchanged
+
+#### Scenario: Entity creation leaves the plain link out
+- **WHEN** an entity is created with a `links_to` relation item that names another person entity
+- **THEN** the entity exists without that edge, as markdown-relations "Entity creation leaves out a refused edge" requires
+
+#### Scenario: A plain link between any two entities is refused
+- **WHEN** an edit adds a plain link from a person entity to an organization entity, or between two concept entities
+- **THEN** the write is refused with `UNTYPED_ENTITY_RELATION_REFUSED`, its routes are the specific and propose routes, and its remediation says to leave the edge out when the evidence does not say how the two relate
+
+#### Scenario: A draft and a bulk import stay writable
+- **WHEN** a draft page, or an `adoption_compile` write, adds a plain link between two pages
+- **THEN** the barrier does not refuse the write
+
+### Requirement: A weak relation commits only from a reviewed preview
+
+A governed live write that adds a `fallback` relation SHALL refuse with `FALLBACK_RELATION_NEEDS_REVIEW` unless `review` holds the token from a preview of this exact write.
+For an edit that token SHALL be the transition token of its exact bytes; for a creation, the hash of the draft that preflight builds.
+The check SHALL keep no state, and one preview SHALL cover every weak edge in the write.
+The refusal SHALL carry the menu and the specific, propose and preview routes.
+
+#### Scenario: A weak relation without review is refused
+- **WHEN** an edit adds `- knows [[Other Person]]` to a person entity without `review`
+- **THEN** the write is refused with `FALLBACK_RELATION_NEEDS_REVIEW`, a menu that does not list `knows`, and the preview route
+- **AND** the page is unchanged
+
+#### Scenario: The same write commits from its own preview
+- **WHEN** the agent previews that write and sends it again with `review` set to the preview's `review_token`
+- **THEN** the write commits and the page holds the weak relation
+
+#### Scenario: Another write's token does not review it
+- **WHEN** the agent sends the write with a token from a preview of a different write
+- **THEN** the write is refused and the page is unchanged
+
+#### Scenario: A vault extension of a weak relation is not weak
+- **WHEN** a write adds a vault extension whose parent is `knows`
+- **THEN** the write commits without review, because the extension names a more specific meaning
+
+### Requirement: A revert may deprecate a root vault relation without a replacement
+
+A promotion revert SHALL deprecate a used vault relation that has no parent with no `replaced_by`.
+Its edges SHALL stay readable under its own key, and the menu SHALL stop offering it.
+This rule SHALL apply only to a deprecation that a revert produces.
+Every other deprecation SHALL keep the rule of "Deprecation and replacement provide a migration path": an active replacement, with rename chains allowed.
+
+#### Scenario: A reverted root relation keeps its edges readable
+
+- **WHEN** the owner reverts the promoted relation `mentors`, which has no parent and two edges use
+- **THEN** `mentors` is deprecated with no replacement, a filter for `mentors` returns both edges, and no menu offers it
+
+#### Scenario: A deprecation outside a revert still needs a replacement
+
+- **WHEN** an agent deprecates the root vault relation `mentors` with the `deprecate` verb and names no replacement
+- **THEN** the save is refused and names the missing replacement
+
+### Requirement: Writers without review keep a weak edge out of the write
+
+A writer that takes no `review` SHALL NOT commit a fallback relation. `supersede_note` and file create, overwrite and append SHALL refuse the write and name the route: write without the weak edge, then add it through a reviewed `edit_note`. The entity writer SHALL leave the weak edge out and create the entity.
+Accepting a queue candidate SHALL review the accepted edge only, through an internal flag that no tool parameter carries; the generic and plain-link checks SHALL still apply to it.
+
+#### Scenario: An entity with a weak relation is created without it
+- **WHEN** an entity is created with a `knows` relation item
+- **THEN** the entity exists without that edge, and `next_action` names the reviewed `edit_note` route
+
+#### Scenario: A supersede with a weak relation is refused with the edit route
+- **WHEN** a successor note is written with a `knows` relation
+- **THEN** the write is refused with `FALLBACK_RELATION_NEEDS_REVIEW` and the reviewed `edit_note` route
+
+#### Scenario: Accepting a weak candidate from the queue commits
+- **WHEN** an agent accepts a relation candidate with `knows` as the requested relation
+- **THEN** the page holds the `knows` bullet
+
+#### Scenario: A direct edit cannot claim the queue's review
+- **WHEN** a direct edit call carries a parameter that names the queue's review
+- **THEN** the call is refused as an invalid argument and the page is unchanged

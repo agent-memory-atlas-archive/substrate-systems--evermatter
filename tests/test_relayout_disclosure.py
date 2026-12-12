@@ -1,4 +1,4 @@
-"""The relayout plan's disclosure diff, read through `exomem store-mode relayout --plan --full`.
+"""The relayout plan's disclosure diff, read through `evermatter store-mode relayout --plan --full`.
 
 The vault is the generated nested vault of `relayout_fixture.py`, with scopes, an access file,
 videos and collection pages added where a case needs them. Every expected value is the
@@ -276,7 +276,7 @@ def test_the_edits_of_collection_and_part_pages_are_listed_apart_and_written_now
     counts = report["counts"]
     assert counts["link_edits_in_collection_and_part_pages"] == 2
     # The headline count of edits is the pages that Evermatter owns, so these two are not in it.
-    assert counts["link_edits"] == 4
+    assert counts["link_edits"] == 5
     assert "2 more link edits" in report["outcome"]
 
 

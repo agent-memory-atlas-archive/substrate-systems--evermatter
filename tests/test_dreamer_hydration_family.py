@@ -14,7 +14,7 @@ from pathlib import Path
 import dreamer_fixture as fx
 import pytest
 
-from exomem import dreamer, dreamer_families, dreamer_store, freshness
+from evermatter import context_refs, dreamer, dreamer_families, dreamer_store, epistemic_graph, freshness
 
 
 @pytest.fixture(autouse=True)
@@ -66,6 +66,40 @@ def test_two_independent_newer_unit_links_make_a_candidate(tmp_path: Path) -> No
     _quiet(vault)
     assert _candidate(vault) is None
     assert _candidate(vault, state="resolved") is not None
+
+
+def test_notes_that_only_name_the_entity_open_no_upkeep(tmp_path: Path) -> None:
+    """A derived name mention is no link a page wrote: neither hydration nor profile counts it."""
+    from evermatter import relation_registry
+
+    vault = tmp_path / "vault"
+    entity = f"{fx.KB}/Entities/Concepts/orbit-pump.md"
+    fx.write(vault, fx.SOURCE_ONE, fx.source("Field report one"))
+    fx.write(vault, fx.SOURCE_TWO, fx.source("Field report two"))
+    fx.write(vault, entity, fx.entity())
+    for rel, title, source, updated, prose in (
+        (fx.CAVITATION, "Pump cavitation", "field-report-one", "2026-05-01",
+         "Cavitation shows up on the Orbit Pump above 40 litres a minute."),
+        (fx.SEAL_WEAR, "Pump seal wear", "field-report-two", "2026-05-02",
+         "Seal wear on the Orbit Pump doubles after a dry start."),
+    ):
+        fx.write(vault, rel, fx.insight(title, sources=[source], updated=updated, links=prose))
+    fx.seed(vault)
+    fx.publish_graph(vault)
+    graph = epistemic_graph.EpistemicGraphIndex(vault)
+    assert [(edge["dst_key"], edge["origin"]) for rel in (fx.CAVITATION, fx.SEAL_WEAR)
+            for edge in graph.edges(source_path=rel) if edge["dst_key"] == f"file:{entity}"] == [
+        (f"file:{entity}", relation_registry.NAME_MENTION_ORIGIN),
+    ] * 2
+
+    _quiet(vault)
+
+    conn = dreamer_store.DreamerStore(vault).connect()
+    try:
+        families = {row["family"] for row in dreamer_store.DreamerStore.open_candidates(conn)}
+    finally:
+        conn.close()
+    assert families.isdisjoint({dreamer_families.HYDRATION_FAMILY, dreamer_families.PROFILE_FAMILY})
 
 
 def test_an_entity_linked_by_many_older_pages_still_hydrates(tmp_path: Path) -> None:
@@ -250,10 +284,8 @@ def test_route_uses_explicit_paths_never_review_ref(tmp_path: Path) -> None:
 def test_a_status_registry_save_and_restore_change_hydration_without_page_rewrites(
     tmp_path: Path,
 ) -> None:
-    from urllib.parse import quote
-
-    from exomem import commands, upkeep
-    from exomem.governance.principal import library_scope
+    from evermatter import commands, upkeep
+    from evermatter.governance.principal import library_scope
 
     vault = fx.build(tmp_path)
     fx.edit(
@@ -282,8 +314,8 @@ def test_a_status_registry_save_and_restore_change_hydration_without_page_rewrit
             return {entry["ref"] for entry in item["evidence"]}
 
         both = {
-            f"exomem://vault/{quote(fx.CAVITATION)}",
-            f"exomem://vault/{quote(fx.SEAL_WEAR)}",
+            context_refs.vault_ref(fx.CAVITATION),
+            context_refs.vault_ref(fx.SEAL_WEAR),
         }
         assert contributors() == both
         inspected = commands.op_schema_memory(vault, subject="statuses", operation="inspect")
@@ -313,12 +345,10 @@ def test_a_status_registry_save_and_restore_change_hydration_without_page_rewrit
 def test_hidden_retired_and_unfamiliar_contributors_do_not_spend_hydration_cap(
     tmp_path: Path,
 ) -> None:
-    from urllib.parse import quote
-
     from test_governance_egress import _external, _reset_caches, write_rule, write_scope
 
-    from exomem import commands, upkeep
-    from exomem.governance.principal import library_scope, request_scope
+    from evermatter import commands, upkeep
+    from evermatter.governance.principal import library_scope, request_scope
 
     vault = fx.build(tmp_path)
     with library_scope():
@@ -357,6 +387,6 @@ def test_hidden_retired_and_unfamiliar_contributors_do_not_spend_hydration_cap(
     assert present["evidence"] == absent["evidence"]
     assert present["fingerprint"] == absent["fingerprint"]
     assert {entry["ref"] for entry in present["evidence"]} == {
-        f"exomem://vault/{quote(fx.CAVITATION)}",
-        f"exomem://vault/{quote(fx.SEAL_WEAR)}",
+        context_refs.vault_ref(fx.CAVITATION),
+        context_refs.vault_ref(fx.SEAL_WEAR),
     }

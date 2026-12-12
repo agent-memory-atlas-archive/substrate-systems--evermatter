@@ -24,7 +24,7 @@ archive members. Its independent reference includes both occurrences of the autu
 fold. Restart and restore must reproduce the exact rows; a missing member blocks row
 reads during rebuild while complete daily rollups remain available.
 
-The last step (OpenSpec P3.6, the GA gate) runs `exomem collections migrate` on the adopted copy,
+The last step (OpenSpec P3.6, the GA gate) runs `evermatter collections migrate` on the adopted copy,
 which holds the live summary store beside file Records and Planning collections with items. It
 compares file-mode and store-mode answers, writes in store mode, edits an item view while the
 service is stopped, and restarts. The main vault stays in file mode for the rollback step.
@@ -58,7 +58,10 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import cell_memory_profile as memory_profile  # noqa: E402
-import e2e_product_loop as loop  # noqa: E402
+
+# Release boundary: observe mode runs under the rollback's earlier release, which has no evermatter package, so it skips the helper that imports it; the D5 removal review flips it.
+if not (__name__ == "__main__" and sys.argv[1:2] == ["--observe-query-timeouts"]):
+    import e2e_product_loop as loop  # noqa: E402
 
 # --- the invented export and its independent reference -------------------------
 
@@ -284,6 +287,30 @@ item_schema:
 {FIELDS}---
 """
 
+
+# The late-move journey's own small summary collection, so that no other step's rows change.
+EQUIPMENT_ID = "3c9e5a71-8d24-4b06-a1f7-52e0b9d4c683"
+EQUIPMENT_PATH = "Knowledge Base/Records/Health/Equipment/_collection.md"
+EQUIPMENT_MANIFEST = f"""---
+type: collection
+exomem_id: {EQUIPMENT_ID}
+title: Equipment
+semantic_profile: records
+collection_version: 1
+schema_version: 1
+lifecycle: active
+view_mode: summary
+storage:
+  strategy: sqlite
+  source: Items
+  format_version: 1
+item_schema:
+  natural_key: [asset_tag]
+  fields:
+    asset_tag: {{type: string, required: true}}
+    location: {{type: string}}
+---
+"""
 
 #: Source path to target field, and the time bases in the order the import tries them.
 MAPPING = {
@@ -542,7 +569,7 @@ async def compare_samples(journey: Journey, service: Session) -> None:
 
 async def discover_and_plan(journey: Journey, service: Session) -> None:
     """An installed client can discover and use each first-slice query lifecycle route."""
-    from exomem import public_surface, public_tools, tool_surface
+    from evermatter import public_surface, public_tools, tool_surface
 
     listed = {*public_tools.TOOLS, *public_surface.DOORS.values(), *public_surface.PASSTHROUGH_COMMANDS.values()}
     await samples_ready(journey, service)
@@ -692,7 +719,7 @@ def public_call(tool: str, arguments: dict[str, Any]) -> tuple[str, dict[str, An
     The installed server lists the public tools only. The journey states each step as the command it proves,
     and the product's own translation spells it as the public call.
     """
-    from exomem import operation_entries, public_surface, public_tools
+    from evermatter import operation_entries, public_surface, public_tools
 
     listed = {*public_tools.TOOLS, *public_surface.DOORS.values(), *public_surface.PASSTHROUGH_COMMANDS.values()}
     if tool in listed:
@@ -759,10 +786,16 @@ class Session:
         )
 
     async def mutate_released(self, tool: str, **arguments: Any) -> dict[str, Any]:
-        """A write on the compatible service, which answers in the released reply shape."""
-        return loop._released_mutation_diagnostics(
-            await self.call(tool, **arguments, response_detail="full"), operation=tool
-        )
+        """A write on the compatible service, which answers in its release's reply shape.
+
+        A release before the nested ``diagnostics.operational`` reply answers at the top; a later one,
+        such as the readers release before a writer flip, nests the operational fields.
+        """
+        result = await self.call(tool, **arguments, response_detail="full")
+        diagnostics = result.get("diagnostics") if isinstance(result, dict) else None
+        if isinstance(diagnostics, dict) and "operational" in diagnostics:
+            return loop._mutation_diagnostics(result, operation=tool)
+        return loop._released_mutation_diagnostics(result, operation=tool)
 
     async def refused(self, code: str, tool: str, **arguments: Any) -> None:
         try:
@@ -867,15 +900,15 @@ class Journey:
         env = loop._clean_env(self.home, self.vault)
         env.update(
             {
-                "EXOMEM_WRITER_LEASE_URL": self.coordinator_url,
-                "EXOMEM_WRITER_LEASE_VAULT_ID": self.lease_vault_id,
-                "EXOMEM_WRITER_LEASE_REPLICA_ID": self.replica_id,
-                "EXOMEM_WRITER_LEASE_TOKEN": LEASE_TOKEN,
-                "EXOMEM_WRITER_LEASE_TTL": str(LEASE_TTL),
-                "EXOMEM_WRITER_LEASE_STATE_DIR": str(self.lease_state),
-                "EXOMEM_STATE_ROOT": str(self.state_root),
+                "EVERMATTER_WRITER_LEASE_URL": self.coordinator_url,
+                "EVERMATTER_WRITER_LEASE_VAULT_ID": self.lease_vault_id,
+                "EVERMATTER_WRITER_LEASE_REPLICA_ID": self.replica_id,
+                "EVERMATTER_WRITER_LEASE_TOKEN": LEASE_TOKEN,
+                "EVERMATTER_WRITER_LEASE_TTL": str(LEASE_TTL),
+                "EVERMATTER_WRITER_LEASE_STATE_DIR": str(self.lease_state),
+                "EVERMATTER_STATE_ROOT": str(self.state_root),
                 # The service takes the lease at start and takes it back after a handoff.
-                "EXOMEM_WRITER_LEASE_PREFERRED": "1",
+                "EVERMATTER_WRITER_LEASE_PREFERRED": "1",
             }
         )
         return env
@@ -921,7 +954,10 @@ class Journey:
                 raise RuntimeError(
                     f"service '{label}' did not start ({error})\n--- {log.name} tail ---\n{tail}"
                 ) from error
-            yield Session(client, self.timeout, process_observation=observation, public=python is None)
+            # An earlier release lists the grouped commands. A later one, such as the readers release
+            # before a writer flip, lists the public tools as this release does.
+            public = python is None or "record_memory" not in {tool.name for tool in await client.list_tools()}
+            yield Session(client, self.timeout, process_observation=observation, public=public)
 
     def observed_server(self, label: str, *arguments: str, process_observation=None) -> list[str]:
         """Launch the same installed module with temporary failure-only observation."""
@@ -940,44 +976,47 @@ class Journey:
         import httpx
         from fastmcp import Client
 
-        (reservation,) = loop._reserve_port_reservations(1)
-        port = int(reservation.getsockname()[1])
-        base_url = f"http://127.0.0.1:{port}"
         env = self.lease_env()
         env.update({
-            "EXOMEM_BASE_URL": base_url,
             "GITHUB_CLIENT_ID": "s1-test-client",
             "GITHUB_CLIENT_SECRET": "s1-test-secret",
-            "EXOMEM_GITHUB_USERNAME": "s1-recipient",
-            "EXOMEM_GITHUB_USER_ID": str(RECIPIENT_ID),
-            "EXOMEM_JWT_SIGNING_KEY": secrets.token_hex(32),
-            "EXOMEM_REST_API_KEY": self.rest_key,
-            "EXOMEM_UPLOAD_TOKEN": self.rest_key,
-            "EXOMEM_OAUTH_STORAGE_URL": self.coordinator_url,
-            "EXOMEM_OAUTH_STORAGE_NAMESPACE": self.lease_vault_id,
-            "EXOMEM_OAUTH_STORAGE_TOKEN": LEASE_TOKEN,
+            "EVERMATTER_GITHUB_USERNAME": "s1-recipient",
+            "EVERMATTER_GITHUB_USER_ID": str(RECIPIENT_ID),
+            "EVERMATTER_JWT_SIGNING_KEY": secrets.token_hex(32),
+            "EVERMATTER_REST_API_KEY": self.rest_key,
+            "EVERMATTER_UPLOAD_TOKEN": self.rest_key,
+            "EVERMATTER_OAUTH_STORAGE_URL": self.coordinator_url,
+            "EVERMATTER_OAUTH_STORAGE_NAMESPACE": self.lease_vault_id,
+            "EVERMATTER_OAUTH_STORAGE_TOKEN": LEASE_TOKEN,
         })
         token_file = self.work / "recipient-token"
-        try:
-            loop._run([
-                str(self.python), str(Path(__file__).resolve()),
-                "--issue-recipient-session", str(token_file),
-                "--python", str(self.python), "--executable", str(self.executable),
-                "--vault", str(self.vault), "--work", str(self.work), "--home", str(self.home),
-            ], env=env, cwd=self.work, timeout=self.timeout)
-        finally:
-            reservation.close()
         log = self.work / "service-recipient.log"
         with log.open("w", encoding="utf-8") as handle:
-            process = subprocess.Popen(self.observed_server(
-                "recipient", "--transport", "http",
-                "--host", "127.0.0.1", "--port", str(port),
-            ), cwd=self.work, env=env, stdout=handle, stderr=subprocess.STDOUT, text=True)
+
+            def launch(port: int) -> subprocess.Popen:
+                # The session names the service's base URL, so each port gets its own session.
+                attempt_env = {**env, "EVERMATTER_BASE_URL": f"http://127.0.0.1:{port}"}
+                token_file.unlink(missing_ok=True)
+                loop._run([
+                    str(self.python), str(Path(__file__).resolve()),
+                    "--issue-recipient-session", str(token_file),
+                    "--python", str(self.python), "--executable", str(self.executable),
+                    "--vault", str(self.vault), "--work", str(self.work), "--home", str(self.home),
+                ], env=attempt_env, cwd=self.work, timeout=self.timeout)
+                command = self.observed_server(
+                    "recipient", "--transport", "http", "--host", "127.0.0.1", "--port", str(port)
+                )
+                return subprocess.Popen(
+                    command, cwd=self.work, env=attempt_env, stdout=handle,
+                    stderr=subprocess.STDOUT, text=True,
+                )
+
+            process: subprocess.Popen | None = None
             try:
-                loop._wait_http_ready(
-                    lambda: loop._http_json(f"{base_url}/api/openapi.json", timeout=1)[0] == 200,
-                    proc=process, deadline=time.monotonic() + self.timeout,
-                    log=log, label="recipient service",
+                process, base_url = loop._start_on_free_port(
+                    launch,
+                    lambda url: loop._http_json(f"{url}/api/openapi.json", timeout=1)[0] == 200,
+                    log=log, timeout=self.timeout, label="recipient service",
                 )
                 for bearer in (None, "invalid-s1-token"):
                     # HTTP authentication can refuse with an empty body; only its status is relevant here.
@@ -991,14 +1030,15 @@ class Journey:
                 ) as client:
                     yield base_url, Session(client, self.timeout)
             finally:
-                loop._terminate(process, self.timeout)
+                if process is not None:
+                    loop._terminate(process, self.timeout)
                 token_file.unlink(missing_ok=True)
 
     def owner_cli(self, *arguments: str, operator: bool = True) -> subprocess.CompletedProcess[str]:
-        """The owner's offline `exomem collections ...`, with the operator credential in its shell."""
+        """The owner's offline `evermatter collections ...`, with the operator credential in its shell."""
         env = self.lease_env()
         if operator:
-            env["EXOMEM_LEASE_COORDINATOR_OPERATOR_TOKEN"] = OPERATOR_TOKEN
+            env["EVERMATTER_LEASE_COORDINATOR_OPERATOR_TOKEN"] = OPERATOR_TOKEN
         return subprocess.run(
             [str(self.executable), "collections", *arguments, "--vault", str(self.vault)],
             env=env,
@@ -1244,7 +1284,7 @@ def installed_capability_file(journey: Journey) -> Path:
             str(journey.python),
             "-c",
             "import importlib.util as u;"
-            "print(u.find_spec('exomem.collection_store.capability').origin)",
+            "print(u.find_spec('evermatter.collection_store.capability').origin)",
         ],
         env=loop._clean_env(journey.home, journey.vault),
         cwd=journey.work,
@@ -1421,6 +1461,63 @@ async def resume_import(journey: Journey, continuation: str, imported_at_stop: i
         hashlib.sha256(preserved_export(journey)).hexdigest() == hashlib.sha256(journey.export).hexdigest(),
         "the preserved export changed during the import",
     )
+
+
+async def late_move_timeline(journey: Journey) -> None:
+    """OpenSpec record-value-timeline 7.2: record a late move, correct it and read the timeline by natural key."""
+    lamp = {"column": "asset_tag", "op": "eq", "value": "L-17"}
+    async with journey.service("timeline") as service:
+        with journey.step("4b. a late move, its correction and the field's timeline by natural key"):
+            await service.mutate(
+                "record_memory", action="create", manifest_path=EQUIPMENT_PATH,
+                manifest_text=EQUIPMENT_MANIFEST, why="a small collection for the timeline journey",
+            )
+
+            async def row_id() -> str:
+                found = await service.call("query_records", collection=EQUIPMENT_ID, filters=[lamp])
+                expect(len(found["rows"]) == 1, "the natural key did not select exactly one row", found)
+                return found["rows"][0]["id"]
+
+            added = await service.call(
+                "add_record", collection=EQUIPMENT_ID, item={"asset_tag": "L-17", "location": "Shelf A"},
+                effective_at="2026-03-01", why="stock count",
+            )
+            expect(added.get("outcome") == "committed", "the dated add did not commit", added)
+            moved = await service.call(
+                "edit_record", collection=EQUIPMENT_ID, record=await row_id(),
+                changes={"location": "Shelf B"}, effective_at="2026-03-07", why="moved late, recorded now",
+            )
+            expect(moved.get("outcome") == "committed", "the late move did not commit", moved)
+            move_id = moved["timeline"]["transition_id"]
+            fixed = await service.call(
+                "edit_record", collection=EQUIPMENT_ID, record=await row_id(),
+                changes={"location": "Shelf C"}, effective_at="2026-03-09", options={"corrects": move_id},
+                why="it was Shelf C, from the 9th",
+            )
+            expect(fixed.get("outcome") == "committed", "the correction did not commit", fixed)
+            read = await service.call(
+                "query_records", collection=EQUIPMENT_ID, filters=[lamp], timeline={"field": "location"},
+            )
+            spans = [(span["value"], span["effective_from"], span["effective_to"]) for span in read["spans"]]
+            expect(
+                spans == [("Shelf A", "2026-03-01", "2026-03-09"), ("Shelf C", "2026-03-09", None)],
+                "the timeline does not show the corrected move at its corrected date and value", read,
+            )
+            expect(
+                read["spans"][1]["transition_id"] == fixed["timeline"]["transition_id"]
+                and move_id not in {span["transition_id"] for span in read["spans"]},
+                "the corrected move still shows as a span, or the correction is not the span's write", read,
+            )
+            changes = await service.call(
+                "query_records", collection=EQUIPMENT_ID, filters=[lamp],
+                timeline={"field": "location", "from": "2026-03-02", "to": "2026-03-31", "changes": True},
+            )
+            expect(
+                [(span["value"], span["previous"], span["effective_from"]) for span in changes["spans"]]
+                == [("Shelf C", "Shelf A", "2026-03-09")],
+                "the changes after the first day do not list the one corrected move with its previous value",
+                changes,
+            )
 
 
 async def paged(service: Session, query: dict[str, Any], key: str, size: int | None,
@@ -1698,7 +1795,7 @@ async def copy_and_adopt(journey: Journey) -> Journey:
 
 async def unsupported_launcher(journey: Journey) -> None:
     """The store fence must refuse an actual older reader without a RAW fence masking it."""
-    from exomem.governance import raw_protection
+    from evermatter.governance import raw_protection
 
     with journey.step("6. refuse an actual unsupported interpreter through the launcher"):
         expect(journey.older_python, "the launcher proof needs --older-python")
@@ -1927,20 +2024,26 @@ async def compatible_rollback(copied: Journey, settled: dict[str, Any]) -> dict[
                                          columns=["occurred_on", "title", "status"], limit=20)
             row = next(row for row in rows["rows"] if row["record_id"] == NATIVE_RECORDS_KEY)
             title = row["title"] + " (rollback)"
+            # A release with the public tools names an item by its row `id`, which carries its version; an
+            # earlier release takes the item key with both guards.
+            target = ({"item_id": row["id"]} if service.public else
+                      {"item_key": NATIVE_RECORDS_KEY, "expected_container_hash": rows["snapshot"],
+                       "expected_item_version": row["item_version"]})
             changed = await service.mutate_released(
-                "record_memory", action="update", collection=records, item_key=NATIVE_RECORDS_KEY,
-                changes={"title": title}, expected_container_hash=rows["snapshot"],
-                expected_item_version=row["item_version"], why="verify the compatible application write")
+                "record_memory", action="update", collection=records, changes={"title": title},
+                why="verify the compatible application write", **target)
             plan = await service.call("plan_memory", action="query", collection=planning, limit=20, lifecycle="all")
             label = next(key for key, values in PLAN_ITEMS.items() if "priority" in values)
             item = copied.file_collections["plan_ids"][label]
             row = next(row for row in plan["rows"] if row["plan_id"] == item)
             priority = PLAN_ITEMS[label]["priority"]
             expect(row["priority"] != priority, "the rollback fixture has no distinct Planning update")
+            target = ({"item_id": row["id"]} if service.public else
+                      {"plan_id": item, "expected_container_hash": plan["snapshot"],
+                       "expected_item_version": row["item_version"]})
             await service.mutate_released(
-                "plan_memory", action="update", collection=planning, plan_id=item, changes={"priority": priority},
-                expected_container_hash=plan["snapshot"], expected_item_version=row["item_version"],
-                why="verify the compatible application Planning write")
+                "plan_memory", action="update", collection=planning, changes={"priority": priority},
+                why="verify the compatible application Planning write", **target)
             expected = {**settled,
                 "records": [(key, title if key == NATIVE_RECORDS_KEY else value, status)
                             for key, value, status in settled["records"]],
@@ -2099,20 +2202,20 @@ async def view_edit_adopted(journey: Journey, service: Session, imported: dict[s
 
 def inspect_unsupported_launcher(args: argparse.Namespace) -> int:
     """Probe the real older installation through production candidate admission."""
-    from exomem.collection_store import authority, schema
-    from exomem.governance import raw_protection
-    from exomem.install_info import distribution_probe
-    from exomem.service_manager import WorkerRuntime
-    from exomem.state_migration import COLLECTION_MARKER_COMPATIBILITY_ID
+    from evermatter.collection_store import authority, schema
+    from evermatter.governance import raw_protection
+    from evermatter.install_info import distribution_probe
+    from evermatter.service_manager import WorkerRuntime
+    from evermatter.state_migration import COLLECTION_MARKER_COMPATIBILITY_ID
 
     root = args.unsupported_launcher.resolve()
     expect(not raw_protection.required_compatibility(root), "RAW would mask the store fence in this fixture")
     expect(authority.required_state_compatibility_ids(root) == frozenset({
         "collections-store-v1", COLLECTION_MARKER_COMPATIBILITY_ID, *schema.compatibility_ids(),
     }), "the compatibility fixture does not require the current store, marker and schema formats")
-    os.environ["EXOMEM_VAULT_PATH"] = str(root)
+    os.environ["EVERMATTER_VAULT_PATH"] = str(root)
     fresh_state = Path(args.work) / "unsupported-state"
-    os.environ["EXOMEM_STATE_ROOT"] = str(fresh_state)
+    os.environ["EVERMATTER_STATE_ROOT"] = str(fresh_state)
     old = loop._run([args.older_python, "-I", "-c", distribution_probe("release") + "print(release)"],
                     env=os.environ.copy(), cwd=Path(args.work), timeout=20).stdout.strip()
     runtime = WorkerRuntime(Path(args.work) / "unsupported.sock", host="127.0.0.1", port=0)
@@ -2134,8 +2237,8 @@ def inspect_snapshot_state(path: Path) -> int:
     """Compare business state and job checkpoints in private, integrity-checked backup files."""
     from contextlib import closing
 
-    from exomem.collection_store import legacy_originals, schema
-    from exomem.collection_store.connection import open_reader
+    from evermatter.collection_store import legacy_originals, schema
+    from evermatter.collection_store.connection import open_reader
 
     with closing(open_reader(path)) as reader:
         expect(reader.execute("PRAGMA integrity_check").fetchone() == ("ok",), "the backup fails integrity")
@@ -2168,8 +2271,8 @@ def inspect_compatible_launcher(args: argparse.Namespace) -> int:
     from urllib.parse import urlsplit
     from urllib.request import url2pathname
 
-    from exomem import service_upgrade, writer_lease
-    from exomem.service_manager import WorkerRuntime
+    from evermatter import service_upgrade, writer_lease
+    from evermatter.service_manager import WorkerRuntime
 
     python = Path(args.compatible_python).expanduser().absolute()
     identity = service_upgrade._staged_identity(python, wheel=True)
@@ -2199,11 +2302,11 @@ def inspect_compatible_launcher(args: argparse.Namespace) -> int:
 
 def issue_recipient_session(path: Path) -> int:
     """Seed synthetic login identity through the installed durable session authority."""
-    from exomem.auth_sessions import SessionIdentity
-    from exomem.server_auth import build_session_authority
+    from evermatter.auth_sessions import SessionIdentity
+    from evermatter.server_auth import build_session_authority
 
     async def issue() -> str:
-        authority = build_session_authority(base_url=os.environ["EXOMEM_BASE_URL"])
+        authority = build_session_authority(base_url=os.environ["EVERMATTER_BASE_URL"])
         bearer, _record = await authority.issue(
             client_id="s1-recipient", scopes=["exomem:read", "exomem:write"],
             identity=SessionIdentity(github_user_id=RECIPIENT_ID, github_login="s1-recipient"),
@@ -2219,39 +2322,37 @@ def issue_recipient_session(path: Path) -> int:
 
 def start_coordinator(journey: Journey) -> tuple[subprocess.Popen, Any]:
     """The writer-lease coordinator, a real local HTTP process of the installed wheel."""
-    (reservation,) = loop._reserve_port_reservations(1)
-    port = int(reservation.getsockname()[1])
-    journey.coordinator_url = f"http://127.0.0.1:{port}"
     env = loop._clean_env(journey.home, journey.vault)
-    env["EXOMEM_LEASE_COORDINATOR_TOKEN"] = LEASE_TOKEN
-    env["EXOMEM_LEASE_COORDINATOR_OPERATOR_TOKEN"] = OPERATOR_TOKEN
+    env["EVERMATTER_LEASE_COORDINATOR_TOKEN"] = LEASE_TOKEN
+    env["EVERMATTER_LEASE_COORDINATOR_OPERATOR_TOKEN"] = OPERATOR_TOKEN
     log_path = journey.work / "coordinator.log"
     handle = log_path.open("w", encoding="utf-8")
-    reservation.close()
-    process = subprocess.Popen(
-        [
-            str(journey.python), "-m", "exomem.lease_coordinator",
-            "--host", "127.0.0.1", "--port", str(port),
-            "--database", str(journey.work / "writer-leases.sqlite"),
-        ],  # fmt: skip
-        cwd=journey.work,
-        env=env,
-        stdout=handle,
-        stderr=subprocess.STDOUT,
-        text=True,
-    )
-    loop._wait_http_ready(
-        lambda: loop._http_json(
-            f"{journey.coordinator_url}/v1/vaults/{LEASE_VAULT_ID}/lease",
-            token=LEASE_TOKEN,
-            timeout=1.0,
-        )[0]
-        == 200,
-        proc=process,
-        deadline=time.monotonic() + journey.timeout,
-        log=log_path,
-        label="lease coordinator",
-    )
+
+    def launch(port: int) -> subprocess.Popen:
+        return subprocess.Popen(
+            [
+                str(journey.python), "-m", "evermatter.lease_coordinator",
+                "--host", "127.0.0.1", "--port", str(port),
+                "--database", str(journey.work / "writer-leases.sqlite"),
+            ],  # fmt: skip
+            cwd=journey.work,
+            env=env,
+            stdout=handle,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+
+    def ready(url: str) -> bool:
+        lease = f"{url}/v1/vaults/{LEASE_VAULT_ID}/lease"
+        return loop._http_json(lease, token=LEASE_TOKEN, timeout=1.0)[0] == 200
+
+    try:
+        process, journey.coordinator_url = loop._start_on_free_port(
+            launch, ready, log=log_path, timeout=journey.timeout, label="lease coordinator"
+        )
+    except BaseException:
+        handle.close()
+        raise
     return process, handle
 
 
@@ -2283,7 +2384,8 @@ def run(args: argparse.Namespace) -> int:
     }
     with journey.step("setup: init the vault, start the lease coordinator"):
         loop._run(
-            [str(journey.executable), "init", "--vault", str(journey.vault)],
+            # Nested: the journey's paths name the wrapper folder, and an older release reads only nested vaults.
+            [str(journey.executable), "init", "--vault", str(journey.vault), "--layout", "nested"],
             env=loop._clean_env(journey.home, journey.vault),
             cwd=journey.work,
             timeout=60,
@@ -2294,6 +2396,7 @@ def run(args: argparse.Namespace) -> int:
         asyncio.run(released_phase_enrol(journey))
         continuation, imported = asyncio.run(create_and_start_import(journey))
         asyncio.run(resume_import(journey, continuation, imported))
+        asyncio.run(late_move_timeline(journey))
         asyncio.run(import_samples(journey))
         asyncio.run(field_release_journey(journey))
         copied = asyncio.run(copy_and_adopt(journey))
@@ -2333,6 +2436,7 @@ def main() -> int:
                 path, launch = observed.observe_process
                 # runpy preserves this address space; PID/starttime cannot detect a future exec replacement.
                 record_process_observation(Path(path), launch)
+            # Release boundary: the observed service runs under the installed interpreter, which the compatible rollback makes an earlier release; the D5 removal review flips it.
             runpy.run_module("exomem", run_name="__main__", alter_sys=True)
         return 0
     parser = argparse.ArgumentParser(description=__doc__)

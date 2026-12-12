@@ -18,8 +18,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from exomem import context_roles, lexstore, working_set, working_set_currency, working_set_state
-from exomem._hooks import exomem_retrieve_nudge as hook
+from evermatter import context_roles, lexstore, working_set, working_set_currency, working_set_state
+from evermatter._hooks import evermatter_retrieve_nudge as hook
 
 PAGE = "Knowledge Base/Notes/relay-trial.md"
 
@@ -346,7 +346,7 @@ def _hub_anchor(neighbourhood, *, kind="entity"):
 
 
 def _patch_units(monkeypatch, hits):
-    from exomem import find as find_module
+    from evermatter import find as find_module
 
     seen = []
 
@@ -553,8 +553,8 @@ def test_a_restricted_current_state_page_never_reaches_an_external_packet(
     anchor's neighbourhood must not leak through `current_state[]`."""
     from test_governance_egress import _external
 
-    from exomem import commands
-    from exomem.governance.principal import request_scope
+    from evermatter import commands
+    from evermatter.governance.principal import request_scope
 
     vault = _governed_entity_vault(tmp_path, declared=declared)
     with request_scope(_external()):
@@ -568,8 +568,8 @@ def test_a_restricted_current_state_page_never_reaches_an_external_packet(
 
 @pytest.mark.usefixtures("anchors_packet")  # tests the rollback packet; maps is the default
 def test_the_declared_page_is_served_to_its_owner(tmp_path):
-    from exomem import commands
-    from exomem.governance.principal import RequestPrincipal, request_scope
+    from evermatter import commands
+    from evermatter.governance.principal import RequestPrincipal, request_scope
 
     vault = _governed_entity_vault(tmp_path, declared=True)
     with request_scope(RequestPrincipal(audience_id="owner", surface="cli")):
@@ -613,8 +613,8 @@ def test_a_withheld_successors_name_never_reaches_an_external_packet(
     successor's own relation back to the released unit."""
     from test_governance_egress import _external, write_rule, write_scope
 
-    from exomem.governance import egress
-    from exomem.governance.principal import request_scope
+    from evermatter.governance import egress
+    from evermatter.governance.principal import request_scope
 
     vault = tmp_path / "vault"
     _write(vault, _OPEN, "---\ntype: insight\ntitle: Relay open\n---\n\n# Relay open\n")
@@ -728,6 +728,48 @@ def test_typed_currency_precedence(lifecycle, until, check_by, history, review):
     assert working_set_currency.state(unit, today=date(2026, 11, 2)) == (history, review)
 
 
+@pytest.mark.parametrize(
+    ("until", "precision", "history"),
+    [
+        ("2026-11-01", None, True),
+        ("2026-11-02", None, False),
+        ("2026-11-01", "day", True),
+        ("2026-11-30", "month", True),
+        ("2026-12-31", "year", True),
+        ("2026-11-02", "on_or_before", True),
+        ("2026-11-03", "on_or_before", False),
+        ("2027-01-31", "month", False),
+        ("2026-11-01", "no-such-precision", True),
+    ],
+)
+def test_a_unit_ends_by_the_precision_of_its_until(until, precision, history):
+    unit = _item("unit", "Keep the source", provenance={"until": until, "until_precision": precision})
+    assert working_set_currency.state(unit, today=date(2026, 11, 2)) == (history, None)
+
+
+def test_real_unit_lane_carries_the_precision_rows_into_currency(tmp_path, monkeypatch):
+    class Clock(date):
+        @classmethod
+        def today(cls):
+            return cls(2026, 11, 5)
+
+    monkeypatch.setattr(working_set_currency, "date", Clock)
+    _write(tmp_path, PAGE, (
+        "---\ntype: insight\nstatus: active\ntitle: Relay trial\n---\n\n"
+        "## Decision\n- id: ended-in-month\n- until: 2026-11-30\n- until_precision: month\n\n"
+        "Keep the source with the release.\n\n"
+        "## Decision\n- id: still-current\n- until: 2026-11-30\n\n"
+        "Keep the source with the release too.\n"
+    ))
+    lexstore.ensure_fresh(tmp_path)
+    items = _lane_items(tmp_path, PAGE, "recent_change")
+    by_ref = {item.ref.rsplit("#", 1)[-1]: item for item in items}
+    assert by_ref["ended-in-month"].provenance["until_precision"] == "month"
+    assert "until_precision" not in by_ref["still-current"].provenance
+    history = {unit["ref"].rsplit("#", 1)[-1]: unit.get("history") for unit in _packet(items)["units"]}
+    assert history == {"ended-in-month": True, "still-current": None}
+
+
 def test_real_unit_lane_keeps_typed_dates_for_currency(tmp_path, monkeypatch):
     class Clock(date):
         @classmethod
@@ -752,7 +794,7 @@ def test_real_unit_lane_keeps_typed_dates_for_currency(tmp_path, monkeypatch):
 def test_cached_anchor_packet_changes_currency_after_midnight(tmp_path, monkeypatch):
     from test_working_set_egress import _prepare_end_to_end_vault
 
-    from exomem import commands, working_set_runtime
+    from evermatter import commands, working_set_runtime
 
     class Clock(date):
         day = 4

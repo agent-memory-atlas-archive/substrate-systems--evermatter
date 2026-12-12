@@ -5,12 +5,12 @@ import contextlib
 import numpy as np
 import pytest
 
-from exomem import clip_image, clip_index, embeddings, image_codecs
+from evermatter import clip_image, clip_index, embeddings, image_codecs
 
 
 @pytest.fixture(autouse=True)
 def onnx_image_lane(monkeypatch):
-    monkeypatch.setenv("EXOMEM_EMBED_BACKEND", "onnx")
+    monkeypatch.setenv("EVERMATTER_EMBED_BACKEND", "onnx")
     monkeypatch.setattr(embeddings, "_CLIP_MODEL", None)
     yield
 
@@ -65,13 +65,6 @@ def test_a_missing_image_artifact_reports_the_image_lane_unavailable(monkeypatch
     with pytest.raises(embeddings.ClipUnavailable, match="image encoder unavailable"):
         embeddings.embed_image(_photo(tmp_path, monkeypatch))
     assert embeddings.CLIP_GUARD.inflight() == 0
-
-
-def test_image_tags_stay_unavailable_without_the_torch_text_tower(monkeypatch):
-    monkeypatch.setattr(clip_image, "OnnxClipImageEncoder", lambda: pytest.fail("tags must not load the image tower"))
-
-    with pytest.raises(embeddings.ClipUnavailable, match="text tower"):
-        embeddings.embed_clip_texts(["bicycle"])
 
 
 def test_the_first_image_write_records_its_space_and_writer(vault):

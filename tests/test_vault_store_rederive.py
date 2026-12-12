@@ -16,6 +16,7 @@ import json
 import multiprocessing
 import os
 import sqlite3
+import time
 from contextlib import closing, contextmanager
 from types import SimpleNamespace
 
@@ -33,14 +34,22 @@ from test_vault_store_migration import (  # noqa: F401
 from test_vault_store_read_write import stored, writer  # noqa: F401
 from test_vault_store_write_path import commits_since
 
-from exomem import commands, epistemic_graph, lexstore, note_types, semantic_index, writer_lease
-from exomem import find as find_module
-from exomem.cli_ops import OpError
-from exomem.collection_store import connection, preview, runtime, schema
-from exomem.collection_store.writer import CollectionWriter
-from exomem.governance import connector_boundary
-from exomem.vault_store import derive, migrate, mode, projection, read, rederive, verify, write
-from exomem.vocabulary import instances
+from evermatter import (
+    commands,
+    epistemic_graph,
+    lexstore,
+    note_types,
+    semantic_index,
+    write_intake,
+    writer_lease,
+)
+from evermatter import find as find_module
+from evermatter.cli_ops import OpError
+from evermatter.collection_store import connection, preview, runtime, schema
+from evermatter.collection_store.writer import CollectionWriter
+from evermatter.governance import connector_boundary
+from evermatter.vault_store import derive, migrate, mode, projection, read, rederive, verify, write
+from evermatter.vocabulary import instances
 
 POLICY = "Knowledge Base/_access.yaml"
 PROFILES = "Knowledge Base/_Schema/traversal-profiles.yaml"
@@ -52,7 +61,8 @@ GAMMA_TEXT = (
 
 
 def rows(root, sql, *arguments):
-    with closing(connection.open_reader(connection.store_path(root))) as reader:
+    """Rows of the store's tables, read whole: an unguarded reader, which the store guard would deny these tables."""
+    with closing(connection.open_reader(connection.store_path(root), governed=False)) as reader:
         return reader.execute(sql, arguments).fetchall()
 
 
@@ -100,7 +110,7 @@ def test_unit_links_report_lag_until_the_older_store_finishes_backfill(
 def test_the_owner_pass_creates_anchor_requests_aliases_and_names_on_a_stage_2_store(
     stored, writer, monkeypatch,  # noqa: F811
 ):
-    from exomem import audit
+    from evermatter import audit
 
     write.commit(writer, write.StoreChange(
         write.Origin.OUTSIDE_EDITOR, "Import the page and its existing block names.", puts=(
@@ -207,7 +217,8 @@ def assert_cold_derivation(root, tmp_path):
     agree."""
     expected = tmp_path / "expected.sqlite"
     verify.derive_expected(root, expected)
-    with closing(connection.open_reader(connection.store_path(root))) as reader:
+    # A whole-table comparison attaches the derivation, which the store guard refuses on a governed reader.
+    with closing(connection.open_reader(connection.store_path(root), governed=False)) as reader:
         comparison = verify.compare_tables(reader, expected)
         assert [difference.describe() for difference in comparison.differences] == []
         live = dict(reader.execute("SELECT key, value FROM graph_meta"))
@@ -223,7 +234,7 @@ def test_legacy_evidence_hashes_refresh_after_a_store_upgrade(vault, monkeypatch
     from duplicate_fixtures import legacy_evidence_filing
     from test_vault_store_migration import build_indexes
 
-    from exomem import duplicates, freshness, lexstore
+    from evermatter import duplicates, freshness, lexstore
 
     original = b"original retained by an earlier store"
     rel = legacy_evidence_filing(vault, original)
@@ -269,7 +280,7 @@ def test_a_store_migrated_under_an_older_lexical_schema_answers_the_duplicate_in
     from duplicate_fixtures import legacy_evidence_filing
     from test_vault_store_migration import build_indexes
 
-    from exomem import duplicates, freshness, lexstore
+    from evermatter import duplicates, freshness, lexstore
 
     original = b"original kept by a store migrated before the schema bump"
     rel = legacy_evidence_filing(vault, original)
@@ -286,13 +297,38 @@ def test_a_store_migrated_under_an_older_lexical_schema_answers_the_duplicate_in
 
     assert mode.status(vault)["owner_schema"] == "behind"
     assert lexstore.payload_candidates(vault, digest) is None
+    monkeypatch.setattr(rederive, "BATCH_PAGES", 1)
     with store_writer(vault) as bound:
+        assert rederive.settle(vault, bound) == rederive.ADVANCED
+        with monkeypatch.context() as rollback:
+            rollback.setattr(lexstore, "SCHEMA_VERSION", lexstore.SCHEMA_VERSION - 1)
+            rollback.setattr(rederive, "OWNER_SCHEMA_VERSION", rederive.OWNER_SCHEMA_VERSION - 1)
+            assert mode.status(vault)["owner_schema"] == "behind"
         settle_to_the_end(vault, bound)
 
     assert mode.status(vault)["owner_schema"] == "current"
     assert lexstore.payload_candidates(vault, digest) == (rel,)
     lookup = duplicates.find_duplicate(vault, sha256=digest, lane=duplicates.EVIDENCE, protected=False)
     assert lookup.available and lookup.hit is not None and lookup.hit.path == rel
+
+
+def test_rollback_after_foreground_derivation_rebuilds_an_older_catalogue(stored, writer, monkeypatch):  # noqa: F811
+    assert mode.status(stored)["owner_schema"] == "current"
+    with monkeypatch.context() as upgrade:
+        upgrade.setattr(lexstore, "SCHEMA_VERSION", lexstore.SCHEMA_VERSION + 1)
+        write.commit(writer, write.StoreChange(
+            write.Origin.GOVERNED, "Create a note before the upgrade pass.",
+            puts=(write.PagePut(GAMMA, GAMMA_TEXT),),
+        ))
+        assert rows(stored, "SELECT title FROM pages WHERE path = ?", GAMMA) == [("Gamma",)]
+
+    assert mode.status(stored)["owner_schema"] == "behind"
+    result = commands.op_find(
+        stored, mode="keyword", graph=False, filters={"page.capture_date": {"$eq": "2020-03-14"}},
+    )
+    assert result["notice"] and result["lag"]["registry"] == mode.UNKNOWN
+    settle_to_the_end(stored, writer)
+    assert mode.status(stored)["owner_schema"] == "current"
 
 
 @pytest.mark.parametrize(
@@ -308,7 +344,7 @@ def test_a_store_with_a_current_owner_version_and_an_old_lexical_catalogue_answe
     from duplicate_fixtures import legacy_evidence_filing
     from test_vault_store_migration import build_indexes
 
-    from exomem import duplicates, freshness, lexstore
+    from evermatter import duplicates, freshness, lexstore
 
     original = b"original kept by a store that a lexical-16 build migrated"
     rel = legacy_evidence_filing(vault, original)
@@ -412,6 +448,135 @@ def test_a_kept_registry_version_is_no_overlay_change(stored, writer):  # noqa: 
     )
     assert mode.status(stored)["registry"] == rederive.CURRENT
     assert rederive.settle(stored, writer) == rederive.IDLE
+
+
+LANGUAGE = "Knowledge Base/_Schema/semantic-language-registry.yaml"
+SIGHTING = {"lantern_sighting": {"description": "A lantern seen from the pier"}}
+PROTOCOL_PAGE = "Knowledge Base/Notes/Drill.md"
+PROTOCOL_TEXT = b"---\ntitle: Drill\ntype: note\n---\n# Drill\n\n## Protocol\n\nRing the bell twice.\n"
+
+
+def commit_language(bound, categories, kinds):
+    """A save of the semantic-language overlay (JSON is YAML, so the loader reads it as written)."""
+    body = json.dumps({"schema_version": 1, "categories": categories, "kinds": kinds}).encode()
+    write.commit(
+        bound,
+        write.StoreChange(write.Origin.GOVERNED, "language", puts=(write.PagePut(LANGUAGE, body),)),
+    )
+
+
+def test_a_semantic_language_category_save_runs_the_pass(stored, writer, tmp_path):  # noqa: F811
+    """A store that treats every semantic-language save as heading data and skips the pass that a
+    category change needs."""
+    commit_language(writer, SIGHTING, {})
+    project(writer, stored)
+
+    assert mode.status(stored)["registry"] == rederive.REBUILDING
+    settle_to_the_end(stored, writer)
+    assert mode.status(stored)["registry"] == rederive.CURRENT
+    assert_cold_derivation(stored, tmp_path)
+
+
+def test_a_kind_save_starts_no_pass_and_keeps_the_rows_a_cold_derivation_gives(
+    stored, writer, tmp_path  # noqa: F811
+):
+    """A whole-vault pass for a save that changes no stored row, or rows that come to depend on
+    the vault's kinds while the save that changes them skips the pass."""
+    write.commit(
+        writer,
+        write.StoreChange(
+            write.Origin.GOVERNED, "note", puts=(write.PagePut(PROTOCOL_PAGE, PROTOCOL_TEXT),)
+        ),
+    )
+    commit_language(writer, SIGHTING, {})
+    project(writer, stored)
+    settle_to_the_end(stored, writer)
+
+    commit_language(writer, SIGHTING, {"protocol": {"description": "A fixed procedure"}})
+    project(writer, stored)
+
+    assert mode.status(stored)["registry"] == rederive.CURRENT
+    assert rederive.settle(stored, writer) == rederive.IDLE
+    assert_cold_derivation(stored, tmp_path)
+
+
+TAXONOMY = "Knowledge Base/_Schema/source-taxonomy.yaml"
+
+
+def commit_source_kinds(bound, kinds):
+    """A save of the source taxonomy overlay, as a capture of a new kind writes it: ``kinds`` maps
+    each key to its label."""
+    body = "schema_version: 1\nsource_kinds:\n" + "".join(
+        f"  {key}:\n    label: {label}\n    path_label: {label}\n" for key, label in kinds.items()
+    )
+    write.commit(
+        bound,
+        write.StoreChange(write.Origin.GOVERNED, "kinds", puts=(write.PagePut(TAXONOMY, body.encode()),)),
+    )
+
+
+def test_a_save_that_only_adds_a_source_kind_starts_no_pass_and_keeps_the_rows_a_cold_derivation_gives(
+    stored, writer, tmp_path  # noqa: F811
+):
+    """Defect that this guards: a pass over every page of the vault, in batches on the one store thread,
+    for each capture that registers a new kind, though a kind is a label that no derived row reads."""
+    write.commit(
+        writer,
+        write.StoreChange(
+            write.Origin.GOVERNED, "note", puts=(write.PagePut(PROTOCOL_PAGE, PROTOCOL_TEXT),)
+        ),
+    )
+    commit_source_kinds(writer, {"field-notebook": "Field notebook"})
+    project(writer, stored)
+    commit_source_kinds(writer, {"field-notebook": "Field notebook", "ship-log": "Ship log"})
+    project(writer, stored)
+
+    assert mode.status(stored)["registry"] == rederive.CURRENT
+    assert rederive.settle(stored, writer) == rederive.IDLE
+    assert_cold_derivation(stored, tmp_path)
+
+
+@pytest.mark.parametrize("second", [
+    pytest.param({"journal": "Field notebook"}, id="a-kind-is-renamed"),
+    pytest.param({"journal": "Field notebook", "ship-log": "Ship log"}, id="a-kind-is-renamed-beside-an-added-one"),
+    pytest.param({"field-notebook": "Field journal", "ship-log": "Ship log"}, id="a-kind-is-edited-beside-an-added-one"),
+])
+def test_a_source_kind_save_that_renames_or_edits_a_kind_still_runs_the_pass(
+    stored, writer, tmp_path, second  # noqa: F811
+):
+    """Defect that this guards: a save that skips the pass for every change of a label registry, so that a kind
+    that pages already use changes under them and the rows keep the old one."""
+    commit_source_kinds(writer, {"field-notebook": "Field notebook"})
+    project(writer, stored)
+    settle_to_the_end(stored, writer)
+
+    commit_source_kinds(writer, second)
+    project(writer, stored)
+
+    assert mode.status(stored)["registry"] == rederive.REBUILDING
+    settle_to_the_end(stored, writer)
+    assert_cold_derivation(stored, tmp_path)
+
+
+def test_a_domain_tie_commit_derives_no_page_again_and_reads_at_once(stored, writer):  # noqa: F811
+    """A whole-vault pass for each tie save, though a tie only ranks its entry at request time."""
+    from evermatter import vocabulary_topics
+    from evermatter.governance.principal import library_scope
+
+    tie = vocabulary_topics.registry_path(stored).relative_to(stored).as_posix()
+    body = (
+        b"schema_version: 1\nentries:\n  supports-health:\n    description: Support claims come from care\n"
+        b"    attributes: {registry: relations, key: supports, topics: [health]}\n"
+    )
+    write.commit(
+        writer, write.StoreChange(write.Origin.GOVERNED, "tie", puts=(write.PagePut(tie, body),))
+    )
+
+    assert mode.status(stored)["registry"] == rederive.CURRENT
+    assert rederive.settle(stored, writer) == rederive.IDLE
+    with library_scope():
+        ties = vocabulary_topics.registers(stored, ["health"])["health"].ties
+    assert [(t.registry, t.key) for t in ties] == [("relations", "supports")]
 
 
 def test_a_registry_overlay_that_a_binding_puts_in_the_review_folder_is_an_overlay_change(
@@ -579,7 +744,9 @@ def test_the_store_threads_tick_derives_one_batch_per_call_and_asks_to_come_back
         runtime=SimpleNamespace(path=connection.store_path(stored), reader_pool=lambda: None),
         _idle_released=lambda: False,
         _write=lambda method, *arguments: method(*arguments),
+        _registry_yield_since=None,
     )
+    thread._registry_batch_yields = functools.partial(runtime.StoreServer._registry_batch_yields, thread)
 
     waits = [runtime.StoreServer._registry_tick(thread) for _ in range(200)]
     first_idle = waits.index(runtime.IMPORT_IDLE_SECONDS)
@@ -974,8 +1141,10 @@ def served_store(tmp_path, monkeypatch):
         root=root,
         runtime=runtime.CollectionStoreRuntime(root, manager, authority_check=lambda: True),
         _idle_released=lambda: False,
+        _registry_yield_since=None,
     )
     thread._write = functools.partial(runtime.StoreServer._write, thread)
+    thread._registry_batch_yields = functools.partial(runtime.StoreServer._registry_batch_yields, thread)
     yield thread
     if thread.runtime._handle is not None:
         thread.runtime._handle.close()
@@ -1044,3 +1213,53 @@ def test_a_registry_tick_runs_a_batch_once_the_overlay_is_on_disk_and_not_before
 
     with closing(connection.open_reader(connection.store_path(root))) as reader:
         assert rederive.read(reader).state == rederive.CURRENT
+
+
+@pytest.fixture
+def owed_pass(served_store):
+    """A store whose rows owe a pass (the overlay is on disk), and the intake of its vault, which has a
+    save between its durable insert and its count, as a save does while it waits for the thread."""
+    root = served_store.root
+    with connection.open_writer(connection.store_path(root), lease_check=lambda: True) as handle:
+        with handle.transaction() as tx:
+            tx.execute("UPDATE store_meta SET value = '6' WHERE key = ?", (rederive.OVERLAY_REVISION,))
+    drainer = write_intake.prepare(root)
+    drainer._load()  # what the drainer's start does: until it has read the count, it reports a backlog
+    assert not drainer.has_backlog()
+    yield served_store, drainer
+    write_intake.stop(root)
+
+
+def registry_state(root):
+    with closing(connection.open_reader(connection.store_path(root))) as reader:
+        return rederive.read(reader).state
+
+
+def test_a_registry_batch_waits_for_the_saves_in_the_write_intake_and_runs_when_none_wait(owed_pass):
+    """Defect that this guards: a batch that starts in the gap between two saves of the intake, so the next save
+    waits for the whole batch."""
+    served, drainer = owed_pass
+    drainer.begin_insert()
+
+    waits = runtime.StoreServer._registry_tick(served)
+
+    assert waits == runtime.IMPORT_IDLE_SECONDS
+    assert registry_state(served.root) != rederive.CURRENT
+    drainer.end_insert()
+    runtime.StoreServer._registry_tick(served)
+    assert registry_state(served.root) == rederive.CURRENT
+
+
+def test_a_pass_still_finishes_while_saves_keep_arriving(owed_pass, monkeypatch):
+    """Defect that this guards: a pass that waits for an empty intake, so a vault that saves without pause never
+    reflects its registry change."""
+    served, drainer = owed_pass
+    monkeypatch.setattr(runtime, "REGISTRY_YIELD_SECONDS", 0.05)
+    drainer.begin_insert()  # a save is always waiting
+
+    runtime.StoreServer._registry_tick(served)
+    assert registry_state(served.root) != rederive.CURRENT
+    time.sleep(0.1)
+    runtime.StoreServer._registry_tick(served)
+
+    assert registry_state(served.root) == rederive.CURRENT

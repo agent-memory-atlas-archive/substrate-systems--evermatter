@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from exomem import markdown_relations, relation_registry, semantic_blocks
+from evermatter import markdown_relations, relation_registry, semantic_blocks
 
 
 def _proposal(**extensions):
@@ -13,10 +13,10 @@ def _proposal(**extensions):
 
 
 def test_core_is_single_source_for_parser_and_graph() -> None:
-    from exomem import epistemic_graph
+    from evermatter import epistemic_graph
 
     core = relation_registry.core_registry()
-    assert len(core.core) == 59
+    assert len(core.core) == 63
     assert markdown_relations.RELATION_TYPES == core.keys
     assert semantic_blocks.RELATION_TYPES == core.keys
     assert epistemic_graph.RELATION_TYPES == core.keys
@@ -39,6 +39,10 @@ def test_legacy_relation_contract_matches_static_golden() -> None:
     }
     assert actual == golden["relations"]
     assert golden["graph_context_default_profile"] == "all"
+    assert relation_registry.NAME_MENTION_ORIGIN not in relation_registry.AUTHORED_ORIGINS
+
+
+KIN_RELATIONS = {"kin_of", "parent_of", "child_of", "sibling_of"}
 
 
 def test_kinship_and_affiliation_are_core_relations_in_families_of_their_own() -> None:
@@ -46,12 +50,27 @@ def test_kinship_and_affiliation_are_core_relations_in_families_of_their_own() -
     others = {
         definition.family
         for key, definition in core.items()
-        if key not in {"kin_of", "affiliated_with"}
+        if key not in KIN_RELATIONS | {"affiliated_with"}
     }
     assert (core["kin_of"].family, core["kin_of"].direction) == ("kinship", "symmetric")
     assert core["affiliated_with"].family == "affiliation"
     assert not {"kinship", "affiliation"} & others
-    assert all(core[key].description for key in ("kin_of", "affiliated_with"))
+    assert all(core[key].description for key in KIN_RELATIONS | {"affiliated_with"})
+
+
+def test_parent_child_and_sibling_are_person_kin_relations_with_the_right_symmetry() -> None:
+    """Catches a kin relation that drifts out of the kinship family, loses its person endpoints,
+    or whose inverse stops pointing back: a parent could then no longer be found from the child's
+    side."""
+    core = relation_registry.core_registry().core
+
+    assert {core[key].family for key in KIN_RELATIONS} == {"kinship"}
+    assert (core["parent_of"].direction, core["parent_of"].inverse) == ("directed", "child_of")
+    assert (core["child_of"].direction, core["child_of"].inverse) == ("directed", "parent_of")
+    assert (core["sibling_of"].direction, core["sibling_of"].inverse) == ("symmetric", None)
+    for key in KIN_RELATIONS:
+        person = ["entity:person"]
+        assert core[key].endpoints.as_dict() == {"subject": person, "object": person}
 
 
 def test_extension_alias_parent_and_scope_resolution() -> None:
@@ -232,7 +251,7 @@ def test_unknown_semantic_relation_is_retained_but_validation_reports_it() -> No
 def test_canonical_markdown_relations_use_registry_extensions_and_retain_unknowns(
     tmp_path: Path,
 ) -> None:
-    from exomem import epistemic_graph
+    from evermatter import epistemic_graph
 
     vault = tmp_path / "vault"
     relation_registry.save_registry(
@@ -416,7 +435,7 @@ def test_relation_inference_exposes_the_full_registered_vocabulary(tmp_path) -> 
     unused-but-apt relations stay invisible and authors fall back to `relates_to`
     or invent an unregistered word.
     """
-    from exomem import memory_schema
+    from evermatter import memory_schema
 
     (tmp_path / "Knowledge Base").mkdir(parents=True)
     inferred = memory_schema.infer_relation_registry(tmp_path)

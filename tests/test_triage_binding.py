@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from exomem import (
+from evermatter import (
     agent_refusal,
     commands,
     corpus_aware,
@@ -20,8 +20,8 @@ from exomem import (
     review_state,
     writer_lease,
 )
-from exomem.cli_ops import OpError
-from exomem.command_surface import Command
+from evermatter.cli_ops import OpError
+from evermatter.command_surface import Command
 
 
 @pytest.mark.parametrize("binding", ["queue", "write-advisory", "accept-relation"])
@@ -158,7 +158,9 @@ def test_changed_relation_after_binding_refuses_before_saving_a_decision(
     monkeypatch.setattr(manager, "mutation_guard", change_then_guard)
     command = next(c for c in commands.PRODUCT_COMMANDS
                    if c.name == ("connect_memory" if decision == "accept" else "triage_memory"))
-    arguments = {"operation": "accept-relation"} if decision == "accept" else {"action": "dismiss"}
+    # A prose link names no relation, so accepting it takes one of the relations the item offers.
+    arguments = ({"operation": "accept-relation", "requested_relation": row["options"][0]["key"]}
+                 if decision == "accept" else {"action": "dismiss"})
     before = review_state.ReviewStateStore(vault).load()
     with pytest.raises(ValueError, match="STALE_EDIT" if decision == "accept" else "REVIEW_ITEM_CHANGED"):
         writer_lease.invoke_command(command, vault, item_id=row["id"], why="handled: resolved", **arguments)

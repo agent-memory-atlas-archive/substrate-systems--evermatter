@@ -16,7 +16,7 @@ from pathlib import Path
 import dreamer_fixture as fx
 import pytest
 
-from exomem import (
+from evermatter import (
     commands,
     context_catalogue,
     dreamer,
@@ -28,8 +28,8 @@ from exomem import (
     upkeep,
     working_set_index,
 )
-from exomem import vault as vault_module
-from exomem.writer_lease import invoke_command
+from evermatter import vault as vault_module
+from evermatter.writer_lease import invoke_command
 
 KB = fx.KB
 PROFILE = f"{KB}/Notes/Profiles/games.md"
@@ -121,7 +121,7 @@ def _vault(tmp_path: Path, *, global_profile: bool = False, links: str = "", lin
 
 
 def _tool(vault: Path, name: str, **kwargs):
-    from exomem.command_surface import resolve_command
+    from evermatter.command_surface import resolve_command
 
     command = resolve_command(name, commands.PRODUCT_COMMANDS)
     assert command is not None
@@ -442,6 +442,17 @@ def test_a_date_that_passes_raises_the_item_with_no_write(tmp_path: Path) -> Non
     _quiet(vault, now=after)
 
     assert _open(vault) is not None
+
+
+@pytest.mark.parametrize(("precision", "raised"), [("month", True), ("day", False)])
+def test_a_profile_line_ended_to_the_month_is_stale_from_its_first_day(tmp_path: Path, precision: str, raised: bool) -> None:
+    # `until` is the month's last day, and the dreamer reads on 10 June: only a month-precision end has passed.
+    line = f"\n## Claim\n- id: summer\n- until: 2026-06-30\n- until_precision: {precision}\n\nPlay lighter games in summer.\n"
+    vault = _vault(tmp_path, lines=PRESERVED + line)
+
+    _quiet(vault, now=dt.datetime(2026, 6, 10, 12, tzinfo=dt.UTC).timestamp())
+
+    assert (_open(vault) is not None) is raised
 
 
 def test_a_dismissed_item_stays_quiet_until_new_evidence(tmp_path: Path) -> None:

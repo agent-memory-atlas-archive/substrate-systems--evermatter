@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from exomem import (
+from evermatter import (
     call_spans,
     epistemic_graph,
     freshness,
@@ -18,7 +18,7 @@ from exomem import (
     semantic_language_registry,
     semantic_units,
 )
-from exomem import (
+from evermatter import (
     find as find_module,
 )
 
@@ -61,7 +61,7 @@ def _write_language_registry(root: Path, *, alias: str, canonical: str) -> None:
 
 
 def test_parent_validation_accepts_a_symlink_to_the_vault_root(tmp_path: Path) -> None:
-    from exomem import activation_manifest, deferred_write_advisory
+    from evermatter import activation_manifest, deferred_write_advisory
 
     root = tmp_path / "vault"
     path = _write(root, "- [fact] current token ^current\n")
@@ -226,7 +226,7 @@ def test_unit_statistics_after_seeded_parent_edits_equal_a_count_of_the_winning_
     import json
     import random
 
-    from exomem import bm25
+    from evermatter import bm25
 
     words = ["harbor", "tide", "gauge", "chain", "buoy", "reef", "pier", "swell"]
     anchors = ["shared", "common", "spare"]
@@ -344,7 +344,7 @@ def test_warm_restricted_duplicates_keep_baseline_tokens_and_last_eligible_occur
     import json
     import uuid
 
-    from exomem import bm25, working_set_runtime
+    from evermatter import bm25, working_set_runtime
 
     def write(name, content, page_id):
         path = tmp_path / "Knowledge Base/Notes" / f"{name}.md"
@@ -446,6 +446,74 @@ def test_warm_restricted_duplicates_keep_baseline_tokens_and_last_eligible_occur
             assert measured[call_spans.STATS_REBUILT] == 0
         assert len(fetched_text) == 2  # One representative and one winning alias, at either corpus size.
         assert len(interpreted_parents) <= 2
+
+
+def test_a_ranked_category_query_never_reads_the_text_of_units_outside_its_categories(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Every unit holds the query token, but only one is in the named category: the scan reads that one alone,
+    and runs its full-text match once rather than once for each unit it reads."""
+    import sqlite3
+    import uuid
+    from contextlib import closing
+
+    from evermatter import bm25, working_set_runtime
+
+    def write(name: str, content: str) -> str:
+        path = tmp_path / "Knowledge Base/Notes" / f"{name}.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            f"---\nexomem_id: {uuid.uuid5(uuid.NAMESPACE_URL, name)}\n---\n# {name}\n\n{content}\n",
+            encoding="utf-8",
+        )
+        return path.relative_to(tmp_path).as_posix()
+
+    setting = write("setting", "- [config] harbor depth setting ^setting")
+    parents = {setting, *(write(f"note-{index:02d}", f"- [observation] harbor note {index} ^note")
+                          for index in range(24))}
+    find_module.clear_cache()
+    lexstore.ensure_fresh(tmp_path)
+    store = lexstore.get_store(tmp_path)
+
+    def ranked(categories: tuple[str, ...]) -> list:
+        result = store.search_semantic_units_result(
+            [], 5, categories, (), "kb", None, admitted_parent_paths=parents,
+            query_units=bm25.token_units("harbor", query=True),
+            term_budget=working_set_runtime.material_term_budget(),
+        )
+        assert result.readiness.complete
+        return list(result.value or ())
+
+    assert len(ranked(())) == 5
+    original_connect = store._connect
+    fetched_text = []
+    executed: list[str] = []
+
+    def counted_connect(*args, **kwargs):
+        connection = original_connect(*args, **kwargs)
+
+        def row_factory(cursor, row):
+            if {column[0] for column in cursor.description} & {"content", "stemmed"}:
+                fetched_text.append(row)
+            return row
+
+        connection.row_factory = row_factory
+        connection.set_trace_callback(executed.append)
+        return connection
+
+    with monkeypatch.context() as counted:
+        counted.setattr(store, "_connect", counted_connect)
+        # Matches that fit one transport batch take the plain scan; a smaller batch puts these 25 past it.
+        counted.setattr(lexstore, "_OCCURRENCE_TRANSPORT_BATCH", 8)
+        hits = ranked(("config",))
+    assert [hit.parent_path for hit in hits] == [setting]
+    assert len(fetched_text) == 2  # The config unit's ranking tokens and its row, not the 24 observations'.
+    with closing(sqlite3.connect(store.path)) as reader:
+        steps = [step for sql in executed if "unit_fts MATCH" in sql and not sql.startswith("--")
+                 for *_ids, step in reader.execute("EXPLAIN QUERY PLAN " + sql)]
+    full_text = [step for step in steps if "unit_fts VIRTUAL TABLE" in step]
+    # FTS5 marks a row id test pushed into its cursor with "=": the match would run again for each listed row.
+    assert full_text and not any("=" in step.rpartition(":")[2] for step in full_text), full_text
 
 
 def test_index_sync_parses_each_changed_parent_once_for_all_unit_sidecars(

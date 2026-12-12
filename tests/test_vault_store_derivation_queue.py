@@ -8,33 +8,54 @@ generated vault in store mode, with the store thread's writer bound.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import sqlite3
 import threading
 import time
 from contextlib import closing
+from dataclasses import replace
 from datetime import timedelta
 from itertools import zip_longest
+from types import SimpleNamespace
 
 import pytest
 from test_managed_collections_migration import coordinator_url  # noqa: F401
 from test_vault_store_migration import ALPHA, vault  # noqa: F401
 from test_vault_store_read_write import stored, writer  # noqa: F401
-from test_vault_store_write_path import bm25_paths, planned, served, store_rows  # noqa: F401
+from test_vault_store_write_path import (  # noqa: F401
+    bm25_paths,
+    planned,
+    revision,
+    served,
+    store_rows,
+)
 
-from exomem import (
+from evermatter import (
+    commands,
     delete_directory,
     delete_file,
+    epistemic_graph,
     lexstore,
     media_capacity,
     memory_refs,
     mutation_lock,
     writer_lease,
 )
-from exomem import vault as vault_module
-from exomem.cli_ops import OpError
-from exomem.collection_store import connection, runtime
-from exomem.vault_store import derivation, derive, projection, read, verify, write
+from evermatter import vault as vault_module
+from evermatter.cli_ops import OpError
+from evermatter.collection_store import connection, runtime, schema
+from evermatter.vault_store import (
+    derivation,
+    derive,
+    mode,
+    name_mention_pass,
+    projection,
+    read,
+    rederive,
+    verify,
+    write,
+)
 
 SMALL = "Knowledge Base/Notes/Small.md"
 LARGE = "Knowledge Base/Notes/Large.md"
@@ -174,6 +195,440 @@ class Killed(BaseException):
     """The process stopping mid-transaction: no handler of ordinary errors catches it."""
 
 
+AMBER = "Knowledge Base/Entities/Libraries/Amber Registry.md"
+AMBER_TEXT = b"---\ntitle: Amber Registry\ntype: entity\nentity_type: library\nstatus: active\n---\n"
+MENTIONS = "SELECT COUNT(*) FROM graph_edges WHERE origin = 'name_mention'"
+WALKS = "SELECT name_key, phase, after FROM graph_name_mention_pass"
+
+
+def name_amber_in_notes(store_writer, count):
+    source = b"---\ntype: insight\n---\n\nAmber Registry replied.\n"
+    write.commit(store_writer, write.StoreChange(write.Origin.GOVERNED, "test", puts=tuple(
+        write.PagePut(f"Knowledge Base/Notes/Name repair {number:02}.md", source) for number in range(count)
+    )))
+
+
+def queue_amber(store_writer, monkeypatch, raw=AMBER_TEXT):
+    """Commit the Entity and leave its derivation queued."""
+    with monkeypatch.context() as patch:
+        patch.setattr(derivation, "drain", lambda *_args, **_kwargs: None)
+        write.commit(store_writer, write.StoreChange(write.Origin.GOVERNED, "test", puts=(write.PagePut(AMBER, raw),)))
+
+
+def test_an_entity_page_that_sets_name_mentions_skip_loses_its_mentions_until_it_sets_it_back(stored, writer, monkeypatch):  # noqa: F811, E501
+    """Store mode: the field changes the Entity's names, so the name walk drops and restores its mentions."""
+    name_amber_in_notes(writer, 3)
+    skipped = AMBER_TEXT.replace(b"active\n", b"active\nname_mentions: skip\n")
+    for raw, expected in ((AMBER_TEXT, 3), (skipped, 0), (AMBER_TEXT, 3)):
+        queue_amber(writer, monkeypatch, raw)
+        derivation.drain(stored, writer)
+        assert store_rows(stored, MENTIONS) == [(expected,)]
+        assert store_rows(stored, WALKS) == []
+
+
+def test_an_entity_receipt_completes_before_its_name_walk(stored, writer, monkeypatch):  # noqa: F811
+    name_amber_in_notes(writer, 21)
+    queue_amber(writer, monkeypatch)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(derivation, "_walk_name_mentions", lambda *_args: False)
+        derivation.drain(stored, writer)
+    head = revision(stored)
+    with closing(connection.open_reader(connection.store_path(stored))) as reader:
+        assert not derivation.holds_back(reader, head)
+        figures = derivation.figures(reader)
+    assert (figures["derived_pending"], figures["name_changes_pending"]) == (0, 1)
+    assert store_rows(stored, MENTIONS) == [(20,)]
+
+    derivation.drain(stored, writer)
+    with closing(connection.open_reader(connection.store_path(stored))) as reader:
+        assert derivation.figures(reader)["name_changes_pending"] == 0
+    assert store_rows(stored, MENTIONS) == [(21,)]
+
+
+def test_an_entity_reports_its_mention_list_pending_until_its_name_walk_ends(stored, writer, monkeypatch):  # noqa: F811
+    name_amber_in_notes(writer, 21)
+    queue_amber(writer, monkeypatch)
+    with monkeypatch.context() as patch:
+        patch.setattr(derivation, "_walk_name_mentions", lambda *_args: False)
+        derivation.drain(stored, writer)
+
+    building = commands.op_list_inbound_links(stored, target=AMBER, limit=64)["derived_mentions"]
+    assert (building["status"], len(building["mentions"])) == ("pending", 20)
+    assert building["outcome"] == epistemic_graph.NAME_MENTIONS_PENDING_OUTCOME
+
+    derivation.drain(stored, writer)
+    built = commands.op_list_inbound_links(stored, target=AMBER, limit=64)["derived_mentions"]
+    assert (built["status"], len(built["mentions"])) == ("available", 21)
+    assert "outcome" not in built
+
+
+def test_an_entity_whose_name_walk_fails_reports_its_mention_list_incomplete(stored, writer, monkeypatch):  # noqa: F811
+    """A walk stopped at a failing page read as `pending`, the state of a walk that is still making progress."""
+    name_amber_in_notes(writer, 21)
+    queue_amber(writer, monkeypatch)
+    with monkeypatch.context() as patch:
+        patch.setattr(derivation, "_walk_name_mentions", lambda *_args: False)
+        derivation.drain(stored, writer)
+    assert commands.op_list_inbound_links(stored, target=AMBER, limit=64)["derived_mentions"]["status"] == "pending"
+
+    real = derive._Derivation._graph_page
+
+    def graph_page(self, rel):
+        if rel.startswith("Knowledge Base/Notes/Name repair"):
+            raise RuntimeError("the page broke")
+        return real(self, rel)
+
+    monkeypatch.setattr(derive._Derivation, "_graph_page", graph_page)
+    derivation.drain(stored, writer)
+
+    failing = commands.op_list_inbound_links(stored, target=AMBER, limit=64)["derived_mentions"]
+    assert (failing["status"], len(failing["mentions"])) == ("incomplete", 20)
+    assert failing["outcome"] == epistemic_graph.NAME_MENTIONS_INCOMPLETE_OUTCOME
+
+
+def test_a_restarted_walk_reads_incomplete_until_it_passes_the_page_that_failed(stored, writer, monkeypatch):  # noqa: F811
+    """A restart sends a failed walk back to its first page. A step there that succeeded over pages that
+    had never failed cleared the failed attempts, so the list read `pending` before the walk was back at
+    the failing page: a withheld Entity's edit changed what a reader of the visible Entity heard. The walk
+    marked the failure where the failed step started, so deleted pages that moved the later steps'
+    boundaries let a step end past that mark short of the failing page."""
+    name_amber_in_notes(writer, 65)
+    queue_amber(writer, monkeypatch)
+    broken = {"Knowledge Base/Notes/Name repair 30.md"}
+    real = derive._Derivation._graph_page
+
+    def graph_page(self, rel):
+        if rel in broken:
+            raise RuntimeError("the page broke")
+        return real(self, rel)
+
+    monkeypatch.setattr(derive._Derivation, "_graph_page", graph_page)
+    frozen = derivation._now()
+    monkeypatch.setattr(derivation, "_now", lambda: frozen)
+    derivation.drain(stored, writer)
+    assert [attempts for (attempts,) in store_rows(stored, "SELECT attempts FROM graph_name_mention_pass")] == [1]
+
+    def status():
+        return commands.op_list_inbound_links(stored, target=AMBER, limit=64)["derived_mentions"]["status"]
+
+    def one_step():
+        # The store thread runs one walk step per stretch.
+        derivation.drain(stored, writer, deadline=time.monotonic() + 600)
+        return status()
+
+    # Five deleted pages move where the walk's later steps end.
+    write.commit(writer, write.StoreChange(write.Origin.GOVERNED, "test", deletes=tuple(
+        write.PageDelete(f"Knowledge Base/Notes/Name repair {number:02}.md") for number in range(5)
+    )))
+    # A withheld Entity takes the name as an alias, and its commit restarts the key's walk.
+    with writer.handle.transaction() as tx:
+        name_mention_pass.restart(tx, {"Knowledge Base/Entities/Organizations/Quarry Office.md": {
+            "amber registry": {"Amber Registry"},
+        }})
+    # The recorded pages and the candidates short of the failing page, then the failing step again.
+    assert [status(), one_step(), one_step()] == ["incomplete"] * 3
+    assert [attempts for (attempts,) in store_rows(stored, "SELECT attempts FROM graph_name_mention_pass")] == [2]
+
+    broken.clear()
+    later = frozen + timedelta(seconds=derivation.RETRY_SECONDS * 8)
+    monkeypatch.setattr(derivation, "_now", lambda: later)
+    assert one_step() == "pending"
+    derivation.drain(stored, writer)
+    assert status() == "available"
+
+
+def test_a_failed_walk_steps_alone_only_while_it_waits_to_retry(stored, writer, monkeypatch):  # noqa: F811
+    """A walk that had failed stepped alone until it got past its failing page. After a restart sent it back
+    to its first page, with that page healed, every walk that sorts after it stood still meanwhile."""
+    zinc = "Knowledge Base/Entities/Organizations/Zinc Works.md"
+    name_amber_in_notes(writer, 3)
+    write.commit(writer, write.StoreChange(write.Origin.GOVERNED, "test", puts=tuple(
+        write.PagePut(f"Knowledge Base/Notes/Zinc report {number:02}.md", b"---\ntype: insight\n---\n\nZinc Works shipped.\n")
+        for number in range(65)
+    )))
+    queue_amber(writer, monkeypatch)
+    derivation.drain(stored, writer)
+    # Zinc Works' walk stops after the step that its own commit runs.
+    with monkeypatch.context() as patch:
+        patch.setattr(derivation, "_walk_name_mentions", lambda *_args: False)
+        write.commit(writer, write.StoreChange(write.Origin.GOVERNED, "test", puts=(write.PagePut(
+            zinc, b"---\ntitle: Zinc Works\ntype: entity\nentity_type: organization\nstatus: active\n---\n",
+        ),)))
+
+    def walk(key):
+        return store_rows(stored, "SELECT phase, after, attempts FROM graph_name_mention_pass WHERE name_key = ?", key)
+
+    def one_step():
+        derivation.drain(stored, writer, deadline=time.monotonic() + 600)
+
+    def failed_amber(**fields):
+        # Amber Registry's walk failed in a step that would have ended at its last recorded page.
+        with writer.handle.transaction() as tx:
+            name_mention_pass.store(tx, [name_mention_pass.Walk(
+                "amber registry", frozenset({AMBER}), spellings=frozenset({"Amber Registry"}), attempts=1,
+                failed_at=(name_mention_pass.RECORDED, "Knowledge Base/Notes/Name repair 02.md"), **fields,
+            )], ())
+
+    # A restart sent the walk back to its first page, and the page has healed.
+    failed_amber()
+    waiting = walk("zinc works")
+    one_step()
+    assert walk("amber registry") == []
+    assert walk("zinc works") != waiting
+
+    # A walk whose page still fails steps alone when its retry comes, also after a store start.
+    real = derive._Derivation._graph_page
+
+    def graph_page(self, rel):
+        if rel == "Knowledge Base/Notes/Name repair 01.md":
+            raise RuntimeError("the page broke")
+        return real(self, rel)
+
+    monkeypatch.setattr(derive._Derivation, "_graph_page", graph_page)
+    failed_amber(retry_at=derivation._stamp(derivation._now() - timedelta(seconds=1)))
+    waiting = walk("zinc works")
+    one_step()
+    derivation.started(stored, writer)
+    one_step()
+    assert [attempts for _phase, _after, attempts in walk("amber registry")] == [3]
+    assert walk("zinc works") == waiting
+
+
+@pytest.mark.parametrize("restarted", [False, True])
+def test_a_walk_is_never_charged_for_a_page_that_another_walk_failed_on(stored, writer, monkeypatch, restarted):  # noqa: F811
+    """A failed step counted an attempt against every walk in it, also a walk that never reached the failing
+    page: another Entity's list read `incomplete` and waited out a backoff. It happened on a walk's first
+    failure, and when a withheld Entity's restart sent a walk that had failed back into the shared steps."""
+    zinc = "Knowledge Base/Entities/Organizations/Zinc Works.md"
+    name_amber_in_notes(writer, 45)
+    write.commit(writer, write.StoreChange(write.Origin.GOVERNED, "test", puts=tuple(
+        write.PagePut(f"Knowledge Base/Notes/Zinc report {number:02}.md", b"---\ntype: insight\n---\n\nZinc Works shipped.\n")
+        for number in range(60)
+    )))
+    # Both Entities' own batch runs the first step of their walks.
+    with monkeypatch.context() as patch:
+        patch.setattr(derivation, "_walk_name_mentions", lambda *_args: False)
+        write.commit(writer, write.StoreChange(write.Origin.GOVERNED, "test", puts=(
+            write.PagePut(AMBER, AMBER_TEXT),
+            write.PagePut(zinc, b"---\ntitle: Zinc Works\ntype: entity\nentity_type: organization\nstatus: active\n---\n"),
+        )))
+    if restarted:
+        with writer.handle.transaction() as tx:
+            # Amber Registry's walk had failed, and a withheld Entity that takes its name restarts it.
+            [amber] = name_mention_pass.for_keys(tx, ["amber registry"])
+            name_mention_pass.store(tx, [replace(amber, attempts=1, failed_at=name_mention_pass.END)], ())
+            name_mention_pass.restart(tx, {"Knowledge Base/Entities/Organizations/Quarry Office.md": {
+                "amber registry": {"Amber Registry"},
+            }})
+    real = derive._Derivation._graph_page
+
+    def graph_page(self, rel):
+        if rel == "Knowledge Base/Notes/Name repair 30.md":
+            raise RuntimeError("the page broke")
+        return real(self, rel)
+
+    monkeypatch.setattr(derive._Derivation, "_graph_page", graph_page)
+    # No retry falls due: each walk is charged only for what it met in this drain.
+    frozen = derivation._now()
+    monkeypatch.setattr(derivation, "_now", lambda: frozen)
+    derivation.drain(stored, writer)
+
+    assert store_rows(stored, "SELECT name_key, attempts FROM graph_name_mention_pass") == [
+        ("amber registry", 2 if restarted else 1),
+    ]
+    assert commands.op_list_inbound_links(stored, target=zinc, limit=64)["derived_mentions"]["status"] == "available"
+
+
+def test_name_walk_survives_an_interrupted_step(stored, writer, monkeypatch):  # noqa: F811
+    name_amber_in_notes(writer, 21)
+    queue_amber(writer, monkeypatch)
+    real = derive.resume_name_mentions
+
+    def interrupted(*args, **kwargs):
+        real(*args, **kwargs)
+        raise Killed
+
+    with monkeypatch.context() as patch:
+        patch.setattr(derive, "resume_name_mentions", interrupted)
+        with pytest.raises(Killed):
+            derivation.drain(stored, writer)
+    assert store_rows(stored, MENTIONS) == [(20,)]
+    assert store_rows(stored, "SELECT path FROM store_derivation_queue") == []
+    assert [key for key, _phase, _after in store_rows(stored, WALKS)] == ["amber registry"]
+
+    queue_amber(writer, monkeypatch, AMBER_TEXT.replace(b"active", b"retired"))
+    derivation.started(stored, writer)
+    derivation.drain(stored, writer)
+    assert store_rows(stored, MENTIONS) == [(0,)]
+    assert store_rows(stored, WALKS) == []
+    assert store_rows(stored, "SELECT path FROM store_derivation_queue") == []
+
+
+def test_an_entity_edit_that_keeps_its_names_keeps_its_walk(stored, writer, monkeypatch):  # noqa: F811
+    name_amber_in_notes(writer, 45)
+    queue_amber(writer, monkeypatch)
+    with monkeypatch.context() as patch:
+        patch.setattr(derivation, "_walk_name_mentions", lambda *_args: False)
+        derivation.drain(stored, writer)
+        walked = store_rows(stored, WALKS)
+        assert walked and walked[0][2]
+
+        queue_amber(writer, monkeypatch, AMBER_TEXT + b"\nA body-only edit.\n")
+        assert store_rows(stored, WALKS) == walked
+        derivation.drain(stored, writer)
+    assert store_rows(stored, MENTIONS) == [(40,)]
+
+    derivation.drain(stored, writer)
+    assert store_rows(stored, MENTIONS) == [(45,)]
+    assert store_rows(stored, WALKS) == []
+
+
+def test_an_entity_create_during_the_owner_pass_keeps_the_pass_cursor(stored, writer, monkeypatch):  # noqa: F811
+    """An upgraded store with steady Entity edits: each one restarted the pass, which never finished."""
+    name_amber_in_notes(writer, 21)
+    monkeypatch.setattr(rederive, "BATCH_PAGES", 4)
+    with writer.handle.transaction() as tx:
+        tx.execute("UPDATE store_meta SET value = '10' WHERE key = ?", (rederive.OWNER_SCHEMA,))
+    assert rederive.settle(stored, writer) == rederive.ADVANCED
+    assert rederive.settle(stored, writer) == rederive.ADVANCED
+    cursor = store_rows(stored, "SELECT value FROM store_meta WHERE key = ?", rederive.PASS)
+    assert cursor
+
+    write.commit(writer, write.StoreChange(write.Origin.GOVERNED, "test", puts=(write.PagePut(AMBER, AMBER_TEXT),)))
+    assert store_rows(stored, "SELECT value FROM store_meta WHERE key = ?", rederive.PASS) == cursor
+
+    for _ in range(20):
+        if rederive.settle(stored, writer) in (rederive.DONE, rederive.IDLE):
+            break
+    derivation.drain(stored, writer)
+    assert store_rows(stored, WALKS) == []
+    assert store_rows(stored, MENTIONS) == [(21,)]
+    assert mode.status(stored)["registry"] == rederive.CURRENT
+
+
+def test_an_entity_created_before_the_upgrade_pass_reaches_every_note_naming_it(stored, writer):  # noqa: F811
+    """A store at the previous owner version has no walk table. The Entity create left the cached
+    name index in place, so the next note and the pass derived without the new name."""
+    name_amber_in_notes(writer, 1)
+    with writer.handle.transaction() as tx:
+        tx.execute("DROP TABLE graph_name_mention_pass")
+        tx.execute("DROP TABLE graph_name_mention_pass_entities")
+        tx.execute("UPDATE store_meta SET value = '10' WHERE key = ?", (rederive.OWNER_SCHEMA,))
+    write.commit(writer, write.StoreChange(write.Origin.GOVERNED, "test", puts=(write.PagePut(AMBER, AMBER_TEXT),)))
+    write.commit(writer, write.StoreChange(write.Origin.GOVERNED, "test", puts=(write.PagePut(
+        "Knowledge Base/Notes/Name repair later.md", b"---\ntype: insight\n---\n\nAmber Registry wrote back.\n",
+    ),)))
+
+    for _ in range(20):
+        if rederive.settle(stored, writer) in (rederive.DONE, rederive.IDLE):
+            break
+    assert store_rows(stored, "SELECT value FROM store_meta WHERE key = ?", rederive.OWNER_SCHEMA) == [
+        (str(rederive.OWNER_SCHEMA_VERSION),)
+    ]
+    assert store_rows(stored, MENTIONS) == [(2,)]
+
+
+def test_a_name_walk_whose_page_keeps_failing_holds_back_no_other_walk(stored, writer, monkeypatch):  # noqa: F811
+    """The step ran both walks in one transaction, and each failure set the same retry on both."""
+    cobalt = "Knowledge Base/Entities/Libraries/Cobalt Registry.md"
+    # The last page, which the first step of the walks leaves to the later steps.
+    failing = "Knowledge Base/Notes/Cobalt 20.md"
+    name_amber_in_notes(writer, 21)
+    write.commit(writer, write.StoreChange(write.Origin.GOVERNED, "test", puts=tuple(
+        write.PagePut(f"Knowledge Base/Notes/Cobalt {number:02}.md", b"---\ntype: insight\n---\n\nCobalt Registry replied.\n")
+        for number in range(21)
+    )))
+    with monkeypatch.context() as patch:
+        patch.setattr(derivation, "drain", lambda *_args, **_kwargs: None)
+        write.commit(writer, write.StoreChange(write.Origin.GOVERNED, "test", puts=(
+            write.PagePut(AMBER, AMBER_TEXT),
+            write.PagePut(cobalt, AMBER_TEXT.replace(b"Amber", b"Cobalt")),
+        )))
+    with monkeypatch.context() as patch:
+        patch.setattr(derivation, "_walk_name_mentions", lambda *_args: False)
+        derivation.drain(stored, writer)
+    assert store_rows(stored, MENTIONS) == [(20,)]
+
+    real = derive._Derivation._graph_page
+
+    def graph_page(self, rel):
+        if rel == failing:
+            raise RuntimeError("the page broke")
+        return real(self, rel)
+
+    monkeypatch.setattr(derive._Derivation, "_graph_page", graph_page)
+    derivation.drain(stored, writer)
+    later = derivation._now() + timedelta(seconds=derivation.RETRY_SECONDS * 4)
+    monkeypatch.setattr(derivation, "_now", lambda: later)
+    derivation.drain(stored, writer)
+
+    assert store_rows(stored, f"{MENTIONS} AND source_path LIKE 'Knowledge Base/Notes/Name repair%'") == [(21,)]
+    assert [key for key, _phase, _after in store_rows(stored, WALKS)] == ["cobalt registry"]
+
+
+def test_an_entity_whose_name_candidate_always_fails_lands_its_own_rows_on_its_retry(stored, writer, monkeypatch):  # noqa: F811
+    failing = "Knowledge Base/Notes/Name repair 00.md"
+    name_amber_in_notes(writer, 3)
+    queue_amber(writer, monkeypatch)
+    real = derive._Derivation._graph_page
+
+    def graph_page(self, rel):
+        if rel == failing:
+            raise RuntimeError("the page broke")
+        return real(self, rel)
+
+    monkeypatch.setattr(derive._Derivation, "_graph_page", graph_page)
+    # A retry time is stamped to the whole second, so on a running clock the retry can fall due inside this drain.
+    frozen = derivation._now()
+    monkeypatch.setattr(derivation, "_now", lambda: frozen)
+    derivation.drain(stored, writer)
+    assert store_rows(stored, "SELECT attempts FROM store_derivation_queue WHERE path = ?", AMBER) == [(1,)]
+
+    later = frozen + timedelta(seconds=derivation.RETRY_SECONDS * 4)
+    monkeypatch.setattr(derivation, "_now", lambda: later)
+    derivation.drain(stored, writer)
+
+    assert store_rows(stored, "SELECT path FROM store_derivation_queue") == []
+    assert store_rows(stored, "SELECT COUNT(*) FROM graph_nodes WHERE path = ?", AMBER) == [(1,)]
+    # The walk stops at the failing page and retries alone, as a failed intent does.
+    assert store_rows(stored, "SELECT name_key, attempts > 0 FROM graph_name_mention_pass") == [("amber registry", 1)]
+
+
+def test_an_owner_connections_read_that_the_budget_stops_reads_as_truncated_in_store_mode(served, writer, monkeypatch):  # noqa: F811
+    """A bound store filters the owner's reads too, so a mark withheld from every filtered read left the
+    owner's task leads without `links_truncated` when the read budget stopped the seek of their mentions."""
+    from evermatter import request_budget, working_set
+    from evermatter.governance import egress
+    from evermatter.governance.principal import RequestPrincipal, request_scope
+
+    entity = "Knowledge Base/Entities/Libraries/Flint Registry.md"
+    notes = [f"Knowledge Base/Notes/Registry use {number}.md" for number in range(3)]
+    write.commit(writer, write.StoreChange(write.Origin.GOVERNED, "test", puts=(
+        write.PagePut(entity, b"---\ntitle: Flint Registry\ntype: entity\nentity_type: library\nstatus: active\n---\n"),
+        *(write.PagePut(note, b"---\ntype: insight\n---\n\nFlint Registry logged the change.\n") for note in notes),
+    )))
+    by_path = {path: SimpleNamespace(status="active", ref=path, title=path) for path in (entity, *notes)}
+    real = epistemic_graph._derived_neighbour_pages
+
+    def budget_runs_out_inbound(conn, direction, *args, **kwargs):
+        if direction == "inbound":
+            raise request_budget.ReadBudgetExhausted
+        return real(conn, direction, *args, **kwargs)
+
+    monkeypatch.setattr(epistemic_graph, "_derived_neighbour_pages", budget_runs_out_inbound)
+
+    def marks():
+        visible = egress.restricted_release_filter(served)
+        truncated: set[str] = set()
+        working_set.read_connections(served, [entity], by_path=by_path, visible=visible, per_seed=1, truncated=truncated)
+        return visible is not None, truncated
+
+    assert marks() == (True, {entity})
+    with request_scope(RequestPrincipal(audience_id="external", surface="mcp")):
+        assert marks() == (True, set())
+
+
 @pytest.mark.parametrize("rename_title", [False, True])
 def test_a_hub_edit_resumes_both_fragment_projections_after_an_interrupted_batch(
     served, writer, monkeypatch, tmp_path, rename_title,  # noqa: F811
@@ -286,7 +741,7 @@ def test_a_drain_stopped_inside_its_transaction_leaves_its_intents_for_the_next_
 def test_a_write_can_cite_the_source_that_the_write_before_it_created(served, source_schema):  # noqa: F811
     """Two saves back to back, the second citing the first's Source by its reference: the citation
     resolves through identity rows, which the first save derived before it returned."""
-    from exomem import add, commands
+    from evermatter import add, commands
 
     with writer_lease.get_manager().mutation_guard(served):
         source = add.add(
@@ -745,7 +1200,8 @@ def test_a_failed_batch_is_not_taken_whole_again_on_each_turn_of_the_store_threa
 def test_a_check_beside_many_failed_pages_parses_each_of_them_once(served, writer, monkeypatch):  # noqa: F811
     """More pages whose derivation used up its attempts than one check reads, which stay queued for
     good while they fail: each check that reads every pending page parsed all of them again. Each
-    parses at most once for as long as the page is unchanged, and a page that changed is read anew."""
+    parses at most once for as long as the page is unchanged, and a page that changed is read anew.
+    A check by id reads only the pages whose commits recorded a claim to it, and these claim none."""
     save(served, HARBOUR, SMALL_TEXT.replace("Small", "Harbour"))
     failed = [f"Knowledge Base/Notes/Stuck {number}.md" for number in range(derivation.UNDERIVED_CAP + 44)]
     commit_pending_pages(served, writer, monkeypatch, len(failed), "Stuck")
@@ -760,7 +1216,7 @@ def test_a_check_beside_many_failed_pages_parses_each_of_them_once(served, write
         memory_refs.store_owners_by_prefix(served, "a")
 
     assert sorted(links) == sorted(failed), "a check parsed a failed page's links more than once"
-    assert sorted(identities) == sorted(failed), "a check parsed a failed page's identity more than once"
+    assert identities == [], "a check by id parsed failed pages that claim no id"
 
     # A save to one of them changes its bytes: a check that served the old parse would miss its link.
     with monkeypatch.context() as patch:
@@ -851,15 +1307,15 @@ def test_a_reader_with_no_drainer_answers_at_once_and_says_what_lags(served, wri
 def test_personal_recall_waits_for_cross_page_replacement_rows(served, writer, monkeypatch):  # noqa: F811
     from test_context_catalogue import _built
 
-    from exomem import commands
-    from exomem.collection_store.preview import unbound
-    from exomem.governance.principal import library_scope
+    from evermatter import commands
+    from evermatter.collection_store.preview import unbound
+    from evermatter.governance.principal import library_scope
 
     save(served, "Knowledge Base/Notes/Observations/Beacon.md", (
         "---\ntype: insight\nstatus: active\nstance: true\n---\n\n"
         "## Claim\n- category: rule\n- id: earlier\n\nThe beacon flashes every eight seconds.\n"
     ))
-    monkeypatch.setenv("EXOMEM_ACTIVATION_PACKET", "maps")
+    monkeypatch.setenv("EVERMATTER_ACTIVATION_PACKET", "maps")
     recall = next(command for command in commands.PRODUCT_COMMANDS if command.name == "activate_context")
     with unbound(), library_scope():
         lexstore.ensure_fresh(served)
@@ -902,9 +1358,9 @@ def test_a_reader_does_not_wait_for_a_write_that_committed_after_it_began(
     waiting, answered = threading.Event(), threading.Event()
     real_caught_up = derivation.caught_up
 
-    def caught_up(still_held_back, seconds):
+    def caught_up(still_held_back, seconds, *, may_progress):
         waiting.set()
-        return real_caught_up(still_held_back, seconds)
+        return real_caught_up(still_held_back, seconds, may_progress=may_progress)
 
     monkeypatch.setattr(derivation, "caught_up", caught_up)
     seen = []
@@ -912,7 +1368,8 @@ def test_a_reader_does_not_wait_for_a_write_that_committed_after_it_began(
     def search():
         with read.request_snapshot(served, catch_up=True), read.snapshot(served) as view:
             seen.extend(path for (path,) in view.connection.execute(
-                "SELECT path FROM pages WHERE path IN (?, ?)", (SMALL, later)
+                f"SELECT path FROM {lexstore.lexical_source(view.connection, 'pages')} WHERE path IN (?, ?)",
+                (SMALL, later),
             ))
         answered.set()
 
@@ -936,3 +1393,41 @@ def test_a_reader_does_not_wait_for_a_write_that_committed_after_it_began(
 
     assert answered_first == [True], "the reader waited for the save that committed after it began"
     assert seen == [SMALL]
+
+
+def test_the_upgrade_records_the_ids_that_the_pages_queued_by_the_earlier_schema_claim(tmp_path, monkeypatch):
+    """Pages that wait for derivation when the store upgrades: the earlier schema recorded no claim
+    for them. A page left with no claim ('') would never show to a read by its id until its rows
+    arrive, so that read could miss it; one left unknown (NULL) makes every such read parse all the
+    waiting pages again. A reader that opens the store before its writer migrates it finds no claims
+    and reads every waiting page, as the earlier release did."""
+    tide = "6f1c8e9a-2b4d-4c3e-9a7f-1d2e3f4a5b6c"
+    pages = {
+        "Knowledge Base/Notes/Tide table.md": f"---\ntitle: Tide table\nexomem_id: {tide}\n---\n# Tide table\n".encode(),
+        "Knowledge Base/Notes/Shopping.md": b"# Shopping\n",
+    }
+    deleted = "Knowledge Base/Notes/Old tide table.md"
+    store = tmp_path / "collections.sqlite"
+    with monkeypatch.context() as earlier:
+        earlier.setattr(schema, "SCHEMA_VERSION", schema.ID_CLAIMS_SCHEMA_VERSION - 1)
+        with connection.open_writer(store, lease_check=lambda: True) as handle, handle.transaction() as tx:
+            for path, body in pages.items():
+                tx.execute(
+                    "INSERT INTO store_pages(path, body, sha256, size, revision) VALUES (?, ?, ?, ?, 1)",
+                    (path, body, hashlib.sha256(body).hexdigest(), len(body)),
+                )
+            tx.executemany(
+                "INSERT INTO store_derivation_queue(path, revision, operation, queued_at) "
+                "VALUES (?, 1, 'derive', '2026-12-05T09:00:00Z')",
+                [(path,) for path in (*pages, deleted)],
+            )
+
+    with closing(sqlite3.connect(store)) as earlier_store:
+        before = derivation.claimants(earlier_store, [tide])
+    with connection.open_writer(store, lease_check=lambda: True) as handle:
+        claims = dict(handle.connection.execute("SELECT path, claim FROM store_derivation_queue"))
+        after = derivation.claimants(handle.connection, [tide])
+
+    assert before is None
+    assert claims == {"Knowledge Base/Notes/Tide table.md": tide, "Knowledge Base/Notes/Shopping.md": "", deleted: ""}
+    assert after == ["Knowledge Base/Notes/Tide table.md"]

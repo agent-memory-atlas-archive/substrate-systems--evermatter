@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 from fastmcp import Client
 
-from exomem import (
+from evermatter import (
     call_ledger,
     classify_page,
     commands,
@@ -23,9 +23,9 @@ from exomem import (
     source_taxonomy,
     writer_lease,
 )
-from exomem import server as server_module
-from exomem.vault import parse_frontmatter
-from exomem.vocabulary import registry
+from evermatter import server as server_module
+from evermatter.vault import parse_frontmatter
+from evermatter.vocabulary import registry
 
 SOURCE = "Knowledge Base/Sources/Articles/2026-05-04-best-egcg-supplements.md"
 
@@ -48,6 +48,40 @@ def test_an_overlay_adds_a_class_a_capture_may_declare_and_never_replaces_a_ship
 
     assert [finding["code"] for finding in snapshot.findings] == ["invalid_registry_overlay"]
     assert sensitivity_classes.active_keys(vault) == ("identity", "health", "financial")
+
+
+_RETIRED = (
+    "schema_version: 1\nentries:\n  legal-hold:\n    label: Legal hold\n    status: deprecated\n"
+)
+
+
+def test_a_page_keeps_a_reverted_class_through_a_replacement_and_cannot_gain_one(vault: Path) -> None:
+    """Catches a revert that strips the label from the page that replaces a labelled one, or that
+    lets a write add the class it just retired."""
+    from test_replace import TODAY, _compact_content, _fm, _make_insight
+
+    from evermatter import replace as replace_module
+
+    _overlay(vault, "schema_version: 1\nentries:\n  legal-hold:\n    label: Legal hold\n")
+    labelled = _make_insight(vault, "Held insight")
+    plain = _make_insight(vault, "Plain insight")
+    set_frontmatter_field.set_frontmatter_field(
+        vault, path=labelled, field="sensitivity", value=["legal-hold"], why="tag it")
+    _overlay(vault, _RETIRED)
+
+    result = replace_module.replace(
+        vault, old_path=labelled, content=_compact_content("Held insight v2", body="revised."),
+        note_type="insight", title="Held insight v2", today=TODAY,
+    )
+    set_frontmatter_field.set_frontmatter_field(
+        vault, path=labelled, field="sensitivity", value=["legal-hold", "health"], why="add health")
+
+    assert _fm(vault / result.new_path)["sensitivity"] == ["legal-hold"]
+    assert _fm(vault / labelled)["sensitivity"] == ["legal-hold", "health"]
+    with pytest.raises(set_frontmatter_field.SetFrontmatterError) as refused:
+        set_frontmatter_field.set_frontmatter_field(
+            vault, path=plain, field="sensitivity", value=["legal-hold"], why="add it")
+    assert refused.value.code == sensitivity_classes.UNKNOWN_CODE
 
 
 def test_a_plain_edit_of_a_note_takes_only_registered_classes_as_a_list(vault: Path) -> None:
@@ -75,9 +109,9 @@ def test_a_plain_edit_of_a_note_takes_only_registered_classes_as_a_list(vault: P
 def connector(vault: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
     """A call to one public tool of a local server, as a connected agent makes it."""
     monkeypatch.setattr(server_module, "load_dotenv", lambda *a, **k: None)
-    monkeypatch.setenv("EXOMEM_DISABLE_EMBEDDINGS", "1")
-    monkeypatch.setenv("EXOMEM_WRITER_LEASE_STATE_DIR", str(tmp_path / "writer-lease"))
-    monkeypatch.setenv("EXOMEM_CALL_LEDGER_DIR", str(tmp_path / "ledger"))
+    monkeypatch.setenv("EVERMATTER_DISABLE_EMBEDDINGS", "1")
+    monkeypatch.setenv("EVERMATTER_WRITER_LEASE_STATE_DIR", str(tmp_path / "writer-lease"))
+    monkeypatch.setenv("EVERMATTER_CALL_LEDGER_DIR", str(tmp_path / "ledger"))
     call_ledger.reset_chain_cache()
     mcp = server_module.build_server(require_auth=False)
 

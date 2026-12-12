@@ -22,7 +22,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from exomem import commands, epistemic_graph, find, foreground_priority, mutation_lock
+from evermatter import (
+    commands,
+    epistemic_graph,
+    find,
+    foreground_priority,
+    mutation_lock,
+    request_budget,
+)
 
 
 def test_yield_is_free_when_no_request_is_in_flight() -> None:
@@ -128,6 +135,33 @@ def test_a_request_that_never_ends_cannot_stop_bulk_work() -> None:
     finally:
         release.set()
         worker.join(5.0)
+
+
+def test_an_independent_pass_yields_while_requests_wait_on_other_work() -> None:
+    entered, finish = threading.Event(), threading.Event()
+
+    def request() -> None:
+        with foreground_priority.foreground(), foreground_priority.awaiting_bulk():
+            entered.set()
+            finish.wait(5)
+
+    worker = threading.Thread(target=request)
+    worker.start()
+    try:
+        assert entered.wait(5)
+        assert foreground_priority.yield_to_foreground(max_wait=0.1) == 0
+        check = request_budget.ReadCheckpoint(request_budget.RequestBudget(seconds=0.1))
+        started = time.monotonic()
+        with (
+            foreground_priority.bulk(budget=foreground_priority.PassBudget(independent=True)),
+            request_budget.checking(check),
+            pytest.raises(request_budget.ReadBudgetExhausted),
+        ):
+            foreground_priority.yield_to_foreground(max_wait=2)
+        assert time.monotonic() - started < 1
+    finally:
+        finish.set()
+        worker.join(5)
 
 
 def test_a_request_never_waits_on_itself() -> None:
@@ -284,7 +318,7 @@ def test_dispatched_reads_and_writes_keep_their_quiet_speed_beside_a_bulk_pass(
 ) -> None:
     """The dispatcher marks every command, read or write, from one place. A read
     holds no boundary, so before this mark only activation ran ahead of a pass."""
-    from exomem.writer_lease import invoke_command
+    from evermatter.writer_lease import invoke_command
 
     def leaf(*_args, **_kwargs):
         return {"phase_seconds": _gil_releasing_phase()}
@@ -312,7 +346,7 @@ def test_a_rebuild_join_leaves_other_requests_their_priority(tmp_path: Path) -> 
     for that join took priority from every other request, activation included,
     for the whole rebuild. The joiner holds no boundary, so it only leaves the
     in-flight count: the rebuild runs unless another request holds it."""
-    from exomem import graph_sync
+    from evermatter import graph_sync
 
     coordinator = graph_sync.GraphRebuildCoordinator(tmp_path)
     checkpoint = graph_sync.GraphSyncCheckpoint.create(
@@ -393,7 +427,7 @@ def test_a_request_following_a_bulk_resolver_build_does_not_wait_out_the_floor(
 
 def test_a_thread_holding_a_mutation_boundary_never_pauses(tmp_path: Path) -> None:
     """A pause under a boundary would queue every writer behind the request too."""
-    from exomem import mutation_lock
+    from evermatter import mutation_lock
 
     entered = threading.Event()
     release = threading.Event()
@@ -430,7 +464,7 @@ def test_every_whole_vault_phase_yields_and_never_under_a_boundary(
     resolver's source versions (0.6 s)."""
     import traceback
 
-    from exomem import mutation_lock
+    from evermatter import mutation_lock
 
     notes = tmp_path / "Knowledge Base" / "Notes"
     notes.mkdir(parents=True)
@@ -466,7 +500,7 @@ def test_the_lexical_repair_rebuild_yields_and_never_under_a_lock(
     mutation boundary, where writers would wait out the request too."""
     import traceback
 
-    from exomem import lexstore, mutation_lock, vault
+    from evermatter import lexstore, mutation_lock, vault
 
     notes = tmp_path / "Knowledge Base" / "Notes"
     notes.mkdir(parents=True)
@@ -505,7 +539,7 @@ def test_a_lexical_repair_beside_a_held_apply_parks_within_its_floor_and_reports
     work."""
     import logging
 
-    from exomem import lexstore
+    from evermatter import lexstore
 
     notes = tmp_path / "Knowledge Base" / "Notes"
     notes.mkdir(parents=True)
@@ -526,7 +560,7 @@ def test_a_lexical_repair_beside_a_held_apply_parks_within_its_floor_and_reports
 
     holder = threading.Thread(target=apply, daemon=True)
     holder.start()
-    caplog.set_level(logging.INFO, logger="exomem.lexstore")
+    caplog.set_level(logging.INFO, logger="evermatter.lexstore")
     try:
         assert holding.wait(5.0)
         lexstore._schedule_repair(tmp_path)

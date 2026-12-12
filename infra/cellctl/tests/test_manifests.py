@@ -5,14 +5,20 @@ from __future__ import annotations
 import base64
 import json
 import os
+import pathlib
 import subprocess
 import time
 import uuid
 from datetime import UTC, datetime
 
 import pytest
+from evermatter import cloud_cell, cloud_storage_binding
+from evermatter import cloud_export_protocol as export_protocol
+from evermatter import cloud_import_registration as registration
+from keycustodian.cells import CELL_ID_RE
 
-from cellctl import manifests
+from cellctl import export_layout, manifests
+from cellctl.exports import ExportRow, ExportSize
 from cellctl.imports import PHASES, ImportRow
 from cellctl.manifests import (
     CELL_HEALTH_PORT,
@@ -22,6 +28,7 @@ from cellctl.manifests import (
     ResourceSettings,
     namespace_name,
     render_cell_manifests,
+    render_export_job,
     render_import_job,
     render_namespace,
     render_network_policies,
@@ -178,6 +185,17 @@ def test_import_job_keeps_cell_confinement_and_limits_ciphertext_url_to_import(p
     else:
         assert "--url" not in command and "--request" not in command
     assert ("--keep-adoption" in command) == (phase == "cleanup")
+    assert "--require-recipient-grant" not in command
+
+
+def test_protected_import_job_requires_the_recipient_grant():
+    spec = _spec()
+    item = ImportRow(
+        str(uuid.uuid4()), spec.cell_id, "adopt", 23, 1, "uploaded", datetime(2026, 1, 1, tzinfo=UTC),
+        ciphertext_sha256="a" * 64, ciphertext_bytes=256, import_storage_binding_id=uuid.uuid4(),
+    )
+    job = render_import_job(spec, item, "import", deadline_seconds=120, url="https://storage.example/ciphertext")
+    assert "--require-recipient-grant" in job["spec"]["template"]["spec"]["containers"][0]["command"]
 
 
 def test_import_job_refuses_an_import_id_that_could_name_another_path():
@@ -232,10 +250,11 @@ def test_job_egress_443_is_scoped_by_ipblock_except_not_unrestricted() -> None:
     assert set(ip_block["except"]) == {"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"}
 
 
-def test_statefulset_pod_has_no_service_account_token() -> None:
+def test_statefulset_pod_has_no_service_account_token_or_service_links() -> None:
     sts = render_statefulset(_spec())
     pod_spec = sts["spec"]["template"]["spec"]
     assert pod_spec["automountServiceAccountToken"] is False
+    assert pod_spec["enableServiceLinks"] is False
 
 
 def test_statefulset_container_is_read_only_root_with_dropped_capabilities() -> None:
@@ -246,6 +265,123 @@ def test_statefulset_container_is_read_only_root_with_dropped_capabilities() -> 
     assert security["capabilities"]["drop"] == ["ALL"]
     assert security["allowPrivilegeEscalation"] is False
     assert security["runAsNonRoot"] is True
+
+
+def test_the_serving_statefulset_is_the_pod_that_the_executor_registers() -> None:
+    """Defect: the renderer's serving account, Pod name, container or data mount drifts from the facts that the
+    executor's registration route accepts, so every serving Pod is refused as unauthenticated or as unverified storage."""
+    statefulset = render_statefulset(_spec(
+        enforce_pod_templates=True, import_registration_url="https://executor.example.test" + registration.REGISTRATION_PATH,
+    ))
+    pod = statefulset["spec"]["template"]["spec"]
+    container = next(c for c in pod["containers"] if c["name"] == registration.SERVING_CONTAINER)
+    mounts = [m for m in container["volumeMounts"] if m["mountPath"] == registration.SERVING_MOUNT_PATH]
+    volume = next(v for v in pod["volumes"] if v["name"] == mounts[0]["name"])
+
+    assert pod["serviceAccountName"] == registration.SERVING_SERVICE_ACCOUNT
+    assert f"{statefulset['metadata']['name']}-0" == registration.SERVING_POD_NAME
+    assert len(mounts) == 1 and not mounts[0].get("subPath") and not mounts[0].get("subPathExpr")
+    assert bool(mounts[0].get("readOnly")) is registration.SERVING_MOUNT_READ_ONLY
+    assert volume["persistentVolumeClaim"]["claimName"] == "cell-data"
+
+
+EXECUTOR_URL = "https://executor.example.test:8770" + export_protocol.EXPORT_PATH
+PROTECTED_SPEC = dict(enforce_pod_templates=True, export_executor_url=EXECUTOR_URL, local_volume=True,
+                      protected_executor_namespace="exomem-protected")
+EXPORT_ID = "00000000-0000-4000-8000-000000000001"
+
+
+def _protected_export() -> ExportRow:
+    return ExportRow(EXPORT_ID, "aaaaaaaaaaaaaaaa", "requested", datetime(2026, 1, 1, tzinfo=UTC),
+                     recipient="age1" + "q" * 58, operation_grant="signed.operation.grant")
+
+
+@pytest.mark.parametrize("step", [export_protocol.PAUSE_PHASE, export_protocol.UPLOAD_PHASE, export_protocol.PACK_PHASE])
+def test_a_protected_export_job_is_the_pod_that_the_executor_admits(step: str) -> None:
+    """Defect: the renderer's account, Pod name, container, token audience, credential mount or URL drifts from the
+    values that the executor's routes check, so each Pod of a protected export is refused as unauthenticated."""
+    job = render_export_job(_spec(**PROTECTED_SPEC), _protected_export(), step,
+                            size=ExportSize(max_bytes=1 << 30, part_bytes=64 << 20, parts=16), deadline_seconds=1800)
+    pod = job["spec"]["template"]["spec"]
+    container = pod["containers"][0]
+    credential = next(volume for volume in pod["volumes"] if volume["name"] == export_protocol.CREDENTIAL_VOLUME)
+    token, authority = credential["projected"]["sources"]
+    mounts = {mount["name"]: mount for mount in container["volumeMounts"]}
+    env = {variable["name"]: variable.get("value") for variable in container["env"]}
+
+    assert pod["serviceAccountName"] == export_protocol.WORKER_SERVICE_ACCOUNT
+    assert job["metadata"]["name"] + "-" == export_protocol.pod_name_prefix(EXPORT_ID, step)
+    assert container["name"] == export_protocol.CONTAINERS[step]
+    assert env[manifests.EXPORT_EXECUTOR_URL_ENV] == EXECUTOR_URL
+    assert token["serviceAccountToken"] == {"audience": EXECUTOR_URL, "expirationSeconds": 600,
+                                             "path": export_protocol.TOKEN_FILE}
+    assert authority["configMap"]["items"] == [{"key": export_protocol.CA_FILE, "path": export_protocol.CA_FILE}]
+    assert mounts[export_protocol.CREDENTIAL_VOLUME]["mountPath"] == export_protocol.CREDENTIAL_DIR
+    assert mounts[export_protocol.CREDENTIAL_VOLUME]["readOnly"] is True
+    # The pause's evidence is read at both mounts; the pack's, at the staging claim that it mounts as /data.
+    mount_paths = {mount["mountPath"] for mount in container["volumeMounts"]}
+    if step == export_protocol.PAUSE_PHASE:
+        assert {export_protocol.DATA_MOUNT, export_protocol.STAGING_MOUNT} <= mount_paths
+    if step == export_protocol.PACK_PHASE:
+        data_volume = next(mount["name"] for mount in container["volumeMounts"]
+                           if mount["mountPath"] == export_protocol.DATA_MOUNT)
+        claim = next(volume for volume in pod["volumes"] if volume["name"] == data_volume)["persistentVolumeClaim"]
+        assert claim["claimName"] == "export-staging-" + uuid.UUID(EXPORT_ID).hex
+    # The Pod holds no storage credential and no part URL: only the executor's answers carry either.
+    # The one secret reference that every cell Job carries is the backup marker, which holds no credential.
+    secret_refs = {(e["valueFrom"]["secretKeyRef"]["name"], e["valueFrom"]["secretKeyRef"]["key"])
+                   for e in container["env"] if "secretKeyRef" in e.get("valueFrom", {})}
+    assert "--part-url" not in container["command"] and secret_refs <= {("cell-credentials", "backed-up")}
+
+
+def test_the_executors_cell_namespace_label_is_the_one_cellctl_renders() -> None:
+    """Defect: the executor reads its own copy of the label, so a rename in cellctl makes it refuse every cell's
+    storage binding as "not the cell's namespace"."""
+    assert cloud_storage_binding._CELL_LABEL == manifests.CLOUD_CELL_LABEL
+
+
+def test_the_products_cell_id_pattern_is_the_custodians() -> None:
+    """Defect: the two copies drift, so the custodian mints ids that the product's cell code refuses, or the reverse."""
+    assert cloud_cell.CELL_ID_PATTERN == CELL_ID_RE.pattern
+
+
+def test_the_layouts_part_bound_is_the_protocols() -> None:
+    """Defect: cellctl's bound drifts above the protocol's, so it plans packs the upload and the executor refuse."""
+    assert export_layout.MAX_PARTS == export_protocol.MAX_PARTS
+
+
+@pytest.mark.parametrize(
+    ("overrides", "step"),
+    [
+        pytest.param({"enforce_pod_templates": False}, export_protocol.PAUSE_PHASE, id="open pod templates"),
+        pytest.param({"export_executor_url": ""}, export_protocol.UPLOAD_PHASE, id="no executor URL"),
+        pytest.param({}, "verify", id="a verification Job"),
+    ],
+)
+def test_a_protected_export_job_is_not_rendered_without_closed_templates_the_executor_or_for_a_verification(
+    overrides: dict, step: str
+) -> None:
+    """Defect: a protected Job renders under open pod templates, where any workload could mount the same
+    credential, or with no executor to call, or as the verification that only the controller's key could serve."""
+    with pytest.raises(ValueError):
+        render_export_job(_spec(**{**PROTECTED_SPEC, **overrides}), _protected_export(), step,
+                          size=ExportSize(max_bytes=1 << 30, part_bytes=64 << 20, parts=16), deadline_seconds=1800)
+
+
+def test_the_export_executor_policy_admits_only_the_executor_and_exists_only_while_protected_exports_are_on() -> None:
+    """Defect: a protected export's Jobs reach another peer than the executor, or the policy renders in a
+    deployment that has the switch off."""
+    off = render_network_policies(_spec(enforce_pod_templates=True))
+    on = render_network_policies(_spec(**PROTECTED_SPEC))
+    assert "export-executor" not in {policy["metadata"]["name"] for policy in off}
+    policy = next(policy for policy in on if policy["metadata"]["name"] == "export-executor")
+    selected = policy["spec"]["podSelector"]["matchExpressions"][0]["values"]
+    peers = [(rule["to"][0]["namespaceSelector"]["matchLabels"], rule["to"][0]["podSelector"]["matchLabels"],
+              [port["port"] for port in rule["ports"]]) for rule in policy["spec"]["egress"]]
+    assert sorted(selected) == sorted(["export-pause", "export", "export-pack"])
+    assert peers[0] == ({"kubernetes.io/metadata.name": "exomem-protected"},
+                        {"app.kubernetes.io/name": "exomem-protected-executor"}, [8770])
+    assert len(peers) == 2  # the executor and cluster DNS, nothing else
 
 
 def test_statefulset_mounts_a_writable_tmp_emptydir() -> None:
@@ -289,6 +425,29 @@ def test_cell_init_runs_in_cloud_mode_like_the_server() -> None:
     env = {e["name"]: e.get("value") for e in init["env"]}
     assert env["EXOMEM_CLOUD_CELL"] == "1"
     assert env["EXOMEM_CLOUD_CELL_ID"] == _spec().cell_id
+
+
+@pytest.mark.parametrize(("release", "prefix"), [
+    ("v0.206.0", "EVERMATTER_"),  # settings release S1: the first cell image that reads EVERMATTER_ names
+    ("v0.205.9", "EXOMEM_"),
+    (None, "EXOMEM_"),  # the history does not map the image, which may predate S1
+])
+def test_a_cell_gets_the_setting_names_its_image_reads(release: str | None, prefix: str) -> None:
+    # Catches a cell given names its image cannot read: it would start outside Cloud mode, with no cell ID.
+    digest = "sha256:" + "1" * 64
+    spec = _spec(image="registry.example/exomem-cell@" + digest, image_releases={digest: release} if release else {},
+                 model_env={"EXOMEM_EMBED_BACKEND": "onnx"}, faces_hosted=True, local_volume=True)
+    item = ImportRow(str(uuid.uuid4()), spec.cell_id, "adopt", 23, 1, "uploaded", datetime(2026, 1, 1, tzinfo=UTC),
+                     ciphertext_sha256="a" * 64, ciphertext_bytes=256)
+    pods = [render_statefulset(spec)["spec"]["template"]["spec"],
+            render_import_job(spec, item, "import", deadline_seconds=120, url="https://storage.example/c")["spec"]["template"]["spec"]]
+    names = {e["name"] for pod in pods for c in pod.get("initContainers", []) + pod["containers"] for e in c["env"]}
+    settings = {name for name in names if name.startswith(("EXOMEM_", "EVERMATTER_", "KB_MCP_"))}
+
+    assert {prefix + "CLOUD_CELL_ID", prefix + "CLOUD_CELL", prefix + "CLOUD_CELL_BACKED_UP"} <= settings
+    # The operator's model setting keeps the name the operator gave it, and the face-search CLIP override is written
+    # under EVERMATTER_ for every image (manifests.DISABLE_CLIP_ENV).
+    assert {name for name in settings if not name.startswith(prefix)} <= {"EXOMEM_EMBED_BACKEND", "EVERMATTER_DISABLE_CLIP"}
 
 
 def test_no_container_sets_governance_session_env_vars() -> None:
@@ -409,10 +568,38 @@ def _all_rendered_containers(spec: CellManifestSpec) -> list[dict]:
     return [container for pod in pod_specs for container in [*pod.get("initContainers", []), *pod["containers"]]]
 
 
+def test_no_pod_cellctl_renders_outlives_the_break_glass_hour_by_its_termination_grace() -> None:
+    # A break-glass session ends when the reaper deletes the pod, and the pod then runs for its grace
+    # period. A binding lasts at most maxTtlMinutes and the reaper runs every reaperPeriodSeconds, so a
+    # longer grace lets a session outlive the certificate's hour (make-cloud-cells-operator-resistant D6).
+    # Kubernetes' default grace is 30 s, which counts as the value of a pod that sets none.
+    import yaml
+
+    chart = yaml.safe_load((pathlib.Path(__file__).resolve().parents[2] / "helm/platform/values.yaml").read_text(encoding="utf-8"))
+    values = chart["breakGlass"]
+    ceiling = 3600 - values["maxTtlMinutes"] * 60 - values["reaperPeriodSeconds"]
+    spec = _spec(hold_started_at="2026-01-01T00:00:00+00:00", hold_kind="backup",
+                 catalogue_build_resources=ResourceSettings("2", "2", "3Gi", "3Gi"))
+    storage = dict(bucket_name="b", endpoint="https://s3.example")
+    pods = {
+        "cell": manifests.render_statefulset(spec),
+        "backup": manifests.render_backup_job(spec, **storage),
+        "restore": manifests.render_restore_job(spec, snapshot_id="a" * 64, **storage),
+        "clone restore": manifests.render_clone_restore_job(spec, snapshot_claim="claim"),
+        "prepare": manifests.render_prepare_job(spec, node="agent-1", image=spec.image),
+        "catalogue build": manifests.render_catalogue_build_job(spec, deadline_seconds=1800, node="agent-1"),
+        "restic verification": manifests.render_restic_verify_job(
+            spec, attempt_id="attempt", part=1, total=2, download_kib_per_second=8192, deadline_seconds=300,
+            start_before=1_800_000_000, statefulset_uid="uid", **storage),
+    }
+    grace = {name: pod["spec"]["template"]["spec"].get("terminationGracePeriodSeconds", 30) for name, pod in pods.items()}
+    assert max(grace.values()) <= ceiling, grace
+
+
 def test_no_rendered_container_sets_home_or_any_xdg_variable() -> None:
     # Cloud-mode state roots follow HOME and XDG_*, so the pod spec leaves
     # the passwd home in charge.
-    spec = _spec(read_only=True, bearer_previous="previous", model_env={"EXOMEM_MODEL": "m"})
+    spec = _spec(read_only=True, bearer_previous="previous", model_env={"EXOMEM_EMBED_BACKEND": "onnx"})
     containers = _all_rendered_containers(spec)
     assert {c["name"] for c in containers} == {"cell-init", "exomem", "backup", "restore"}
     for container in containers:
@@ -428,7 +615,7 @@ def test_model_env_may_not_set_home_or_an_xdg_variable() -> None:
             render_statefulset(_spec(model_env={key: "/elsewhere"}))
 
 
-# NEW-2: every variable src/exomem reads to relocate state, config or a
+# NEW-2: every variable src/evermatter reads to relocate state, config or a
 # writable directory, and every variable cellctl renders itself, which a
 # duplicate model_env entry would silently shadow.
 RELOCATING_KEYS = (
@@ -621,3 +808,18 @@ def test_only_the_jobs_that_run_a_target_image_ask_for_the_release_image_check()
     for job in cell_image:
         assert JOB_IMAGE_CHECK_LABEL not in job["metadata"]["labels"]
 
+
+
+def test_a_clone_restore_receives_no_bucket_key_because_it_never_reads_the_object_store() -> None:
+    """Defect: the clone restore's shared Job template hands it the cell-data key, so a local copy job can read
+    or delete backup objects it never needs."""
+    storage = dict(bucket_name="b", endpoint="https://s3.example")
+    spec = _spec(hold_started_at="2026-01-01T00:00:00+00:00", hold_kind="restore")
+    clone = manifests.render_clone_restore_job(spec, snapshot_claim="claim")
+    restic = manifests.render_restore_job(spec, snapshot_id="a" * 64, **storage)
+
+    def key_names(job: dict) -> set[str]:
+        return {entry["name"] for entry in job["spec"]["template"]["spec"]["containers"][0]["env"]}
+
+    assert {"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"}.isdisjoint(key_names(clone))
+    assert {"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"} <= key_names(restic)

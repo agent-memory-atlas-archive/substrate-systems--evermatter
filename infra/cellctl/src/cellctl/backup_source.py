@@ -8,7 +8,10 @@ image's, so it never drifts from cell-init's.
 
 The command names a function in another package, so this module imports
 only the standard library: the product suite (tests/test_backup_vault_check.py) loads it by path
-and runs the command against the real exomem package.
+and runs the command against the real product package.
+
+The Job runs in the cell's own image, which can predate the `evermatter` command and package, so the
+commands below keep the `exomem` names that every cell image has.
 
 The media census is the same kind of command: it names `exomem cell-media-census`
 in the cell image, which prints the record the cell wrote (tests/test_media_drain_record.py runs it,
@@ -27,9 +30,24 @@ SOURCE_NOT_A_VAULT = "BACKUP_SOURCE_NOT_A_VAULT"
 # Any other failure: the check could not run (an import error, a crash, an
 # out-of-memory kill), which says nothing about the volume.
 VAULT_CHECK_FAILED = "BACKUP_VAULT_CHECK_FAILED"
-# The value-free codes a failed backup Job may leave as its termination
-# message; cellctl logs no other message.
-FAILURE_CODES = frozenset({SOURCE_NOT_A_VAULT, VAULT_CHECK_FAILED})
+# The value-free codes cellctl reads from a failed backup Job. The prune code alone carries a snapshot ID.
+PRUNE_FAILED = "BACKUP_PRUNE_FAILED"
+INVALID_ARGUMENT = "CELL_BACKUP_INVALID_ARGUMENT"
+FAILURE_CODES = frozenset({
+    SOURCE_NOT_A_VAULT, VAULT_CHECK_FAILED, INVALID_ARGUMENT, "BACKUP_REPOSITORY_FAILED", "BACKUP_FAILED",
+    "BACKUP_SNAPSHOT_ID_FAILED", PRUNE_FAILED,
+})
+SNAPSHOT_ID_RE = re.compile(r"[0-9a-f]{64}")  # Use fullmatch, including on an untrusted termination message.
+
+
+def parse_backup_failure(message: str | None) -> tuple[str | None, str | None]:
+    """The closed failure code and, for a failed prune, the snapshot it already made."""
+    if message in FAILURE_CODES and message != PRUNE_FAILED:
+        return message, None
+    code, _, snapshot = (message or "").partition(" ")
+    if code == PRUNE_FAILED and SNAPSHOT_ID_RE.fullmatch(snapshot):
+        return code, snapshot
+    return None, None
 
 VAULT_CHECK_COMMAND = (
     "{ python3 -c 'import sys; from pathlib import Path; from exomem.vault import _is_vault; "

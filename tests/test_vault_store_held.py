@@ -20,10 +20,10 @@ from test_vault_store_migration import ALPHA, DIAGRAM, migrate_apply, vault  # n
 from test_vault_store_read_write import put, rows, stored, writer  # noqa: F401
 from test_vault_store_write_path import commits_since
 
-from exomem import state_paths
-from exomem.cli_ops import OpError
-from exomem.curation import MAX_WHY_CHARS
-from exomem.vault_store import held, projector, read, write
+from evermatter import state_paths
+from evermatter.cli_ops import OpError
+from evermatter.curation import MAX_WHY_CHARS
+from evermatter.vault_store import held, projector, read, write
 
 EXOMEM = b"---\ntitle: Alpha\ntype: note\n---\n# Alpha\n\nThe page that Evermatter changed.\n"
 MINE = b"---\ntitle: Alpha\ntype: note\n---\n# Alpha\n\nThe edit that a person made in the file.\n"
@@ -460,3 +460,29 @@ def test_after_keep_store_on_a_deleted_file_the_projector_writes_the_page_back(s
     assert (report.projected, report.held) == (1, 0)
     assert (stored / ALPHA).read_bytes() == EXOMEM
     assert held.list_held(stored) == [] and queue(stored) == []
+
+
+@pytest.mark.parametrize("choice", [held.KEEP_MINE, held.KEEP_STORE])
+def test_the_owner_resolves_a_held_edit_of_the_tie_table(stored, writer, choice):
+    """A held tie table that only the registry door may write would stay held for good."""
+    from evermatter import vocabulary_topics
+
+    tie_table = vocabulary_topics.registry_path(stored).relative_to(stored).as_posix()
+    ours = b"schema_version: 1\nentries: {}\n"
+    theirs = b"schema_version: 1\nentries: {}\n# a hand edit\n"
+    base = write.commit(writer, put(tie_table, b"schema_version: 1\n")).revision
+    revision = write.commit(writer, put(tie_table, ours)).revision
+    (stored / tie_table).write_bytes(theirs)
+    with writer.handle.transaction() as tx:
+        tx.execute(
+            "INSERT INTO store_held(path, kind, base_revision, store_revision, sha256, body, detected_at) "
+            "VALUES (?, 'edit', ?, ?, ?, ?, '2026-11-09T09:00:00Z')",
+            (tie_table, base, revision, digest(theirs), theirs),
+        )
+    (item,) = held.list_held(stored)
+
+    held.resolve_held(stored, tie_table, choice, why=WHY, seen=item.item_version, writer=writer)
+
+    assert held.list_held(stored) == []
+    kept = theirs if choice == held.KEEP_MINE else ours
+    assert rows(stored, "SELECT body FROM store_pages WHERE path = ?", tie_table) == [(kept,)]

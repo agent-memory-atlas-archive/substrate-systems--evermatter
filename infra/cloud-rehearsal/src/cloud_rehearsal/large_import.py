@@ -48,6 +48,8 @@ SEED = "exomem-large-import-v1"
 # this is the largest pool that disk can carry (a pool of 95 GiB serves a volume of 17 GiB).
 MAX_POOL_GIB = 95
 SAMPLE_SECONDS = 10
+IMPORT_JOB_PHASE = "transfer"
+IMPORT_JOB_SAMPLE_SECONDS = 0.5
 DRAIN_POLLS, DRAIN_SECONDS, DRAIN_TIMEOUT = 3, 15, 900
 INDEX_LAPS = {"notes": 1, "media": 3}
 GATEWAY_REQUIRED = "CLOUD_GATEWAY_REQUIRED"  # the cell's documented refusal of a control-plane tool
@@ -74,19 +76,19 @@ CELL_COLLECTION = {"notes": "Imported notes", "media": "Imported media"}
 # The product values that the fixture and the volume are sized from: the adoption ceiling, then the import reserve
 # (the free space that a rebuild and an import leave to canonical writes). Both come from the product, never restated here.
 LIMITS_SCRIPT = """import os
-from exomem import client_artifacts, cloud_cell, cloud_import
+from evermatter import client_artifacts, cloud_cell, cloud_import
 os.environ[cloud_cell.CLOUD_MODE_ENV] = '1'
 print(client_artifacts.adoption_ceiling())
 print(cloud_import.reserve_bytes_from_env())
 """
 POD_LIMITS_SCRIPT = """import json
-from exomem import client_artifacts, cloud_import
+from evermatter import client_artifacts, cloud_import
 print(json.dumps([client_artifacts.adoption_ceiling(), cloud_import.reserve_bytes_from_env()]))
 """
 RECEIPT_SCRIPT = """import json, sys
 from pathlib import Path
-from exomem import import_stage
-from exomem.state_paths import vault_state_dir
+from evermatter import import_stage
+from evermatter.state_paths import vault_state_dir
 vault = Path('/data/vault')
 receipt = json.loads((vault_state_dir(vault) / 'cloud-imports' / (sys.argv[1] + '.json')).read_text())
 print(json.dumps({'proof': import_stage.CLOUD_PROOF, 'members': receipt['members'], 'result': receipt.get('result')}))
@@ -109,7 +111,7 @@ print(json.dumps(found))
 STAGE_GONE_SCRIPT = "import json, os, sys; print(json.dumps(not os.path.exists('/data/vault/_Imports/' + sys.argv[1])))"
 INDEX_SCRIPT = """import json, sys, time
 from pathlib import Path
-from exomem import adoption_plan
+from evermatter import adoption_plan
 root = Path('/data/vault')
 laps, index = [], []
 for _ in range(int(sys.argv[1])):
@@ -124,7 +126,7 @@ print(json.dumps({'laps': laps, 'entries': len(index), 'sources': sources}))
 # The cell's mutation journal, one row per mutation attempt: how many rows it holds and how many refused writes
 # (`MUTATION_BUSY`) it recorded, by command. The row names no cause (`holder_overdue`); the agent's own refusals do.
 REFUSAL_SCRIPT = """import json, os
-from exomem import mutation_journal
+from evermatter import mutation_journal
 busy, rows, inode = {}, 0, None
 try:
     with open(mutation_journal.journal_path(), encoding='utf-8') as handle:
@@ -147,7 +149,7 @@ print(json.dumps({'rows': rows, 'busy_by_command': busy, 'inode': inode}))
 # read says why and the rest still prints.
 HANG_SCRIPT = """import json
 from pathlib import Path
-from exomem import mutation_journal, mutation_lock, writer_lease
+from evermatter import mutation_journal, mutation_lock, writer_lease
 found = {'boundary': None, 'journal_tail': None}
 try:
     state_dir = writer_lease.LeaseConfig.from_env().state_dir
@@ -168,7 +170,7 @@ print(json.dumps(found, default=str))
 # line that is not whole yet (the ledger is being appended to), gives None or is skipped. The ledger keeps a bounded
 # number of rows, so reading the whole live file is cheap.
 LEDGER_SCRIPT = """import json
-from exomem import call_ledger
+from evermatter import call_ledger
 head, rows = 0, []
 try:
     with open(call_ledger.ledger_path(), encoding='utf-8') as handle:
@@ -189,7 +191,7 @@ print(json.dumps({'head': head, 'rows': rows}))
 # The queues that hold files still to be indexed. A reading that fails is None, never 0.
 DRAIN_SCRIPT = """import json
 from pathlib import Path
-from exomem import deferred_index
+from evermatter import deferred_index
 vault = Path('/data/vault')
 counts = {}
 for name in ('status', 'full_status', 'graph_status'):
@@ -293,10 +295,10 @@ print(json.dumps({'memory_current': current, 'memory_anon': anon, 'memory_peak':
                   'io_pressure_full_usec': io_pressure.get('full'), 'io_read_bytes': io_read, 'io_write_bytes': io_write,
                   'volume_total': total, 'volume_used': used, 'ready': ready, 'threads': threads}))
 """
-# The last bytes of each file in the cell's log folder (EXOMEM_LOG_DIR, set by the cell's manifest), compressed
+# The last bytes of each file in the cell's log folder (EVERMATTER_LOG_DIR or the earlier EXOMEM_LOG_DIR, set by the cell's manifest), compressed
 # and encoded so that any byte survives the text channel of `kubectl exec`.
 APP_LOG_SCRIPT = """import base64, gzip, json, os, sys
-root = os.environ.get('EXOMEM_LOG_DIR') or '/tmp/exomem-logs'
+root = os.environ.get('EVERMATTER_LOG_DIR') or os.environ.get('EXOMEM_LOG_DIR') or '/tmp/exomem-logs'
 found = {}
 for name in sorted(os.listdir(root)):
     full = os.path.join(root, name)
@@ -768,15 +770,37 @@ def read_cell(ctx: Context) -> dict[str, Any] | None:
     return json.loads(result.stdout)
 
 
+def read_import_job_volume(ctx: Context) -> dict[str, Any] | None:
+    """Use the same filesystem reading while the import Job holds the cell's claim."""
+    from cellctl.manifests import JOB_KIND_LABEL
+
+    from .drill import FILESYSTEM_USE
+
+    namespace = namespace_name(ctx.a.cell_id)
+    pods = ctx.kube_json("get", "pods", "--namespace", namespace, "--selector", f"{JOB_KIND_LABEL}=import")["items"]
+    for pod in pods:
+        # The controller's job_name ends with the C5 phase. Prepare and cleanup use the same label and container name.
+        owner = next((ref["name"] for ref in pod["metadata"].get("ownerReferences", [])
+                      if ref["kind"] == "Job" and ref["name"].endswith("-import")), None)
+        containers = pod.get("status", {}).get("containerStatuses") or []
+        if owner is None or not any(item["name"] == "import" and "running" in item.get("state", {}) for item in containers):
+            continue
+        result = ctx.kubectl("exec", "--namespace", namespace, pod["metadata"]["name"],
+                             "--container", "import", "--", "python3", "-c", FILESYSTEM_USE)
+        used, total = map(int, result.stdout.split())
+        return {"volume_used": used, "volume_total": total, "volume_reader": "import_job", "import_job": owner}
+    return None
+
+
 class Sampler:
     """Reads the volume, the cell's memory and the runner's disk every few seconds, labelled by phase.
 
-    Each peak is a lower bound: the true peak can fall between two ticks, and no tick reads the cell
-    while an import or discard Job holds its volume.
+    Each peak is a lower bound: the true peak can fall between two ticks or during a gap without a reader.
     """
 
-    def __init__(self, ctx: Context, plan: LargeImportPlan) -> None:
-        self.ctx, self.plan = ctx, plan
+    def __init__(self, ctx: Context, *, node: drill_cluster.Agent | None = None, sample_import_job: bool = False) -> None:
+        self.ctx, self.node = ctx, node
+        self.sample_import_job = sample_import_job
         self.label = "setup"
         self.rows: list[dict[str, Any]] = []
         self._stop = asyncio.Event()
@@ -785,13 +809,21 @@ class Sampler:
     def read(self) -> dict[str, Any]:
         row: dict[str, Any] = {"at": round(time.monotonic() - self._started, 1), "label": self.label,
                                "runner_free": shutil.disk_usage(self.ctx.stack.workdir).free}
-        try:
-            row.update(read_cell(self.ctx) or {})
-        except Exception as error:  # noqa: BLE001 - an unread tick stays unknown
-            row["cell_error"] = type(error).__name__
-        if self.plan.node is not None:
+        if self.sample_import_job and row["label"] == IMPORT_JOB_PHASE:
             try:
-                row.update(thin_usage(self.plan.node))
+                row.update(read_import_job_volume(self.ctx) or {})
+            except Exception as error:  # noqa: BLE001 - the Job can exit between listing and exec
+                row["job_error"] = type(error).__name__
+        else:
+            try:
+                row.update(read_cell(self.ctx) or {})
+            except Exception as error:  # noqa: BLE001 - an unread tick stays unknown
+                row["cell_error"] = type(error).__name__
+            if self.sample_import_job and row.get("volume_used") is not None:
+                row["volume_reader"] = "runtime"
+        if self.node is not None:
+            try:
+                row.update(thin_usage(self.node))
             except Exception as error:  # noqa: BLE001 - an unread tick stays unknown
                 row["lvm_error"] = type(error).__name__
         return row
@@ -799,8 +831,9 @@ class Sampler:
     async def run(self) -> None:
         while not self._stop.is_set():
             self.rows.append(await asyncio.to_thread(self.read))
+            interval = IMPORT_JOB_SAMPLE_SECONDS if self.sample_import_job and self.label == IMPORT_JOB_PHASE else SAMPLE_SECONDS
             with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._stop.wait(), SAMPLE_SECONDS)
+                await asyncio.wait_for(self._stop.wait(), interval)
 
     async def stop(self, task: asyncio.Task) -> None:
         self._stop.set()
@@ -1286,10 +1319,10 @@ async def discard(ctx: Context, agent: Agent, plan: LargeImportPlan, folder: Fol
     return leftover, [] if gone is True else ["the stage folder is still in the vault after the discard"]
 
 
-async def wait_index(ctx: Context, plan: LargeImportPlan) -> dict[str, Any]:
-    """Wait until every index queue has been empty on three readings. Reported, never a pass criterion."""
+async def wait_index(ctx: Context, *, deadline: float | None = None) -> dict[str, Any]:
+    """Report whether every index queue was empty on three successive readings before the deadline."""
     started = time.monotonic()
-    deadline = min(started + DRAIN_TIMEOUT, plan.deadline)
+    deadline = min(started + DRAIN_TIMEOUT, deadline) if deadline is not None else started + DRAIN_TIMEOUT
     polls: list[dict[str, int | None]] = []
     while True:
         try:
@@ -1365,7 +1398,7 @@ async def run_folder(ctx: Context, agent: Agent, plan: LargeImportPlan, out: dic
         leftover, criteria["discarded"] = await discard(ctx, agent, plan, folder)
     criteria["residual"] = fixture.check_residual(folder.entries, folder.residual) + leftover
     with phase("index_drain"):
-        folder.report["index_queues"] = await wait_index(ctx, plan)
+        folder.report["index_queues"] = await wait_index(ctx, deadline=plan.deadline)
     await asyncio.to_thread(enospc_count, ctx, space)
     folder.report["pod_after_index"] = await asyncio.to_thread(pod_health, ctx)
     with phase("source_check"):
@@ -1511,7 +1544,7 @@ async def _stage_body(ctx: Context, plan: LargeImportPlan) -> None:
     if in_cell != [plan.ceiling, plan.reserve]:
         raise RuntimeError(f"the cell's adoption ceiling and import reserve are {in_cell}, "
                            f"the fixture and the volume were sized for {[plan.ceiling, plan.reserve]}")
-    agent, sampler = Agent(ctx.a.client, plan), Sampler(ctx, plan)
+    agent, sampler = Agent(ctx.a.client, plan), Sampler(ctx, node=plan.node)
     task = asyncio.create_task(sampler.run())
     space: dict[str, int] = {}
     folders: dict[str, dict[str, list[str]] | None] = {"notes": None, "media": None}

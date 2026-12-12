@@ -13,9 +13,9 @@ from test_activate_context_maps import _activate
 from test_context_catalogue import _built, _page
 from test_governance_egress import write_rule, write_scope
 
-from exomem import context_task, epistemic_graph, find, lexstore
-from exomem._hooks import exomem_retrieve_nudge as hook
-from exomem.governance import egress
+from evermatter import context_task, epistemic_graph, find, lexstore, memory_refs
+from evermatter._hooks import evermatter_retrieve_nudge as hook
+from evermatter.governance import egress
 
 TURN = "Inspect the optical alignment before the workshop"
 LEAD_BODY = "Optical alignment workshop: the calibration appointment remains undecided.\n"
@@ -28,9 +28,9 @@ def _linked(vault: Path, name: str, *, frontmatter: str = "") -> str:
 
 
 def _discover_packet(vault: Path, monkeypatch: pytest.MonkeyPatch, *, max_chars: int = 8000, turn_slice: str = "off") -> dict:
-    monkeypatch.setenv("EXOMEM_ACTIVATION_PACKET", "maps")
+    monkeypatch.setenv("EVERMATTER_ACTIVATION_PACKET", "maps")
     # The turn slice drops a lead it already carries; with it off, the task context shows discovery itself.
-    monkeypatch.setenv("EXOMEM_ACTIVATION_TURN_SLICE", turn_slice)
+    monkeypatch.setenv("EVERMATTER_ACTIVATION_TURN_SLICE", turn_slice)
     _built(vault).close()
     lexstore.ensure_fresh(vault)
     return _activate(vault, turn=TURN, max_chars=max_chars)
@@ -65,7 +65,7 @@ def test_a_lead_lists_typed_links_first_and_adds_no_neighbour_as_a_lead(vault: P
         (link["relation"], link["direction"], link["target_ref"], link["title"], link["tier"])
         for link in links
     ] == [
-        ("evidenced_by", "outbound", f"exomem://memory/{REPORT_ID}", "calibration-report", 1),
+        ("evidenced_by", "outbound", memory_refs.memory_ref(REPORT_ID), "calibration-report", 1),
         ("links_to", "outbound", plain, "site-notes", 3),
         ("links_to", "inbound", "Knowledge Base/Notes/Insights/inbound-note.md", "inbound-note", 3),
     ]
@@ -80,6 +80,30 @@ def test_a_lead_lists_typed_links_first_and_adds_no_neighbour_as_a_lead(vault: P
     assert all("graph" not in item["origins"] for item in task["candidates"])
 
 
+def test_a_lead_lists_an_ended_relation_last_and_marks_it_as_history(vault: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The ended relation is authored first and still comes after the current one; only it says it ended."""
+    former = _linked(vault, "former-relative")
+    current = _linked(vault, "current-relative")
+    lead = _page(vault, "alignment-visit", body=(
+        f"{LEAD_BODY}\n"
+        f"## Claim\n\n- id: former\n- relations: kin_of: [[{former.removesuffix('.md')}]]\n- until: 2020-06-30\n\n"
+        "The visit lead was a relative of the former contact.\n\n"
+        f"## Claim\n\n- id: current\n- relations: kin_of: [[{current.removesuffix('.md')}]]\n\n"
+        "The visit lead is a relative of the current contact.\n"
+    ))
+    monkeypatch.setattr(
+        find, "borrow_query_resolver",
+        lambda root, visible=None, **kwargs: find._get_query_resolver(root),
+    )
+
+    links = _lead(_discover(vault, monkeypatch), lead)["links"]
+
+    assert [(link["relation"], link["target_ref"], link.get("history", False)) for link in links] == [
+        ("kin_of", current, False),
+        ("kin_of", former, True),
+    ]
+
+
 def test_a_lead_with_more_links_than_five_counts_the_rest(vault: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """A heavily linked page lists five links and says how many it left out, never a silent cut."""
     targets = [_linked(vault, f"reference-{index}") for index in range(7)]
@@ -89,6 +113,25 @@ def test_a_lead_with_more_links_than_five_counts_the_rest(vault: Path, monkeypat
     assert len(item["links"]) == 5
     assert item["links_omitted"] == 2
     assert {link["target_ref"] for link in item["links"]} <= set(targets)
+
+
+def test_a_lead_naming_more_entities_than_the_graph_reads_says_its_count_is_a_floor(
+    vault: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The graph reads a bounded share of a lead's mentions, so the links left out count only those it read.
+    The count read as exact; the lead now says more exist, and the hook line says so too."""
+    titles = [f"Calibration Rig {number:02}" for number in range(22)]
+    for title in titles:
+        entity = vault / f"Knowledge Base/Entities/Libraries/{title}.md"
+        entity.parent.mkdir(parents=True, exist_ok=True)
+        entity.write_text(f"---\ntitle: {title}\ntype: entity\nentity_type: library\nstatus: active\n---\n", encoding="utf-8")
+    lead = _page(vault, "alignment-visit", body=f"{LEAD_BODY}\nThe visit checks {', '.join(titles)}.\n")
+    packet = _discover_packet(vault, monkeypatch)
+    item = _lead(packet["task_context"], lead)
+    assert (len(item["links"]), item["links_omitted"], item.get("links_truncated")) == (5, 15, True)
+    lines = hook._format_map_with_slice(packet, 8000, "")[0].splitlines()
+    position = next(index for index, line in enumerate(lines) if line.startswith("- task lead:") and lead in line)
+    assert lines[position + 1].endswith("(+15 or more)")
 
 
 def test_links_spend_only_the_allowance_that_every_lead_leaves(vault: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -127,7 +170,7 @@ def test_a_link_to_a_page_the_caller_may_not_see_is_not_listed(vault: Path, monk
 def test_source_access_narrowed_after_task_compilation_withholds_the_old_packet(
     vault: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("EXOMEM_ACTIVATION_RELEASED_CORPUS_TASKS", "on")
+    monkeypatch.setenv("EVERMATTER_ACTIVATION_RELEASED_CORPUS_TASKS", "on")
     target = _linked(vault, "calibration-report")
     lead = _page(vault, "alignment-visit", body=f"{LEAD_BODY}\n- [[{target.removesuffix('.md')}]]\n")
     pin = context_task.pin
@@ -183,7 +226,7 @@ def test_the_hook_renders_the_links_of_a_served_lead_under_its_lead_line(vault: 
     lines = hook._format_map_with_slice(packet, 8000, "")[0].splitlines()
     position = next(index for index, line in enumerate(lines) if line.startswith("- task lead:") and lead in line)
     assert lines[position + 1] == (
-        f'  links: "calibration-report" [exomem://memory/{REPORT_ID}]: evidenced_by (outbound): {UNRELATED.strip()}; '
+        f'  links: "calibration-report" [{memory_refs.memory_ref(REPORT_ID)}]: evidenced_by (outbound): {UNRELATED.strip()}; '
         f'"site-notes" [{plain}]: links_to (outbound): {UNRELATED.strip()}'
     )
     # One advice line is served once for a block that lists any link.

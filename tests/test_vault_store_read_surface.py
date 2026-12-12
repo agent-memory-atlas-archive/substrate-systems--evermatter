@@ -34,7 +34,7 @@ from test_vault_store_graph_readers import (
 from test_vault_store_migration import build_indexes, migrate_apply, vault  # noqa: F401
 from test_vault_store_readers import EXTERNAL, SENTINEL, restrict_external
 
-from exomem import (
+from evermatter import (
     attention,
     commands,
     curation,
@@ -50,14 +50,16 @@ from exomem import (
     temporal,
     working_set_runtime,
 )
-from exomem import vault as vaults
-from exomem.cli_ops import OpError
-from exomem.collection_store import import_modes
-from exomem.collection_store.connection import CollectionStoreError
-from exomem.governance import egress, operations
-from exomem.governance.principal import request_scope
-from exomem.vault_store import mode, ownership, read
-from exomem.writer_lease import invoke_command
+from evermatter import vault as vaults
+from evermatter.cli_ops import OpError
+from evermatter.collection_store import import_modes
+from evermatter.collection_store.connection import CollectionStoreError
+from evermatter.collection_store.import_operation import OPERATION as IMPORT_OPERATION
+from evermatter.governance import egress, operations
+from evermatter.governance.principal import request_scope
+from evermatter.governance.transaction import GovernanceError
+from evermatter.vault_store import mode, ownership, read
+from evermatter.writer_lease import invoke_command
 
 pytestmark = pytest.mark.timeout(180)
 
@@ -147,6 +149,7 @@ SAMPLES = {
     "schema_memory:census": {"operation": "census", "subject": "relations"},
     "schema_memory:propose": {"operation": "propose", "subject": "categories", "proposal": {}},
     "schema_memory:history": {"operation": "history", "subject": "context-roles"},
+    "schema_memory:preview-binding": {"operation": "preview-binding", "target": "https://example.com/acme/lantern.git"},
     "record_memory:describe": {"action": "describe"},
     "record_memory:validate": {
         "action": "validate", "manifest_path": "Knowledge Base/Records/Harbour/_collection.md",
@@ -225,6 +228,8 @@ SAMPLES = {
     "maintain_memory:capture-metadata": {"mode": "capture-metadata"},
     "maintain_memory:convert-originals": {"mode": "convert-originals"},
     "maintain_memory:markdown-originals": {"mode": "markdown-originals"},
+    "maintain_memory:rewrite-identity": {"mode": "rewrite-identity"},
+    "maintain_memory:rollback-identity": {"mode": "rollback-identity"},
     "maintain_memory:maintenance-job": {"mode": "maintenance-job"},
     "maintain_memory:structured-files": {"mode": "structured-files", "collection": DATASET},
     "maintain_memory:tag-variants": {"mode": "tag-variants"},
@@ -474,8 +479,8 @@ def answer(command, root, arguments, source_schema, *, store=False):
     injected = (root, source_schema) if command.needs_schema else (root,)
     try:
         value = invoke_command(command, *injected, **arguments)
-    # A store refusal carries a stable code, as a protocol error does.
-    except (ValueError, OpError, CollectionStoreError) as error:
+    # A store refusal carries a stable code, as a protocol error and a governance refusal do.
+    except (ValueError, OpError, CollectionStoreError, GovernanceError) as error:
         return {"refusal": type(error).__name__, "reason": str(error)}
     except Exception as error:
         if not store:
@@ -577,15 +582,15 @@ def prepare_sample(root, monkeypatch, request, sample):
         monkeypatch.setattr(egress, "emit_boundary_receipt", lambda _collector: None)
     if sample == "maintain_memory:convert-originals":
         # Its preview refuses where the launcher cannot start a conversion; this sample proves its inventory read.
-        from exomem import artifact_lifecycle
+        from evermatter import artifact_lifecycle
         monkeypatch.setattr(artifact_lifecycle, "_supported", frozenset(artifact_lifecycle.LIFECYCLE_IDS))
     if sample == "schema_memory:census":
-        from exomem import relation_census
+        from evermatter import relation_census
         monkeypatch.setattr(relation_census, "_cohort_now", lambda: datetime(2026, 1, 1, tzinfo=UTC))
     if sample == "maintain_memory:fix":
         # The fix plan backfills a missing date with today, and its audit ages sources from today.
         # Both answers read one today, so a run that crosses midnight compares them.
-        from exomem import audit, audit_fix
+        from evermatter import audit, audit_fix
 
         today = dt.date.today()
 
@@ -633,6 +638,11 @@ def prepare_sample(root, monkeypatch, request, sample):
     command = READ_INVOCATIONS[sample]
     assert commands.invocation_is_read_only(command, arguments)
     return command, arguments, source_schema
+
+
+#: The violation of a read that reads a protected table of the store outside a governed or trusted view (D9,
+#: `store_guard`).
+PROTECTED_READ = "protected read outside a governed or trusted view"
 
 
 #: Each registered read that still breaks the store-mode read contract, why, and the only violations
@@ -699,6 +709,31 @@ def test_each_registered_read_uses_the_store(vault, monkeypatch, record_property
                 with scope():
                     before[caller] = comparable(answer(command, vault, arguments, source_schema), inbound_links=links)
     expected = copy.deepcopy(before)
+    # These store-mode refusals are named in the governance-kernel delta. The owner and every other response
+    # still use the file-mode baseline, and all samples must pass the same store access checks.
+    if sample in ("govern_memory:explain", "govern_memory:simulate"):
+        expected["external"] = {"refusal": "GovernanceError", "reason": "INVALID_INSPECTION_PATH: path must be canonical"}
+    elif sample in (
+        "maintain_memory:fix",
+        "maintain_memory:backfill-ids",
+        "maintain_memory:rewrite-identity",
+        "maintain_memory:rollback-identity",
+    ):
+        expected["external"] = {"available": False, "reason": "audience_restricted"}
+    elif sample == "adopt_vault:scan-only":
+        expected["external"]["semantic_census"] = {"available": False, "reason": "audience_restricted"}
+    if sample in ("overview", "adopt_vault:scan-only"):
+        external = expected["external"]
+        structure = external if sample == "overview" else external["overview"]
+        # This fixture fits in the whole file-mode tree. Its displayed rows give
+        # the folders with admitted files, without counting empty directories.
+        assert all(row["children_omitted"] == 0 for row in structure["tree"])
+        shown = [row for row in structure["tree"] if row["files_recursive"]]
+        structure["skipped"]["dirs"] = []
+        structure["totals"]["dirs"] = sum(bool(row["path"]) for row in shown)
+        structure["totals"]["max_depth_seen"] = max((row["depth"] for row in shown), default=0)
+        if sample == "adopt_vault:scan-only":
+            external["summary"]["totals"] = copy.deepcopy(structure["totals"])
     if sample == "observe_memory:supersede":
         # The store preview binds a stored relationship to its transition token.
         for caller, scope in callers.items():
@@ -729,6 +764,14 @@ def test_each_registered_read_uses_the_store(vault, monkeypatch, record_property
         for value in expected.values():
             if value.get("graph_generation") is not None:
                 value["graph_generation"] = revision
+    if sample == "maintain_memory:collections-store":
+        # A store-mode preview adds the served import's state, empty here, and names the service route, not the CLI it refuses.
+        owner = expected["owner"]
+        file_route = "ask the running service, or run `evermatter collections migrate --dry-run` on the host"
+        assert file_route in owner["outcome"], owner
+        owner["outcome"] = owner["outcome"].replace(
+            file_route, f"call `inspect_memory` with operation `{IMPORT_OPERATION}` on the running service")
+        owner.update(plan_id=None, pending_import=None, import_gaps=[])
     if sample == "review_memory:held":
         # Only a store-mode vault keeps a held queue; file mode answers that it has none.
         for value in expected.values():
@@ -746,7 +789,7 @@ def test_each_registered_read_uses_the_store(vault, monkeypatch, record_property
 
     if sample == "maintain_memory:tag-variants":
         # Tags remain canonical store facts when ordinary lexical retrieval uses its Python rung.
-        monkeypatch.setenv("EXOMEM_LEXICAL_BACKEND", "python")
+        monkeypatch.setenv("EVERMATTER_LEXICAL_BACKEND", "python")
     observations = []
     for damage in ("deleted", "poisoned"):
         for relative in owned:
@@ -780,6 +823,8 @@ def test_each_registered_read_uses_the_store(vault, monkeypatch, record_property
                 violations.append("file-mode machinery")
             if events["checkpoints"]:
                 violations.append("file-mode graph checkpoint read")
+            if events["protected_reads"]:
+                violations.append(PROTECTED_READ)
             observations.append({
                 "caller": caller, "damage": damage, "violations": violations,
                 "events": events, "file_answer": before[caller], "expected_answer": expected[caller],

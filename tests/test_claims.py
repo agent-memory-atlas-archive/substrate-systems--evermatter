@@ -19,14 +19,16 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from exomem import (
+from evermatter import (
     claims,
     corpus_aware,
     embeddings,
+    entity_types,
+    note_types,
     recall_space,
     sidecar_store,
 )
-from exomem import (
+from evermatter import (
     find as find_module,
 )
 
@@ -89,6 +91,38 @@ def test_extract_decision_uses_decision_section() -> None:
     assert "Needed a model." not in out
 
 
+def test_extract_child_of_decision_keeps_its_conclusion_under_decision(vault: Path) -> None:
+    """A promoted child of `decision` inherits its claim sections, so the conclusion stays under `## Decision`."""
+    entity_types.save_registry(
+        vault,
+        {
+            "schema_version": 1,
+            "entity_types": {
+                "design-decision": {
+                    "folder": "DesignDecisions",
+                    "label": "Design decision",
+                    "aliases": [],
+                    "capture_guidance": "A design decision.",
+                    "parent": "decision",
+                }
+            },
+        },
+        expected_hash=None,
+        observed_ids=(),
+    )
+    # `## Conclusion` outranks `## Decision` in the type-agnostic scan, so only the inherited sections pick Decision.
+    body = "# Adopt bge\n\n## Conclusion\n\nA side remark.\n\n## Decision\n\nUse bge-base for retrieval.\n"
+    out = claims.extract_claim_text(
+        "Adopt bge",
+        body,
+        page_type="entity",
+        entity_type="design-decision",
+        basis=note_types.Basis(vault),
+    )
+    assert "Use bge-base for retrieval." in out
+    assert "A side remark." not in out
+
+
 def test_extract_type_agnostic_scan_finds_claim_when_type_unknown() -> None:
     # A write-time draft: only title+body in hand (page_type=None) → union scan.
     body = "# X\n\n## Claim\n\nThe asserted thing.\n"
@@ -136,12 +170,12 @@ def test_checksum_stable_and_changes() -> None:
 
 
 def test_claim_level_gate_default_off(monkeypatch) -> None:
-    monkeypatch.delenv("EXOMEM_CLAIM_LEVEL", raising=False)
+    monkeypatch.delenv("EVERMATTER_CLAIM_LEVEL", raising=False)
     assert claims.claim_level_enabled() is False
 
 
 def test_claim_level_gate_on(monkeypatch) -> None:
-    monkeypatch.setenv("EXOMEM_CLAIM_LEVEL", "1")
+    monkeypatch.setenv("EVERMATTER_CLAIM_LEVEL", "1")
     assert claims.claim_level_enabled() is True
 
 
@@ -175,8 +209,8 @@ def _seed_claim_md(
 
 @pytest.fixture
 def _claims_on(monkeypatch):
-    monkeypatch.setenv("EXOMEM_CLAIM_LEVEL", "1")
-    monkeypatch.delenv("EXOMEM_DISABLE_EMBEDDINGS", raising=False)
+    monkeypatch.setenv("EVERMATTER_CLAIM_LEVEL", "1")
+    monkeypatch.delenv("EVERMATTER_DISABLE_EMBEDDINGS", raising=False)
     monkeypatch.setattr(embeddings, "embed_texts", _fake_embed)
     claims.clear_claim_indexes()
 
@@ -198,8 +232,8 @@ def test_sidecar_upsert_get_and_all(vault: Path) -> None:
 
 
 def test_upsert_claims_after_write_noop_when_gate_off(vault: Path, monkeypatch) -> None:
-    monkeypatch.delenv("EXOMEM_CLAIM_LEVEL", raising=False)
-    monkeypatch.delenv("EXOMEM_DISABLE_EMBEDDINGS", raising=False)
+    monkeypatch.delenv("EVERMATTER_CLAIM_LEVEL", raising=False)
+    monkeypatch.delenv("EVERMATTER_DISABLE_EMBEDDINGS", raising=False)
     _seed_claim_md(vault, "Notes/Insights/g.md", type_="insight", h1="G", claim="A claim.")
     find_module.clear_cache()
     claims.clear_claim_indexes()
@@ -220,7 +254,7 @@ def test_upsert_claims_incremental_skips_unchanged(vault: Path, _claims_on) -> N
         calls["n"] += 1
         return real(texts, is_query=is_query)
 
-    import exomem.embeddings as emod
+    import evermatter.embeddings as emod
     orig = emod.embed_texts
     emod.embed_texts = _spy
     try:
@@ -246,6 +280,101 @@ def test_upsert_claims_incremental_skips_unchanged(vault: Path, _claims_on) -> N
         emod.embed_texts = orig
 
 
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda vault, paths: claims.upsert_claims_after_write(vault, paths),
+        lambda vault, paths: claims.ClaimIndex(vault).rebuild_all(),
+    ],
+    ids=["after-write", "rebuild"],
+)
+def test_a_claim_build_loads_entity_types_once_whatever_its_page_count(
+    vault: Path, _claims_on, monkeypatch, build
+) -> None:
+    """Each entity page reads its claim sections from the registry the build loaded, never its own load."""
+    loads = []
+    real_load = entity_types.load_entity_types
+    monkeypatch.setattr(
+        entity_types, "load_entity_types", lambda *a, **k: loads.append(1) or real_load(*a, **k)
+    )
+
+    def loads_for(names: list[str]) -> int:
+        paths = [
+            vault / _seed_claim_md(
+                vault, f"Decisions/{name}.md", type_="entity", h1=name, claim=f"Pick {name}.",
+                section="Decision", entity_type="decision",
+            )
+            for name in names
+        ]
+        find_module.clear_cache()
+        claims.clear_claim_indexes()
+        loads.clear()
+        build(vault, paths)
+        return len(loads)
+
+    one_page = loads_for(["lantern"])
+    four_pages = loads_for(["lantern", "harbour", "meadow", "quarry"])
+    assert claims.get_claim_index(vault).checksums().keys() >= {
+        f"Knowledge Base/Decisions/{name}.md" for name in ("harbour", "meadow", "quarry")
+    }
+    assert four_pages == one_page
+
+
+def test_only_a_claim_section_edit_changes_the_claim_identity(vault: Path) -> None:
+    """A cue-noun edit picks no claim, so it keeps the claim store complete; a claim-section edit does not."""
+
+    def save(**attributes) -> None:
+        row = {
+            "folder": "DesignDecisions",
+            "label": "Design decision",
+            "aliases": [],
+            "capture_guidance": "A design decision.",
+            "parent": "decision",
+            **attributes,
+        }
+        current = entity_types.load_entity_types(vault)
+        entity_types.save_registry(
+            vault,
+            {"schema_version": 1, "entity_types": {"design-decision": row}},
+            expected_hash=current.extension_hash if current.extensions else None,
+            observed_ids=(),
+        )
+
+    save(cue_nouns=["ruling"])
+    before = claims.claim_identity(vault)
+    save(cue_nouns=["ruling", "verdict"])
+    assert claims.claim_identity(vault) == before
+    save(cue_nouns=["ruling", "verdict"], claim_sections=["rationale"])
+    assert claims.claim_identity(vault) != before
+
+
+def test_a_sectionless_entity_type_or_alias_keeps_the_claim_identity(vault: Path) -> None:
+    """A new type or alias that picks no claim section, which would otherwise rebuild and re-embed
+    every claim."""
+
+    def save(aliases: list[str]) -> None:
+        row = {
+            "folder": "FieldTeams",
+            "label": "Field team",
+            "aliases": aliases,
+            "capture_guidance": "A team that works on site.",
+            "parent": "organization",
+        }
+        current = entity_types.load_entity_types(vault)
+        entity_types.save_registry(
+            vault,
+            {"schema_version": 1, "entity_types": {"field-team": row}},
+            expected_hash=current.extension_hash if current.extensions else None,
+            observed_ids=(),
+        )
+
+    before = claims.claim_identity(vault)
+    save([])
+    assert claims.claim_identity(vault) == before
+    save(["crew"])
+    assert claims.claim_identity(vault) == before
+
+
 def test_upsert_claims_drops_non_compiled(vault: Path, _claims_on) -> None:
     # A raw source is not a compiled conclusion → no claim row.
     _seed_claim_md(vault, "Sources/Other/raw.md", type_="source", h1="Raw", claim="Just a capture.")
@@ -257,7 +386,7 @@ def test_upsert_claims_drops_non_compiled(vault: Path, _claims_on) -> None:
 
 def test_claim_text_for_page_live_extraction_fallback(vault: Path, monkeypatch) -> None:
     # No sidecar built → falls back to live extraction from the parsed page.
-    monkeypatch.setenv("EXOMEM_CLAIM_LEVEL", "1")
+    monkeypatch.setenv("EVERMATTER_CLAIM_LEVEL", "1")
     rel = _seed_claim_md(vault, "Notes/Insights/live.md", type_="insight", h1="Live", claim="Live extracted claim.")
     find_module.clear_cache()
     claims.clear_claim_indexes()
@@ -277,8 +406,8 @@ def test_detect_contradictions_attaches_no_polarity_even_when_gated(vault: Path,
     advisory is the overlap kind with no polarity clause — exactly as on the
     default path.
     """
-    monkeypatch.setenv("EXOMEM_CLAIM_LEVEL", "1")
-    monkeypatch.delenv("EXOMEM_DISABLE_EMBEDDINGS", raising=False)
+    monkeypatch.setenv("EVERMATTER_CLAIM_LEVEL", "1")
+    monkeypatch.delenv("EVERMATTER_DISABLE_EMBEDDINGS", raising=False)
     cand_rel = _seed_claim_md(
         vault, "Notes/Insights/caching.md", type_="insight",
         h1="Caching improves latency", claim="Caching improves latency.",
@@ -318,8 +447,8 @@ def test_write_path_carries_no_polarity_mechanism_at_all() -> None:
 
 
 def test_detect_contradictions_gate_off_stays_byte_identical(vault: Path, monkeypatch) -> None:
-    monkeypatch.delenv("EXOMEM_CLAIM_LEVEL", raising=False)
-    monkeypatch.delenv("EXOMEM_DISABLE_EMBEDDINGS", raising=False)
+    monkeypatch.delenv("EVERMATTER_CLAIM_LEVEL", raising=False)
+    monkeypatch.delenv("EVERMATTER_DISABLE_EMBEDDINGS", raising=False)
     cand_rel = _seed_claim_md(
         vault, "Notes/Insights/c2.md", type_="insight",
         h1="Caching improves latency", claim="Caching improves latency.",
@@ -609,8 +738,8 @@ def test_rebuild_all_builds_real_claim_vectors(vault: Path, monkeypatch) -> None
     pytest.importorskip("sentence_transformers")
     pytest.importorskip("torch")
 
-    monkeypatch.setenv("EXOMEM_CLAIM_LEVEL", "1")
-    monkeypatch.delenv("EXOMEM_DISABLE_EMBEDDINGS", raising=False)
+    monkeypatch.setenv("EVERMATTER_CLAIM_LEVEL", "1")
+    monkeypatch.delenv("EVERMATTER_DISABLE_EMBEDDINGS", raising=False)
     embeddings._IMPORT_FAILED = False
     claims.clear_claim_indexes()
     _seed_claim_md(vault, "Notes/Insights/real.md", type_="insight", h1="Real", claim="A real claim to embed.")

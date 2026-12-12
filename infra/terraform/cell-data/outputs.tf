@@ -28,13 +28,23 @@ output "key_custodian_application_key" {
   sensitive = true
 }
 
-output "cellctl_staging_application_key_id" {
-  value     = b2_application_key.cellctl_staging.application_key_id
+output "cellctl_staging_cells_application_key_id" {
+  value     = b2_application_key.cellctl_staging_cells.application_key_id
   sensitive = true
 }
 
-output "cellctl_staging_application_key" {
-  value     = b2_application_key.cellctl_staging.application_key
+output "cellctl_staging_cells_application_key" {
+  value     = b2_application_key.cellctl_staging_cells.application_key
+  sensitive = true
+}
+
+output "executor_staging_application_key_id" {
+  value     = b2_application_key.executor_staging.application_key_id
+  sensitive = true
+}
+
+output "executor_staging_application_key" {
+  value     = b2_application_key.executor_staging.application_key
   sensitive = true
 }
 
@@ -55,5 +65,15 @@ output "key_watcher_backup_list_application_key_id" {
 
 output "key_watcher_backup_list_application_key" {
   value     = b2_application_key.key_watcher_backup_list.application_key
+  sensitive = true
+}
+
+output "lock_extender_application_key_id" {
+  value     = b2_application_key.lock_extender.application_key_id
+  sensitive = true
+}
+
+output "lock_extender_application_key" {
+  value     = b2_application_key.lock_extender.application_key
   sensitive = true
 }

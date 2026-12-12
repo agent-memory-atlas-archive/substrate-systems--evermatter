@@ -20,12 +20,13 @@ import pytest
 from bootstrap_populated import CUSTOM_ENTITY_TYPES, populated_blocks, populated_root
 from budget_gate import check_budget
 
-from exomem import (
+from evermatter import (
     bootstrap_core,
     capabilities,
     commands,
     mutation_terminal,
     prominence,
+    request_budget,
     source_taxonomy,
     workflow_skills,
 )
@@ -43,15 +44,21 @@ CORE_HEADROOM_WARNING_BYTES = 512
 #: bytes), which the verdict registry requires: the payload teaches the shipped verdicts only.
 #: It was raised again to 5,400 for the ten governed unit-metadata keys and the `belief` kind
 #: that the language added (5,080 to 5,313 bytes): the contract names every key the parser reads.
+#: It was raised to 5,800 for the two date-precision keys with the line that names their values,
+#: and the owner-relation due-state family (5,313 to 5,673 bytes): both are keys the parser or
+#: the due-state projection reads, and the values come from the shipped pack.
 #: `authoring` was raised from 20,900 to 23,000 for the three ownership routes (about 1,150
 #: bytes, 20,8xx to 21,960): the served contract carries the test and the deferral rule the
 #: ownership question reads, so that no copy of the wording lives in code.
+#: It was raised again to 23,140 for the weak relations and the prose-link route that the served
+#: writing rules now teach beside the owner's-page rule (name-every-relation): a weak edge needs a
+#: reviewed preview.
 #: `routing` was raised from 12,500 to 12,600 for the `secrets` rule that tells an agent to keep
 #: identity, health and financial documents in full (12,551 bytes): it names what is kept beside
 #: what is not, so the exclusion never reads as a rule against identity numbers.
 SECTION_BYTE_CEILINGS = {
-    "authoring": 23_000,
-    "vocabulary": 11_900,
+    "authoring": 23_140,
+    "vocabulary": bootstrap_core.VOCABULARY_SECTION_MAX_BYTES,
     # Raised from 5,900 to 6,600 for the `grounding` block (about 640 bytes): the check-Records-
     # before-recommending rules the compact profile serves (speak-plainly-to-agents).
     "records_planning": 6_600,
@@ -60,7 +67,7 @@ SECTION_BYTE_CEILINGS = {
     "routing": 12_800,
     "adoption": 7_200,
     "envelope": 2_200,
-    "epistemics": 5_400,
+    "epistemics": 5_800,
     "diagnostics_reading": 2_200,
 }
 
@@ -78,8 +85,36 @@ def test_full_bootstrap_exposes_public_references_without_growing_compact(monkey
     assert full["references"]
     for name, url in full["references"].items():
         assert name.startswith("references/") and name in sources
-        assert url.endswith("/src/exomem/_scaffold/_Schema/" + name)
+        assert url.endswith("/src/evermatter/_scaffold/_Schema/" + name)
     assert "references" not in _bootstrap(monkeypatch, "balanced", None)
+
+
+def test_bootstrap_reports_due_state_skipped_when_no_time_remains(monkeypatch) -> None:
+    complete = _bootstrap(monkeypatch, "balanced", None, populated=True)
+    with request_budget.bound_to(0):
+        limited = _bootstrap(monkeypatch, "balanced", None, populated=True)
+
+    assert complete["due_state"]
+    assert limited["workflow"] == complete["workflow"]
+    assert "due_state" not in limited
+    assert limited["budget"]["skipped"] == ["bootstrap.due_state"]
+    assert limited["budget"]["truncated"] == []
+
+
+def test_bootstrap_keeps_its_instructions_when_the_due_read_stops_on_a_busy_store(monkeypatch) -> None:
+    from evermatter import due_state
+
+    def busy(*_args, **_kwargs):
+        raise request_budget.ReadBudgetExhausted("bootstrap.due_state")
+
+    complete = _bootstrap(monkeypatch, "balanced", None)
+    monkeypatch.setattr(due_state, "served", busy)
+    with request_budget.bound_to(50):
+        limited = _bootstrap(monkeypatch, "balanced", None)
+
+    assert limited["workflow"] == complete["workflow"]
+    assert "due_state" not in limited
+    assert limited["budget"]["truncated"] == ["bootstrap.due_state"]
 
 
 def _root() -> pathlib.Path:
@@ -90,10 +125,10 @@ def _root() -> pathlib.Path:
 
 def _bootstrap(monkeypatch, level: str, surface: str | None, *, populated: bool = False, **kwargs) -> dict:
     """`populated` serves a vault at the design's maximum bound (`bootstrap_populated`)."""
-    monkeypatch.setenv("EXOMEM_PROMINENCE", level)
-    monkeypatch.delenv("EXOMEM_SURFACE", raising=False)
+    monkeypatch.setenv("EVERMATTER_PROMINENCE", level)
+    monkeypatch.delenv("EVERMATTER_SURFACE", raising=False)
     if surface and surface != "cloud":
-        monkeypatch.setenv("EXOMEM_SURFACE", surface)
+        monkeypatch.setenv("EVERMATTER_SURFACE", surface)
     kwargs.setdefault("profile", "compact")
     root = populated_root() if populated else _root()
     with populated_blocks() if populated else contextlib.nullcontext():
@@ -433,7 +468,7 @@ def test_the_sections_and_session_serve_due_state_and_the_latency_advisory(monke
     diagnostics = _bootstrap(monkeypatch, "maximal", None, populated=True, section="diagnostics_reading")
     assert epistemics["due_state"]["top"]
     assert diagnostics["latency"]
-    monkeypatch.setenv("EXOMEM_PROMINENCE", "maximal")
+    monkeypatch.setenv("EVERMATTER_PROMINENCE", "maximal")
     with populated_blocks():
         session = commands.op_bootstrap(
             populated_root(), profile="session", skill_contract=workflow_skills.skill_contract()
@@ -473,7 +508,7 @@ def test_each_section_stays_under_its_ceiling(monkeypatch, name):
 
 
 def test_the_session_profile_is_live_state_only(monkeypatch):
-    monkeypatch.setenv("EXOMEM_PROMINENCE", "maximal")
+    monkeypatch.setenv("EVERMATTER_PROMINENCE", "maximal")
     session = commands.op_bootstrap(
         _root(), profile="session", skill_contract=workflow_skills.skill_contract()
     )
@@ -486,7 +521,9 @@ def test_the_session_profile_is_live_state_only(monkeypatch):
     # (147 B), which an agent reads to choose a Source's `document_form`.
     # 22,200 -> 22,300 on 2026-11-27: it also lists the `sensitivity-classes` registry (22,243 B),
     # which an agent reads to name a capture's classes.
-    assert len(_text(session)) < 22_300
+    # 22,300 -> 23,300 on 2026-11-30: it carries the owner's page block whole; the ceiling covers the
+    # largest state, an ambiguous report that names five claimants.
+    assert len(_text(session)) < 23_300
 
 
 def test_the_bootstrap_names_the_store_it_reaches(monkeypatch):
@@ -498,9 +535,9 @@ def test_the_bootstrap_names_the_store_it_reaches(monkeypatch):
         session = commands.op_bootstrap(_root(), profile="session", skill_contract=skill_contract)
         return session["store"], commands.op_bootstrap(_root(), section="all")["store"]
 
-    monkeypatch.delenv("EXOMEM_CLOUD_CELL", raising=False)
+    monkeypatch.delenv("EVERMATTER_CLOUD_CELL", raising=False)
     personal = {"kind": "personal", "name": "personal Evermatter"}
     assert served() == (personal, personal)
-    monkeypatch.setenv("EXOMEM_CLOUD_CELL", "1")
+    monkeypatch.setenv("EVERMATTER_CLOUD_CELL", "1")
     cloud = {"kind": "cloud", "name": "Evermatter Cloud"}
     assert served() == (cloud, cloud)

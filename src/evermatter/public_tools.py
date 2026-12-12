@@ -1369,6 +1369,7 @@ def _decide_review_item(wire: dict[str, Any], ctx: Context) -> Translated:
 
 
 class MemorySettings(Wire):
+    more: str | None = Field(default=None, description="Pass sensitivity_lineage.more alone to list more removed items.")
     change: dict[str, Any] | None = Field(
         default=None,
         description='Settings to change, by name, such as {"involvement": "light"}; sensitivity_lineage goes in a '
@@ -1386,6 +1387,7 @@ def _memory_settings(wire: dict[str, Any], ctx: Context) -> Translated:
     return "memory_settings", {
         key: value
         for key, value in {
+            "more": wire.get("more"),
             "change": wire.get("change"),
             "reset": wire.get("reset"),
             "context": wire.get("context"),

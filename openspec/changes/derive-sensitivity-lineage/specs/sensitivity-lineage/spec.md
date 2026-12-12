@@ -90,6 +90,20 @@ When a stored item that holds a class is removed, the store SHALL keep its class
 - **WHEN** the owner sets the classes of an assessed name again
 - **THEN** the citers keep their classes until the recheck, then hold exactly the new classes, and the store keeps a record of each assessment with its caller, time, replaced classes and assessed classes
 
+#### Scenario: Repeated removals share a name
+- **WHEN** an owner assesses the `name_id` of one unreadable removal
+- **THEN** the store changes only that removal's spelling, lookup type and direction
+- **AND** other origins and known classes still protect every citer, even across pages of results
+
+#### Scenario: The owner restores uncertainty
+- **WHEN** the owner replaces a prior assessment with `{"unknown": true}`
+- **THEN** the store withholds the affected citers and records the change against the same removed name
+- **AND** a null assessment cannot release a citer
+
+#### Scenario: The owner reads past the first group of removed items
+- **WHEN** the owner supplies the returned `sensitivity_lineage.more` value as `more` in a settings read
+- **THEN** the view continues after the last removal in the previous group while the decisions stay unchanged
+
 #### Scenario: An assessment sent with another setting
 
 - **WHEN** the owner sends an assessment and another setting in one `memory_settings` change
@@ -99,6 +113,10 @@ When a stored item that holds a class is removed, the store SHALL keep its class
 
 - **WHEN** a caller from whom a class policy withholds anything sets the classes of a listed retired name
 - **THEN** the change refuses by name, and the name's citers keep the unknown marker
+
+#### Scenario: Failed pages exceed the overlay budget
+- **WHEN** pending and failed page derivations together exceed the overlay limit
+- **THEN** a filtering read under a class policy returns the retry outcome before parsing their bodies
 
 ### Requirement: Lineage follows every change
 

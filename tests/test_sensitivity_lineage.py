@@ -497,6 +497,22 @@ def test_a_pending_name_resolves_a_classified_reverse_claim_and_withholds_its_ci
     assert withheld_from_external(stored, [SUMMARY, TWIN, OPEN]) == {SUMMARY, TWIN}
 
 
+def test_failed_pages_also_count_toward_the_filtering_read_limit(stored, writer, monkeypatch):  # noqa: F811
+    """A failed backlog let one restricted read parse the entire store despite the overlay limit."""
+    from test_vault_store_derivation_queue import record_failures
+
+    restrict_external(stored, HEALTH)
+    monkeypatch.setattr(derivation, "committed", lambda *_arguments: None)
+    commit(writer, {f"Knowledge Base/Notes/Walk {n}.md": note(f"title: Walk {n}\ntype: note\n")
+                    for n in range(derivation.UNDERIVED_CAP)})
+    record_failures(writer, derivation.ATTEMPTS)
+    commit(writer, {CLINIC: LABELLED})
+    with closing(connection.open_reader(connection.store_path(stored), governed=False)) as reader:
+        reader.execute("BEGIN")
+        assert sensitivity_lineage.overlay(reader, stored).unsettled is not None
+        assert not derivation.over_cap(reader)
+
+
 def test_a_filtering_read_checks_pending_pages_in_statements_that_do_not_grow_with_them(stored, writer, monkeypatch):  # noqa: F811
     """Defect: each page that waits for derivation costs every filtering read its own statements, so a burst of
     saves slows each restricted read until the store derives them."""
@@ -1320,10 +1336,11 @@ def test_a_removed_page_whose_label_cannot_be_read_is_listed_and_only_the_owner_
     with request_scope(OWNER):
         view = sensitivity_lineage.owner_view(served)
     removed = {entry["item"]: entry for entry in view.get("retired_unreadable_items", [])}.get(odd, {})
-    assert {"name": "odd label", "citers": 2, "assessed": None} in removed.get("names", [])
+    name = next(row for row in removed["names"] if row["name"] == "odd label" and row["citers"])
+    assert name["citers"] == 2 and name["assessed"] is None
 
     # A caller with limits may not decide what the removed page held: an empty list would release its citers.
-    assessment = {"sensitivity_lineage": {"odd label": ["health"]}}
+    assessment = {"sensitivity_lineage": {name["name_id"]: ["health"]}}
     with request_scope(EXTERNAL), pytest.raises(OpError) as refused:
         memory_settings.op_memory_settings(served, change=assessment)
     assert refused.value.code == sensitivity_classes.REMOVAL_CODE
@@ -1360,9 +1377,15 @@ def retired_entries(served):  # noqa: F811
         return {entry["item"]: entry for entry in sensitivity_lineage.owner_view(served).get("retired_unreadable_items", [])}
 
 
-def assess(served, assigned):  # noqa: F811
+def cited_name(entry):
+    return next(row for row in entry["names"] if row["name"] == "odd label" and row["citers"])
+
+
+def assess(served, assigned, *, name_id=None):  # noqa: F811
+    if name_id is None:
+        name_id = cited_name(retired_entries(served)[ODD])["name_id"]
     with request_scope(OWNER):
-        memory_settings.op_memory_settings(served, change={"sensitivity_lineage": {"odd label": assigned}})
+        memory_settings.op_memory_settings(served, change={"sensitivity_lineage": {name_id: assigned}})
 
 
 def test_the_owner_sees_which_removed_page_left_a_name_and_what_its_label_said(served, writer):  # noqa: F811
@@ -1384,7 +1407,7 @@ def test_the_owner_sees_which_removed_page_left_a_name_and_what_its_label_said(s
     revision = prominence_preferences.inspect(served)["revision"]
     with request_scope(OWNER), pytest.raises(OpError) as mixed:
         memory_settings.op_memory_settings(
-            served, change={"sensitivity_lineage": {"odd label": []}, "involvement": "light"})
+            served, change={"sensitivity_lineage": {cited_name(removed)["name_id"]: []}, "involvement": "light"})
     assert mixed.value.code == memory_settings.LINEAGE_ALONE_CODE
     settle_lineage(served, writer)
     assert classes(served, SUMMARY) == (sensitivity_classes.UNKNOWN,)
@@ -1411,13 +1434,51 @@ def test_the_owner_can_redo_an_assessment_and_each_one_is_recorded(served, write
     settle_lineage(served, writer)
     assert classes(served, SUMMARY) == classes(served, CHAIN) == ()
 
-    name = next(name for name in retired_entries(served)[ODD]["names"] if name["name"] == "odd label")
+    name = cited_name(retired_entries(served)[ODD])
     assert name["assessed"]["classes"] == [] and name["assessed"]["by"] == OWNER.audience_id
     recorded = [(json.loads(prior), json.loads(given), actor) for prior, given, actor in writer.connection.execute(
-        f"SELECT prior, assessed, actor FROM {sensitivity_lineage.ASSESSMENTS} WHERE lookup_key = 'odd label' ORDER BY seq")]
+        f"SELECT prior, assessed, actor FROM {sensitivity_lineage.ASSESSMENTS} WHERE name_id = ? ORDER BY seq",
+        (name["name_id"],))]
     assert recorded == [([sensitivity_classes.UNKNOWN], [], OWNER.audience_id),
                         ([], ["health"], OWNER.audience_id),
                         (["health"], [], OWNER.audience_id)]
+    reads_as_fresh(served)
+
+
+def test_repeated_removal_of_the_same_path_keeps_each_unknown_source_separate(served, writer):  # noqa: F811
+    from evermatter.cli_ops import OpError
+
+    remove_a_page_whose_label_names_no_class(served, writer)
+    first = cited_name(retired_entries(served)[ODD])["name_id"]
+    commit(writer, {ODD: note("title: Odd Label\ntype: note\nsensitivity: [helth]\n")})
+    write.commit(writer, write.StoreChange(write.Origin.GOVERNED, "delete", deletes=(write.PageDelete(ODD),)))
+    settle_lineage(served, writer)
+    with request_scope(OWNER):
+        page = sensitivity_lineage.owner_view(served, limit=1)
+        assert page["more"]
+        following = memory_settings.op_memory_settings(served, more=page["more"])["sensitivity_lineage"]
+        assert following["more"] is None
+        entries = page["retired_unreadable_items"] + following["retired_unreadable_items"]
+    names = {cited_name(entry)["name_id"] for entry in entries if entry["item"] == ODD}
+    assert len(names) == 2 and first in names
+    second, = names - {first}
+    assess(served, [], name_id=first)
+    settle_lineage(served, writer)
+    assert classes(served, SUMMARY) == (sensitivity_classes.UNKNOWN,)
+    with pytest.raises(OpError, match="list"):
+        assess(served, None, name_id=second)
+    settle_lineage(served, writer)
+    assert classes(served, SUMMARY) == (sensitivity_classes.UNKNOWN,)
+    assess(served, [], name_id=second)
+    settle_lineage(served, writer)
+    assert classes(served, SUMMARY) == ()
+    assess(served, {"unknown": True}, name_id=first)
+    assert classes(served, SUMMARY) == (sensitivity_classes.UNKNOWN,)
+    settle_lineage(served, writer)
+    assert classes(served, CHAIN) == (sensitivity_classes.UNKNOWN,)
+    exported = {row["name_id"]: row for row in sensitivity_lineage.removal_evidence(writer.connection)}
+    assert exported[first]["removal_id"] != exported[second]["removal_id"]
+    assert [row["name_id"] for row in sensitivity_lineage.assessments(writer.connection)] == [first, second, first]
     reads_as_fresh(served)
 
 

@@ -560,6 +560,12 @@ def _export(
     )
     projection.write_file(
         destination,
+        "sensitivity-removals.jsonl",
+        "".join(json.dumps(entry, sort_keys=True) + "\n" for entry in sensitivity_lineage.removal_evidence(conn)).encode(),
+        durable=True,
+    )
+    projection.write_file(
+        destination,
         "sensitivity-assessments.jsonl",
         "".join(json.dumps(entry, sort_keys=True) + "\n" for entry in sensitivity_lineage.assessments(conn)).encode(),
         durable=True,

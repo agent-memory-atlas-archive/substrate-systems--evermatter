@@ -395,11 +395,11 @@ def _state_sentences(vault_root: Path, lineage: dict[str, Any] | None | Exceptio
     return sentences
 
 
-def _show(vault_root: Path, session_id: str | None) -> dict[str, Any]:
+def _show(vault_root: Path, session_id: str | None, *, more: str | None = None) -> dict[str, Any]:
     from . import prominence
 
     applied = prominence._applied_context(None)
-    lineage = _lineage_view(vault_root)
+    lineage = _lineage_view(vault_root, more=more)
     state = _state_sentences(vault_root, lineage)
     if session_id:
         note_shown(session_id, _fingerprint(vault_root))
@@ -426,12 +426,12 @@ def _show(vault_root: Path, session_id: str | None) -> dict[str, Any]:
     return reply
 
 
-def _lineage_view(vault_root: Path) -> dict[str, Any] | None | Exception:
+def _lineage_view(vault_root: Path, *, more: str | None = None) -> dict[str, Any] | None | Exception:
     """The owner's lineage diagnostics; None when no rule reads a class, and the error when the read failed."""
     try:
         from .vault_store import sensitivity_lineage
 
-        return sensitivity_lineage.owner_view(vault_root)
+        return sensitivity_lineage.owner_view(vault_root, more=more)
     except Exception as error:  # noqa: BLE001 - an unreadable part says so in `state`, never a zero
         return error
 
@@ -474,8 +474,8 @@ def _assess_lineage(vault_root: Path, change: dict[str, Any]) -> None:
     if not isinstance(value, dict) or not value or not all(isinstance(key, str) for key in value):
         raise OpError(
             "INVALID_SETTINGS_ARGUMENTS",
-            f'{LINEAGE_CHANGE} sets the classes of names that it lists, such as '
-            f'{{"{LINEAGE_CHANGE}": {{"<name>": ["<class>"]}}}}; an empty list means none.',
+            f'Use a listed name_id in {LINEAGE_CHANGE}. Send class keys as a list, [] for none, '
+            'or {"unknown": true} to restore uncertainty.',
         )
     try:
         sensitivity_lineage.assess_retired(vault_root, value)
@@ -615,13 +615,14 @@ def op_memory_settings(
     reset: list[str] | None = None,
     context: str | None = None,
     why: str | None = None,
+    more: str | None = None,
 ) -> dict:
     """See and change how Evermatter works for the person, and what it is doing now.
 
     No arguments: show the settings and the current state. `change` sets settings
     by name, `reset` returns settings to their defaults; together they are refused.
     `context` reaches the other context's involvement. A change replies with the
-    show reply after the change.
+    show reply after the change. Pass ``sensitivity_lineage.more`` alone to see further removals.
     """
     from . import prominence_preferences
     from .command_surface import mcp_session_id
@@ -640,13 +641,17 @@ def op_memory_settings(
             "INVALID_SETTINGS_ARGUMENTS",
             "why is kept only with a notice change; send reset without it.",
         )
+    if more is not None:
+        # The cursor holds a resolution bit and the removal's UUID in hexadecimal.
+        if change or reset or not isinstance(more, str) or not re.fullmatch(r"[01][0-9a-f]{32}", more):
+            raise OpError("INVALID_SETTINGS_ARGUMENTS", "Pass sensitivity_lineage.more alone to see more removals.")
     if not change and not reset:
         if context is not None or why is not None:
             raise OpError(
                 "INVALID_SETTINGS_ARGUMENTS",
                 "context and why go with a change or a reset, not a show.",
             )
-        return _show(vault_root, mcp_session_id())
+        return _show(vault_root, mcp_session_id(), more=more)
 
     session_id = mcp_session_id()
     recorded = shown(session_id)

@@ -442,11 +442,14 @@ def store_records_writer(root, monkeypatch):
         yield CollectionWriter(root, handle)
 
 
+def drill_manifest(cid, title):
+    return sqlite_text(manifest_text()).replace(CID, cid).replace("title: Work", f"title: {title}")
+
+
 def create_store_records(writer, title):
     cid = str(uuid5(NAMESPACE_URL, f"evermatter-store-records-drill:{title}"))
     manifest = f"Knowledge Base/Records/{title}/_collection.md"
-    text = sqlite_text(manifest_text()).replace(CID, cid).replace("title: Work", f"title: {title}")
-    writer.create_collection(manifest, text, why="load drill", scaffold=False)
+    writer.create_collection(manifest, drill_manifest(cid, title), why="load drill", scaffold=False)
     return cid
 
 
@@ -564,6 +567,70 @@ def test_store_records_merge_base_acceptance():
     assert not regressed, f"store-mode Records cells slower than the merge base: {regressed}"
 
 
+def filtering_recovery(root, cid, title, size, paths):
+    """Time the first answered filtering read after a manifest change invalidates every row."""
+    from test_sensitivity_lineage import HEALTH, withheld_from_external
+
+    from evermatter.governance import store
+    from evermatter.vault_store import projector, sensitivity_lineage
+
+    def change(writer):
+        with request_scope(OWNER):
+            guards = writer.inspect_collection(cid)["lifecycle_guards"]
+            revised = drill_manifest(cid, title).replace(f"title: {title}", f"title: {title}\n{HEALTH}")
+            writer.revise_collection(cid, manifest_text=revised, why="classify the collection", **guards)
+            nonlocal start
+            start = time.monotonic()
+            assert len(sensitivity_lineage.collection_debt(writer.connection, cid, size + 1)) == size
+
+    assert size > sensitivity_lineage.OVERLAY_ITEMS
+    start = None
+    projector.store_thread_runner(root, operation="class_drill_change")(change)
+    assert start is not None
+    refused = Counter()
+    while True:
+        try:
+            hidden = withheld_from_external(root, paths.values())
+        except store.GovernanceStoreBusy as error:
+            refused[type(error).__name__] += 1
+            time.sleep(0.05)
+        else:
+            assert hidden == {paths["classified"]}
+            return {"rows_owed": size, "refusals": dict(refused),
+                    "first_answer_ms": (time.monotonic() - start) * 1000}
+
+
+def filtering_at_page_limit(root, monkeypatch, paths):
+    """Hold a full queue constant while timing the caller's ordinary filtering decision."""
+    from test_sensitivity_lineage import commit, note, withheld_from_external
+
+    from evermatter.request_latency_contract import load_contract
+
+    limit = derivation.UNDERIVED_CAP
+    pages = {
+        f"Knowledge Base/Notes/Walk {n}.md": note(
+            f'title: Walk {n}\ntype: note\nsources: ["[[Drill Source classified]]", "[[Walk {(n + 1) % limit}]]"]\n',
+        ) for n in range(limit)
+    }
+    with store_records_writer(root, monkeypatch) as writer:
+        with monkeypatch.context() as setup:
+            setup.setattr(derivation, "committed", lambda *_arguments: None)
+            commit(writer, pages)
+        count, = writer.connection.execute(
+            "SELECT count(*) FROM store_derivation_queue WHERE operation = ?", (derivation.DERIVE,),
+        ).fetchone()
+        assert count == limit
+        samples = []
+        targets = [*paths.values(), next(iter(pages))]
+        for _ in range(101):
+            start = time.monotonic()
+            hidden = withheld_from_external(root, targets)
+            samples.append((time.monotonic() - start) * 1000)
+            assert hidden == {paths["classified"], targets[-1]}
+    ceiling = load_contract().bar("store-load-caller-later-read").threshold_ms
+    return {"pending_pages": count, **latency_series(samples[1:], ceiling_ms=ceiling, share=0.99)}
+
+
 @pytest.mark.skipif(not os.environ.get(CLASS_REPORT), reason="Explicit store-mode Records class drill")
 @pytest.mark.parametrize("size", [5_000, 100_000])
 def test_store_records_class_dense(stored, monkeypatch, size):  # noqa: F811
@@ -582,7 +649,8 @@ def test_store_records_class_dense(stored, monkeypatch, size):  # noqa: F811
     repeats = setting("REPEATS", 3)
     assert repeats >= 3, "the Records class drill needs at least three samples"
     with store_records_writer(root, monkeypatch) as writer:
-        cid = create_store_records(writer, "Class Dense Drill")
+        title = "Class Dense Drill"
+        cid = create_store_records(writer, title)
         for kind, path in source_paths.items():
             label = "sensitivity: [health]\n" if kind == "classified" else ""
             body = (
@@ -635,11 +703,15 @@ def test_store_records_class_dense(stored, monkeypatch, size):  # noqa: F811
             assert [(row["count"], row["title"]) for row in answer["rows"]] == [
                 (index, f"Drill row {index}") for index in released
             ]
+        recovery = filtering_recovery(root, cid, title, size, source_paths)
+    pending = filtering_at_page_limit(root, monkeypatch, source_paths)
     # The Records load target is p95 for a filtered query with a limit of 100 or less.
     query_latency = latency_series(samples, ceiling_ms=300 if size == 5_000 else 1_000, share=0.95)
     path = Path(os.environ[CLASS_REPORT])
     path.with_name(f"{path.stem}-{size}{path.suffix}").write_text(json.dumps({
         "mode": "store", "layout": "class dense", "rows": total, "current_lineage_rows": current,
         "class_bound_rows": classified, "released_rows": total - classified, "query": query_latency,
+        "filtering_recovery": recovery, "filtering_at_page_limit": pending,
     }, indent=2))
     assert query_latency["verdict"] == "observed-within-bar", query_latency
+    assert pending["verdict"] == "observed-within-bar", pending

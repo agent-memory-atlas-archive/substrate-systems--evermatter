@@ -13,6 +13,7 @@ Pages and Records rows carry sensitivity class labels, but no policy can read th
 - Records rows, their history and binaries join lineage. Row history keeps the collection floors that applied to it.
 - Under a class policy, only the owner removes a class label.
 - The owner sees lineage state, causes and counts in `memory_settings`, `store-mode status` and `doctor`.
+- The owner can review removed items in `memory_settings`, assess one retired name and restore uncertainty without changing another removal.
 
 ## Capabilities
 

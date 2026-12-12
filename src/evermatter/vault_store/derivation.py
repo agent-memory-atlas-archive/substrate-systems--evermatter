@@ -512,12 +512,13 @@ def caught_up(still_held_back: Callable[[], bool], seconds: float, *, may_progre
             pause = min(pause * 2, _LOOK_MOST_SECONDS)
 
 
-def over_cap(conn: Connection) -> bool:
-    """Whether more pages wait for derivation than one check of every pending page reads (``UNDERIVED_CAP``)."""
+def over_cap(conn: Connection, *, include_failed: bool = False) -> bool:
+    """Lineage bounds every parsed page. Ordinary link checks must still let an owner repair failed pages."""
+    remaining = "" if include_failed else " AND attempts < ?"
     waiting = _queue_rows(
         conn,
-        "SELECT path FROM store_derivation_queue WHERE operation = ? AND attempts < ? LIMIT ?",
-        (DERIVE, ATTEMPTS, UNDERIVED_CAP + 1),
+        f"SELECT path FROM store_derivation_queue WHERE operation = ?{remaining} LIMIT ?",
+        (DERIVE, UNDERIVED_CAP + 1) if include_failed else (DERIVE, ATTEMPTS, UNDERIVED_CAP + 1),
     )
     return waiting is not None and len(waiting) > UNDERIVED_CAP
 

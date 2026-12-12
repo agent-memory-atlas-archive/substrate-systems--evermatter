@@ -1001,7 +1001,10 @@ def run(
         for shape in order:
             # A background rebuild can outlive the child's scratch context during interpreter shutdown.
             with tempfile.TemporaryDirectory(prefix="lexical-home-") as home:
-                isolated = dict(env, HOME=home, XDG_STATE_HOME=home, XDG_CONFIG_HOME=home, XDG_CACHE_HOME=home)
+                isolated = dict(
+                    env, HOME=home, USERPROFILE=home, LOCALAPPDATA=home, APPDATA=home,
+                    XDG_STATE_HOME=home, XDG_CONFIG_HOME=home, XDG_CACHE_HOME=home,
+                )
                 child = subprocess.run(
                     [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--measure-arm"],
                     input=json.dumps(dict(settings, shape=shape)).encode(),

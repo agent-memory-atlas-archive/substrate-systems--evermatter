@@ -74,7 +74,7 @@ Two column names of one relation can match case-insensitively, including generat
 
 Names that SQLite cannot represent, such as a field name with a NUL, produce no SQL column. The relation keeps its other columns.
 
-**The text relation.** Each relation has a companion relation named `<name>:text`, keyed by `item_key`. It holds the exact stored text of every typed column. `SELECT *` on a relation therefore never decodes exact text.
+**The text relation.** When the caller can read `item_key`, discovery lists a companion relation named `<name>:text`, keyed by `item_key`. Check the relation's `text_columns` for the values it exposes. The companion omits projected fields. When the key is withheld, discovery and SQL omit the companion entirely. `SELECT *` on the main relation never decodes exact text.
 
 **Resolving names.** Discovery starts from an empty catalogue. Each time SQLite reports a table that it cannot find, the system resolves that one name and compiles again:
 - an alias resolves by its collection id without building the title index;
@@ -146,13 +146,13 @@ A value that SQLite cannot hold exactly reads as NULL in its column. Examples:
 - text in a number field;
 - an object in a scalar field.
 
-The text relation holds its exact text, including an instant's original spelling with its offset.
+For a column listed in `text_columns`, the text relation holds its exact text, including an instant's original spelling with its offset.
 
 The reply reports two counts for each column that the statement read:
 - values replaced by NULL, counted over the copied rows, not over the result;
-- for each `__ref` column, rows whose reference did not resolve.
+- for each `__ref` column, rows with a reference that did not resolve.
 
-An inner join through `__ref` drops those rows. The count is taken over the copied rows, so it is an upper bound on the rows that a filtered statement drops.
+An inner join on that target key also drops rows with no reference. The count excludes those rows and precedes statement filters. To count unmatched source rows, use a left join with the intended predicates and count rows where the target key is NULL.
 
 SQL has one NULL, so a present null and a missing field both read as NULL. Discovery states this. The JSON grammar keeps the distinction.
 
@@ -170,6 +170,8 @@ Exceeding a bound returns `QUERY_COST_LIMIT` with a change that applies to the c
 A progress handler on the sandbox checks the deadline between SQLite virtual-machine steps, every 200,000 of them. It covers runaway recursion and cartesian joins. Three paths escape it. Compiling nested common table expressions grows in time and memory with each level, because SQLite copies the parse tree for each reference before it builds a program. One function call, such as `instr` over a long value, is one step. A sort's spill writes to SQLite's temporary directory between checks. The program-size, value-length and pattern-length limits cap one call, not the compile.
 
 A worker process bounds all three (task 6.1). Each call starts one worker that imports no store code. The process start is a cost on every SQL call, which task 4.4 measures against the latency bounds. The parent keeps every decision: it resolves relations, builds the copies and turns the worker's refusal data into the call's refusal. The worker compiles discovery's statement against empty tables that the parent creates by sending `CREATE TABLE` text. After the copy, the parent closes its connection and the worker opens the sandbox file, seals it, checks it and runs the statement. The worker has no environment of the service. It has its own temporary directory, and file-size and address-space limits where the platform enforces them (Linux); each file of a spill is limited to the profile's temp cap. Messages are JSON lines, never pickle.
+
+The copy and spill files can together exceed the profile's cap. Parent task 6.6 tracks combined storage for both query modes.
 
 The parent waits until the profile's wall-clock backstop plus a 250 ms grace for the worker's own refusal.
 It then kills the worker's process group and waits at most one second for it to leave.

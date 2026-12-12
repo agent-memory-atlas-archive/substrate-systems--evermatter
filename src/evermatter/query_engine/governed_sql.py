@@ -860,8 +860,9 @@ def sql_contract() -> dict:
         "relations": "Each collection you can read has a stable SQL alias ref:<collection id>. "
                      "A describe page gives display titles and stable aliases. A title can also name a relation. "
                      "Describe one relation to see its usable SQL names and columns. Use execution_profile analytics "
-                     "if that detail exceeds the interactive allowance. <name>:text holds each value's exact stored "
-                     "text, keyed by item_key. A describe page with has_more returns "
+                     "if that detail exceeds the interactive allowance. When you can read item_key, describe lists "
+                     "the <name>:text table and its text_columns for exact stored values. "
+                     "A describe page with has_more returns "
                      'next_cursor; send {"describe": {"after": <next_cursor>}} for the next page.',
         "columns": "item_key; each released field; <field>.<member> for released members of an object; "
                    "<field>__ref, the item_key of the row a single-valued reference names; <field>__day, an "
@@ -870,8 +871,9 @@ def sql_contract() -> dict:
                   "reads NULL and is counted in sources[].inexact. A link reads as its page ref, a list of links "
                   "as a JSON array that json_each can unnest.",
         "null_rule": "A present null and a missing field both read as NULL; the JSON grammar keeps them apart.",
-        "references": "sources[].unresolved counts the copied rows whose reference names no row you can read: "
-                      "an upper bound on the rows an inner join through __ref drops.",
+        "references": "sources[].unresolved counts copied rows with a reference that names no readable row. "
+                      "It excludes absent references and precedes filters. To count unmatched rows, use a left "
+                      "join and count rows where the target item_key is NULL.",
         "results": f"execute returns at most {ROW_CAP} rows and {MAX_RESULT_BYTES // 1024} KiB; has_more says "
                    "more rows exist: narrow the statement, aggregate it or add LIMIT and OFFSET.",
         "when": WHEN,

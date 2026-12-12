@@ -127,7 +127,12 @@ Value columns SHALL be declared with no type, so that SQLite stores each value a
 
 ### Requirement: Exact text, instants and local days stay readable
 
-The relation `<name>:text` SHALL hold every typed value's exact stored text, keyed by `item_key`. An instant SHALL read as fixed-width UTC text with microsecond precision. `<field>__day` SHALL hold an instant's source-recorded local day, or NULL where the time basis is missing.
+When the caller can read `item_key`, the relation `<name>:text` SHALL hold the exact stored text of the values listed in `text_columns`, keyed by `item_key`. Discovery and execution SHALL omit the companion when the caller cannot read the key. An instant SHALL read as fixed-width UTC text with microsecond precision. `<field>__day` SHALL hold an instant's source-recorded local day, or NULL where the time basis is missing.
+
+#### Scenario: The caller can read a field but cannot read the key
+
+- **WHEN** a caller can read a title but cannot read `item_key`
+- **THEN** the caller can select the title, discovery omits the text relation and SQL refuses a query against that companion
 
 #### Scenario: Instants with different offsets sort by time
 
@@ -145,7 +150,7 @@ Each declared single-valued reference SHALL have a `<field>__ref` column that ho
 
 ### Requirement: Reference joins agree with paths and count misses
 
-A join through `<field>__ref` SHALL return the same pairs as the dotted path through that reference. The reply SHALL count, for each `__ref` column read, the copied rows whose reference did not resolve.
+A join through `<field>__ref` SHALL return the same pairs as the dotted path through that reference. For each `__ref` column read, the reply SHALL count copied rows with a reference that did not resolve. This count SHALL exclude absent references and SHALL NOT imply how many rows the join drops.
 
 #### Scenario: Unresolved references are counted
 

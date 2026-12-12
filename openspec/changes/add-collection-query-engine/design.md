@@ -175,11 +175,10 @@ Set a **200 ms execution deadline**, cancellation and a SQLite progress handler,
 
 Read connection policy (the `add-governed-sql-queries` sandbox takes its page-cache, mmap and `temp_store` settings, as a disk-backed temporary database): `cache_size=-8192` (**8 MiB**), `mmap_size=0`, disk-backed `temp_store=FILE`, at most **2 concurrent read connections per vault**, and `fetchmany` batches of **128 rows**. Separate the writer connection; budget the existing release cache to **8 MiB per vault** with eviction and streaming recomputation. Query transient memory target is **≤16 MiB incremental peak RSS per active reader** including its SQLite page cache, excluding the already resident service and bounded shared release cache. No `fetchall`, row list, Python numeric array or unbounded in-memory authorized-ID set.
 
-The interactive profile gives each query 64 MiB of temporary storage. The engine cleans it up on interruption.
+The interactive profile targets 64 MiB of temporary storage per query. The engine cleans it up on interruption.
 The JSON grammar uses `temp.max_page_count` for the TEMP schema. SQLite can write separate files for sorts and temporary B-trees.
-Task 6.6 covers those files. Exact percentile sorts and grouped intermediates must stay within the same cap when they spill.
-The governed SQL worker already enforces a file-size limit on supported platforms.
-That limit does not apply to a JSON query running on the service connection.
+On supported platforms the SQL worker limits each file separately. The service connection runs JSON queries without that worker limit.
+Neither mode enforces the combined allowance across the database copy, temporary tables and spill files. Task 6.6 covers that gap.
 Both routes must return typed refusals for busy readers and exhausted budgets without falling back to materialization.
 
 EXPLAIN tests on invented fixtures assert named declared-index usage for representative equality/range + sort + page queries and relation lookups, no full base-table scan and no temporary ORDER BY B-tree where the matching composite index satisfies order. A bounded FTS virtual-table search is expected for text queries. Aggregations/percentiles are allowed admitted scans/sorts, so do not assert every query is an index seek. Raw SQL/SQLite plan text is test/operator evidence only for this grammar; the separate `add-governed-sql-queries` mode returns the plan of the agent's own statement over its sandbox copies, which hold only admitted rows. Agent explain for this grammar returns the sanitized structured plan and authorized logical index names (§11), never SQL or hidden statistics. Also assert actual visited-row/memory counters in benchmarks so merely seeing an index name does not prove useful indexing.

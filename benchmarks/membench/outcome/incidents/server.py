@@ -112,6 +112,7 @@ def loopback_mcp(
     surface: str | None = None,
     arm_env: Mapping[str, str] | None = None,
     fault: bool = False,
+    rest_api_key: str | None = None,
 ) -> Iterator[dict]:
     """Serve the arm's product on 127.0.0.1 and yield the session's ``--mcp-config`` entry.
 
@@ -121,7 +122,9 @@ def loopback_mcp(
     principal, and the arm withholds the task context (declared methods and leads) from it. ``instructionless``
     starts the server through the skills-client launcher, which removes its initialize instructions;
     ``surface`` sets the ``EVERMATTER_SURFACE`` it serves. ``fault`` starts it with the hooks of ``save_fault.py``,
-    which stay idle until the runner arms them.
+    which stay idle until the runner arms them. ``rest_api_key`` turns on this server's ``/api/*`` facade under
+    that key, which the case hands to the unit's hooks (``hooks_reach_service``); it opens nothing beyond this
+    loopback port, and the runner mints a fresh one per unit.
     """
     port = free_port()
     base_url = f"http://127.0.0.1:{port}"
@@ -144,6 +147,7 @@ def loopback_mcp(
         # must not answer UPLOAD_DISABLED. The value never enters the run record.
         "EVERMATTER_UPLOAD_TOKEN": secrets.token_urlsafe(32),
         **({"EVERMATTER_OWNER_OAUTH_SUBJECT": f"github:{user_id}"} if remote_owner else {}),
+        **({"EVERMATTER_REST_API_KEY": rest_api_key} if rest_api_key else {}),
     }
     token = mint(
         {

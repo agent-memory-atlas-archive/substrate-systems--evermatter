@@ -633,16 +633,16 @@ def job_status(vault_root: Path, run_id: str, cursor: str | None = None) -> dict
 def operator_job_status(
     vault_root: Path, run_id: str, cell_id: str, *, receipt: bool = False, reviewed_plan: bool = False,
 ) -> dict[str, Any]:
-    """Poll from the job row. Count entries only when the operator asks for a finished receipt."""
+    """Read operator progress and the bounded terminal summary from the job row."""
     from . import identity_rewrite
 
-    with _read_job(vault_root, run_id) as (conn, row):
+    with _read_job(vault_root, run_id) as (_, row):
         issuing_cell = json.loads(row["flags"]).get(_OPERATOR_CELL)
         if row["surface"] != identity_rewrite.CLOUD_OPERATOR_SURFACE or issuing_cell != cell_id:
             raise _not_found()
         view = _job_metadata(row)
         if receipt and view["state"] != RUNNING:
-            return _job_view(conn, row, full=True)
+            view["notes"] = json.loads(row["notes"]) if view["state"] == COMPLETED and row["notes"] else {}
         if reviewed_plan and view["preview"] and view["state"] == COMPLETED:
             view["plan_id"] = json.loads(row["outcome"])["result"]["plan_id"]
         return view

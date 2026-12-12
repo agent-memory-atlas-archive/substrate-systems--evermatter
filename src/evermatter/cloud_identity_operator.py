@@ -9,7 +9,7 @@ import os
 import socket
 import struct
 import uuid
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -24,6 +24,7 @@ _TIMEOUT = 5
 _SURFACE = identity_rewrite.CLOUD_OPERATOR_SURFACE
 _PEER_CREDENTIALS = struct.Struct("3i")
 _MODES = (identity_rewrite.REWRITE_MODE, identity_rewrite.ROLLBACK_MODE)
+_COUNTS = ("planned", "committed", "skipped_changed", "outcome_unknown", "body_scan_unreadable", "skipped", "body_names_key")
 
 
 def _address(cell_id: str) -> str:
@@ -83,19 +84,10 @@ class IdentityRewriteControl:
                 result = {key: view[key] for key in (
                     "run_id", "mode", "preview", "state", "progress", "error_code",
                 )}
-                if "receipt" not in view:
+                if "notes" not in view:
                     return result
-                result.update({key: view[key] for key in ("planned", "committed", "skipped_changed", "outcome_unknown")})
-                report = view["receipt"].get("result") or {}
-                result["body_scan_unreadable"] = report.get("body_scan_unreadable")
-                for key in ("skipped", "body_names_key"):
-                    paths = report.get(key)
-                    result[key] = None
-                    if isinstance(paths, list):
-                        result[key] = len(paths)
-                    elif isinstance(paths, dict):
-                        result[key] = paths.get("omitted")
-                return result
+                counts = view["notes"].get("identity_rewrite_counts", {})
+                return {**result, **{key: counts.get(key) for key in _COUNTS}}
             mode = request.get("mode")
             why = request.get("why")
             if mode not in _MODES or not isinstance(why, str) or not why.strip():
@@ -134,13 +126,25 @@ class IdentityRewriteControl:
         command = next(command for command in commands.PRODUCT_COMMANDS if command.name == "maintain_memory")
 
         def leaf(*args: Any, **kwargs: Any) -> Any:
-            with identity_rewrite.cloud_operator_write():
-                return command.leaf(*args, **kwargs)
+            admit = mode == identity_rewrite.REWRITE_MODE and not dry_run
+            with identity_rewrite.cloud_operator_write() if admit else nullcontext():
+                report = command.leaf(*args, **kwargs)
+            # The dispatcher may compact path lists after the leaf returns. Keep these counts before that happens.
+            maintenance_jobs.note(identity_rewrite_counts={
+                "planned": len(report["would_update"]),
+                "committed": len(report["updated"]),
+                "skipped_changed": len(report.get("skipped_changed", [])),
+                "outcome_unknown": 0,
+                "body_scan_unreadable": report["body_scan_unreadable"],
+                "skipped": len(report["skipped"]),
+                "body_names_key": len(report["body_names_key"]),
+            })
+            return report
 
         descriptor = capabilities.ActiveSurfaceDescriptor(_SURFACE, "full", True, (command.name,))
         with capabilities.active_surface(descriptor), identity_rewrite.cloud_operator_write():
             start = maintenance_jobs.start_leaf(
-                replace(command, leaf=leaf) if mode == identity_rewrite.REWRITE_MODE and not dry_run else command,
+                replace(command, leaf=leaf),
                 (self._vault_root,),
                 {"mode": mode, "dry_run": dry_run, **arguments},
                 run_id=run_id,

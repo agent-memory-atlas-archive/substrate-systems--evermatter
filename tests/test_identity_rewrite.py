@@ -472,6 +472,7 @@ def test_cell_local_control_starts_only_the_reviewed_plan_for_its_writable_cell(
                 "start", mode=REWRITE, run_id=first["run_id"], why="complete the reviewed rename",
             ))
             assert stale["error_code"] == "STALE_MAINTENANCE_PLAN"
+            assert stale["committed"] is None and stale["outcome_unknown"] is None
             assert (vault / rel).read_bytes() == original
 
             preview = await terminal(await request("preview", mode=REWRITE))
@@ -490,6 +491,7 @@ def test_cell_local_control_starts_only_the_reviewed_plan_for_its_writable_cell(
                 assert refused["error"]["code"] == "IDENTITY_REWRITE_OPERATOR_ONLY", refused
             written = await terminal(started)
             assert written["state"] == "completed" and written["committed"] == 1
+            assert written["skipped_changed"] == written["outcome_unknown"] == 0
             assert written["preview"] is False
             monkeypatch.setenv("EVERMATTER_CLOUD_READ_ONLY", "1")
             retried = await request("start", **approved)

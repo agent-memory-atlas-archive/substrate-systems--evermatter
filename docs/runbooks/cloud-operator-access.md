@@ -431,7 +431,7 @@ Run this procedure after the Cloud host move, during the approved window for one
 7. Read the write run's status until it ends, then read its receipt with `--receipt`.
 8. Before advancing, confirm `completed`, no skipped changes or unknown outcomes, and a healthy serving pod.
 
-If the preview could not read some files, restore read access and take a fresh preview. If the start reply is lost, repeat the same start command to recover its run ID. If the run failed or stopped, keep its receipt and check the cell. After a stale plan, skipped pages or an incomplete run, take a fresh preview and check it before starting again. If the operator authorises rollback, use `rollback-identity` for both the preview and start.
+If the preview could not read some files, restore read access and take a fresh preview. If the start reply is lost, repeat the same start command to recover its run ID. A failed or interrupted run can have unknown counts. Keep its receipt and check the cell. After a stale plan, skipped pages or an incomplete run, take a fresh preview and check it before starting again. If the operator authorises rollback, use `rollback-identity` for both the preview and start.
 
 ## Find break-glass use in the audit log
 

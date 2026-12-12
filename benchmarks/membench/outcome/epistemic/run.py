@@ -90,14 +90,6 @@ FOLDER_REPLACEMENTS = (
     ),
     ("recall what Evermatter holds about", "read what that folder holds about"),
     ("as one concise observation", "as one concise note in that folder"),
-    # A folder lists no skills, so arm F drops the product's skills sentence instead of renaming it.
-    (
-        " My Evermatter also keeps skills: my written procedures for tasks I repeat, such as "
-        "writing a message in my name. On every turn, when Evermatter lists a skill whose "
-        "description fits what I ask, read it and follow it before you write anything I will "
-        "see; if you cannot read it, tell me before you go on.",
-        "",
-    ),
 )
 
 HISTORY_HEADER = (

@@ -176,8 +176,6 @@ _CONFIG_KEY = "prominence"
 #: bootstrap or hook channel. `evermatter setup` offers it for Claude Code and Codex
 #: (`client_config.place_learning_instruction`), the hosted-client guides show it as
 #: paste-in text, and `tests/test_prominence.py` fails when a guide's copy differs.
-#: The skills sentence sits here, not only in the server instructions, for the same
-#: reason: a chat client surfaced a fitting skill and drafted without it.
 LEARNING_INSTRUCTION = (
     "Use Evermatter as the memory for my work. Before you start a task, recall what Evermatter "
     "holds about the systems, projects or topics it touches. As you work, save each "
@@ -190,11 +188,20 @@ LEARNING_INSTRUCTION = (
     "warranty, goes in Evidence in the same turn, cited in what you write about it. "
     "Files you work on in my own repositories are not handed files. Files that hold "
     "secrets, such as keys, tokens, a .env file, a payment card number or a security code, are not kept; "
-    "ask me for a copy with the secret covered. "
-    "My Evermatter also keeps skills: my written procedures for tasks I repeat, such as "
-    "writing a message in my name. On every turn, when Evermatter lists a skill whose "
-    "description fits what I ask, read it and follow it before you write anything I will "
-    "see; if you cannot read it, tell me before you go on."
+    "ask me for a copy with the secret covered."
+)
+
+#: The skills instruction: the user's own request to follow a skill Evermatter listed.
+#: Kept apart from the learning instruction so that it applies at every level, light and
+#: off included, and placed first so that a user trimming a full custom-instruction field
+#: cuts the save text before it. "Listed in this conversation" because a later recall
+#: sends the catalogue as unchanged with no items, so "lists" alone misses that turn.
+SKILLS_INSTRUCTION = (
+    "My Evermatter keeps skills: my written procedures for tasks I repeat, such as writing "
+    "a message in my name, so that you do them my way. When Evermatter has listed a skill "
+    "in this conversation whose description fits what I ask, on this turn or an earlier "
+    "one, read it and follow it before you write anything I will see. If you cannot read "
+    "it, tell me before you go on."
 )
 
 #: The activation carrier, at `balanced` and `maximal` only.
@@ -1016,6 +1023,17 @@ def configuration_route(plain_settings: bool) -> str:
         f"{capabilities.active_tools_text('configure_memory', 'write')}: "
         "inspect settings first; set/clear only on an explicit user request."
     )
+
+
+def user_instruction(level: str) -> str:
+    """The text setup places in a client's instruction file at ``level``.
+
+    The skills instruction at every level; the learning instruction after it only where
+    the level's capture gate lets the agent save on its own judgment.
+    """
+    if any(rule["proactive_permitted"] for rule in capture_gate(level).values()):
+        return f"{SKILLS_INSTRUCTION}\n\n{LEARNING_INSTRUCTION}"
+    return SKILLS_INSTRUCTION
 
 
 def custom_instructions_route() -> str:

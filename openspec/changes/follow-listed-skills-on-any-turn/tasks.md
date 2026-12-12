@@ -6,7 +6,7 @@
 - [x] 1.2 Tell owners, in the authoring guide and the core skill, to put every covered kind of task in the description's first sentence.
 
 - [x] 1.3 Compile the skills listing before the turn stages, and add `turn_items` after them only for an overflowing listing.
-- [x] 1.4 Add the skill sentence to the learning instruction and its guide copies.
+- [x] 1.4 Ship a skills instruction apart from the learning instruction; setup places it at every level, the guides give it first.
 
 ## 2. Proof
 

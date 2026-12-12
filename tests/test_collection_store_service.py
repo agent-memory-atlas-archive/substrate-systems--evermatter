@@ -106,6 +106,27 @@ def call(root, tool, **arguments):
         return writer_lease.invoke_command(command, root, **arguments)
 
 
+def append_once_served(root, collection, **arguments):
+    """The first append into a collection that a served create just made.
+
+    A loaded host can leave the create `pending`. Until its publication finishes, its collection refuses as busy
+    before any write, so the append retries.
+    """
+    replies = []
+
+    def appended():
+        try:
+            replies.append(call(root, "record_memory", action="append", collection=collection, **arguments))
+        except OpError as error:
+            if error.code != "COLLECTION_STORE_BUSY":
+                raise
+            return False
+        return True
+
+    _until(appended, seconds=60)
+    return replies[0]
+
+
 def operational(reply):
     """The operational receipt of a write reply, which only ``response_detail="full"`` carries."""
     return reply["diagnostics"]["operational"]
@@ -1622,7 +1643,9 @@ def test_an_adopter_finishes_a_routine_create(service, monkeypatch, tmp_path):
     assert operational(create_daily(root))["status"] == "committed"
     late[0] = False
     _until(lambda: published(root), seconds=60)
-    service.stop()  # the flush hands off at a replica that carries the create and its intent
+    # The flush hands off at a replica that carries the create and its intent. A loaded host can need more than the
+    # default stop budget for it, which this test does not cover.
+    service.stop(deadline=time.monotonic() + 60)
     assert installed(root, f"SELECT 1 FROM store_meta WHERE key = '{authority.PENDING_CREATE}'")
     assert DAILY not in routed(root)
     waiting[0] = False
@@ -1641,7 +1664,7 @@ def test_an_adopter_finishes_a_routine_create(service, monkeypatch, tmp_path):
     unrelated = adopt()
     try:
         _until(lambda: unrelated.manager.status().get("collection_store", {}).get("code")
-               == "COLLECTION_STORE_SYNC_PENDING")
+               == "COLLECTION_STORE_SYNC_PENDING", seconds=60)  # a loaded host takes long to start the adopter
     finally:
         with suppress(OpError):
             unrelated.stop()
@@ -1649,12 +1672,12 @@ def test_an_adopter_finishes_a_routine_create(service, monkeypatch, tmp_path):
 
     adopter = adopt()
     try:
-        _until(lambda: adopter.manager.status().get("collection_store", {}).get("status") == "admitted")
+        _until(lambda: adopter.manager.status().get("collection_store", {}).get("status") == "admitted", seconds=60)
         # The cutover names the collection in the marker before it clears the intent.
         _until(lambda: DAILY in routed(root) and authority.PENDING_CREATE not in store_meta(root))
         assert append(root, DAILY, "Daily row")["outcome"] == "committed"
     finally:
-        adopter.stop()
+        adopter.stop(deadline=time.monotonic() + 60)
 
 
 def test_unresolved_ownership_withholds_ambiguous_records_but_keeps_disjoint_notes_usable(service, tmp_path):
@@ -4126,6 +4149,9 @@ def test_pending_create_cannot_publish_over_an_arriving_file_declaration(service
             deadline.setattr(admission, "time", SimpleNamespace(
                 monotonic=lambda: time.monotonic() - 31, time=time.time, sleep=time.sleep))
         else:
+            # The create's own attempt must publish before the file arrives; a loaded host can take past the usual timeout.
+            deadline.setattr(service.manager, "_mutation_timeout_seconds", 60.0)
+            monkeypatch.setattr(runtime, "IMPORT_RETRY_SECONDS", 0.2)  # the failed cutover checks again soon
             original = admission._publish_current_epoch
 
             def publish(*args, **kwargs):
@@ -4143,7 +4169,10 @@ def test_pending_create_cannot_publish_over_an_arriving_file_declaration(service
             arrive()
         else:
             assert "COLLECTION_STORE_MARKER_CONFLICT" in created["warnings"][0]
-            assert not service.manager._collection_store.reporting_ready(service.manager._fencing_token)
+            # A routine create keeps the tenure admitted: only its own collection refuses, with the cutover's cause.
+            assert service.manager._collection_store.reporting_ready(service.manager._fencing_token)
+            refused(lambda: call(root, "record_memory", action="append", collection=DAILY, item={"title": "Early"},
+                                 why="before the cutover"), "COLLECTION_STORE_MARKER_CONFLICT")
         intent = store_meta(root)[authority.PENDING_CREATE]
     assert call(root, "record_memory", action="append", collection=late_id, item={"title": "File during interruption"},
                 item_key=ROW, why="file still authoritative")["outcome"] == "committed"

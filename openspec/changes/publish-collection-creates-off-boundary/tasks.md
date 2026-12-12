@@ -1,7 +1,7 @@
 ## 1. Review the change before implementation
 
-- [ ] 1.1 Give the proposal, design and spec delta, with the code paths that they cite, to a blind critic. Fix each finding that would change a reader's decision, or answer it on evidence.
-      Verify: the critic's verdict is recorded, and each blocking finding is fixed or answered.
+- [x] 1.1 Give the proposal, design and spec delta, with the code paths that they cite, to a blind critic. Fix each finding that would change a reader's decision, or answer it on evidence.
+      Verified: the critic returned SOUND after the recovery and mixed-load disk budget corrections.
 
 ## 2. Publish a routine create outside the vault boundary
 

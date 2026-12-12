@@ -428,7 +428,12 @@ def test_a_fix_run_on_another_client_is_refused_before_any_session(tmp_path: Pat
     (arm / "plugins" / "claude-code").mkdir(parents=True)
     cases = incidents.load_cases(None)
     lines = admission.load_admissions(case_ids={case["id"] for case in cases})
-    line = next(line for line in lines if line["run"] == "admission" and line.get("client") == "deferred-skill")
+    current = {case["digest"] for case in cases}
+    # A line for a digest no current case has would let the run go past the preflight.
+    line = next(
+        line for line in lines
+        if line["run"] == "admission" and line.get("client") == "deferred-skill" and line["digest"] in current
+    )
     with pytest.raises(SystemExit, match="admission line's client 'deferred-skill', not 'claude'"):
         incidents.main(
             [

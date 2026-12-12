@@ -1750,40 +1750,52 @@ def retired_unreadable_items(
     conn: sqlite3.Connection, limit: int, more: str | None,
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Page over removals, unresolved first. A name ID selects one removal, spelling and direction."""
-    # Bound the names we expand before counting direct citers or looking up the last assessment.
+    # Seek from the cursor in removal order. Each pass stops at the page limit without sorting the history.
+    positions = {}
+    for group in ("0", "1"):
+        if more and group < more[0]:
+            continue
+        after = more[1:] if more and group == more[0] else ""
+        for (removal,) in conn.execute(
+            f"SELECT u.removal_id FROM {RETIRED_UNKNOWN} u "
+            f"LEFT JOIN {RETIRED} r ON r.lookup_key=u.lookup_key AND r.reverse=u.reverse AND r.name_id=u.name_id "
+            "AND r.class=? WHERE u.removal_id > ? GROUP BY u.removal_id HAVING MAX(r.class IS NOT NULL)=? "
+            "ORDER BY u.removal_id LIMIT ?",
+            (sensitivity_classes.UNKNOWN, after, int(group == "0"), limit + 1 - len(positions)),
+        ):
+            positions[removal] = group + removal
+        if len(positions) > limit:
+            break
+    page = list(positions)[:limit]
+    following = positions[page[-1]] if page and len(positions) > limit else None
     rows = conn.execute(
-        "WITH removals AS (SELECT u.removal_id, "
-        f"(1 - MAX(r.class IS NOT NULL)) || u.removal_id AS position FROM {RETIRED_UNKNOWN} u "
-        f"LEFT JOIN {RETIRED} r ON r.lookup_key=u.lookup_key AND r.reverse=u.reverse AND r.name_id=u.name_id "
-        "AND r.class=?1 GROUP BY u.removal_id HAVING position > ?3 ORDER BY position LIMIT ?2) "
-        "SELECT m.position, u.removal_id, u.item, u.label, u.inherited, u.name_id, u.lookup_key, u.reverse, "
+        "SELECT u.removal_id, u.item, u.label, u.inherited, u.name_id, u.lookup_key, u.reverse, "
         "CASE u.reverse WHEN 1 THEN (SELECT COUNT(*) FROM sensitivity_names n WHERE n.lookup_key=u.lookup_key) "
         "ELSE (SELECT COUNT(DISTINCT stater) FROM sensitivity_claims c WHERE c.lookup_key=u.lookup_key "
         "AND c.reverse=0) END, a.assessed, a.actor, a.at "
-        f"FROM removals m JOIN {RETIRED_UNKNOWN} u ON u.removal_id=m.removal_id "
+        f"FROM json_each(?) m JOIN {RETIRED_UNKNOWN} u ON u.removal_id=m.value "
         f"LEFT JOIN {ASSESSMENTS} a ON a.seq=(SELECT MAX(seq) FROM {ASSESSMENTS} WHERE name_id=u.name_id) "
-        "ORDER BY m.position, u.lookup_key, u.reverse",
-        (sensitivity_classes.UNKNOWN, limit + 1, more or ""),
+        "ORDER BY m.key, u.lookup_key, u.reverse",
+        (json.dumps(page),),
     )
     entries: dict[str, dict[str, Any]] = {}
-    after = None
-    for position, removal, item, label, inherited, name_id, key, reverse, count, given, actor, at in rows:
+    for removal, item, label, inherited, name_id, key, reverse, count, given, actor, at in rows:
         if removal not in entries:
-            if len(entries) == limit:
-                return list(entries.values()), after
-            after = position
             entries[removal] = {
                 "removal_id": removal, "item": item, "label": None if label is None else json.loads(label),
                 "inherited": bool(inherited), "names": [],
             }
-        classes = json.loads(given) if given is not None else None
+        decision = None
+        if given is not None:
+            classes = json.loads(given)
+            value = {"unknown": True} if sensitivity_classes.UNKNOWN in classes else {"classes": classes}
+            decision = {**value, "by": actor, "at": at}
         entries[removal]["names"].append({
             "name_id": name_id, "name": key.removeprefix(_UNTYPED), "untyped": key.startswith(_UNTYPED),
             "reverse": bool(reverse), "citers": count,
-            "assessed": None if classes is None or sensitivity_classes.UNKNOWN in classes
-            else {"classes": classes, "by": actor, "at": at},
+            "assessed": decision,
         })
-    return list(entries.values()), None
+    return list(entries.values()), following
 
 
 def _assessment_classes(root: Path, value: object) -> tuple[str, ...]:

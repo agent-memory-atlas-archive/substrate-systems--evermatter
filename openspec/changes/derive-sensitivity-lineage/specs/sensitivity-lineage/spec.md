@@ -83,12 +83,14 @@ When a stored item that holds a class is removed, the store SHALL keep its class
 #### Scenario: The owner assesses a removed page's name
 
 - **WHEN** the owner deletes a page whose label names no registered class, a later note cites its title, and the owner sets the classes of that name in `memory_settings`
-- **THEN** `memory_settings` listed the page's path, its label value and every name it left before the change, and after the recheck the note holds exactly the assessed classes
+- **THEN** `memory_settings` listed the page's path, its label value and every name it left before the change, and after the recheck that name contributes the assessed classes
+- **AND** the note keeps every class and uncertainty that another origin supplies
 
 #### Scenario: The owner corrects an assessment
 
 - **WHEN** the owner sets the classes of an assessed name again
-- **THEN** the citers keep their classes until the recheck, then hold exactly the new classes, and the store keeps a record of each assessment with its caller, time, replaced classes and assessed classes
+- **THEN** the citers keep their protections until the recheck replaces only that name's contribution
+- **AND** the store records each assessment with its caller, time, replaced classes and assessed classes
 
 #### Scenario: Repeated removals share a name
 - **WHEN** an owner assesses the `name_id` of one unreadable removal
@@ -98,6 +100,7 @@ When a stored item that holds a class is removed, the store SHALL keep its class
 #### Scenario: The owner restores uncertainty
 - **WHEN** the owner replaces a prior assessment with `{"unknown": true}`
 - **THEN** the store withholds the affected citers and records the change against the same removed name
+- **AND** the owner sees the restoration with its caller and time, distinct from a name with no assessment
 - **AND** a null assessment cannot release a citer
 
 #### Scenario: The owner reads past the first group of removed items

@@ -1476,6 +1476,14 @@ def test_repeated_removal_of_the_same_path_keeps_each_unknown_source_separate(se
     assert classes(served, SUMMARY) == (sensitivity_classes.UNKNOWN,)
     settle_lineage(served, writer)
     assert classes(served, CHAIN) == (sensitivity_classes.UNKNOWN,)
+    with request_scope(OWNER):
+        page = sensitivity_lineage.owner_view(served, limit=1)
+        following = sensitivity_lineage.owner_view(served, limit=1, more=page["more"])
+        assert following["more"] is None
+        names = [cited_name(group["retired_unreadable_items"][0]) for group in (page, following)]
+        decisions = {name["name_id"]: name["assessed"] for name in names}
+        assert decisions[first]["unknown"] is True and decisions[second]["classes"] == []
+        assert decisions[first]["by"] == OWNER.audience_id and decisions[first]["at"]
     exported = {row["name_id"]: row for row in sensitivity_lineage.removal_evidence(writer.connection)}
     assert exported[first]["removal_id"] != exported[second]["removal_id"]
     assert [row["name_id"] for row in sensitivity_lineage.assessments(writer.connection)] == [first, second, first]

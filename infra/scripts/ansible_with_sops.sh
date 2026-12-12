@@ -156,7 +156,7 @@ done
 if [[ "${k3s_etcd_restore}" == true ]]; then
   extra_vars+=(--extra-vars '{"k3s_etcd_restore": true}')
 fi
-# Only the flannel backend switch and its rollback pass this (k3s role defaults).
+# Only an operator window that changes the flannel backend passes this (k3s role defaults).
 if [[ "${k3s_flannel_backend_change}" == true ]]; then
   extra_vars+=(--extra-vars '{"k3s_flannel_backend_change": true}')
 fi

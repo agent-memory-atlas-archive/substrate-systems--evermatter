@@ -200,7 +200,7 @@ from ..isolation import (
     plugin_read_allow,
     server_pins,
 )
-from ..judging import Judge, JudgeSpec, grade_item
+from ..judging import DEFAULT_MODELS, Judge, JudgeSpec, grade_item
 from ..record import checkout_state
 from . import admission, connectors, openai_actor, save_fault, warmup
 from .fixtures import KINDS, build_files
@@ -2577,6 +2577,7 @@ def play_openai(
     *,
     model: str,
     max_turns: int,
+    api_key: str | None = None,
     arm_env: Mapping[str, str] | None = None,
     withhold: dict | None = None,
     surface: str = "full",
@@ -2593,6 +2594,7 @@ def play_openai(
         root,
         record,
         server_instructions=run_arm_side(arm, root, "instructions", arm_env=arm_env)["server"],
+        api_key=api_key,
         model=model,
         max_turns=max_turns,
         timeout=SESSION_TIMEOUT_SECONDS,
@@ -2659,6 +2661,8 @@ def main(argv: list[str] | None = None) -> None:
         help="NAME=KEY=VALUE: set the Exomem setting KEY for arm NAME only, repeatable",
     )
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--judge", choices=sorted(DEFAULT_MODELS), default="claude")
+    parser.add_argument("--judge-model", help="override the selected judge's default model")
     parser.add_argument("--case", action="append", help="case id to run; default all")
     parser.add_argument(
         "--actor",
@@ -2765,6 +2769,8 @@ def main(argv: list[str] | None = None) -> None:
     actors = {args.actor or case.get("client", "claude") for case in cases}
     if "openai" in actors:
         openai_actor.require_sdk(os.environ)
+    # Only the SDK actor may spend the evaluation key. Neither the judge nor a child process inherits it.
+    actor_key = os.environ.pop("OPENAI_API_KEY", None)
     # Refuses a credits declaration without a key before the run directory or any session exists.
     billing.require_billing_env(os.environ)
     try:
@@ -2775,7 +2781,14 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit(f"{run_root} already holds a run; use a new --run-root")
     (run_root / "judge").mkdir(parents=True)
     envelope = discover_agent_envelope()
-    judge = Judge(JudgeSpec.of("claude", executable=str(envelope.executable)), run_root / "judge")
+    judge = Judge(
+        JudgeSpec.of(
+            args.judge,
+            args.judge_model,
+            executable=str(envelope.executable) if args.judge == "claude" else None,
+        ),
+        run_root / "judge",
+    )
     manifest = {
         "cli": envelope.version,
         "actor": {
@@ -2808,6 +2821,8 @@ def main(argv: list[str] | None = None) -> None:
             }
             if claude:
                 session["executable"] = envelope.executable
+            else:
+                session["api_key"] = actor_key
             if actor in CONNECTION_ACTORS:
                 session["surface"] = args.surface
             for name in list(arms) if rep % 2 else list(reversed(arms)):

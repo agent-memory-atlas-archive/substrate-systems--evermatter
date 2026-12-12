@@ -227,6 +227,7 @@ async def converse(
     trace: dict,
     others: Mapping[str, dict] | None = None,
     warmed: Callable[[], None] | None = None,
+    api_key: str | None = None,
 ) -> list[str]:
     """The user turns, as one session on one agent, once every server is warm (``warmup``); each answer.
 
@@ -241,7 +242,7 @@ async def converse(
     set_tracing_disabled(True)
     # A client of this run's own event loop: the SDK's shared default client is bound to the first loop, so a
     # second unit in the same process would fail on it. The timeout and the retry count are the run's bound.
-    client = AsyncOpenAI(timeout=MODEL_TIMEOUT_SECONDS, max_retries=MODEL_RETRIES)
+    client = AsyncOpenAI(api_key=api_key, timeout=MODEL_TIMEOUT_SECONDS, max_retries=MODEL_RETRIES)
     try:
         async with AsyncExitStack() as stack:
             server = await stack.enter_async_context(mcp_client(spec, root))
@@ -322,6 +323,7 @@ def play(
     model: str,
     max_turns: int,
     timeout: float,
+    api_key: str | None = None,
     arm_env: Mapping[str, str] | None = None,
     withhold: dict | None = None,
     mint: Callable[[dict], str] | None = None,
@@ -410,6 +412,7 @@ def play(
                                 traces[number],
                                 others,
                                 (lambda: save_fault.arm(root, fault)) if fault is not None and number == 0 else None,
+                                api_key=api_key,
                             ),
                             timeout * len(session_turns),
                         )

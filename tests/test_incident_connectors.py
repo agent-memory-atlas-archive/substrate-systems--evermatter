@@ -164,10 +164,10 @@ def test_the_skill_less_openai_actor_attaches_every_connector_and_reads_each_cal
 
     monkeypatch.setattr(Runner, "run", run)
     monkeypatch.setattr(openai_actor, "record_spend", lambda model, usage: "recorded")
-    monkeypatch.setenv("OPENAI_API_KEY", "unused-no-call-is-made")
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
 
     played = incidents.play_openai(
-        case, REPO_ROOT, tmp_path, work, record, model="m", max_turns=5, surface="mcp"
+        case, REPO_ROOT, tmp_path, work, record, model="m", max_turns=5, surface="mcp", api_key="unused-no-call-is-made"
     )
 
     assert played["fault"] is None, played

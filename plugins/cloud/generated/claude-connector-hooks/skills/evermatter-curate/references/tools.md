@@ -49,8 +49,20 @@ has the same name as the write, call it first: it previews the write.
 ## Keep a file that has no file handle
 
 When the client hands you a file handle, pass it in `files` of `save_source` or `save_evidence` and
-skip this sequence. Otherwise hold the bytes first. A held upload works on a personal server and
-on Evermatter Cloud.
+skip this section. Keep one file on your disk in two steps. Several files at once and an archive
+import keep the `upload_files` sequence below.
+
+1. Call `save_source` or `save_evidence` with `upload={path}` and the save arguments you would pass
+   for a kept file: `title` and `source_kind` for `save_source`, `scope` and `category` for
+   `save_evidence`. `path` is the file's absolute path, starting with `/`; expand `~` yourself.
+2. Run `send.shell` exactly as given, in `sh` or `bash` with a long timeout. Follow `send.run` until
+   you can report the final outcome and the reason for any refusal. If the outcome is unknown or an
+   earlier attempt may have saved the file, read `inspect_memory(operation="uploads.status",
+   arguments={"status": "<diagnostics.status>"})` before you answer. Leave out the steps, the
+   command, and the file's hash and size. Do not measure or hash the file yourself.
+
+For one file, use the sequence below only when an older server refuses the `upload` argument.
+A held upload works on a personal server and on Evermatter Cloud.
 
 1. Choose the lane by what the file is for: `source` for material to reason from, `evidence` for proof.
 2. Read the file's SHA-256, exact size in bytes, and name without its folder.
@@ -65,7 +77,7 @@ on Evermatter Cloud.
    in a message. Send within fifteen minutes; each token works once.
 5. Send the bytes. With the CLI, run `evermatter attach <file> --handoff-file handoff.json --root <dir>`
    (CLI only); for a batch, list the files in the order of `tickets`. A sandbox can install it with
-   `pip install evermatter==0.239.0`. Otherwise, run the `shell` line of the reply's `next` send step, with `<token>` read
+   `pip install evermatter==0.240.0`. Otherwise, run the `shell` line of the reply's `next` send step, with `<token>` read
    from the file into a shell variable, such as
    `TOKEN=$(python3 -c 'import json; print(json.load(open("handoff.json"))["token"])')`.
    For a batch, that line sends every file: read `<token N>` from `tickets[N-1]` and put each file's path
@@ -130,7 +142,7 @@ and never by you. A link that no provider row covers saves the link and the pers
    the site, only when the provider row keeps the original and the post needs their login; a row that
    keeps only the link ignores it. Add `--note "<text>"` for their note. This is CLI only on a personal server.
 2. If the command says the link extra is missing, the person runs the install line it prints, which is
-   `pip install 'evermatter[link]==0.239.0'`.
+   `pip install 'evermatter[link]==0.240.0'`.
 3. The first run opens a browser to sign in to the service, and later runs reuse that sign-in.
    `evermatter auth sign-out` ends it.
 4. Repeat the command's first line to the person as is. "Already saved" means a Source already holds

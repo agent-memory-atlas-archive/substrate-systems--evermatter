@@ -1212,6 +1212,16 @@ schema-23 store. Back up the store with the release that you run now before
 you upgrade. To go back, restore that backup, which loses later writes, or roll
 forward.
 
+Schema 24 adds the dated-row index that recall reads for the owner's agenda. It
+adds two derived tables: one holds the start, finish and due value and the status
+of each plan item and of each row in a collection that declares `dated`, and one
+holds the build state of each collection. The upgrade seeds a warming state for
+each collection that needs the index, and the serving store builds it in
+batches. It rewrites no existing row. A replica copies the index empty, so it
+builds again on first use. Every earlier release refuses a schema-24 store. Back
+up the store with the release that you run now before you upgrade. To go back,
+restore that backup, which loses later writes, or roll forward.
+
 If an earlier release refuses at startup with `STATE_MIGRATION_MANIFEST_INVALID`
 or `STATE_COMPATIBILITY_UNSUPPORTED` after a rollback, the vault holds state
 that the release cannot use. Roll forward to a release that supports it.
@@ -2216,8 +2226,15 @@ commit itself, after 2 seconds and then after twice the previous wait, up to
 
 A deployment behind Cloudflare Access must let `HEAD`, `PATCH`, `GET` and
 `DELETE` requests to `/upload/sessions/*` through without an Access login.
-These requests carry only the session secret. Creation, a `POST` to
-`/upload/sessions`, still needs the upload credential.
+These requests carry only the session secret. The requests that carry their own
+upload credential — `POST /upload` and `POST /upload/sessions` — also pass
+without an Access login. On a personal server, `save_source` and `save_evidence`
+also need `GET /upload/sessions/sender` to pass without an Access login. Their
+upload command fetches the sender script from this route, which carries no secret.
+
+Evermatter Cloud uses an inline sender. Curl 7.84.0 or later can read the
+gateway's upload verdict. If the verdict is unreadable, use the status lookup
+the sender gives you.
 
 The owner REST key and the static upload token keep working on the public path.
 Their use on a Cloudflare-transited request is logged as

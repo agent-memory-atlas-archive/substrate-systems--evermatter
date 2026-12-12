@@ -108,6 +108,14 @@ def _saved_preference() -> dict:
     return current["preference"] if current is not None else {}
 
 
+def preference_read_succeeded() -> bool:
+    """An empty preference is authoritative only when this request actually read it."""
+    from .governance.principal import effective_principal
+
+    saved = _saved_preference()
+    return bool(saved) and effective_principal().resolved and "unavailable" not in saved
+
+
 CANON = ("off", "light", "balanced", "maximal")
 
 
@@ -298,6 +306,18 @@ _CAPTURE_RULES = (
 _STRUCTURED_WORK_CAPTURE = (
     "Named items that recur, are compared or change: add_record to a matching collection by natural key, "
     "else with new_collection per proactive_capture; prose stays in Notes."
+)
+
+#: Where a dated or awaited commitment goes, per-turn only like the cue above. An MCP-only client never loads
+#: the capture skill, and a real-model capture on such a client (2026-12-11) saved a course and an awaited
+#: approval as a note, which the agenda cannot read. It names kinds the agent judges, never words the server
+#: matches.
+_DATED_CAPTURE = (
+    "A commitment with a day, period or deadline, and anything awaited from someone else, goes where the "
+    "agenda reads it: a booked event to a dated Records collection when one fits, else a plan item with its "
+    "day or period in window_start and window_end, and a deadline in the plan's due field when it declares one, "
+    "otherwise in window_end alone; an awaited item to a plan item in waiting. When the person reports one done, "
+    "dropped or moved, update its item."
 )
 
 #: What a generated file is worth as a save, positive rule first. Handing a file to the user is the
@@ -884,7 +904,7 @@ def capture_policy(disposition: str, link_acceptance: str) -> dict[str, str]:
         "disposition": disposition,
         "link_acceptance": link_acceptance,
         "say": f"{meaning} {link} {_CORRECTION_CAPTURE} {_BASELINE_CAPTURE} {_EPISTEMIC_CAPTURE} {_ADOPTION_TRIGGER} {_ORIGINAL_CAPTURE} {_DELIVERY_CAPTURE}",
-        CAPTURE_RULES_KEY: f"{_CAPTURE_RULES} {_STRUCTURED_WORK_CAPTURE}",
+        CAPTURE_RULES_KEY: f"{_CAPTURE_RULES} {_STRUCTURED_WORK_CAPTURE} {_DATED_CAPTURE}",
     }
 
 

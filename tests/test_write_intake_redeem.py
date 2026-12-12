@@ -428,6 +428,18 @@ def test_a_redeem_refused_again_returns_the_same_entry_to_kept_with_the_new_refu
     assert _rows(vault) == [("kept", 2, 1)]
 
 
+def test_a_retry_never_offers_a_credential_or_its_redaction_as_an_override(vault: Path, monkeypatch) -> None:
+    from test_governance_postfilter import AWS_KEY
+
+    mcp, ref = _kept_record(vault, monkeypatch)
+    error = _mcp_call(mcp, "manage_memory", _redeem(ref, {"note_type": AWS_KEY}))["error"]
+
+    assert AWS_KEY not in str(error)
+    assert error["kept"]["ref"] == ref
+    assert error["kept"]["overrides_not_kept"]
+    assert "redeem" not in error["kept"]
+
+
 def test_a_refused_redeem_offers_itself_again_with_the_overrides_it_sent(vault: Path, monkeypatch) -> None:
     """Defect: a refused redeem offered a redeem of its ref alone, as the row keeps only the original input, so an
     agent that sent that redeem lost every override it had sent, such as a project added to the save."""

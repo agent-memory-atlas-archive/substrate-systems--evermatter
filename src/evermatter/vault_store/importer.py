@@ -699,23 +699,29 @@ class Importer:
     ) -> None:
         looks: dict[str, _Look] = {}
         pending = self._pending_endpoints(rels)
-        for rel in rels:
-            if rel in pending:
-                report.unjudged.setdefault(rel, RENAME_PENDING)
-            if rel in report.unjudged:
+        for chunk in _chunks(rels, APPLY_BATCH):
+            observed: dict[str, OnDisk | None] = {}
+            for rel in chunk:
+                if rel in pending:
+                    report.unjudged.setdefault(rel, RENAME_PENDING)
+                if rel in report.unjudged:
+                    continue
+                if not self.takes(rel):
+                    self._judge_unowned(filesystem, rel, report)
+                    continue
+                disk = self._observe(filesystem, rel, report)
+                if rel not in report.unjudged:
+                    observed[rel] = disk
+            if not observed:
                 continue
-            if not self.takes(rel):
-                self._judge_unowned(filesystem, rel, report)
-                continue
-            disk = self._observe(filesystem, rel, report)
-            if rel in report.unjudged:
-                continue
-            facts = projector.read_facts(self._root, rel, observed=disk)
-            verdict = judge(facts, disk)
-            if verdict is Verdict.OWN:
-                report.unchanged += 1
-            else:
-                looks[rel] = _Look(rel, facts, disk, verdict)
+            batch = projector.observed_facts(self._root, observed)
+            for rel, disk in observed.items():
+                facts = batch[rel]
+                verdict = judge(facts, disk)
+                if verdict is Verdict.OWN:
+                    report.unchanged += 1
+                else:
+                    looks[rel] = _Look(rel, facts, disk, verdict)
         renames = _pair_renames(
             {rel: look for rel, look in looks.items() if ownership.relation_source(rel) is None}, moves,
         )

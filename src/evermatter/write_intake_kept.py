@@ -892,6 +892,18 @@ def redeem_call(ref: str, fill: str | None = None, overrides: Mapping[str, Any] 
 OVERRIDES_NOT_KEPT = "overrides_not_kept"
 
 
+def _retry(ref: str, fill: str | None, overrides: Mapping[str, Any] | None) -> dict[str, Any]:
+    from .governance import scrubber
+
+    retry = redeem_call(ref, fill, overrides)
+    cleaned, hit = scrubber.scrub_value(retry)
+    if hit:
+        # A redaction placeholder can become stored data if an agent resends it.
+        return {"ref": ref, OVERRIDES_NOT_KEPT: True,
+                "next_step": "Send the overrides again without credentials. The last retry included protected text."}
+    return {"ref": ref, "redeem": cleaned}
+
+
 def overrides_not_kept_sql(table: str) -> str:
     """SQL for the mark of the row's stored refusal (`OVERRIDES_NOT_KEPT`): 1, or NULL."""
     return f"CASE WHEN json_valid({table}.error) THEN json_extract({table}.error, '$.{OVERRIDES_NOT_KEPT}') END"
@@ -1870,7 +1882,7 @@ def mark(error: BaseException, keeping: Keeping, *, unconfirmed: str | None = No
         diagnostics = {"files_saved": partly[0], "files": partly[1]}
         if keeping.intake_id is not None:
             ref = write_intake.ref_for(keeping.intake_id)
-            error.kept = {"ref": ref, "redeem": redeem_call(ref, fill, overrides)}  # type: ignore[attr-defined]
+            error.kept = _retry(ref, fill, overrides)  # type: ignore[attr-defined]
             error.kept_fate = f"The other files are kept as {ref}."  # type: ignore[attr-defined]
             error.kept_diagnostics = {**diagnostics, "kept_state": KEPT, "attempts": keeping.attempts}  # type: ignore[attr-defined]
         else:
@@ -1919,7 +1931,7 @@ def mark(error: BaseException, keeping: Keeping, *, unconfirmed: str | None = No
         return
     if keeping.intake_id is not None:
         ref = write_intake.ref_for(keeping.intake_id)
-        error.kept = {"ref": ref, "redeem": redeem_call(ref, fill, overrides)}  # type: ignore[attr-defined]
+        error.kept = _retry(ref, fill, overrides)  # type: ignore[attr-defined]
         error.kept_fate = f"Your input is kept as {ref}."  # type: ignore[attr-defined]
         if fill is not None and fill not in (overrides or {}):
             error.kept_fate += f" {fill_sentence(fill)}"  # type: ignore[attr-defined]
@@ -1950,7 +1962,7 @@ def _mark_busy(
 
     if keeping.intake_id is not None:
         ref = write_intake.ref_for(keeping.intake_id)
-        error.kept = {"ref": ref, "redeem": redeem_call(ref, fill, overrides)}  # type: ignore[attr-defined]
+        error.kept = _retry(ref, fill, overrides)  # type: ignore[attr-defined]
         error.kept_fate = "Your input is kept."  # type: ignore[attr-defined]
         error.kept_diagnostics = {"kept_state": KEPT, "attempts": keeping.attempts}  # type: ignore[attr-defined]
     elif keeping.not_kept == "unavailable":

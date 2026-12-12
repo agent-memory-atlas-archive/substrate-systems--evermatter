@@ -11745,6 +11745,20 @@ def filter_withheld_entries(
     def _notice_paths() -> frozenset[str]:
         return owner_notice_paths(vault_root, who)
 
+    def _notice_permitted(path: str) -> bool:
+        if fail_closed or not who.resolved or _tombstoned(path) or path not in _notice_paths():
+            return False
+        # The marker proves the path alone. No content-bound grant can be proved without the manifest.
+        try:
+            scopes = membership_module.evaluate_path_only(
+                vault_root, path, policy, resolve_bytes=False,
+            ).require_classified()
+        except membership_module.MembershipUnresolved:
+            return False
+        return decide(
+            scopes, policy=policy, audience=who.audience_id, purpose=declared_purpose, active_grants=(),
+        ).level >= RELEASE_FLOOR
+
     def _kept_paths(entry: Any, directory: str | None = None, location=()) -> list[str] | None:
         candidates = _candidate_paths(entry, directory, location)
         if not candidates:
@@ -11858,14 +11872,11 @@ def filter_withheld_entries(
                 if _collection_notices and location == ("unreadable_manifests",):
                     path = unserved_notice_path(entry)
                     if path is not None:
-                        # Only this fixed row can use the marker in place of unreadable manifest bytes.
-                        if fail_closed or not who.resolved or _tombstoned(path):
-                            continue
-                        if path in _notice_paths():
+                        if _notice_permitted(path):
                             if _artifact_scan_demand is not None:
                                 _artifact_scan_demand.required = True
                             kept.append(dict(entry))
-                            continue
+                        continue
                 child_candidates = _kept_paths(entry, directory, child_location)
                 if child_candidates is not None:
                     kept.append(_walk(entry, directory=directory, location=child_location,

@@ -220,7 +220,8 @@ def test_the_owners_inventory_names_a_store_collection_that_no_service_serves(tm
     assert list(limited.values()) == [[], inventory["unreadable_manifests"]]
 
 
-def test_an_unserved_notice_cannot_restore_a_tombstone_or_escape_a_blocked_policy(tmp_path, monkeypatch):
+@pytest.mark.parametrize("ceiling", [0, 99])
+def test_an_unserved_notice_cannot_restore_a_tombstone_or_escape_an_owner_rule(tmp_path, monkeypatch, ceiling):
     from test_governance_egress import write_rule, write_scope
 
     from evermatter.governance import lifecycle, policy
@@ -235,8 +236,9 @@ def test_an_unserved_notice_cannot_restore_a_tombstone_or_escape_a_blocked_polic
             assert not egress.postfilter("record_memory", sent, root)["unreadable_manifests"]
 
         write_scope(root, paths="**")
-        write_rule(root, ceiling=99)
-        assert policy.load(root).blocked
+        # Each case starts cold. A previous valid rule would stay active after a failed compile.
+        write_rule(root, audience="owner", ceiling=ceiling)
+        assert policy.load(root).blocked is (ceiling == 99)
         assert not egress.postfilter("record_memory", sent, root)["unreadable_manifests"]
 
 

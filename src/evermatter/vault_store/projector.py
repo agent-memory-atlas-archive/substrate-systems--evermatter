@@ -1349,18 +1349,22 @@ def _recognise_renderings(
             facts[rel] = replace(facts[rel], rendered_sha256=observed[rel])
 
 
-def read_facts(vault_root: Path, rel: str, *, observed: OnDisk | None = None) -> Facts:
-    """Read the recorded hashes and any matching queued rendering in one snapshot."""
+def read_facts(vault_root: Path, rel: str) -> Facts:
     with read.snapshot(vault_root) as view:
-        facts = _facts_for(view, [rel])[rel]
-        if observed is None or facts.page is None:
-            return facts
-        extra = observed.size - facts.page.size
-        if not 0 < extra <= relationship_files.MAX_BLOCK_BYTES:
-            return facts
-        batch = {rel: facts}
-        _recognise_renderings(view, batch, {rel: observed.sha256})
-        return batch[rel]
+        return _facts_for(view, [rel])[rel]
+
+
+def observed_facts(vault_root: Path, observed: dict[str, OnDisk | None]) -> dict[str, Facts]:
+    """Judge one watcher batch against the same snapshot, including queued relationship blocks."""
+    with read.snapshot(vault_root) as view:
+        facts = _facts_for(view, list(observed))
+        candidates = {}
+        for rel, disk in observed.items():
+            page = facts[rel].page
+            if disk is not None and page is not None and 0 < disk.size - page.size <= relationship_files.MAX_BLOCK_BYTES:
+                candidates[rel] = disk.sha256
+        _recognise_renderings(view, facts, candidates)
+        return facts
 
 
 def _facts_for(

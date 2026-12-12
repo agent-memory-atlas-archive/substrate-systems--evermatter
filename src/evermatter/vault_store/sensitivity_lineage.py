@@ -732,7 +732,7 @@ def keep_deleted_inputs(tx: sqlite3.Connection, root: Path, paths: Iterable[str]
     deleting = list(paths)
     wanted = json.dumps(deleting)
     # A pending source or a new inheritance rule can invalidate an unchanged page's proof.
-    view = overlay(tx, root)
+    view = overlay(tx, root, direct_source=deleting[0] if len(deleting) == 1 else None)
     uncertain = set(deleting) if view.unsettled else view.withheld.intersection(deleting)
     ready = owner_tables_present(tx)
     priors: dict[str, list[str]] = {}

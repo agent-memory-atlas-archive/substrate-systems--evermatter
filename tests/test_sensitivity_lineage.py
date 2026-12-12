@@ -498,6 +498,7 @@ def test_deletion_before_derivation_keeps_the_new_class(stored, writer, monkeypa
     derivation.drain(stored, writer)
     settle_lineage(stored, writer)
     assert withheld_from_external(stored, [SUMMARY]) == {SUMMARY}
+    assert classes(stored, SUMMARY) == ("health",)
 
 
 def test_deleting_a_citer_while_its_source_waits_for_indexing_keeps_the_next_citer_private(stored, writer, monkeypatch):  # noqa: F811

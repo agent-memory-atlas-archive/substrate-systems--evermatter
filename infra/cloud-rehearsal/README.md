@@ -548,7 +548,7 @@ CA was rotated:
     VXLAN packets and the marker in clear. A capture that cannot see
     the plaintext could not see a leak in check 15. The check times 20
     requests.
-13. **1.2:** the switch to `wireguard-native`, by the runbook's steps, server
+13. **1.2:** the switch to `wireguard-native`, by the role handler's steps, server
     first. Each node gets the role's WireGuard flannel configuration, and the
     server its `flannel-backend`. K3s stops in place, the node loses
     `flannel.1` and `flannel-wg`, and K3s starts. Each node must then run

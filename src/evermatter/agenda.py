@@ -439,6 +439,7 @@ def block_for(reading: Reading, cap: int) -> dict[str, Any] | None:
         ("warming", reading.warming), ("busy", reading.busy), ("unavailable", reading.unavailable),
         ("no_dates", reading.undated), ("unchecked_statuses", reading.statuses)) if found}
     rows = [row for row in reading.rows if row.part != 5]
+    plans: list[str] | int = sorted(reading.plans)
     cut: dict[str, Any] = {}
     shown = {"names": True, "zeros": True, "flag": True, "day": True}
 
@@ -457,9 +458,8 @@ def block_for(reading: Reading, cap: int) -> dict[str, Any] | None:
         if shown["day"]:
             block["day"] = reading.day.label()
         block["counts"] = {part: count for part, count in reading.counts.items() if count or shown["zeros"]}
-        if reading.plans:
-            # The count keeps the number checked without claiming which plans those were.
-            block["plans"] = sorted(reading.plans) if shown["names"] else len(reading.plans)
+        if plans:
+            block["plans"] = plans
         if reading.closed:
             block["closed_left_out"] = reading.closed
         for part in PARTS:
@@ -478,11 +478,15 @@ def block_for(reading: Reading, cap: int) -> dict[str, Any] | None:
         return block
 
     block = build()
+    if size(block) > cap and plans:
+        # Count checked plans before cutting rows. Unchecked names still tell the reader where to look.
+        plans = len(reading.plans)
+        block = build()
     while size(block) > cap and rows:
         rows.pop()
         block = build()
     if size(block) > cap:
-        # Counts first: every list of names collapses to its count before anything else goes.
+        # Keep coverage counts if its remaining names still do not fit.
         shown["names"] = False
         block = build()
     if size(block) > cap and "collections" in cut:

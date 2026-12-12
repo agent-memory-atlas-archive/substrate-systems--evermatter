@@ -258,7 +258,8 @@ def _served_vault(tmp_path, monkeypatch, c_text=None):
         records.create_collection(root, path, manifest_text(profile).replace(CID, cid),
                                   why="file fixture", scaffold=True)
     for name, value in {
-        "EVERMATTER_VAULT_PATH": str(root), "EVERMATTER_WRITER_LEASE_URL": "http://localhost",
+        "EVERMATTER_VAULT_PATH": str(root), "EVERMATTER_WRITER_LEASE_TOPOLOGY": "single-host",
+        "EVERMATTER_WRITER_LEASE_URL": "http://127.0.0.1",
         "EVERMATTER_WRITER_LEASE_VAULT_ID": "gate", "EVERMATTER_WRITER_LEASE_REPLICA_ID": "service",
         "EVERMATTER_WRITER_LEASE_TOKEN": "lease", "EVERMATTER_WRITER_LEASE_STATE_DIR": str(tmp_path / "lease-service"),
         "EVERMATTER_WRITER_LEASE_PREFERRED": "1",
@@ -384,7 +385,8 @@ def test_first_offline_collection_creation_preserves_trashed_declarations(tmp_pa
     source = tmp_path / "manifest.md"
     source.write_bytes(original)
     for name, value in {
-        "EVERMATTER_VAULT_PATH": str(root), "EVERMATTER_WRITER_LEASE_URL": "http://localhost",
+        "EVERMATTER_VAULT_PATH": str(root), "EVERMATTER_WRITER_LEASE_TOPOLOGY": "single-host",
+        "EVERMATTER_WRITER_LEASE_URL": "http://127.0.0.1",
         "EVERMATTER_WRITER_LEASE_VAULT_ID": "gate", "EVERMATTER_WRITER_LEASE_REPLICA_ID": "service",
         "EVERMATTER_WRITER_LEASE_TOKEN": "lease", "EVERMATTER_WRITER_LEASE_STATE_DIR": str(tmp_path / "lease"),
     }.items():
@@ -409,7 +411,8 @@ def test_an_offline_create_after_a_retire_enrols_the_next_fence_generation(tmp_p
     source = tmp_path / "manifest.md"
     source.write_text(sqlite_text())
     for name, value in {
-        "EVERMATTER_VAULT_PATH": str(root), "EVERMATTER_WRITER_LEASE_URL": "http://localhost",
+        "EVERMATTER_VAULT_PATH": str(root), "EVERMATTER_WRITER_LEASE_TOPOLOGY": "single-host",
+        "EVERMATTER_WRITER_LEASE_URL": "http://127.0.0.1",
         "EVERMATTER_WRITER_LEASE_VAULT_ID": "gate", "EVERMATTER_WRITER_LEASE_REPLICA_ID": "service",
         "EVERMATTER_WRITER_LEASE_TOKEN": "lease", "EVERMATTER_WRITER_LEASE_STATE_DIR": str(tmp_path / "lease"),
     }.items():
@@ -4541,8 +4544,8 @@ def test_busy_public_adds_refuse_undeclared_values_without_queueing(service, mon
     ("named_by", "status", "refused"),
     [
         ("plan_id", "resolved", "INVALID_PLAN"),
-        ("plan_id", "waiting", None),
-        ("another item's plan_id", "waiting", "INVALID_PLAN"),
+        ("plan_id", "on-hold", None),
+        ("another item's plan_id", "on-hold", "INVALID_PLAN"),
         ("stale item_id", "resolved", "STALE_ITEM"),
     ],
     ids=["undefined", "removed-but-stored", "removed-and-stored-by-another-item", "undefined-by-stale-item-id"],
@@ -4562,8 +4565,8 @@ def test_a_planning_status_for_a_store_collection_is_refused_while_the_store_is_
          manifest_text=text, why="plan the releases")
     values = call(root, "schema_memory", subject="planning-values", operation="inspect")
     call(root, "schema_memory", subject="planning-values", operation="save", expected_hash=values["content_hash"],
-         proposal={"upsert": {"status.waiting": {"attributes": {"class": "open"}}}}, why="items that wait")
-    for title, stored in (("Wait on the vendor", "waiting"), ("Ship the release", "active")):
+         proposal={"upsert": {"status.on-hold": {"attributes": {"class": "open"}}}}, why="items that wait")
+    for title, stored in (("Wait on the vendor", "on-hold"), ("Ship the release", "active")):
         call(root, "plan_memory", action="add", collection=RELEASE_PLAN, why="plan it", item={
             "title": title, "kind": "outcome", "status": stored, "commitment": "committed", "horizon": "week"})
     history = call(root, "schema_memory", subject="planning-values", operation="history")

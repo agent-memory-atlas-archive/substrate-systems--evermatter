@@ -16,6 +16,7 @@ import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from threading import Event, Thread
@@ -935,7 +936,9 @@ def test_a_damaged_config_cannot_reopen_a_cached_query(world, sql_config):
     statement = "SELECT title FROM Diary"
     sql(world, statement)
     assert sql(world, statement)["sources"][0]["cached"]
-    for damaged in ('{"collections": {"sql_queries": false', '[]', '{"collections": null}'):
+    for damaged in ('{"collections": {"sql_queries": false', '[]', '{"collections": null}',
+                    '{"collections":{"sql_queries":false},"collections":{}}',
+                    '{"collections":{"sql_queries":false,"sql_queries":true}}', '{"other":NaN}'):
         sql_config.write_text(damaged)
         assert refused(world, statement)["code"] == "QUERY_UNAVAILABLE"
 
@@ -1405,8 +1408,11 @@ def test_a_title_change_rechecks_both_rows_and_suggestions(service, monkeypatch,
             assert answer.result(timeout=15)["rows"] == [["Canonical"]]
 
 
-def test_an_open_import_member_invalidates_the_sql_release_without_a_store_commit(derived):
+@pytest.mark.parametrize("change", ["advance", "discard"])
+def test_an_open_import_member_invalidates_the_sql_release_without_a_store_commit(derived, change):
     from test_collection_store_derived import at, run_jobs, samples
+
+    from evermatter.collection_store import derived_rows
 
     day = "2026-11-01"
     writer, _ = derived("live", {f"samples/{day}.json": samples(
@@ -1428,7 +1434,13 @@ def test_an_open_import_member_invalidates_the_sql_release_without_a_store_commi
             answer = commands.op_record_memory(writer.root, action="query",
                                                query={"version": 1, "sql": "SELECT count(*) FROM Samples"})
         assert answer["rows"] == [[3]] and releasable()
-        run_jobs(writer, max_batches=1)
+        if change == "advance":
+            run_jobs(writer, max_batches=1)
+        else:
+            # A replacement file for the same store can be empty before the first member finishes.
+            with closing(sqlite3.connect(derived_rows.path(path))) as replacement, replacement:
+                replacement.execute("DELETE FROM derived_progress")
+                replacement.execute("DELETE FROM derived_collections")
         assert not releasable()
 
 

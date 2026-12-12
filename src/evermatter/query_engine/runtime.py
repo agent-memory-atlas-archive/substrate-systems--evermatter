@@ -373,6 +373,7 @@ class ReadSession:
         self.link_text = None
         self._attached = False  # whether the derived-rows file is attached read-only as ``derived``
         self._sources = {}
+        self._derived_ids = set()
 
     def __reduce__(self):
         raise TypeError("query sessions are request-local")
@@ -381,10 +382,10 @@ class ReadSession:
         """The collections this session has admitted, for rows or for lookups by key."""
         return frozenset(self._admitted) | frozenset(self._lookups)
 
-    def derived_positions(self) -> dict[str, str | None]:
+    def derived_positions(self) -> dict[str, derived_rows.ReleasePosition]:
         """A derived member can advance without a new transaction in the main store."""
-        return {cid: source.position for cid, source in self._sources.items()
-                if source.position is not None or derived_rows.is_derived(self.connection, cid)}
+        return derived_rows.release_positions(self.connection, self.connection if self._attached else None,
+                                              "derived", self._derived_ids)
 
     def project_with(self, project_values, *, fields) -> None:
         """Install the projection of ``fields`` that this session's own manifest calls for, before any query runs.
@@ -499,7 +500,12 @@ class ReadSession:
         found = self._sources.get(collection_id)
         if found is None:
             try:
-                found = derived_rows.row_source(self.connection, collection_id, attached=self._attached)
+                if derived_rows.is_derived(self.connection, collection_id):
+                    found = derived_rows.row_source(self.connection, collection_id, attached=self._attached)
+                    # The first member can start after an empty derived collection read from STORE.
+                    self._derived_ids.add(collection_id)
+                else:
+                    found = derived_rows.STORE
             except derived_rows.Rebuilding as error:
                 if not error.recorded:
                     raise QueryError("QUERY_BUSY", "this derived collection's rows are settling; retry shortly") \

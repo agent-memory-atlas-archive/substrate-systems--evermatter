@@ -36,6 +36,7 @@ from . import schema
 if TYPE_CHECKING:
     from sqlalchemy.engine import Connection
 
+    from .derived_rows import ReleasePosition
     from .ownership import Proof
 
 STORE_FILENAME = "collections.sqlite"
@@ -635,7 +636,7 @@ def collections_moved(conn: sqlite3.Connection, pinned: int, collection_ids) -> 
 @dataclass(slots=True)
 class _ReleaseContributors:
     collections: set[str] = field(default_factory=set)
-    derived_positions: dict[str, str | None] = field(default_factory=dict)
+    derived_positions: dict[str, ReleasePosition] = field(default_factory=dict)
     title_proofs: list[Proof] = field(default_factory=list)
     held_collections: set[str] = field(default_factory=set)
     held_ids: dict[str, str] = field(default_factory=dict)

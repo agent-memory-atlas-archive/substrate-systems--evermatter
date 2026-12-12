@@ -165,15 +165,31 @@ def config_path() -> Path:
 
 def read_config() -> dict:
     """Parsed config dict; `{}` when missing or corrupt. Never raises."""
-    return read_config_if_valid() or {}
+    return _load_config() or {}
+
+
+def _unique_settings(pairs):
+    settings = dict(pairs)
+    if len(settings) != len(pairs):
+        raise ValueError("Duplicate configuration key")
+    return settings
+
+
+def _invalid_constant(value):
+    raise ValueError(f"Invalid JSON constant {value}")
 
 
 def read_config_if_valid() -> dict | None:
     """Return an empty object for a new installation and None for an unreadable configuration."""
+    # A repeated key can hide an opt-out. Keep the existing parser for unrelated machine settings.
+    return _load_config(object_pairs_hook=_unique_settings, parse_constant=_invalid_constant)
+
+
+def _load_config(**options) -> dict | None:
     try:
         path = config_path()
         try:
-            data = json.loads(path.read_text("utf-8"))
+            data = json.loads(path.read_text("utf-8"), **options)
         except FileNotFoundError:
             # A missing symlink target can hide an explicit opt-out.
             return None if path.is_symlink() else {}

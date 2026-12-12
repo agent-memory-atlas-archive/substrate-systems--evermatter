@@ -938,9 +938,7 @@ def attach(conn: sqlite3.Connection, store_path: Path) -> bool:
 
 
 def row_source(conn: sqlite3.Connection, collection_id: str, *, attached: bool) -> RowSource:
-    """A query's row source for one collection; raises ``Rebuilding`` when a derived basis lags the log."""
-    if not is_derived(conn, collection_id):
-        return STORE
+    """Read one derived collection, raising ``Rebuilding`` when its basis lags the log."""
     goal = target(conn, collection_id)
     state = assess(conn, conn if attached else None, "derived", collection_id,
                    None if goal is None else goal.contract)
@@ -950,41 +948,68 @@ def row_source(conn: sqlite3.Connection, collection_id: str, *, attached: bool) 
     if not state.serves or goal is None:
         raise Rebuilding(state)
     layout = goal.reads("derived")
-    return RowSource(layout.items, "derived", layout, _position(conn, "derived", collection_id))
+    applied, progress = conn.execute(
+        "SELECT c.applied_seq,p.record_json FROM derived.derived_collections c LEFT JOIN derived.derived_progress p "
+        "ON p.collection_id=c.collection_id WHERE c.collection_id=?", (collection_id,)).fetchone()
+    return RowSource(layout.items, "derived", layout, _json([applied, progress]))
 
 
-def _position(reader, schema, cid):
-    applied, progress = reader.execute(
-        f"SELECT c.applied_seq,p.record_json FROM {schema}.derived_collections c LEFT JOIN {schema}.derived_progress p "
-        "ON p.collection_id=c.collection_id WHERE c.collection_id=?", (cid,)).fetchone()
-    return _json([applied, progress])
+@dataclass(frozen=True, slots=True)
+class ReleasePosition:
+    """A missing projection and a projection with an unfinished first member are distinct."""
+
+    projection: tuple | None
+    store: tuple
 
 
-def positions_current(main, store_path: Path, positions: dict[str, str | None]) -> bool:
-    """Recheck open import members without attaching another database to the guarded release reader."""
+def release_positions(main, reader, schema, ids) -> dict[str, ReleasePosition]:
+    """Compare the inputs to target and assess in batches, without rebuilding each collection's plan."""
     from .. import request_budget
 
+    if not ids:
+        return {}
+    projections, jobs = {}, dict.fromkeys(ids)
+    if reader is not None:
+        for cid, job, *row in reader.execute(
+            f"SELECT c.collection_id,p.job_id,c.contract,c.state,c.applied_seq,p.record_json "
+            f"FROM {schema}.derived_collections c LEFT JOIN {schema}.derived_progress p "
+            "ON p.collection_id=c.collection_id WHERE c.collection_id IN (SELECT value FROM json_each(?))",
+            (_json(list(ids)),),
+        ):
+            request_budget.checkpoint()
+            projections[cid] = tuple(row)
+            jobs[cid] = job
+
+    # A job can lose its open member without committing rows. Compare the job and published mappings
+    # on the same main snapshot as the row-commit check. A missing projection is itself a position.
+    result = {}
+    for cid, *row in main.execute(
+        "SELECT i.key,c.derived,q.generation,q.plan_hash,t.generation,t.layout_hash,"
+        "i.value,j.state,j.reason,j.checkpoint_json,"
+        "(SELECT max(seq) FROM import_members WHERE collection_id=i.key),"
+        "(SELECT json_group_array(json_array(rollup_id,name,definition_json)) FROM "
+        "(SELECT rollup_id,name,definition_json FROM rollup_definitions WHERE collection_id=i.key ORDER BY name)) "
+        "FROM json_each(?) i LEFT JOIN collections c ON c.collection_id=i.key "
+        "LEFT JOIN query_projection_mappings q ON q.collection_id=i.key AND q.state='ready' "
+        "LEFT JOIN typed_encoding_mappings t ON t.collection_id=i.key AND t.state='ready' "
+        "LEFT JOIN import_jobs j ON j.job_id=i.value", (_json(jobs),),
+    ):
+        request_budget.checkpoint()
+        result[cid] = ReleasePosition(projections.get(cid), tuple(row))
+    return result
+
+
+def positions_current(main, store_path: Path, positions: dict[str, ReleasePosition]) -> bool:
+    """Recheck open import members without attaching another database to the guarded release reader."""
     if not positions:
         return True
     found = path(store_path)
-    if not found.is_file():
-        return all(position is None for position in positions.values())
     try:
+        if not found.is_file():
+            return positions == release_positions(main, None, "main", positions)
         with closing(sqlite3.connect(f"{found.resolve().as_uri()}?mode=ro", uri=True, timeout=0)) as reader:
             reader.execute("BEGIN")
-            if not _belongs_to(main, reader, "main"):
-                return False
-            for cid, expected in positions.items():
-                request_budget.checkpoint()
-                goal = target(main, cid)
-                if goal is None:
-                    return False
-                state = assess(main, reader, "main", cid, goal.contract)
-                if state.action == "empty" and expected is None:
-                    continue
-                if not state.serves or _position(reader, "main", cid) != expected:
-                    return False
-            return True
+            return _belongs_to(main, reader, "main") and positions == release_positions(main, reader, "main", positions)
     except sqlite3.Error:
         return False
 

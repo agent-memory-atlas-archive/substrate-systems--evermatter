@@ -1239,6 +1239,9 @@ def _merge_markdown_pair(served, writer, already_moved, legacy):  # noqa: F811
     result = path_variants.apply(served, plan_id=preview["plan_id"], why="merge the stored pair")
     assert result["skipped"] == []
     assert read.owned_bytes(served, new) == original
+    # The projector has not yet retired the old files. They must not move again.
+    before_projection = path_variants.preview(served)
+    assert before_projection["split_count"] == 0
     assert projector.drain(served, writer) == {}
     assert not (served / old).exists()
     assert (served / new).read_bytes() == original

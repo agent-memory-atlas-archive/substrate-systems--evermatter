@@ -76,7 +76,32 @@ def _exported(rel: str) -> bool:
     return classify_artifact(rel).artifact_class is not ArtifactClass.DISPOSABLE_RUNTIME
 
 
-def sibling_names(root: Path, view: Any = None) -> Iterator[tuple[str, list[str], list[str]]]:
+@dataclasses.dataclass
+class _Projection:
+    pending: dict[str, set[str]] = dataclasses.field(default_factory=dict)
+    vacated: set[str] = dataclasses.field(default_factory=set)
+
+    @classmethod
+    def read(cls, view: Any) -> _Projection:
+        # A split can stop projection before even its parent reaches disk.
+        result = cls()
+        if view is not None:
+            for path, old in view.projection_paths():
+                if old is not None:
+                    result.vacated.add(old)
+                while path:
+                    parent, _, name = path.rpartition("/")
+                    children = result.pending.setdefault(parent, set())
+                    if name in children:
+                        break
+                    children.add(name)
+                    path = parent
+        return result
+
+
+def sibling_names(
+    root: Path, view: Any = None, projection: _Projection | None = None
+) -> Iterator[tuple[str, list[str], list[str]]]:
     """Each folder of the vault as an export sees it: `(parent, its folders, every name in it)`.
 
     The names are the files an export keeps and the folders that hold one, plus, in store mode,
@@ -84,17 +109,8 @@ def sibling_names(root: Path, view: Any = None) -> Iterator[tuple[str, list[str]
     repository's objects, an editor's cache) is no name here, so its splits are not reported or
     merged. The `path_variants` audit and the merge both group these names.
     """
-    # Read the queue before walking. A split can stop projection before even its parent reaches disk.
-    pending: dict[str, set[str]] = {}
-    if view is not None:
-        for path in view.page_paths_pending_projection():
-            while path:
-                parent, _, name = path.rpartition("/")
-                children = pending.setdefault(parent, set())
-                if name in children:
-                    break
-                children.add(name)
-                path = parent
+    projection = projection or _Projection.read(view)
+    pending = dict(projection.pending)
     folders: list[tuple[str, list[str], list[str]]] = []
     live: set[str] = set()
     for directory, subdirs, files in os.walk(root):
@@ -102,7 +118,9 @@ def sibling_names(root: Path, view: Any = None) -> Iterator[tuple[str, list[str]
         subdirs.sort()
         parent = Path(directory).relative_to(root).as_posix()
         parent = "" if parent == "." else parent
-        kept = [name for name in files if _exported(f"{parent}/{name}" if parent else name)]
+        # The projector owns the old name until it removes its bytes or holds an outside edit.
+        kept = [name for name in files if (rel := f"{parent}/{name}" if parent else name) not in projection.vacated
+                and _exported(rel)]
         if kept and parent:
             # Every folder above a kept file holds it.
             parts = parent.split("/")
@@ -148,10 +166,10 @@ def sibling_groups(names: Iterable[str], is_folder: Callable[[str], bool], *, pa
     return groups
 
 
-def _splits(root: Path, view: Any) -> list[_Split]:
+def _splits(root: Path, view: Any, projection: _Projection) -> list[_Split]:
     """Every group of sibling names that are one name (`sibling_groups`)."""
     found: list[_Split] = []
-    for parent, _subdirs, names in sibling_names(root, view):
+    for parent, _subdirs, names in sibling_names(root, view, projection):
         entries = _entries_reader(root, view, parent)
         for spellings in sibling_groups(names, lambda name, entries=entries: entries(name) is not None, parent=parent):
             folders = [name for name in spellings if entries(name) is not None]
@@ -180,7 +198,7 @@ def _entries_reader(root: Path, view: Any, parent: str) -> Callable[[str], set[s
     return entries
 
 
-def _files_under(root: Path, view: Any, folder: str) -> list[str]:
+def _files_under(root: Path, view: Any, folder: str, *, vacated: Iterable[str] = ()) -> list[str]:
     """Every file below `folder` that an export keeps, hidden ones included, from the disk and the store.
 
     A file the export drops is never moved, so a folder that holds one is never emptied.
@@ -191,18 +209,20 @@ def _files_under(root: Path, view: Any, folder: str) -> list[str]:
         base = Path(directory).relative_to(root).as_posix()
         files.update(rel for name in names if _exported(rel := f"{base}/{name}"))
     if view is not None:
+        files.difference_update(vacated)
         files.update(page.path for page in view.pages(f"{folder}/"))
     return sorted(files)
 
 
-def _candidates(root: Path, view: Any, folder: str) -> tuple[dict[str, str | None], list[dict]]:
+def _candidates(root: Path, view: Any, folder: str, projection: _Projection) -> tuple[dict[str, str | None], list[dict]]:
     """The files that move out of `folder`, and the hidden files that do not, from one walk.
 
     A captured artifact moves with its page, so only the page of a pair is a candidate.
     """
     from .move_file import MoveFileError, _paired_artifact
+    from .vault_store import ownership
 
-    files = _files_under(root, view, folder)
+    files = _files_under(root, view, folder, vacated=projection.vacated)
     present = set(files)
     candidates: dict[str, str | None] = {}
     hidden: list[dict] = []
@@ -222,6 +242,9 @@ def _candidates(root: Path, view: Any, folder: str) -> tuple[dict[str, str | Non
                 continue
             if pair is not None:
                 page, original = pair
+                if rel == page and ownership.is_markdown(original) and original not in present:
+                    hidden.append({"path": rel, "code": "MISSING_ORIGINAL", "reason": f"restore {original} before merging"})
+                    continue
                 sibling = original if rel == page else page
                 if sibling > rel and sibling in present:
                     partners[sibling] = pair
@@ -252,7 +275,10 @@ def _destinations(
                 break
         else:
             planned.update(vault.vault_name_key(path) for path in paths)
-            yield {"from": rel, "to": paths[0]}
+            unit = {"from": rel, "to": paths[0]}
+            if len(paths) == 2:
+                unit["original"] = {"from": candidates[rel], "to": paths[1]}
+            yield unit
 
 
 def _empty_tree(root: Path, view: Any, folder: str) -> list[str] | None:
@@ -269,7 +295,8 @@ def _plan(root: Path) -> dict[str, Any]:
     from .vault_store import read
 
     with read.request_snapshot(root), _store_view(root) as view:
-        splits = _splits(root, view)
+        projection = _Projection.read(view)
+        splits = _splits(root, view, projection)
         moves: list[dict] = []
         blocked: list[dict] = []
         folders: list[str] = []
@@ -298,7 +325,7 @@ def _plan(root: Path) -> dict[str, Any]:
                     row["variants"].append({"name": name, "canonical": True})
                     continue
                 folders.append(split.path(name))
-                candidates, hidden = _candidates(root, view, split.path(name))
+                candidates, hidden = _candidates(root, view, split.path(name), projection)
                 blocked.extend(hidden)
                 for unit in _destinations(root, view, split, name, candidates, planned):
                     if "to" in unit:
@@ -307,9 +334,11 @@ def _plan(root: Path) -> dict[str, Any]:
                         blocked.append(unit)
                 row["variants"].append({"name": name, "files": len(candidates) + len(hidden)})
             listed.append(row)
-    plan_id = maintenance_jobs.plan_identity(
-        MODE, {}, [*(("move", unit["from"], unit["to"]) for unit in moves), *(("folder", rel) for rel in folders)]
-    )
+    plan_id = maintenance_jobs.plan_identity(MODE, {}, [
+        *(("move", unit["from"], unit["to"]) for unit in moves),
+        *(("pair", unit["from"], unit["original"]["from"], unit["original"]["to"]) for unit in moves if "original" in unit),
+        *(("folder", rel) for rel in folders),
+    ])
     return {
         "moves": moves,
         "folders": folders,

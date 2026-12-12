@@ -132,8 +132,17 @@ This narrows the bootstrap sentence of "Collection store snapshots are consisten
 
 - **WHEN** a create commits locally and the writer cannot report its head before answering
 - **THEN** the writer SHALL report the committed but uncertain outcome and preserve the original request identity for reconciliation
+- **AND** the writer SHALL make the head report only after the request leaves the vault boundary
 - **AND** a local commit alone SHALL NOT settle a queued or redeemed save as applied
-- **AND** a retry with the same identity SHALL repeat the head report and settle the save as stored only after the report succeeds
+- **AND** the request's record SHALL name the create's store, commit sequence and head hash, and every release SHALL read that record as an unknown outcome
+- **AND** a retry with the same identity, or the redeem sweep, SHALL repeat the head report and settle the save as stored only after the report succeeds and the live store still holds that commit
+- **AND** a retry that settles the save SHALL return the request's receipt when the live store holds it
+
+#### Scenario: The live store no longer holds an unreported create
+
+- **WHEN** a restore or an adoption replaces the live store with a copy from before a create whose head was never reported, and the request is sent again with the same identity
+- **THEN** the writer SHALL answer an unknown outcome that says the current store does not hold the save
+- **AND** the writer SHALL NOT answer that the save is stored
 
 #### Scenario: A crash during the outside copy
 

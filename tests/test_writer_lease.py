@@ -3827,6 +3827,110 @@ def test_completed_result_receipt_failure_is_committed_uncertain(
     assert calls == 1
 
 
+_BINDING = {"store_id": "8a5f3a52-7f4e-4c4f-9a43-4d0b6f1c2e11", "commit_seq": 3, "head_hash": "a" * 64}
+
+
+def _unreported():
+    return writer_lease_module.head_unreported(
+        message="kept locally", remediation="Keep this store.", fate="Only this store holds it.", binding=_BINDING)
+
+
+def _unreported_commit(tmp_path: Path, calls: list[int]):
+    """A leaf that commits a file and then cannot report its store's head, as a collection create can."""
+    (tmp_path / "Knowledge Base").mkdir(exist_ok=True)
+    target = tmp_path / "note.md"
+
+    def commit(vault: Path) -> None:
+        calls.append(1)
+        batch_atomic_write([PlannedWrite(target, "committed\n")], vault_root=vault)
+        raise _unreported()
+
+    manager = LeaseManager(LeaseConfig(state_dir=tmp_path / "state"))
+    command = _command(writes=True, leaf=commit)
+
+    def send() -> object:
+        return manager.invoke(command, (tmp_path,), {}, idempotency_key="unreported",
+                              idempotency_principal_scope="principal:alice")
+    return manager, send
+
+
+def _claim(manager: LeaseManager) -> tuple[str, str, bytes | None]:
+    with sqlite3.connect(manager.idempotency.path) as conn:
+        return conn.execute("SELECT key, state, result FROM mutations").fetchone()
+
+
+@pytest.mark.parametrize("settled_by", ["retry", "sweep"])
+def test_a_commit_whose_head_is_unreported_reads_as_unknown_until_its_report_lands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, settled_by: str,
+) -> None:
+    """Defect: the claim kept a pickled marker that an older release refused as `IDEMPOTENCY_IN_PROGRESS` without
+    `committed`, so its intake kept the save as one that wrote nothing; and a redeem sweep read it as unknown forever."""
+    from evermatter import write_intake_kept
+
+    calls: list[int] = []
+    reports: list[str | None] = []
+    manager, send = _unreported_commit(tmp_path, calls)
+
+    def unreachable(binding: Mapping[str, object], request_id: str | None) -> None:
+        reports.append(request_id)
+        raise _unreported()
+
+    monkeypatch.setattr(manager, "report_collection_head", unreachable)
+    with pytest.raises(OpError) as first:
+        send()
+
+    assert first.value.code == "MUTATION_COMMITTED_ACKNOWLEDGEMENT_UNCERTAIN"
+    assert write_intake_kept.commit_answer(first.value) is None
+    key, state, stored = _claim(manager)
+    # Every release since v0.217.0 reads this state alone as an unknown outcome: never saved, never a refusal.
+    assert state == "outcome_unknown"
+    record = json.loads(stored)
+    assert record["binding"] == _BINDING
+    answer = OpError(record["code"], "recorded", details={"committed": record["committed"],
+                                                          "unapplied": record["unapplied"]})
+    assert write_intake_kept.commit_answer(answer) is None
+    with pytest.raises(OpError) as again:
+        send()
+    assert again.value.code == "MUTATION_COMMITTED_ACKNOWLEDGEMENT_UNCERTAIN"
+    assert manager.idempotency.dead_redeem_claim(key, None, report_head=unreachable) == ("unknown", None)
+    assert calls == [1] and len(reports) == 2 and reports[0] is not None
+
+    monkeypatch.setattr(manager, "report_collection_head", lambda binding, request_id: {"item_key": "row-1"})
+    if settled_by == "sweep":
+        assert manager.idempotency.dead_redeem_claim(
+            key, None, report_head=manager.report_collection_head) == ("applied", None)
+    with pytest.raises(OpError) as settled:
+        send()
+
+    assert write_intake_kept.commit_answer(settled.value) is True
+    if settled_by == "retry":
+        assert settled.value.details["receipt"] == {"item_key": "row-1"}
+    assert _claim(manager)[1] == "committed_uncertain" and calls == [1]
+
+
+def test_an_unreported_commit_whose_record_cannot_be_written_answers_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect: a record that failed left the claim `executing` while the answer asked for a same-identity retry,
+    which could only read the claim as in progress, then as unknown."""
+    calls: list[int] = []
+    manager, send = _unreported_commit(tmp_path, calls)
+
+    def unwritable(self: object) -> bytes:
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(writer_lease_module._HeadReportOwed, "to_json", unwritable)
+    with pytest.raises(OpError) as answer:
+        send()
+
+    assert answer.value.code == "MUTATION_OUTCOME_UNKNOWN"
+    assert answer.value.as_public_dict()["committed"] is None
+    with pytest.raises(OpError) as retry:
+        send()
+    # The claim says what the answer said, and the leaf does not run again.
+    assert retry.value.code == "MUTATION_OUTCOME_UNKNOWN" and calls == [1]
+
+
 def test_uncommitted_result_is_completed_without_a_graph_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

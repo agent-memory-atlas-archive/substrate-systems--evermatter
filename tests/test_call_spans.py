@@ -630,6 +630,7 @@ _DOCUMENTED_SPAN_NAMES = frozenset(
         "collection_create.acquisition",
         "collection_create.marker",
         "collection_create.views",
+        "collection_create.head_report",
         "collection_store.publish_epoch",
         "collection_store.replica_recover",
         "collection_store.replica_publish",

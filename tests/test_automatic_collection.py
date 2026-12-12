@@ -10,6 +10,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import sqlite3
 import uuid
 from contextlib import closing
 from dataclasses import replace
@@ -579,6 +580,93 @@ def test_a_first_row_whose_head_cannot_be_reported_keeps_a_local_commit_without_
     collection_id = ledger_id(service)
     _until(lambda: collection_id in routed(service.root), seconds=60)
     assert ledger_rows(service) == ["first"]
+
+
+def _coordinator_outage(service, outage):
+    """A coordinator that refuses every renewal while a create is pending, as `outage` stands."""
+    renew = service.manager.client.renew
+
+    def disconnected(token, **claims):
+        if outage[0] and authority.PENDING_CREATE in store_meta(service.root):
+            raise OSError("the coordinator is unreachable")
+        return renew(token, **claims)
+
+    return disconnected
+
+
+def test_an_unreported_create_waits_outside_the_vault_and_its_retry_after_a_restart_returns_the_row(
+        service, monkeypatch):
+    """Defect: the head report waited on the coordinator under the vault boundary, so an outage held every write of
+    the vault; and a retry answered saved without the row's receipt."""
+    from evermatter import mutation_lock, write_intake_kept
+
+    late, waiting = _pending(monkeypatch)
+    request, outage = str(uuid.uuid4()), [True]
+    boundary = service.manager._mutation_coordinator_for(service.root)
+    holders, report = [], admission.confirm_pending_create
+
+    def reporting(*args):
+        holders.append(mutation_lock._state_for(boundary.lock_path).owner_thread)
+        return report(*args)
+
+    monkeypatch.setattr(admission, "confirm_pending_create", reporting)
+    monkeypatch.setattr(service.manager.client, "renew", _coordinator_outage(service, outage))
+    # The first call, its retry, and a resend under another key that replays the create from the store.
+    for key in ("outage", "outage", "resent"):
+        with pytest.raises(OpError) as uncertain:
+            served_ledger(service, mutation_request_id=request, idempotency_key=key)
+        assert uncertain.value.code == "MUTATION_COMMITTED_ACKNOWLEDGEMENT_UNCERTAIN"
+        assert write_intake_kept.commit_answer(uncertain.value) is None
+    # No thread held the vault boundary while a report waited on the coordinator.
+    assert len(holders) == 3 and set(holders) == {None}
+    outage[0] = late[0] = False
+    _until(lambda: published(service.root), seconds=60)
+    service.stop()
+    waiting[0] = False
+    runtime._SERVERS.pop(service.root, None)
+    runtime._SERVED.pop(service.root, None)
+    started = Service(service.root, writer_lease.start_server_lifecycle())
+    try:
+        _until(lambda: started.manager.status().get("collection_store", {}).get("status") == "admitted", seconds=60)
+        with pytest.raises(OpError) as settled:
+            served_ledger(service, mutation_request_id=request, idempotency_key="outage")
+        with closing(connection.open_reader(connection.store_path(service.root))) as reader:
+            item_key = reader.execute("SELECT item_key FROM items WHERE collection_id = ?",
+                                      (ledger_id(service),)).fetchone()[0]
+
+        assert write_intake_kept.commit_answer(settled.value) is True
+        assert settled.value.details["receipt"]["item_key"] == item_key
+        _until(lambda: ledger_id(service) in routed(service.root), seconds=60)
+        assert ledger_rows(service) == ["first"]
+    finally:
+        started.stop()
+
+
+def test_a_retry_of_an_unreported_create_that_the_live_store_no_longer_holds_answers_lost(service, monkeypatch):
+    """Defect: a retry reported the head of a store that a restore or an adoption had replaced with a copy from
+    before the create, and answered saved although the row was gone."""
+    from evermatter import write_intake_kept
+
+    late, waiting = _pending(monkeypatch)
+    outage = [True]
+    monkeypatch.setattr(service.manager.client, "renew", _coordinator_outage(service, outage))
+    with pytest.raises(OpError):
+        served_ledger(service, idempotency_key="replaced")
+    outage[0] = False
+    # A copy from before the create holds no transaction at the create's sequence. The live store stands in for that
+    # copy once the record names a sequence past its head.
+    with closing(sqlite3.connect(service.manager.idempotency.path)) as conn, conn:
+        key, stored = conn.execute("SELECT key, result FROM mutations WHERE state = 'outcome_unknown'").fetchone()
+        record = json.loads(stored)
+        record["binding"]["commit_seq"] += 1000
+        conn.execute("UPDATE mutations SET result = ? WHERE key = ?", (json.dumps(record).encode(), key))
+
+    with pytest.raises(OpError) as lost:
+        served_ledger(service, idempotency_key="replaced")
+
+    assert lost.value.code == "MUTATION_OUTCOME_UNKNOWN"
+    assert write_intake_kept.commit_answer(lost.value) is None
+    late[0] = waiting[0] = False
 
 
 def test_a_pending_create_keeps_its_first_row(service, monkeypatch):

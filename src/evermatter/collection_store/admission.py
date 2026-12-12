@@ -218,95 +218,102 @@ def create_new(session, manager, manifest_path, manifest_text, *, why, request_i
     session.verify_custody()
     _ProducerSession.bind(session, manager)
     _bind_fence_client(session, fence_client)
-    with call_spans.entered("collection_create.guard",
-                            manager.consistency_guard(session.root, operation="collection_store_create")):
-        if session.production:
-            capability.require_records_summary(session.root)
+    # A routine create's commit binding: its head is reported once the vault boundary ends (D11).
+    owed = None
+    try:
+        with call_spans.entered("collection_create.guard",
+                                manager.consistency_guard(session.root, operation="collection_store_create")):
+            if session.production:
+                capability.require_records_summary(session.root)
+                if session.path.exists():
+                    from . import ownership
+
+                    reader, _ = connection._open_read_only(session.path, connection.BUSY_TIMEOUT_MS)
+                    with closing(reader):
+                        existing = {row[0] for row in reader.execute("SELECT collection_id FROM collections")}
+                        intent = authority.pending_create(reader)
+                        proof = ownership.resolve(session.root, conn=reader, manager=manager)
+                        # First admission cannot expose unrelated preview rows; their owner must recover that private state.
+                        if existing and not proof.admitted and (intent is None or existing != authority.intent_collection_ids(intent)):
+                            raise CollectionStoreError("COLLECTION_STORE_CREATE_CONFLICT", "unadmitted private collections require explicit recovery")
             if session.path.exists():
-                from . import ownership
-
-                reader, _ = connection._open_read_only(session.path, connection.BUSY_TIMEOUT_MS)
-                with closing(reader):
-                    existing = {row[0] for row in reader.execute("SELECT collection_id FROM collections")}
-                    intent = authority.pending_create(reader)
-                    proof = ownership.resolve(session.root, conn=reader, manager=manager)
-                    # First admission cannot expose unrelated preview rows; their owner must recover that private state.
-                    if existing and not proof.admitted and (intent is None or existing != authority.intent_collection_ids(intent)):
-                        raise CollectionStoreError("COLLECTION_STORE_CREATE_CONFLICT", "unadmitted private collections require explicit recovery")
-        if session.path.exists():
-            # Before the runtime retires its cached writer: a resend reads only, unless it cuts over.
-            replayed = _routine_replay(session, fence_client, manifest_path, request_id,
-                                       (manifest_text, why, scaffold, automatic))
-            if replayed is not None:
-                return replayed
-            session.runtime()
-        with manager.writer_authority_guard(vault_root=session.root):
-            token = manager._fencing_token
-            state_migration._require_collection_store_recovery(session, token)
-            fence = None
-            with session.writer(manager._fencing_token) as writer:
-                with writer._authorization(), writer.read_snapshot():
-                    _, _, replay = writer._identity(
-                        "create", manifest_path,
-                        writer.create_arguments(manifest_text, why, scaffold, automatic), request_id,
-                    )
-                    if replay is not None:
-                        result = _replay_create(writer, request_id, replay)
-                        if authority.pending_create(writer.connection) is None:
-                            runtime = manager._collection_store
-                            from . import ownership
-
-                            marker = ownership.current(session.root, conn=writer.connection).marker
-                            _verify_acquisition(writer, runtime, fence_client.collection_store_fence(), marker)
-                if replay is not None and authority.pending_create(writer.connection) is None:
-                    # Only an already-admitted token can skip durable epoch publication.
-                    if runtime._admitted_token != token:
-                        published = _publish_current_epoch(session, writer, token)
-                        if published.status != "published":
-                            # The marker routes the collection: only this epoch's publication is pending.
-                            return _replayed({**result, "status": "pending",
-                                              "reason": published.reason or published.status, "routed": True})
-                    session.require(token)
-                    return _replayed(result)
-                if replay is None and (held := replica.standing_hold(session.root, writer.connection)) is not None:
-                    # A create finishes only once the replica carries it, so an intent committed now would keep
-                    # the store the create's until the owner deletes the kept entries.
-                    raise CollectionStoreError(replica.HELD_CODE, f"the collection was not created because replica {held}, "
-                                                                  "then send the create again")
-                runtime = manager._collection_store
-                pending = authority.pending_create(writer.connection)
-                if replay is None and authority.routine_create(pending) and runtime is not None and runtime._admitted_token == token:
-                    # The store holds one intent at a time, so another create waits as the pending collection does.
-                    raise create_refusal(session.root, writer.connection, runtime)
-                if runtime is not None and runtime._admitted_token == token:
-                    # Read before the intent commits: a routine create keeps this tenure (design D1).
-                    fence = fence_client.collection_store_fence()
-                with manager._report_lock:
-                    kept = runtime is not None and runtime._admitted_token == token
-                    try:
+                # Before the runtime retires its cached writer: a resend reads only, unless it cuts over.
+                replayed = _routine_replay(session, fence_client, manifest_path, request_id,
+                                           (manifest_text, why, scaffold, automatic))
+                if replayed is not None:
+                    replay, owed = replayed
+                    return replay
+                session.runtime()
+            with manager.writer_authority_guard(vault_root=session.root):
+                token = manager._fencing_token
+                state_migration._require_collection_store_recovery(session, token)
+                fence = None
+                with session.writer(manager._fencing_token) as writer:
+                    with writer._authorization(), writer.read_snapshot():
+                        _, _, replay = writer._identity(
+                            "create", manifest_path,
+                            writer.create_arguments(manifest_text, why, scaffold, automatic), request_id,
+                        )
                         if replay is not None:
-                            prepared = _recover_create(writer)
-                        else:
-                            prepared = _prepare_new(writer, manifest_path, manifest_text, why=why,
-                                                    request_id=request_id, scaffold=scaffold,
-                                                    fence_client=fence_client, facade_profile=facade_profile,
-                                                    automatic=automatic)
-                    finally:
-                        # A rejected prepare cannot revoke admission; a durable intent must gate reports,
-                        # except a routine create's, which only its own collection waits for.
-                        runtime = manager._collection_store
-                        intent = authority.pending_create(writer.connection)
-                        routine = kept and fence is not None and fence.enrolled and authority.routine_create(intent)
-                        if runtime is not None and intent is not None and not routine:
-                            runtime._admitted_token = None
-        if routine:
-            # Even a failed preparation check can release a committed receipt through intake.
-            confirm_pending_create(runtime)
-        if prepared["status"] == "unavailable":
-            return prepared
-        if routine:
-            return _finish_routine(session, fence_client, fence, token)
-        return _resume_locked(session, fence_client, preparation_token=token)
+                            result = _replay_create(writer, request_id, replay)
+                            if authority.pending_create(writer.connection) is None:
+                                runtime = manager._collection_store
+                                from . import ownership
+
+                                marker = ownership.current(session.root, conn=writer.connection).marker
+                                _verify_acquisition(writer, runtime, fence_client.collection_store_fence(), marker)
+                    if replay is not None and authority.pending_create(writer.connection) is None:
+                        # Only an already-admitted token can skip durable epoch publication.
+                        if runtime._admitted_token != token:
+                            published = _publish_current_epoch(session, writer, token)
+                            if published.status != "published":
+                                # The marker routes the collection: only this epoch's publication is pending.
+                                return _replayed({**result, "status": "pending",
+                                                  "reason": published.reason or published.status, "routed": True})
+                        session.require(token)
+                        return _replayed(result)
+                    if replay is None and (held := replica.standing_hold(session.root, writer.connection)) is not None:
+                        # A create finishes only once the replica carries it, so an intent committed now would keep
+                        # the store the create's until the owner deletes the kept entries.
+                        raise CollectionStoreError(replica.HELD_CODE, f"the collection was not created because replica {held}, "
+                                                                      "then send the create again")
+                    runtime = manager._collection_store
+                    pending = authority.pending_create(writer.connection)
+                    if replay is None and authority.routine_create(pending) and runtime is not None and runtime._admitted_token == token:
+                        # The store holds one intent at a time, so another create waits as the pending collection does.
+                        raise create_refusal(session.root, writer.connection, runtime)
+                    if runtime is not None and runtime._admitted_token == token:
+                        # Read before the intent commits: a routine create keeps this tenure (design D1).
+                        fence = fence_client.collection_store_fence()
+                    with manager._report_lock:
+                        kept = runtime is not None and runtime._admitted_token == token
+                        try:
+                            if replay is not None:
+                                prepared = _recover_create(writer)
+                            else:
+                                prepared = _prepare_new(writer, manifest_path, manifest_text, why=why,
+                                                        request_id=request_id, scaffold=scaffold,
+                                                        fence_client=fence_client, facade_profile=facade_profile,
+                                                        automatic=automatic)
+                        finally:
+                            # A rejected prepare cannot revoke admission; a durable intent must gate reports,
+                            # except a routine create's, which only its own collection waits for.
+                            runtime = manager._collection_store
+                            intent = authority.pending_create(writer.connection)
+                            routine = kept and fence is not None and fence.enrolled and authority.routine_create(intent)
+                            if routine:
+                                owed = created_binding(writer.connection, intent)
+                            if runtime is not None and intent is not None and not routine:
+                                runtime._admitted_token = None
+            if prepared["status"] == "unavailable":
+                return prepared
+            if routine:
+                return _finish_routine(session, fence_client, fence, token)
+            return _resume_locked(session, fence_client, preparation_token=token)
+    finally:
+        if owed is not None:
+            # Even a failed preparation check can release a committed receipt through intake, so an error reports too.
+            confirm_pending_create(manager._collection_store, owed)
 
 
 @call_spans.timed("collection_create.prepare")
@@ -1670,19 +1677,91 @@ def create_refusal(root, conn, runtime):
     return connection.busy("this collection's publication is finishing; retry shortly")
 
 
-def confirm_pending_create(runtime):
-    """A successor must see the new head before a pending reply can acknowledge the first row."""
+def created_binding(conn, intent):
+    """The binding of a routine create's commit to its store: store id, commit sequence and head hash (D11).
+
+    One SQLite commit holds the create and its first row, so a store that holds this transaction holds both.
+    """
+    seq, head_hash = conn.execute(
+        "SELECT commit_seq, store_head_hash FROM txns WHERE txn_id=?", (intent["txn_id"],)).fetchone()
+    store_id = conn.execute("SELECT value FROM store_meta WHERE key='store_id'").fetchone()[0]
+    return {"store_id": store_id, "commit_seq": seq, "head_hash": head_hash}
+
+
+def _store_holds(runtime, binding, head=None):
+    """Whether the live store's chain holds the commit ``binding`` names and, when given, the reported ``head`` at or
+    after it, by indexed reads as ``holds_head`` makes them. None when the store cannot be read."""
+    try:
+        with connection.head_reader(runtime.path, runtime.reader_pool()) as reader:
+            reader.execute("BEGIN")
+            if reader.execute("SELECT value FROM store_meta WHERE key='store_id'").fetchone() != (binding["store_id"],):
+                return False
+            at = "SELECT store_head_hash FROM txns WHERE commit_seq=?"
+            if reader.execute(at, (binding["commit_seq"],)).fetchone() != (binding["head_hash"],):
+                return False
+            return head is None or (head.store_id == binding["store_id"] and head.commit_seq >= binding["commit_seq"]
+                                    and reader.execute(at, (head.commit_seq,)).fetchone() == (head.head_hash,))
+    except Exception:  # noqa: BLE001 - an unreadable store proves neither outcome
+        logger.warning("could not read whether the store holds a reported collection create", exc_info=True)
+        return None
+
+
+@call_spans.timed("collection_create.head_report")
+def confirm_pending_create(runtime, binding):
+    """Report the head that holds a routine create's commit ``binding`` before a reply confirms the save (D11).
+
+    The renewal waits on the coordinator, so every caller runs it after the vault boundary ends; the head only grows
+    meanwhile. A store replaced by a copy from before the commit answers lost, never saved.
+    """
+    if runtime is not None and _store_holds(runtime, binding) is False:
+        raise writer_lease._lost_head_error()
+    head = None
     try:
         if runtime is not None and (token := runtime._admitted_token) is not None:
-            if runtime.manager._renew_collection_store(token) is not None:
-                return
+            head = runtime.manager._renew_collection_store(token)
     except Exception:  # noqa: BLE001 - a reporting failure cannot undo the local transaction
         logger.warning("could not report a pending collection before acknowledgement", exc_info=True)
+    held = None if head is None else _store_holds(runtime, binding, head)
+    if held:
+        return
+    if held is False:
+        raise writer_lease._lost_head_error()
     raise writer_lease.head_unreported(
         fate="Only this store can confirm the local commit until the coordinator receives its head.",
         message="This store kept the collection locally but could not confirm the save with its coordinator.",
         remediation="Keep this store available. Check the original request before retrying with the same identity.",
+        binding=binding,
     )
+
+
+def confirm_recorded_create(runtime, binding, request_id):
+    """A retry's or a sweep's repeat of ``confirm_pending_create`` for a recorded commit; returns the receipt that the
+    live store holds for ``request_id``, or None.
+
+    The receipt is read as ``CollectionWriter.request_receipt`` reads it: only when the caller may see its collection.
+    """
+    from . import governance
+
+    confirm_pending_create(runtime, binding)
+    if request_id is None:
+        return None
+    try:
+        reader, _ = connection._open_read_only(runtime.path, connection.BUSY_TIMEOUT_MS)
+        with closing(reader):
+            reader.execute("BEGIN")
+            found = reader.execute(
+                "SELECT collection_id, receipt_json FROM txns WHERE request_id=?", (request_id,)).fetchone()
+            if found is None:
+                return None
+            operation = governance.OperationAuthorization(runtime.root, reader, mutation=True)
+            try:
+                operation.require_collection(found[0])
+            finally:
+                operation.close()
+            return json.loads(found[1])
+    except Exception:  # noqa: BLE001 - the report stands; only the receipt is missing from the answer
+        logger.warning("could not read the receipt of a reported collection create", exc_info=True)
+        return None
 
 
 def _routine_pending(runtime, result, reason, *, publication=None):
@@ -1739,6 +1818,8 @@ def _finish_routine(session, fence_client, fence, token):
 def _routine_replay(session, fence_client, manifest_path, request_id, arguments):
     """A resend of a pending routine create, answered from indexed reads; None for any other create (D2).
 
+    Returns the answer with the create's commit binding, whose head the caller reports after the vault boundary.
+
     It walks no chain and makes no publication attempt. It takes the writer only to cut over, so
     until then the runtime's cached writer stays open.
     """
@@ -1766,16 +1847,16 @@ def _routine_replay(session, fence_client, manifest_path, request_id, arguments)
             operation.close()
         due = replica.covering_head(reader, intent) is not None
         head = chain.recorded_head(reader)
+        binding = created_binding(reader, intent)
     result = {"status": "pending", "collection_id": intent["collection_id"], "txn_id": intent["txn_id"],
               "receipt": receipt, "head": {"commit_seq": head[0], "head_hash": head[1]}}
-    confirm_pending_create(runtime)
     if not due:
-        return _replayed(_routine_pending(runtime, result, "the vault replica does not carry the create yet"))
+        return _replayed(_routine_pending(runtime, result, "the vault replica does not carry the create yet")), binding
     session.runtime()
     with manager.writer_authority_guard(vault_root=session.root):
         state_migration._require_collection_store_recovery(session, token)
         with session.writer(token) as writer:
-            return _replayed(_routine_cut_over(session, fence_client, token, writer, result))
+            return _replayed(_routine_cut_over(session, fence_client, token, writer, result)), binding
 
 
 def _replayed(result):

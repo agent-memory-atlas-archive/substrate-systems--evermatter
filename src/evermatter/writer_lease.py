@@ -1876,28 +1876,100 @@ def parts_unapplied(
 class _HeadUnreported(_PartialResultLost):
     """A commit that only its own store holds, because the coordinator has not recorded the store's head yet.
 
-    Its claim keeps `_AwaitingHeadReport`, so a same-identity retry repeats the leaf's head report and answers saved
-    only once that report succeeds. It keeps the acknowledgement code, which asks for that retry.
+    `binding` names the commit in that store: its store id, commit sequence and head hash. The claim keeps it as a
+    `_HeadReportOwed` record, so a same-identity retry repeats the head report and answers saved only once the report
+    succeeds and the live store still holds that commit. It keeps the acknowledgement code, which asks for that retry.
     """
 
-    def __init__(self, *, message: str, remediation: str, fate: str) -> None:
+    def __init__(self, *, message: str, remediation: str, fate: str, binding: Mapping[str, Any]) -> None:
         super().__init__(None)
         self.message, self.remediation = message, remediation
         self.args = (f"{self.code}: {message}",)
         self.details = {**self.details, "fate": fate}
+        self.binding = _head_binding(binding)
+        #: The call's request identity, which the writer lease sets as the error leaves the leaf.
+        self.request_id: str | None = None
 
 
-def head_unreported(*, message: str, remediation: str, fate: str) -> OpError:
+def head_unreported(*, message: str, remediation: str, fate: str, binding: Mapping[str, Any]) -> OpError:
     """The failure of a leaf that committed locally and could not report its store's head, in its own words."""
-    return _HeadUnreported(message=message, remediation=remediation, fate=fate)
+    return _HeadUnreported(message=message, remediation=remediation, fate=fate, binding=binding)
 
 
-class _AwaitingHeadReport:
-    """The `canonically_committed` claim of a `_HeadUnreported` commit: its retry repeats the head report first.
+def _head_binding(value: Any) -> dict[str, Any]:
+    """The checked binding of a commit to its store: `store_id`, `commit_seq` and `head_hash`, as `holds_head` reads."""
+    if (not isinstance(value, Mapping) or set(value) != {"store_id", "commit_seq", "head_hash"}
+            or not isinstance(value["store_id"], str) or type(value["commit_seq"]) is not int
+            or value["commit_seq"] < 1 or not isinstance(value["head_hash"], str)
+            or re.fullmatch("[0-9a-f]{64}", value["head_hash"]) is None):
+        raise ValueError("a commit binding names its store id, commit sequence and head hash")
+    return {"store_id": value["store_id"], "commit_seq": value["commit_seq"], "head_hash": value["head_hash"]}
 
-    Left `executing`, the claim read as outcome unknown once its owner was gone; `committed_uncertain` read as saved
-    while only the local store held the commit. An older release cannot decode this value, so it refuses the claim.
+
+@dataclass(frozen=True)
+class _HeadReportOwed:
+    """The claim of a `_HeadUnreported` commit: its binding, and the request whose receipt a settled retry returns.
+
+    It is JSON under the `outcome_unknown` state, which every release since v0.217.0 reads as an unknown outcome
+    from the state alone. A `committed_failure` row would not do: an older release validates that payload as a
+    cleanup failure and refuses any other as `IDEMPOTENCY_IN_PROGRESS` without `committed`, which its intake keeps
+    as a refusal that wrote nothing. No release keeps an unknown outcome as such a refusal.
     """
+
+    binding: dict[str, Any]
+    request_id: str | None
+
+    def to_json(self) -> bytes:
+        return json.dumps(
+            {"code": "MUTATION_COMMITTED_ACKNOWLEDGEMENT_UNCERTAIN", "committed": True, "unapplied": None,
+             "binding": self.binding, "request_id": self.request_id},
+            sort_keys=True, separators=(",", ":"),
+        ).encode("utf-8")
+
+    @classmethod
+    def from_json(cls, raw: Any) -> _HeadReportOwed | None:
+        """The record in `raw`, or None for any other value: a legacy unknown row keeps a NULL result."""
+        try:
+            record = json.loads(raw)
+            if (set(record) != {"code", "committed", "unapplied", "binding", "request_id"}
+                    or record["code"] != "MUTATION_COMMITTED_ACKNOWLEDGEMENT_UNCERTAIN"
+                    or record["committed"] is not True or record["unapplied"] is not None
+                    or not isinstance(record["request_id"], (str, type(None)))):
+                return None
+            return cls(_head_binding(record["binding"]), record["request_id"])
+        except (TypeError, ValueError, AttributeError):
+            return None
+
+
+def _lost_head_error() -> OpError:
+    """A claim whose commit the live store no longer holds: it was replaced by a copy from before the commit."""
+    return OpError(
+        "MUTATION_OUTCOME_UNKNOWN",
+        "this save was committed on a copy of the store that the vault no longer uses, and the current store does "
+        "not hold it",
+        "Read the target to check whether the change is there. If it is missing and still wanted, send it again "
+        "with a new identity.",
+        details={"status": "uncertain", "committed": None},
+    )
+
+
+def _reported_result_lost(receipt: Any) -> _CommittedResultLost:
+    """A settled retry's answer: saved, its reply lost, with the request's receipt when the live store holds one."""
+    answer = _CommittedResultLost()
+    if isinstance(receipt, Mapping):
+        answer.details = {**answer.details, "receipt": dict(receipt)}
+    return answer
+
+
+def _head_unrecorded_error() -> OpError:
+    """A `_HeadUnreported` commit whose claim could not record it: its claim reads as unknown once released."""
+    return OpError(
+        "MUTATION_OUTCOME_UNKNOWN",
+        "this save was committed locally, and neither the coordinator nor this service's own record of the request "
+        "could take it",
+        "Read the target to check whether the change is there before you send anything. Do not use a new identity.",
+        details={"status": "uncertain", "committed": None},
+    )
 
 
 @contextmanager
@@ -4360,7 +4432,7 @@ class IdempotencyStore:
         claim_input: tuple[str, str | None] | None = None,
         on_unsettled_refusal: Callable[[Exception], None] | None = None,
         unknown_hold: Callable[[], Any] | None = None,
-        confirm_head_report: Callable[[], None] | None = None,
+        report_head: Callable[[Mapping[str, Any], str | None], Any] | None = None,
     ) -> Any:
         """Run `operation` once under the idempotency claim for `key`.
 
@@ -4369,8 +4441,9 @@ class IdempotencyStore:
         the claim's delete site, where an abandoned request keeps its input. `unknown_hold` is given for a call that
         the intake can keep: when the call meets its own unknown terminal, it reads the intake rows that may hold the
         call and returns their answer, a result or a refusal to raise, or None, which ends the terminal and runs the
-        call (OpenSpec settle-unknown-save-outcomes, decision 2). `confirm_head_report` repeats a `_HeadUnreported`
-        leaf's head report for its retry, and raises that leaf's error again while the report fails.
+        call (OpenSpec settle-unknown-save-outcomes, decision 2). `report_head` repeats a `_HeadUnreported` leaf's
+        head report for its commit binding and returns the receipt of the named request, or None. It raises that
+        leaf's error again while the report fails, and a lost outcome once the live store lacks the commit.
         """
         from . import source_result_custody
 
@@ -4405,7 +4478,8 @@ class IdempotencyStore:
                 )
             if disposition == "owner":
                 break
-            if disposition == "outcome_unknown" and unknown_hold is not None and not replace_unknown:
+            if (disposition == "outcome_unknown" and unknown_hold is not None and not replace_unknown
+                    and not isinstance(stored, _HeadReportOwed)):
                 # Read for a hold outside the claim's transaction: the intake is never read under this write lock.
                 held = unknown_hold()
                 if isinstance(held, BaseException):
@@ -4439,12 +4513,12 @@ class IdempotencyStore:
                     requested_commit=stored.requested_commit,
                     attempt=stored.attempt,
                 )
-            if disposition == "canonical_resume" and isinstance(stored, _AwaitingHeadReport):
-                if confirm_head_report is None:
+            if disposition == "outcome_unknown" and isinstance(stored, _HeadReportOwed):
+                if report_head is None:
                     raise _mutation_outcome_unknown_error()
-                confirm_head_report()
-                self._settle_head_report(key, digest)
-                return self._replay("committed_uncertain", _CommittedResultLost(), on_replay)
+                receipt = report_head(stored.binding, stored.request_id)
+                self._record_head_reported(key, digest, stored)
+                return self._replay("committed_uncertain", _reported_result_lost(receipt), on_replay)
             if disposition == "canonical_resume":
                 if resume_canonically_committed is None:
                     raise _mutation_outcome_unknown_error()
@@ -4542,15 +4616,20 @@ class IdempotencyStore:
                     except Exception as operation_error:
                         if isinstance(operation_error, _PostCommitOutcomeUncertain):
                             leaf_returned = True
+                            # Its binding was read from the transaction in the store, so the commit is proven even
+                            # when an earlier call made it: a resend under another key replays it and reports again.
+                            if isinstance(operation_error, _HeadUnreported):
+                                if not self._persist_head_unreported(key, digest, attempt, operation_error):
+                                    # The claim stays `executing` and reads as unknown once released, so the answer
+                                    # says the same instead of asking for a retry that cannot report.
+                                    raise _head_unrecorded_error() from operation_error
+                                raise
                             # The error's own `committed` is no proof: some raisers fire before or without a commit.
                             if self._commit_proven(commit_observed, commit_evidence, digest, attempt):
-                                if isinstance(operation_error, _HeadUnreported):
-                                    self._persist_head_unreported(key, digest, attempt)
-                                else:
-                                    self._persist_committed_uncertain(
-                                        key, digest, attempt, commit_evidence, operation_error,
-                                        reconciled=reconcile_abandoned,
-                                    )
+                                self._persist_committed_uncertain(
+                                    key, digest, attempt, commit_evidence, operation_error,
+                                    reconciled=reconcile_abandoned,
+                                )
                                 raise
                             raise _unobserved_commit_error() from operation_error
                         committed_failure = _committed_failure_payload(operation_error)
@@ -4767,7 +4846,9 @@ class IdempotencyStore:
                     retry_refused = (existing_only is not None and disposition[0] == "refused"
                                      and replay_can_reclaim(disposition[1].code, protocol_retry=disposition[1].retry_replay))
                     if not retry_refused:
-                        if disposition[0] != "outcome_unknown" or not (reconcile_abandoned or replace_unknown):
+                        # A commit that owes its head report answers from its record; nothing runs it again.
+                        if (disposition[0] != "outcome_unknown" or isinstance(disposition[1], _HeadReportOwed)
+                                or not (reconcile_abandoned or replace_unknown)):
                             return disposition
                         if row[4] and _probe_owner_liveness(self.state_dir, row[4]):
                             return disposition
@@ -4870,6 +4951,7 @@ class IdempotencyStore:
 
     def dead_redeem_claim(
         self, key: str, commit_evidence: Any, *, read_timeout: float | None = None,
+        report_head: Callable[[Mapping[str, Any], str | None], Any] | None = None,
     ) -> tuple[str, Any]:
         """How the claim `key` of a redeem whose process is gone stands, without running anything, and its evidence.
 
@@ -4878,7 +4960,8 @@ class IdempotencyStore:
         known no-write, and "unknown" otherwise. The evidence is the stored public reply for "applied" and
         "partial", the stored refusal for a refused "uncommitted", else `None`. An open claim whose owner is gone
         first takes the retry path's transition (`_abandon_if_dead`). A foreground read supplies a timeout
-        and leaves that recovery to the sweep so a reply needs no idempotency write lock.
+        and leaves that recovery to the sweep so a reply needs no idempotency write lock. The sweep also gives
+        `report_head`: a commit that owes its head report reads "applied" once the report succeeds, as a retry's does.
         """
         if not self.path.exists():
             return "missing", None
@@ -4904,6 +4987,13 @@ class IdempotencyStore:
             return "unknown", None
         if disposition == "pending":
             return "open", None
+        if isinstance(stored, _HeadReportOwed) and report_head is not None and read_timeout is None:
+            try:
+                report_head(stored.binding, stored.request_id)
+            except Exception:  # noqa: BLE001 - the next pass reports again; a lost commit stays for the owner
+                return "unknown", None
+            self._record_head_reported(key, row[0], stored)
+            return "applied", None
         if disposition == "committed_uncertain":
             return "applied", None
         if disposition == "refused":
@@ -5303,7 +5393,8 @@ class IdempotencyStore:
         if state in {"pending", "reserved", "executing"}:
             return "pending", None
         if state in {"abandoned", "outcome_unknown"}:
-            return "outcome_unknown", None
+            # An older release reads the state alone; this one also reads a `_HeadUnreported` commit's record.
+            return "outcome_unknown", _HeadReportOwed.from_json(row[2]) if state == "outcome_unknown" else None
         raise self._reconciliation_error("cached mutation state")
 
     @staticmethod
@@ -5637,33 +5728,43 @@ class IdempotencyStore:
             return
         self._notify_waiters()
 
-    def _persist_head_unreported(self, key: str, digest: str, attempt: _ExecutionAttempt) -> None:
-        """Keep a `_HeadUnreported` commit's claim for a retry that repeats the head report. Never raises."""
+    def _persist_head_unreported(
+        self, key: str, digest: str, attempt: _ExecutionAttempt, answer: _HeadUnreported,
+    ) -> bool:
+        """Keep a `_HeadUnreported` commit's claim as a `_HeadReportOwed` record for a retry that repeats the report.
+
+        The record names the request whose receipt a settled retry returns: the call's own, outside the leaf's steps.
+        False when no claim of this attempt took it. Never raises.
+        """
+        owed = _HeadReportOwed(answer.binding, answer.request_id)
         try:
             with self._connect() as conn:
-                conn.execute(
-                    "UPDATE mutations SET state = 'canonically_committed', result = ?, owner = NULL, updated_at = ? "
+                recorded = conn.execute(
+                    "UPDATE mutations SET state = 'outcome_unknown', result = ?, owner = NULL, arguments = NULL, "
+                    "receipt_root = NULL, updated_at = ? "
                     "WHERE key = ? AND digest = ? AND state = 'executing' AND attempt_id = ?",
-                    (pickle.dumps(_AwaitingHeadReport()), self.clock(), key, digest, attempt.attempt_id),
-                )
-        except Exception:  # noqa: BLE001 - the raise that follows still reports the commit
+                    (owed.to_json(), self.clock(), key, digest, attempt.attempt_id),
+                ).rowcount == 1
+        except Exception:  # noqa: BLE001 - the caller answers an unknown outcome instead
             logger.warning("could not record a commit whose head the coordinator lacks", exc_info=True)
-            return
+            return False
         self._notify_waiters()
+        return recorded
 
-    def _settle_head_report(self, key: str, digest: str) -> None:
-        """Record a reported `_AwaitingHeadReport` claim as `committed_uncertain`: saved, with its reply lost.
+    def _record_head_reported(self, key: str, digest: str, owed: _HeadReportOwed) -> None:
+        """Record a reported `_HeadReportOwed` claim as `committed_uncertain`: saved, with its reply lost.
 
-        A failure leaves the claim to the next retry, which reports the head again. Never raises.
+        The coordinator now holds a head at or after the commit, so a restore waits for a replica that covers it.
+        A failure leaves the record to the next retry or sweep, which reports the head again. Never raises.
         """
         try:
             with self._connect() as conn:
                 conn.execute(
                     "UPDATE mutations SET state = 'committed_uncertain', result = NULL, owner = NULL, updated_at = ? "
-                    "WHERE key = ? AND digest = ? AND state = 'canonically_committed'",
-                    (self.clock(), key, digest),
+                    "WHERE key = ? AND digest = ? AND state = 'outcome_unknown' AND result = ?",
+                    (self.clock(), key, digest, owed.to_json()),
                 )
-        except Exception:  # noqa: BLE001 - this retry's answer stands on the report that just succeeded
+        except Exception:  # noqa: BLE001 - this answer stands on the report that just succeeded
             logger.warning("could not record a commit whose head the coordinator now holds", exc_info=True)
             return
         self._notify_waiters()
@@ -7998,6 +8099,9 @@ class LeaseManager:
                     # is false, instead of reading the first response as the outcome.
                     return attach_evidence(needs_review_terminal(leaf_result), gate_context)
             except Exception as error:
+                if isinstance(error, _HeadUnreported):
+                    # The call's own identity names the receipt a settled retry returns, not a step's.
+                    error.request_id = request_id
                 if (
                     _ACTIVE_MUTATION_COMMITTED.get()
                     and getattr(error, "committed", None) is not True
@@ -8339,12 +8443,6 @@ class LeaseManager:
 
         exact_commit_evidence = partial(
             self.exact_commit_evidence, receipt_vault_root, receipt_key_digest)
-
-        def confirm_head_report() -> None:
-            """Repeat the head report of a collection create whose first call could not make it (`_HeadUnreported`)."""
-            from .collection_store import admission as store_admission
-
-            store_admission.confirm_pending_create(self._collection_store)
 
         def legacy_graph_pending_proof(candidate: Any) -> bool:
             """Authorize only the retired row's exact coherent graph epoch."""
@@ -8847,7 +8945,7 @@ class LeaseManager:
                         claim_input=claim_input,
                         on_unsettled_refusal=keep_unsettled_refusal,
                         unknown_hold=hold_unknown if key is not None and kept_capture is not None else None,
-                        confirm_head_report=confirm_head_report,
+                        report_head=self.report_collection_head,
                 )
 
             try:
@@ -9757,6 +9855,16 @@ class LeaseManager:
                 else:
                     del self._store_borrowers[thread]
                 self._store_condition.notify_all()
+
+    def report_collection_head(self, binding: Mapping[str, Any], request_id: str | None) -> Any:
+        """Repeat the head report of a collection create recorded as `_HeadUnreported` (`_HeadReportOwed`).
+
+        Returns the receipt that the live store holds for `request_id`, or None. Raises the create's error again
+        while the report fails, and a lost outcome once the live store no longer holds the commit `binding` names.
+        """
+        from .collection_store import admission as store_admission
+
+        return store_admission.confirm_recorded_create(self._collection_store, binding, request_id)
 
     def _renew_collection_store(self, token: int, *, due_only=False) -> CollectionStoreHead | None:
         if not self.config.enabled:

@@ -1157,12 +1157,14 @@ def _pending_row_replay(vault_root, writer, prove, selector, args, refusal):
     writer._require_operation_context()
     with writer.read_snapshot(mutation=True):
         stored = writer.request_receipt(request_id)
+        binding = admission.created_binding(writer.connection, intent)
     if stored is None or stored["collection_id"] != entry["collection_id"]:
         return None
     arguments = {name: value for name, value in args.items() if name != "collection"}
     if stored["request_hash"] != request_digest("append", str(selector), CollectionWriter.append_arguments(**arguments)):
         raise collections.CollectionError("IDEMPOTENCY_KEY_REUSED", "request identity already names different arguments")
-    admission.confirm_pending_create(runtime._SERVING.get(Path(vault_root).resolve()))
+    # A row save holds the vault boundary only inside its writer call (`_mutate`), which a replay never makes.
+    admission.confirm_pending_create(runtime._SERVING.get(Path(vault_root).resolve()), binding)
     code, reason = admission.failure_reason(refusal)
     warning = runtime.publication_warning(
         reason, held=code == replica.HELD_CODE, waits=f"until it is served, this collection's requests refuse as {code}")

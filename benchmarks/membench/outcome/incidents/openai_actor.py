@@ -20,6 +20,7 @@ that has the product's dependencies> --with openai-agents`` so that it layers ov
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib.util
 import json
 import subprocess
@@ -299,6 +300,7 @@ def play(
     withhold: dict | None = None,
     mint: Callable[[dict], str] | None = None,
     skills: bool = True,
+    custom_instructions: str | None = None,
 ) -> dict:
     """Run the case's session on the seeded vault; returns it as ``__main__.play_claude`` documents.
 
@@ -311,7 +313,9 @@ def play(
 
     The skill files are read at run time from the arm that is run, and ``server_instructions`` come from its
     own server, so neither can drift from what the arm's users have. ``skills=False`` leaves the skill files out:
-    the instructions are ``server_instructions`` as the server sends them.
+    the instructions are ``server_instructions`` as the server sends them. ``custom_instructions`` (the arm's
+    learning instruction, for a case that sets ``custom_instructions``) goes first, as ChatGPT puts a user's
+    custom instructions into every conversation.
     """
     if skills:
         # The repository's own skill reader, so this actor and the import-guidance suites show the same text.
@@ -323,7 +327,16 @@ def play(
         )
     else:
         instructions = server_instructions
+    if custom_instructions is not None:
+        instructions = (
+            f"# The user's custom instructions\n\n{custom_instructions}\n\n"
+            f"# Exomem server instructions\n\n{server_instructions}"
+        )
     record["instructions_chars"] = len(instructions)
+    # The hash of the custom-instructions text alone, so a unit shows which text its arm laid.
+    record["custom_instructions_sha256"] = (
+        hashlib.sha256(custom_instructions.encode()).hexdigest() if custom_instructions is not None else None
+    )
     record["skill_text"] = skills
     http = case.get("transport", "stdio") == "http"
     record["transport"] = "http" if http else "stdio"

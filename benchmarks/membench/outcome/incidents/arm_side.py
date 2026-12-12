@@ -747,10 +747,14 @@ def withhold() -> dict:
 
 
 def instructions() -> dict:
-    """The text the arm's own server hands every client when it connects."""
+    """The text the arm's own server hands every client when it connects, and its learning instruction.
+
+    The learning instruction is what a user's custom instructions hold in a client that has no ``CLAUDE.md``.
+    """
+    from evermatter.prominence import LEARNING_INSTRUCTION
     from evermatter.server import SERVER_INSTRUCTIONS
 
-    return {"server": SERVER_INSTRUCTIONS}
+    return {"server": SERVER_INSTRUCTIONS, "learning_instruction": LEARNING_INSTRUCTION}
 
 
 def sources(vault: Path) -> dict:

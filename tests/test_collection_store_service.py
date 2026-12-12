@@ -235,6 +235,13 @@ def test_an_unserved_notice_cannot_restore_a_tombstone_or_escape_an_owner_rule(t
             deleted.setattr(lifecycle, "tombstoned_paths", lambda _: frozenset({manifest_path()}))
             assert not egress.postfilter("record_memory", sent, root)["unreadable_manifests"]
 
+        access_file = root / "Knowledge Base" / "_access.yaml"
+        access_file.write_text("excluded:\n  - Records\n", encoding="utf-8")
+        try:
+            assert not egress.postfilter("record_memory", sent, root)["unreadable_manifests"]
+            assert not record_governance.inventory_collections(root)["unreadable_manifests"]
+        finally:
+            access_file.unlink()
         write_scope(root, paths="**")
         # Each case starts cold. A previous valid rule would stay active after a failed compile.
         write_rule(root, audience="owner", ceiling=ceiling)

@@ -11301,6 +11301,48 @@ def _reconcile_attention_counts(payload: Any) -> Any:
     return out
 
 
+def store_notice_filter(vault_root, who, authorize_path=None, *, policy=None, purpose=None, tombstones=None):
+    """Apply the same disclosure limits to a missing-store notice at discovery, refusal and release."""
+    root = Path(vault_root)
+    owner = raw_protection.has_unrestricted_access(root, who)
+    if not who.resolved or (not owner and authorize_path is None):
+        return lambda _path: False
+
+    @functools.cache
+    def basis():
+        return (
+            policy if policy is not None else policy_module.load(root),
+            tombstones if tombstones is not None else lifecycle.tombstoned_paths(root),
+            access.indexable_filter(root)[1],
+            _declared_purpose(root, who, purpose),
+        )
+
+    def permits(path):
+        rules, deleted, visible, use = basis()
+        if rules.blocked:
+            return False
+        if path is None:
+            return owner and connector_boundary.unrestricted(root, who)
+        if (visible is not None and not visible(path)) or lifecycle.is_tombstoned_in(deleted, path):
+            return False
+        if not connector_boundary.permits(root, path, who, resolve_bytes=False):
+            return False
+        if not owner:
+            return authorize_path(path)
+        # A marker proves the path alone. It cannot prove a grant bound to the missing manifest's bytes.
+        try:
+            scopes = membership_module.evaluate_path_only(
+                root, path, rules, resolve_bytes=False,
+            ).require_classified()
+        except membership_module.MembershipUnresolved:
+            return False
+        return decide(
+            scopes, policy=rules, audience=who.audience_id, purpose=use, active_grants=(),
+        ).level >= RELEASE_FLOOR
+
+    return permits
+
+
 @canonical_read
 def filter_withheld_entries(
     vault_root: Path,
@@ -11743,21 +11785,10 @@ def filter_withheld_entries(
 
     @functools.cache
     def _notice_paths() -> frozenset[str]:
-        return owner_notice_paths(vault_root, who)
-
-    def _notice_permitted(path: str) -> bool:
-        if fail_closed or not who.resolved or _tombstoned(path) or path not in _notice_paths():
-            return False
-        # The marker proves the path alone. No content-bound grant can be proved without the manifest.
-        try:
-            scopes = membership_module.evaluate_path_only(
-                vault_root, path, policy, resolve_bytes=False,
-            ).require_classified()
-        except membership_module.MembershipUnresolved:
-            return False
-        return decide(
-            scopes, policy=policy, audience=who.audience_id, purpose=declared_purpose, active_grants=(),
-        ).level >= RELEASE_FLOOR
+        hears = store_notice_filter(
+            vault_root, who, policy=policy, purpose=declared_purpose, tombstones=_tombstone_set(),
+        )
+        return owner_notice_paths(vault_root, hears)
 
     def _kept_paths(entry: Any, directory: str | None = None, location=()) -> list[str] | None:
         candidates = _candidate_paths(entry, directory, location)
@@ -11872,7 +11903,7 @@ def filter_withheld_entries(
                 if _collection_notices and location == ("unreadable_manifests",):
                     path = unserved_notice_path(entry)
                     if path is not None:
-                        if _notice_permitted(path):
+                        if path in _notice_paths():
                             if _artifact_scan_demand is not None:
                                 _artifact_scan_demand.required = True
                             kept.append(dict(entry))

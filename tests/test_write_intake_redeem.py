@@ -451,8 +451,9 @@ def test_a_refused_redeem_offers_itself_again_with_the_overrides_it_sent(vault: 
     assert error["kept"]["redeem"]["arguments"] == _redeem(ref, overrides)
 
 
+@pytest.mark.parametrize("retry_receipt", [False, True])
 def test_a_kept_save_whose_redeem_was_refused_with_overrides_says_wherever_it_is_listed_that_they_are_not_kept(
-    vault: Path, monkeypatch,
+    vault: Path, monkeypatch, retry_receipt: bool,
 ) -> None:
     """Defect: after a redeem with overrides was refused, the kept save's receipt and the later replies that list it
     offered a redeem of its ref alone and said nothing of those overrides, so an agent sent it without its corrections.
@@ -468,7 +469,15 @@ def test_a_kept_save_whose_redeem_was_refused_with_overrides_says_wherever_it_is
             listed = write_intake.with_unsettled_writes(vault, {"user_summary": "Recalled."})["unsettled_writes"]
         return [receipt, *listed["saves"]]
 
-    _mcp_call(mcp, "manage_memory", _redeem(ref, {"options": {"shade": "blue"}, "why": "record the corrected entry"}))
+    correction = _redeem(ref, {"options": {"shade": "blue"}, "why": "record the corrected entry"})
+    if retry_receipt:
+        def unavailable(*_args, **_kwargs):
+            raise sqlite3.OperationalError("receipt unavailable")
+
+        with monkeypatch.context() as blocked:
+            blocked.setattr(write_intake_redeem, "_end", unavailable)
+            _mcp_call(mcp, "manage_memory", correction)
+    _mcp_call(mcp, "manage_memory", correction)
     with_overrides = offered()
     _mcp_call(mcp, "manage_memory", _redeem(ref, {}))
     without = offered()

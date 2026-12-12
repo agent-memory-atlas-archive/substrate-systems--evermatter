@@ -315,34 +315,11 @@ MARKER_UNREADABLE = ("the collection store's authority marker is unreadable, so 
 
 
 def store_notice(vault_root, authorize_path):
-    """Who may learn that the store owns a collection this call cannot reach: a test over manifest paths.
-
-    The vault's owner may learn it of each path that its connector boundary admits (`_owner_hears`), so an
-    unavailable C stays in its inventory, and so may a caller whose release covers the path. Anyone else hears
-    that the collection is absent, so a withheld collection's existence never leaks. A None path (a selector by
-    identity under an unreadable marker) is visible only to an owner whom no connector boundary restricts.
-    """
-    # An unavailable C must remain visible in its owner's inventory; this grants a notice, never view bytes.
-    owner = _owner_hears(vault_root)
-    return lambda path: owner(path) or (path is not None and authorize_path(path))
-
-
-def _owner_hears(vault_root, principal=None) -> Callable[[str | None], bool]:
-    """The paths of which this caller hears as the vault's owner, by the release's own test (`egress._unplaced`).
-
-    An owner with unrestricted content access hears of every path. An owner whose connector boundary is restricted
-    hears of each path inside that boundary, and of no path outside it or unnamed. Anyone else hears of none.
-    """
-    from ..governance import connector_boundary, raw_protection
+    """Bind the caller and the path authorizer once for this notice pass."""
+    from ..governance import egress
     from ..governance.principal import effective_principal
 
-    root, who = Path(vault_root), principal if principal is not None else effective_principal()
-    if not raw_protection.has_unrestricted_access(root, who):
-        return lambda _path: False
-    if connector_boundary.unrestricted(root, who):
-        return lambda _path: True
-    # The path alone decides: a notice names a manifest or page that this process cannot read.
-    return lambda path: path is not None and connector_boundary.permits(root, path, who, resolve_bytes=False)
+    return egress.store_notice_filter(vault_root, effective_principal(), authorize_path)
 
 
 def unserved_notice_path(entry) -> str | None:
@@ -353,7 +330,7 @@ def unserved_notice_path(entry) -> str | None:
     return None
 
 
-def owner_notice_paths(vault_root, principal) -> frozenset[str]:
+def owner_notice_paths(vault_root, hears) -> frozenset[str]:
     """Bind notices to the current unserved store and the owner's connector boundary once per release."""
     from ..cli_ops import OpError
     from . import ownership, runtime
@@ -364,7 +341,6 @@ def owner_notice_paths(vault_root, principal) -> frozenset[str]:
         entries = ownership.current(vault_root).entries
     except (CollectionStoreError, RuntimeError, OpError):
         return frozenset()
-    hears = _owner_hears(vault_root, principal)
     return frozenset(path for entry in entries if hears(path := entry["manifest_path"]))
 
 
@@ -378,8 +354,8 @@ def pages_unavailable(vault_root):
     decisions = published_admission.request_decisions()
     if decisions is None or not (paths := decisions.withheld()):
         return False
-    hears = _owner_hears(vault_root)
-    return hears(None) or any(hears(path) for path in paths)
+    hears = store_notice(vault_root, None)
+    return any(hears(path) for path in paths)
 
 
 def note_withheld_pages(command_name, result, vault_root, *, empty_turn=False):

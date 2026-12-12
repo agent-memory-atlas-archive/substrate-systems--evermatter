@@ -485,16 +485,24 @@ def projection_samples(
     tx: Connection, pages: dict[str, str | None], limit: int,
 ) -> Iterator[tuple[str, str | None, str, int, str, str | None]]:
     """Resolve endpoints only for the most recent edges on each page."""
+    order = "sample.created_revision DESC,sample.id,sample.incoming"
+    # A single hub can have many edges. LIMIT bounds its sort without ranking every edge in a window.
+    if len(pages) == 1:
+        chosen = f", chosen AS (SELECT * FROM edges sample ORDER BY {order} LIMIT ?2)"
+    else:
+        chosen = (
+            f", ranked AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY path ORDER BY {order}) AS position FROM edges sample)"
+            ", chosen AS (SELECT * FROM ranked WHERE position<=?2)"
+        )
     yield from tx.execute(
-        _at_pages(tx) + ", ranked AS (SELECT *,"
-        " ROW_NUMBER() OVER (PARTITION BY path ORDER BY created_revision DESC,id,incoming) AS position FROM edges)"
-        " SELECT sample.path,sample.anchor,r.relation_type,sample.incoming,"
+        _at_pages(tx) + chosen
+        + " SELECT sample.path,sample.anchor,r.relation_type,sample.incoming,"
         " CASE sample.incoming WHEN 1 THEN s.parent_path ELSE COALESCE(t.parent_path,r.target_page_path) END,"
         " CASE sample.incoming WHEN 1 THEN s.anchor ELSE t.anchor END"
-        f" FROM ranked sample CROSS JOIN {edge_source(tx)} AS r ON r.id = sample.id"
+        f" FROM chosen sample CROSS JOIN {edge_source(tx)} AS r ON r.id = sample.id"
         f" JOIN {unit_source(tx)} AS s ON s.id = r.source_unit_id"
         f" LEFT JOIN {unit_source(tx)} AS t ON t.id = r.target_unit_id"
-        " WHERE sample.position<=?2 ORDER BY sample.path,sample.position",
+        f" ORDER BY sample.path,{order}",
         (json.dumps(pages), limit),
     )
 

@@ -10,6 +10,26 @@ The listing cache SHALL serve a corpus listing only in the `on` state. It SHALL 
 - **THEN** the cache turns `off` with the probe's reason
 - **AND** every corpus read lists every folder as today
 
+### Requirement: A vault leaves the unproven state only on evidence
+
+A vault's cache SHALL leave `unproven` only when a probe passes or a whole comparison finds the premise holding, which turns it `on` unless a mismatch record exists; when a probe fails or a comparison finds a mismatch, which turns it `off`; or when the rollback setting turns it `disabled`. A whole comparison SHALL find the premise holding only when it compared every owned folder, found no mismatch, and saw at least one folder whose names changed with a moved key.
+
+#### Scenario: No watcher and no probe target
+
+- **WHEN** a vault has no watcher, its machine-local state folder lies on another volume, and corpus reads arrive
+- **THEN** the cache stays `unproven` and reads list every folder as today while no owned folder changes
+- **AND** the cache turns `on` after the first whole comparison that sees an owned folder change with its key moved
+
+### Requirement: A read writes no cache state on the request thread
+
+A corpus read SHALL NOT change the cache's state or write its status record on the request thread. A mismatch that a read's own listing finds SHALL go to a background thread, which changes the state and writes the record.
+
+#### Scenario: A read in unproven finds a mismatch
+
+- **WHEN** a corpus read in `unproven` lists an owned folder whose names changed while its key did not move
+- **THEN** the read returns today's walk without waiting on a state write
+- **AND** a background thread turns the cache `off` and writes the record
+
 ### Requirement: Only the serving process probes
 
 Only the serving process SHALL run the startup probe, on a background thread, off the request path. A CLI process SHALL NOT probe.
@@ -30,7 +50,7 @@ The full listings that the artifact census and `vault_listing` read SHALL obey t
 
 ### Requirement: A comparison turns the listing cache off on a mismatch
 
-A comparison SHALL find a mismatch when an owned folder's names differ from its cached listing while its stats before and after the listing equal the cached key, the cached listing is not racy, and its modification and change times are older than the racy window. On any mismatch the cache SHALL turn `off` for that vault and record the mismatch, and every read SHALL list every folder as today.
+A comparison SHALL find a mismatch when the digest of an owned folder's names differs from its corpus entry's digest while its stats before and after the listing equal the cached key, the cached listing is not racy, and its modification and change times are older than the racy window. On any mismatch the cache SHALL turn `off` for that vault and record the mismatch, and every read SHALL list every folder as today.
 
 #### Scenario: The sweep finds a frozen folder
 
@@ -46,26 +66,42 @@ A comparison SHALL find a mismatch when an owned folder's names differ from its 
 #### Scenario: A process without a sweep still compares
 
 - **WHEN** no sweep has compared within one reconcile interval in the serving process, the cache is `unproven` or `on`, and corpus reads used it since the last comparison
-- **THEN** the serving process lists every owned folder off the request path and compares each with the cache
+- **THEN** a child process lists every owned folder and returns each folder's stats and name digest
+- **AND** the serving process compares them with its entries off the request thread, and runs no reconcile walk itself
 - **AND** requests keep their cached reads meanwhile
+
+### Requirement: A comparison reads corpus name digests only
+
+A comparison SHALL compare corpus entries only, by the digest of each owned folder's names, and SHALL NOT compare a full listing.
+
+#### Scenario: A dangling symlinked file is no mismatch
+
+- **WHEN** the target of a symlinked file in an owned folder disappears and the folder's key does not move
+- **THEN** no comparison finds a mismatch, because no comparison reads a full listing
 
 ### Requirement: A mismatch record keeps the cache off
 
-A later process SHALL honour a mismatch record: neither a passing probe nor a whole comparison SHALL turn the cache on while the record exists. Only the rollback setting's reset or a change of the vault root's device SHALL clear the record.
+A later process SHALL honour a mismatch record: neither a passing probe nor a whole comparison SHALL turn the cache on while the record exists. Only the rollback setting's reset, or a probe that passes while the vault root's device differs from the one that the record holds, SHALL clear the record. A change of the vault root's device alone SHALL NOT clear it.
 
 #### Scenario: A whole comparison does not clear a mismatch record
 
 - **WHEN** a mismatch record exists for a vault and a later whole comparison finds no mismatch
-- **THEN** the cache stays `off` until the rollback reset or a change of the vault's volume
+- **THEN** the cache stays `off` until the rollback reset, or until the vault lies on another volume that passes the probe
 
-### Requirement: A stale listing lasts at most one reconcile interval
+#### Scenario: A remount does not clear a mismatch record
 
-Where the probe passes but a change does not move its folder's times, as on a FUSE or cloud-drive mount, a corpus read SHALL serve a stale listing for at most one reconcile interval, until the next comparison finds the mismatch.
+- **WHEN** a mismatch record exists for a vault on a network, FUSE or USB mount, and a remount or a replug gives the vault root a new device number
+- **THEN** no probe runs, because the state folder lies on another volume
+- **AND** the cache stays `off` until the rollback reset
+
+### Requirement: A stale listing lasts at most one reconcile interval plus one comparison pass
+
+Where the probe passes but a change does not move its folder's times, as on a FUSE or cloud-drive mount, a corpus read SHALL serve a stale listing for at most one reconcile interval plus one comparison pass, until the next comparison finds the mismatch.
 
 #### Scenario: A remote change on a mount that passed the probe
 
 - **WHEN** a change made on another machine adds an entry to an owned folder without moving its times
-- **THEN** a corpus read within one reconcile interval can miss the entry
+- **THEN** a corpus read within one reconcile interval plus one comparison pass can miss the entry
 - **AND** after the next comparison the cache is `off` and the read lists the entry
 
 ### Requirement: The sweep's owned walk feeds the cache's comparison

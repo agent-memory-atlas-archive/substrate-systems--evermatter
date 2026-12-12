@@ -7,7 +7,7 @@ A corpus read is a read through `corpus_paths` or `corpus_sources`, or one of th
 #### Scenario: A repeated find lists no owned folder
 
 - **WHEN** a caller runs find twice on an unchanged store-mode vault with the cache on
-- **THEN** the second request lists no owned folder and stats each owned folder that it reaches once
+- **THEN** the second request lists no owned folder and stats each owned folder that it reaches once per corpus walk that it makes
 - **AND** its results equal today's walk
 
 #### Scenario: Vault size changes only the stats
@@ -53,11 +53,11 @@ A cached listing SHALL be stale when the folder's device, inode, modification ti
 
 ### Requirement: A cached corpus listing is stale when the ownership configuration changes
 
-A cached corpus listing SHALL be stale when the ownership configuration that the read classifies by differs from the one that it was filled under: the bound layout with its unmanaged names, the managed root's name, the collection profiles or the reserved registry.
+A cached corpus listing SHALL be stale when the ownership configuration that the read classifies by, the layout that the serving process has bound, differs from the one that it was filled under: the bound layout with its unmanaged names, the managed root's name, the collection profiles or the reserved registry.
 
 #### Scenario: A layout edit makes every corpus listing stale
 
-- **WHEN** a person adds a top-level folder or a top-level file to `unmanaged` in the vault layout record, and no listed folder's time moves
+- **WHEN** a person adds a top-level folder or a top-level file to `unmanaged` in the vault layout record, no listed folder's time moves, and the serving process rebinds the layout
 - **THEN** the next corpus read lists the owned folders again and judges each entry by the new layout
 - **AND** its results equal today's walk
 
@@ -74,6 +74,11 @@ For each owned folder the listing cache SHALL keep the name and listed kind of e
 
 - **WHEN** an owned folder holds a part folder with a surplus part, an orphan part folder, a dot-named Markdown file and a hand-made dot-named folder
 - **THEN** a corpus read with a warm cache lists each of their Markdown files that today's walk lists
+
+#### Scenario: A folder with a Markdown name is walked as a folder
+
+- **WHEN** an owned folder holds a subfolder named `X.md`
+- **THEN** a corpus read with a warm cache walks it as a folder and yields what today's walk yields below it
 
 #### Scenario: A hard link made elsewhere is refused at once
 
@@ -161,9 +166,14 @@ Every corpus walk SHALL refuse a symlinked or junction folder, a symlinked file,
 
 ### Requirement: Each corpus walk keeps its own name rule
 
-Each corpus walk SHALL keep its own name rule: the managed-root walk keeps its excluded folders, and the working-set walk skips dot-named entries and the convention's skip folders. A stored page SHALL be listed by each walk's path rule as its file would be.
+Each corpus walk SHALL keep its own name rule: the managed-root walk keeps its excluded folders, and the working-set walk skips dot-named entries and the convention's skip folders. A stored page SHALL be listed by each walk's path rule as its file would be. Each corpus walk SHALL keep its own walk order, whether a folder's entries come from a listing or from the cache.
 
 #### Scenario: Excluded folders stay excluded
 
 - **WHEN** the managed root holds an excluded folder with Markdown files
 - **THEN** no corpus walk lists them, in file mode and in store mode
+
+#### Scenario: The working-set walk keeps its order
+
+- **WHEN** the working-set walk reads a store-mode vault with a warm cache
+- **THEN** it yields the same paths in the same order as today's walk, so the activation index keeps the same links under its per-anchor cap

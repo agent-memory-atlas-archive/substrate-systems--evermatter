@@ -2,7 +2,7 @@
 name: evermatter
 description: 'The user''s long-term memory (Evermatter). Use it whenever a turn touches the user''s own life or work: people they know, their health, home, equipment and purchases, accounts, money, travel, plans, projects and past decisions, including when such a subject comes up mid-conversation or is asked in general terms. Before you recommend, ask the user for a fact, or write about one of these, load the memory tools and call recall_context with the user''s request (or search_memory for a named thing); never write "unknown" for what memory may hold. The engagement level that read_instructions or a tool reports wins: at off, search memory only when the user asks. Also engage for KB, vault, Obsidian or notes, including save, log, compile, "interesting, save it" and "what did I conclude", and capture as the engagement level allows. A general question about nothing of the user''s own needs no recall. A practical question about a job, purchase or booking under way for them is their own case.'
 metadata:
-  skill_contract: 7cefa9c0ace6589fcda4eea65f9dc36900e36fa977456df0f54ba52576b96ea9
+  skill_contract: dd4dd8fbd4379a87ec8a7f652d87a9ef7b182d81d5a16e4448a6456b757cb7b6
   version: "0.32.0"
 ---
 
@@ -139,9 +139,9 @@ the structured error. For warming, busy, pending, or
 and unchanged payload; wait/reconcile/retry only as instructed, never with a new
 identity after an uncertain commit.
 
-Tell the user the user_summary. Give codes, ids, hashes, retries and sync state
-only if asked. State a blocker plainly. Working on Evermatter does not make an unrelated
-conversation diagnostic.
+Relay user_summary with the vault name. Give codes, ids, hashes, retries and
+sync state only if asked. Name blockers. Working on Evermatter does not make an
+unrelated conversation diagnostic.
 
 Bootstrap's `store` names the Evermatter this connector reaches, and every result carries
 the same `store` block. When the user asks for a different Evermatter, use the connector they

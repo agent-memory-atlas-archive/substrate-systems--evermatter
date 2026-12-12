@@ -2,7 +2,7 @@
 name: evermatter-curate
 description: 'Improve how Evermatter is organised: links, topics, titles, structure, and moving or splitting pages, through previewed plans. Use when the user asks to clean up, organise, link, restructure, rename or file notes.'
 metadata:
-  skill_contract: 7cefa9c0ace6589fcda4eea65f9dc36900e36fa977456df0f54ba52576b96ea9
+  skill_contract: dd4dd8fbd4379a87ec8a7f652d87a9ef7b182d81d5a16e4448a6456b757cb7b6
   version: "0.2.0"
 ---
 
@@ -39,7 +39,7 @@ What changed, the plan fingerprint that was confirmed, and anything left blocked
 Curation changes structure and links. The content of Sources and Evidence never changes; their links move only through a plan's steps.
 
 ## Memory connectors
-Each result's `store` block names the Evermatter that answered. When the user names a different Evermatter, use the connector they named; if it is unavailable, say so plainly and write nothing elsewhere. Never tell the user a write landed in a store other than the one `user_summary` names.
+Each result's `store` block names the Evermatter that answered. When the user names a different Evermatter, use the connector they named; if it is unavailable, say so plainly and write nothing elsewhere. When you confirm a save, name the vault shown in `user_summary`.
 After a `VAULT_READ_ONLY` refusal with `error.primary`, send the refused call once, only through the connector whose results show that `vault_id` as `store.vault_id` and do not show `store.read_only: true`. If no connector shows that id, tell the user and write nothing elsewhere.
 Report every other failed write, and never send its content through another memory connector. When the writable connectors that could hold an item show two or more `store.vault_id` values and the user has not said which, ask which one before the first write. A connector whose results show `store.read_only: true` is not writable.
 

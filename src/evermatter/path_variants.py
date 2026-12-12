@@ -84,6 +84,17 @@ def sibling_names(root: Path, view: Any = None) -> Iterator[tuple[str, list[str]
     repository's objects, an editor's cache) is no name here, so its splits are not reported or
     merged. The `path_variants` audit and the merge both group these names.
     """
+    # Read the queue before walking. A split can stop projection before even its parent reaches disk.
+    pending: dict[str, set[str]] = {}
+    if view is not None:
+        for path in view.page_paths_pending_projection():
+            while path:
+                parent, _, name = path.rpartition("/")
+                children = pending.setdefault(parent, set())
+                if name in children:
+                    break
+                children.add(name)
+                path = parent
     folders: list[tuple[str, list[str], list[str]]] = []
     live: set[str] = set()
     for directory, subdirs, files in os.walk(root):
@@ -100,13 +111,12 @@ def sibling_names(root: Path, view: Any = None) -> Iterator[tuple[str, list[str]
     for parent, subdirs, kept in folders:
         names = {*kept, *(name for name in subdirs if (f"{parent}/{name}" if parent else name) in live)}
         if view is not None:
-            on_disk = set(subdirs)
-            for child in view.children(parent):
-                names.add(child.name)
-                # The projector can refuse a split before its parent reaches disk. Visit that subtree too.
-                if child.is_dir and child.name not in on_disk:
-                    folders.append((f"{parent}/{child.name}" if parent else child.name, [], []))
+            names.update(child.name for child in view.children(parent))
+            pending.pop(parent, None)
         yield parent, subdirs, sorted(names)
+    for parent in sorted(pending):
+        request_budget.checkpoint()
+        yield parent, [], sorted(pending[parent])
 
 
 def sibling_groups(names: Iterable[str], is_folder: Callable[[str], bool], *, parent: str) -> list[list[str]]:

@@ -52,7 +52,8 @@ Arms, contention and repeats (OpenSpec move-store-hot-paths-to-rust, group 1):
 A fresh child builds each side of a pair from the same seed. Uploads run last.
 Every timed result counts, including unavailable turns. A partial replay cannot qualify
 an engine. In the upload condition each worker must finish one upload per pass and
-overlap that pass. There is no separate cold-cache pass beside uploads.
+share an active interval with the other worker and at least one query in that pass.
+There is no separate cold-cache pass beside uploads.
 
 Per shape it also reports the stage's thread CPU time and voluntary context switches, and the
 time of `lexical.query` and of each of its stages (`lexical.query.admission`, `.catalogue_rows`,
@@ -702,7 +703,7 @@ class _Load:
         self.threads: list[threading.Thread] = []
         self.completed = 0
         self.failed: dict[str, int] = {}
-        self.overlapping = 0
+        self.contended_turns: list[list[int]] = []
 
     def __enter__(self) -> _Load:
         self.threads = [threading.Thread(target=self._spin, daemon=True) for _ in range(self.busy)]
@@ -733,7 +734,7 @@ class _Load:
                 value = (value * 31 + 7) % 1000003
 
     @contextlib.contextmanager
-    def burst(self, attempt: int) -> Iterator[None]:
+    def burst(self, attempt: int, turns: list[_Turn]) -> Iterator[None]:
         if not self.uploads:
             yield
             return
@@ -743,13 +744,18 @@ class _Load:
                 pool.submit(self._upload, attempt * self.uploads + index, ready)
                 for index in range(self.uploads)
             ]
+            first = len(turns)
             ready.wait()
-            start = time.perf_counter()
             yield
-            end = time.perf_counter()
-            for future in sent:
-                began, finished, error = future.result()
-                self.overlapping += began < end and finished > start
+            results = [future.result() for future in sent]
+            # Completing both uploads during one pass can still leave most turns idle.
+            start = max(began for began, _, _ in results)
+            end = min(finished for _, finished, _ in results)
+            self.contended_turns.append([
+                index for index, turn in enumerate(turns[first:])
+                if max(turn.started, start) < min(turn.finished, end)
+            ])
+            for _, _, error in results:
                 if error is None:
                     self.completed += 1
                 else:
@@ -789,11 +795,13 @@ class _Load:
         return {
             "uploads_completed": self.completed,
             "uploads_failed": dict(self.failed),
-            "uploads_overlapping_pass": self.overlapping,
+            "turns_during_all_uploads_by_pass": self.contended_turns,
         }
 
 
 class _Turn(NamedTuple):
+    started: float
+    finished: float
     wall_ms: float
     cpu_ms: float
     switches: int | None
@@ -816,7 +824,8 @@ def _measure(
     try:
         hits, state = stage(turn, selection)
     finally:
-        wall = (time.perf_counter() - started) * 1000.0
+        finished = time.perf_counter()
+        wall = (finished - started) * 1000.0
         cpu = (time.thread_time() - cpu) * 1000.0
         after = call_spans.thread_waits()
         switches = None if before is None or after is None else after - before
@@ -828,7 +837,7 @@ def _measure(
         staged = sum(spans.get(stage_name, 0.0) for stage_name in LexicalStage)
         # Spans are rounded to 0.01 ms each, so their sum can pass the whole by a few hundredths.
         spans[OTHER_SPAN] = round(max(0.0, spans[QUERY_SPAN] - staged), 2)
-    return hits, state, _Turn(wall, cpu, switches, spans)
+    return hits, state, _Turn(started, finished, wall, cpu, switches, spans)
 
 
 def _quantiles(values: list[float], digits: int) -> tuple[float | None, float | None]:
@@ -856,7 +865,7 @@ def _time_shape(
         # emptied before every turn: the cost right after a publish.
         cold_pass = bounded and arm.clear_term_cache is not None and not (load and load.uploads)
         for attempt in range(repeat + int(cold_pass)):
-            with load.burst(attempt) if load else contextlib.nullcontext():
+            with load.burst(attempt, turns) if load else contextlib.nullcontext():
                 for turn, target in cases:
                     selection: dict = {}
                     if attempt == repeat and arm.clear_term_cache is not None:
@@ -939,7 +948,8 @@ def _compare(raw: list[dict], contention: str, repeat: int) -> dict[str, Any]:
                 valid = False
             if uploads and (
                 load["uploads_failed"] or load["uploads_completed"] != uploads * repeat
-                or load["uploads_overlapping_pass"] != uploads * repeat
+                or len(load["turns_during_all_uploads_by_pass"]) != repeat
+                or not all(load["turns_during_all_uploads_by_pass"])
             ):
                 valid = False
     return {

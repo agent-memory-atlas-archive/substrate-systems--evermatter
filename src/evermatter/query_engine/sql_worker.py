@@ -220,8 +220,11 @@ def _decode(line: str, method: str) -> dict | None:
         case "compile", {"outcome": "done", "failure": str(), "denied": list()}:
             return reply
         case "compile", {"outcome": "done", "selects": bool() as selects, "width": int() as width}:
-            if not selects or width != policy.PROGRAM_COLUMNS or ("shape" in reply and isinstance(reply.get("reads"), list)):
+            if not selects or width != policy.PROGRAM_COLUMNS:
                 return reply
+            match reply:
+                case {"shape": _, "reads": list()}:
+                    return reply
         case "execute", {"outcome": "refused", "refusal": refusal}:
             match refusal:
                 case {"kind": "program"} | {"kind": "cost", "why": str()} | {"kind": "unsupported", "what": str()}:

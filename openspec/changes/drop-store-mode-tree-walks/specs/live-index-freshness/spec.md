@@ -66,7 +66,7 @@ A comparison SHALL find a mismatch when the digest of an owned folder's names di
 #### Scenario: A process without a sweep still compares
 
 - **WHEN** no sweep has compared within one reconcile interval in the serving process, the cache is `unproven` or `on`, and corpus reads used it since the last comparison
-- **THEN** a child process lists every owned folder and returns each folder's stats and name digest
+- **THEN** a child process lists every owned folder and returns each folder's stats and name digest, and the cross-process parts of the ownership key
 - **AND** the serving process compares them with its entries off the request thread, and runs no reconcile walk itself
 - **AND** requests keep their cached reads meanwhile
 
@@ -96,13 +96,18 @@ A later process SHALL honour a mismatch record: neither a passing probe nor a wh
 
 ### Requirement: A stale listing lasts at most one reconcile interval plus one comparison pass
 
-Where the probe passes but a change does not move its folder's times, as on a FUSE or cloud-drive mount, a corpus read SHALL serve a stale listing for at most one reconcile interval plus one comparison pass, until the next comparison finds the mismatch.
+Where the probe passes but a change does not move its folder's times, as on a FUSE or cloud-drive mount, a corpus read SHALL serve a stale listing for at most one reconcile interval plus one comparison pass, until the next comparison finds the mismatch. Where no watcher runs, the first corpus read after an idle gap MAY serve a listing that no comparison has checked for longer than that, and the change adds no lease.
 
 #### Scenario: A remote change on a mount that passed the probe
 
 - **WHEN** a change made on another machine adds an entry to an owned folder without moving its times
 - **THEN** a corpus read within one reconcile interval plus one comparison pass can miss the entry
 - **AND** after the next comparison the cache is `off` and the read lists the entry
+
+#### Scenario: The first read after an idle gap with no watcher
+
+- **WHEN** no watcher runs, the vault was idle for longer than one reconcile interval, and a change that does not move its folder's times then lands in an owned folder
+- **THEN** the first corpus read after the gap may serve the stale listing, and it starts the comparison that finds the mismatch
 
 ### Requirement: The sweep's owned walk feeds the cache's comparison
 

@@ -75,10 +75,10 @@ For each owned folder the listing cache SHALL keep the name and listed kind of e
 - **WHEN** an owned folder holds a part folder with a surplus part, an orphan part folder, a dot-named Markdown file and a hand-made dot-named folder
 - **THEN** a corpus read with a warm cache lists each of their Markdown files that today's walk lists
 
-#### Scenario: A folder with a Markdown name is walked as a folder
+#### Scenario: A folder with a Markdown name is skipped
 
 - **WHEN** an owned folder holds a subfolder named `X.md`
-- **THEN** a corpus read with a warm cache walks it as a folder and yields what today's walk yields below it
+- **THEN** a corpus read with a warm cache skips it, as today's walk does, because every store-mode walk applies `skip` to a Markdown name before it checks the entry's kind
 
 #### Scenario: A hard link made elsewhere is refused at once
 

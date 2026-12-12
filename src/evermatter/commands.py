@@ -7773,6 +7773,10 @@ def op_activate_context(
             try:
                 with ownership.read_scope(vault_root, finalize=True):
                     bounded = working_set_conversation_module.bound(conversation)
+                    if trigger == "user_turn" and turn == "" and conversation is None and not anchor:
+                        packet = hook_cadence_carrier_module.recovery_packet()
+                        if packet is not None:
+                            return packet
                     if bounded.refs:
                         # A title is resolved over the pages this caller may see for the purpose it declares.
                         with principal_module.declared_purpose_scope(purpose):
@@ -7816,14 +7820,21 @@ def op_activate_context(
                         # and a full map cannot starve it. Each reserve sizes itself from the room the
                         # reserves before it leave.
                         later_turns = read_next_action.later_turns_reserve(continuity, requested_chars)
-                        capture_policy = capture_carrier_module.current(
-                            continuity, room=requested_chars - read_next_action.MAX_CHARS - later_turns
-                        )
+                        # The owner's dated agenda is read before the body, so its room is held back and a full
+                        # map cannot starve it. A caller who is not the owner gets no block and holds back nothing.
+                        from . import agenda as agenda_module
+
+                        with principal_module.declared_purpose_scope(purpose), call_spans_module.span(
+                            "activation.agenda"
+                        ):
+                            agenda_block = agenda_module.prepare(vault_root, requested_chars)
+                        agenda_reserve = agenda_module.reserve(agenda_block)
+                        carrier_room = requested_chars - read_next_action.MAX_CHARS - later_turns - agenda_reserve
+                        capture_policy = capture_carrier_module.current(continuity, room=carrier_room)
                         # Only the hook's own session fetch is owed this; any other caller gets None.
                         hook_cadence = hook_cadence_carrier_module.current(
                             continuity,
-                            room=requested_chars - read_next_action.MAX_CHARS - later_turns
-                            - (capture_policy.reserve if capture_policy else 0),
+                            room=carrier_room - (capture_policy.reserve if capture_policy else 0),
                         )
                         carried_reserve = (capture_policy.reserve if capture_policy else 0) + (
                             hook_cadence.reserve if hook_cadence else 0
@@ -7837,8 +7848,7 @@ def op_activate_context(
                             "activation.subject_records_reserve"
                         ):
                             ledger_reserve = subject_records.reserve(
-                                vault_root, turn, requested_chars - read_next_action.MAX_CHARS - later_turns
-                                - carried_reserve,
+                                vault_root, turn, carrier_room - carried_reserve,
                             )
                         packet = _op_activate_context_body(
                             vault_root,
@@ -7856,7 +7866,7 @@ def op_activate_context(
                             observation_timings=observation_timings,
                             trigger=trigger,
                             intent_resolution=intent_resolution,
-                            reserved_chars=carried_reserve + ledger_reserve + later_turns,
+                            reserved_chars=agenda_reserve + carried_reserve + ledger_reserve + later_turns,
                             native_skills=vault_skills_module.bounded_native_names(native_skills),
                         )
                         # Spend the reserved move before optional carriers share the public ceiling.
@@ -7864,6 +7874,9 @@ def op_activate_context(
                             packet["budget"]["limit_chars"] = requested_chars
                         read_next_action.attach(packet, trigger=trigger, turn=turn)
                         read_next_action.attach_later_turns(packet, continuity)
+                        # Reserved above, so it fits; a withheld packet carries none of the owner's schedule.
+                        if _abstention_reason(packet) != activation_result_module.WITHHELD:
+                            agenda_module.attach(packet, agenda_block)
                         # Outside the packet cache, like `continuity`: the live disposition is read per request.
                         capture_carrier_module.for_packet(packet, capture_policy)
                         capture_carrier_module.for_packet(packet, hook_cadence, hook_cadence_carrier_module.PACKET_KEY)

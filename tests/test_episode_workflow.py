@@ -1589,6 +1589,29 @@ def publication_runtime(tmp_path, monkeypatch):
     return runtime
 
 
+def test_cleanup_of_the_runtime_marker_during_staging_still_publishes(
+    vault, owner, enabled, monkeypatch, publication_runtime,
+):
+    from evermatter import vault as vault_writes
+
+    _original, _leaf, native, disposed = _routed_preservation(vault, "preserve-evidence", "stopped.bin")
+    stage = vault_writes._BatchWorkspace.create_stream_artifact
+    removed = []
+
+    def stage_and_clean(*args, **kwargs):
+        result = stage(*args, **kwargs)
+        for marker in publication_runtime.rglob("*.unstarted"):
+            marker.rmdir()
+            removed.append(marker)
+        return result
+
+    monkeypatch.setattr(vault_writes._BatchWorkspace, "create_stream_artifact", stage_and_clean)
+    result = _resume_through_the_dispatcher(vault, disposed["journal_digest"])
+    assert removed
+    assert _candidate(result, "stopped")["leaves"][0]["outcome"] == "committed"
+    assert (vault / native["allocation"]["artifact"]).read_bytes() == b"Bytes of stopped.bin."
+
+
 def test_late_native_duplicate_proves_no_effect_and_retries_the_same_operation(
     vault, owner, enabled, monkeypatch, publication_runtime,
 ):

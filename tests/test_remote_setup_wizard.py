@@ -522,6 +522,31 @@ def test_ha_setup_preserves_or_generates_one_matching_storage_credential(
     assert values["EVERMATTER_WRITER_LEASE_TOKEN"] not in output
 
 
+@pytest.mark.parametrize("storage", ["separate", ""])
+def test_split_storage_never_receives_the_local_lease_token(tmp_path: Path, storage: str) -> None:
+    env_path = tmp_path / ".env"
+    original = (
+        "EVERMATTER_WRITER_LEASE_URL=http://127.0.0.1:8000\n"
+        "EVERMATTER_WRITER_LEASE_VAULT_ID=main\n"
+        "EVERMATTER_WRITER_LEASE_REPLICA_ID=local\n"
+        "EVERMATTER_OAUTH_STORAGE_URL=https://state.example.org\n"
+        "EVERMATTER_WRITER_LEASE_TOKEN=local-only\n"
+        f"EVERMATTER_OAUTH_STORAGE_TOKEN={storage}\n"
+    )
+    env_path.write_text(original, encoding="utf-8")
+
+    code, _, _ = _run(env_path)
+
+    if not storage:
+        assert code == 2
+        assert env_path.read_text() == original
+        return
+    assert code == 0
+    values = _read_settings(env_path)
+    assert values["EVERMATTER_WRITER_LEASE_TOKEN"] == values["EVERMATTER_LEASE_COORDINATOR_TOKEN"] == "local-only"
+    assert values["EVERMATTER_OAUTH_STORAGE_TOKEN"] == storage
+
+
 def test_ha_setup_conflicting_credentials_fail_before_any_write(tmp_path: Path) -> None:
     env_path = tmp_path / ".env"
     original = (

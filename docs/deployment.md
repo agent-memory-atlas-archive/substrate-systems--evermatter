@@ -929,22 +929,45 @@ fork the vault.
 3. Back up the coordinator database, service settings, OAuth configuration, tunnel settings and routing configuration for rollback.
 4. If you use file sync, wait for the vault files to converge without conflicts.
 
-**Identify a legacy file-only deployment.** Some early coordinators predate
-collection stores. Check the deployed release and its route definitions.
-For that release only, confirm the absence of a store on every writer.
-Inspect each state root and vault for a local store, replica, marker,
-pending create, migration or export, and retired store files. With no
-store history, continue at **Choose where OAuth state lives**.
+**Collect evidence on every writer.** An empty coordinator can also mean
+that someone reset its database. One missing writer can hide an acknowledged
+transaction. The following checks apply even when the owner has only files.
+
+1. List every writer and state root from the deployment history, including retired writers with unconfirmed hand-back.
+2. Inspect each state root and vault for local stores, replicas, markers, pending creates, migrations, exports and retired stores.
+3. Inspect the synced replica location independently, including any conflict copies.
+4. Record each governance catalogue's enrolment and schema version and retain the last migration or recovery report.
+5. Check the original coordinator's release and route definitions before interpreting missing routes.
+
+Keep writes closed if a writer, root, replica or expected record is
+unaccounted for. Resolve any pending transition under the previous release.
+Preserve all local histories even when the coordinator lists no stores.
+
+**Check the governance fence in both vault modes.** Use the operator
+credential to read the original coordinator's
+`GET /v1/vaults/{vault_id}/schema-fence`. Retain `governance_enrolled`,
+`schema_version` and `generation`. Check the fence against the catalogues
+and the last successful transition. A lower generation can indicate a reset.
+A missing fence permits the switch only if the release and the independent
+records establish that no fence applies. A missing route alone proves nothing.
+Resolve any discrepancy before continuing. Otherwise an older writer could
+acquire a lease against an incompatible catalogue.
+
+**Identify the store.** Some early releases predate collection stores.
+For those releases, continue at **Choose where OAuth state lives** only
+when every source above confirms that there is no store history.
 
 For all other deployments, read the original coordinator's authenticated
 `GET /v1/vaults/{vault_id}/collection-store-fence` response. A missing
 route or failed request leaves the store history unknown. Keep writes
 closed until the previous deployment can establish the history.
 
-**Identify the store.** A vault with no enrolment and generation zero can
-skip the store checks. An active store needs the history checks below.
-An unenrolled fence with a positive generation can mean a completed reverse
-export. The lease response alone cannot confirm retirement.
+No enrolment and generation zero permit the file-only path only when
+every independent source also confirms no store history. Otherwise recover
+the coordinator and reconcile the histories under the previous release.
+An active store needs the history checks below. An unenrolled fence with a
+positive generation can mean a completed reverse export. The lease response
+alone cannot confirm retirement.
 
 **Check a reverse export.**
 
@@ -1021,6 +1044,10 @@ To keep existing sessions, preserve the service behind the state endpoint
 or move the same state to a service that survives the switch. Keep one
 active copy of that namespace. Set `EVERMATTER_OAUTH_STORAGE_URL` to the
 surviving endpoint and verify access before retiring any dependency.
+Set `EVERMATTER_OAUTH_STORAGE_TOKEN` to that endpoint's bearer. A separate
+endpoint can have a different bearer from the loopback coordinator.
+Keep `EVERMATTER_WRITER_LEASE_TOKEN` and `EVERMATTER_LEASE_COORDINATOR_TOKEN`
+equal. If both services share one endpoint, use that bearer for both.
 If the endpoint depends on the old coordinator, keep it running until its
 replacement serves that namespace. Keep the old lease route closed to writers.
 
@@ -1034,8 +1061,8 @@ authorise again through its existing connector after the switch.
 1. On the verified owner, configure the [single-host writer lease](#single-host-writer-lease) with the existing state root.
 2. Preserve the stable base URL, OAuth identity, signing key and FastMCP home.
 3. If no service depends on the previous coordinator, stop it after collecting its evidence.
-4. For a store-mode vault, preserve the coordinator database as described below.
-5. Start the loopback coordinator with client traffic still paused.
+4. Preserve the coordinator database in both vault modes as described below.
+5. Start the loopback coordinator and verify every fence before starting the service.
 6. If you kept shared sessions, verify the owner's access to the same OAuth namespace again.
 7. Start the owner's service.
 8. If the vault has a collection store, read a known stored collection through the owner's direct endpoint.
@@ -1046,20 +1073,27 @@ authorise again through its existing connector after the switch.
 13. Verify an authenticated read and a governed write through that connector.
 14. Reopen traffic only to the owner, leaving the other writers disabled.
 
-**Store-mode vaults.** Keep the original coordinator's database, including
-the store enrolment and head. For a stopped local SQLite coordinator,
+**All vaults.** Keep the original coordinator's database, including
+the governance schema fence, active or retired store fence and head. For a stopped local SQLite coordinator,
 reuse its path for `__COORDINATOR_DATABASE__`. Otherwise take a consistent
 SQLite backup with lease writes paused and configure the copy on the owner.
 If the original still serves OAuth, keep its namespace authoritative.
 Do not route OAuth traffic to the copy.
-Verify the fence and head against the original responses before starting
-the service. If adoption is required or the previous coordinator cannot
-supply a compatible database, keep traffic paused. Restore the original
-coordinator and resolve the missing state on the previous release.
-Store mode refuses `collections adopt-local`.
+Repeat the schema fence, store fence, retirement and lease reads on the
+loopback coordinator as applicable. Compare the enrolments, versions,
+generations, store identity and head with the original responses.
+If the previous coordinator cannot supply a compatible database or a
+check differs, keep traffic paused. Restore the original coordinator and
+resolve the missing state on the previous release. Never substitute a
+fresh database for missing history.
+
+**Store-mode vaults.** Store mode refuses `collections adopt-local`.
+If the service requires adoption, restore the original deployment and
+resolve the claim and store history there.
 
 **Offline adoption for file-mode vaults with a collection store.**
-A new coordinator has no record of the existing store.
+Only use adoption for a verified local copy after preserving every fence.
+Adoption cannot restore coordinator history.
 With the service stopped, use the operator credential and preview
 `evermatter collections adopt-local --vault <vault> --why "<reason>" --dry-run`.
 Check that the local head matches the verified snapshot. Apply that preview
@@ -1481,7 +1515,7 @@ a rolling mixed-provider deployment:
 
 1. Back up `.env`, the coordinator database/shared OAuth state, and both service
    installations. Preserve the existing `EVERMATTER_JWT_SIGNING_KEY`; add the
-   immutable GitHub ID and matching coordinator/storage credentials.
+   immutable GitHub ID and the credentials for each endpoint.
 2. Quiesce connector traffic. Upgrade active and passive replicas together so no
    request can alternate between the legacy and durable token formats.
 3. Run offline and probed doctor on both replicas, then bring up only the new

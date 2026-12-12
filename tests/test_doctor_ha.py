@@ -151,6 +151,15 @@ def test_ha_profile_needs_no_shared_storage_that_the_service_would_not_use(
                 or check_id == "ha.env.EVERMATTER_LEASE_COORDINATOR_TOKEN"], failed
 
 
+def test_ha_profile_accepts_separate_storage_credentials(vault: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _set_ha_env(monkeypatch)
+    monkeypatch.setenv("EVERMATTER_OAUTH_STORAGE_URL", "https://state.example.org")
+    monkeypatch.setenv("EVERMATTER_OAUTH_STORAGE_TOKEN", "separate")
+    report = doctor_module.doctor(vault=str(vault), profile="ha")
+    checks = {check.id: check for check in report.checks}
+    assert checks["ha.auth.credentials_match"].status == "pass"
+
+
 def test_ha_profile_rejects_mismatched_storage_credentials(
     vault: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -6761,7 +6761,11 @@ class CurationStore:
             )
             # Consume the marker durably before any core path can land, even if the vault record later rolls back.
             if pending is not None:
-                pending.rmdir()
+                try:
+                    pending.rmdir()
+                except FileNotFoundError:
+                    # Runtime cleanup already removed the only evidence that could permit a retry.
+                    return
                 private_state.sync_directory(pending.parent)
         except (BatchWriteError, ContentHashMismatchError, OSError, ValueError) as error:
             raise _error(

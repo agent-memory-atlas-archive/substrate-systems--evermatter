@@ -349,13 +349,15 @@ After step 2, a backup restore is the undo for a store-mode vault. "Export to a 
 
 **Cutover evidence.** The previous coordinator and replica can hold a later head than every local backup. Before switching, the owner must contain all three sources of history. Compare each store identity and the head hash at each source's sequence. Never adopt past a missing commit.
 
+An empty coordinator does not establish a file-only history. The operator checks every writer and replica independently. In either mode, preserve the coordinator database and compare its governance schema fence with each enrolled catalogue and the recorded transition. Resolve missing or conflicting history before opening traffic. The loopback coordinator and a surviving OAuth endpoint each use the bearer of their own endpoint.
+
 A reverse export retires the coordinator fence. Check the retired head, verified export intent, paired tombstones and exported files before proceeding in file mode. An absent active head alone proves no retirement.
 
 **Interrupted preservation.** An old writer could publish before its `started` record reached another machine. A restore can put an old intent back even on the same machine. A stable machine identifier cannot prove continuity.
 
 The service binds a fresh random identifier to the exact intent and both roots. It creates an empty marker in a private runtime directory on a separate filesystem from both data trees. Cloud uses the pod’s `/tmp` emptyDir because the normal temporary directory shares the cloned data volume. Self-hosted Linux requires the user's `/run/user` directory on tmpfs. A temporary directory beside the data could travel with the same snapshot. On hosts without that independent runtime, curation still saves and records no marker. An interruption then needs a manual check.
 
-Before the first install or a recovery receipt, curation removes the marker and flushes the directory. A destination conflict also retires the marker. Only the exact unstarted record with its local marker permits recovery. A host move, pod replacement or temporary file cleanup can lose this evidence. That leaves the attempt uncertain and costs a manual check to prevent a duplicate publication.
+Before the first install or a recovery receipt, curation removes any remaining marker and flushes the directory after removal. Earlier cleanup already disables automatic retry and allows the current publication to proceed. A marker that remains after a failed removal could allow a duplicate, so that failure stops publication. A destination conflict also retires the marker. Only the exact unstarted record with its local marker permits recovery. A host move, pod replacement or temporary file cleanup can lose this evidence. That leaves the attempt uncertain and costs a manual check to prevent a duplicate publication.
 
 **Read admission.** The lease grants no page read authority. A store-mode vault serves reads only through its standing claim (D1 and D8). A second state root cannot serve projected files as a follower. During cutover the operator checks every root and routes traffic only to the holder. D8 still lets a file-mode process start during a sync gap. Only a readable store marker proves the conflict to that process. Starting it does not establish that it may serve a known store-mode vault.
 

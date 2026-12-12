@@ -3506,6 +3506,11 @@ def _check_remote_owner_former_audience(vault_root: Path | None) -> list[DoctorC
     )]
 
 
+def shared_coordinator_endpoint(writer_url: str, storage_url: str) -> bool:
+    """Only a single configured endpoint shares the lease and OAuth bearer."""
+    return writer_url.strip().rstrip("/") == storage_url.strip().rstrip("/")
+
+
 def _check_ha_env() -> list[DoctorCheck]:
     from .writer_lease import LeaseConfig
 
@@ -3570,21 +3575,23 @@ def _check_ha_env() -> list[DoctorCheck]:
         else "EVERMATTER_GITHUB_USER_ID is missing or invalid.",
         None if valid_user_id else "Set a positive numeric EVERMATTER_GITHUB_USER_ID.",
     ))
-    credential_values = [
-        os.environ.get("EVERMATTER_LEASE_COORDINATOR_TOKEN", "").strip(),
-        os.environ.get("EVERMATTER_WRITER_LEASE_TOKEN", "").strip(),
-        os.environ.get("EVERMATTER_OAUTH_STORAGE_TOKEN", "").strip(),
-    ]
-    credentials_match = all(credential_values) and len(set(credential_values)) == 1
     if shared_auth:
+        coordinator = os.environ.get("EVERMATTER_LEASE_COORDINATOR_TOKEN", "").strip()
+        writer = os.environ.get("EVERMATTER_WRITER_LEASE_TOKEN", "").strip()
+        storage = os.environ.get("EVERMATTER_OAUTH_STORAGE_TOKEN", "").strip()
+        shared = shared_coordinator_endpoint(
+            os.environ.get("EVERMATTER_WRITER_LEASE_URL", ""),
+            os.environ.get("EVERMATTER_OAUTH_STORAGE_URL", ""),
+        )
+        credentials_match = bool(writer and storage and coordinator == writer and (not shared or storage == writer))
         checks.append(_check(
             "ha.auth.credentials_match",
             "pass" if credentials_match else "fail",
-            "Coordinator credentials are present and match."
+            "Each endpoint has consistent credentials."
             if credentials_match
-            else "Coordinator credentials are missing or do not match.",
+            else "An endpoint has missing or conflicting credentials.",
             None if credentials_match else (
-                "Use one bearer value for writer lease, OAuth storage, and the coordinator."
+                "Match the lease token to the coordinator. Set the OAuth token for its storage endpoint."
             ),
         ))
     return checks

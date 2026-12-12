@@ -1061,7 +1061,7 @@ authorise again through its existing connector after the switch.
 1. On the verified owner, configure the [single-host writer lease](#single-host-writer-lease) with the existing state root.
 2. Preserve the stable base URL, OAuth identity, signing key and FastMCP home.
 3. If no service depends on the previous coordinator, stop it after collecting its evidence.
-4. Preserve the coordinator database in both vault modes as described below.
+4. Follow the coordinator history checks below to select the loopback database.
 5. Start the loopback coordinator and verify every fence before starting the service.
 6. If you kept shared sessions, verify the owner's access to the same OAuth namespace again.
 7. Start the owner's service.
@@ -1073,8 +1073,16 @@ authorise again through its existing connector after the switch.
 13. Verify an authenticated read and a governed write through that connector.
 14. Reopen traffic only to the owner, leaving the other writers disabled.
 
-**All vaults.** Keep the original coordinator's database, including
-the governance schema fence, active or retired store fence and head. For a stopped local SQLite coordinator,
+**Verified file-only history.** A legacy deployment can use a Worker
+and Durable Object with no compatible SQLite database. Only when the
+independent checks above establish no governance fence and no collection
+store history may the owner start a fresh loopback database. Preserve
+the old deployment and its state for rollback. Keep the chosen OAuth
+namespace available through the switch.
+
+**Any fence or store history.** In both vault modes, keep the original
+coordinator's database, including the governance schema fence, active or
+retired store fence and head. For a stopped local SQLite coordinator,
 reuse its path for `__COORDINATOR_DATABASE__`. Otherwise take a consistent
 SQLite backup with lease writes paused and configure the copy on the owner.
 If the original still serves OAuth, keep its namespace authoritative.

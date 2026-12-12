@@ -349,7 +349,7 @@ After step 2, a backup restore is the undo for a store-mode vault. "Export to a 
 
 **Cutover evidence.** The previous coordinator and replica can hold a later head than every local backup. Before switching, the owner must contain all three sources of history. Compare each store identity and the head hash at each source's sequence. Never adopt past a missing commit.
 
-An empty coordinator does not establish a file-only history. The operator checks every writer and replica independently. In either mode, preserve the coordinator database and compare its governance schema fence with each enrolled catalogue and the recorded transition. Resolve missing or conflicting history before opening traffic. The loopback coordinator and a surviving OAuth endpoint each use the bearer of their own endpoint.
+An empty coordinator does not establish a file-only history. The operator checks every writer and replica independently. In either mode, preserve the coordinator database whenever any fence or store history exists. Compare the governance schema fence with each enrolled catalogue and the recorded transition. A verified file-only deployment with no governance fence and no store history may start a fresh coordinator. Keep the previous deployment for rollback and preserve the chosen OAuth namespace. Resolve missing or conflicting history before opening traffic. The loopback coordinator and a surviving OAuth endpoint each use the bearer of their own endpoint.
 
 A reverse export retires the coordinator fence. Check the retired head, verified export intent, paired tombstones and exported files before proceeding in file mode. An absent active head alone proves no retirement.
 

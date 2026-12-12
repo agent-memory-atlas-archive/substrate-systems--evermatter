@@ -2066,6 +2066,26 @@ def _usage(vault_root: Path, snapshot: vocabulary_registry.Snapshot) -> Any:
     return usage.relations(vault_root, snapshot)
 
 
+def _require_owner_rule_change(vault_root: Path, previous: str | None, rendered: str) -> None:
+    """Refuse a save that changes which relations carry a sensitivity class, under a class policy, by any caller but
+    the owner: an alias, an extension or a bound field can lift a class from every item that a claim reaches."""
+    from . import sensitivity_classes
+    from .vault_store import sensitivity_lineage
+
+    if not sensitivity_classes.owner_must_make(vault_root):
+        return
+    before, after = (
+        sensitivity_lineage.ClaimRules(_parse_overlay_text(text, _content_hash(text or ""))).digest()
+        for text in (previous, rendered)
+    )
+    if before != after:
+        raise sensitivity_classes.SensitivityError(
+            sensitivity_classes.REMOVAL_CODE,
+            "this save changes which relations carry a sensitivity class. Under the current policy only the vault "
+            "owner may change them; leave those relations as they are, or ask the owner to save the change",
+        )
+
+
 SPEC = vocabulary_registry.RegistrySpec(
     name="relations",
     stem="relation-registry",
@@ -2088,4 +2108,5 @@ SPEC = vocabulary_registry.RegistrySpec(
     family="relation-type/v1",
     cap=512,
     usage=_usage,
+    commit_guard=_require_owner_rule_change,
 )

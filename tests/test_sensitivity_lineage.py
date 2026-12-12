@@ -519,7 +519,163 @@ def test_deleting_a_citer_while_its_source_waits_for_indexing_keeps_the_next_cit
     derivation.drain(stored, writer)
     settle_lineage(stored, writer)
     assert withheld_from_external(stored, [DIGEST]) == {DIGEST}
+    assert classes(stored, DIGEST) == ("health",)
     reads_as_fresh(stored)
+
+
+def back_off(writer, path, attempts=1):  # noqa: F811
+    """Record that indexing `path` failed, so its save waits for a retry that no drain in the test reaches."""
+    with writer.handle.transaction() as tx:
+        tx.execute(
+            "UPDATE store_derivation_queue SET attempts = ?, failed_code = 'failed', retry_at = '9999-12-31T00:00:00Z' "
+            "WHERE path = ?", (attempts, path),
+        )
+
+
+def retry_now(writer, path):  # noqa: F811
+    with writer.handle.transaction() as tx:
+        tx.execute("UPDATE store_derivation_queue SET retry_at = NULL WHERE path = ?", (path,))
+
+
+def test_a_system_delete_while_saves_wait_retires_the_known_classes_and_leaves_no_unknown_marker(stored, writer, monkeypatch):  # noqa: F811
+    """Defect: system code that removes a stale part page while other saves wait for indexing leaves an unknown
+    marker under the part's names, which withholds every note that cites the part until the owner assesses it."""
+    from evermatter.vault_store import batch
+
+    restrict_external(stored, HEALTH)
+    part = "Knowledge Base/Notes/Visit Part.md"
+    citing_part = note('title: Visit Part\ntype: note\nsources: ["[[Clinic Visit]]"]\n')
+    commit(writer, {
+        CLINIC: UNLABELLED,
+        part: citing_part,
+        DIGEST: note('title: Visit Digest\ntype: note\nsources: ["[[Visit Part]]"]\n'),
+        OPEN: note("title: Harbour Walk\ntype: note\n"),
+    })
+    with monkeypatch.context() as paused:
+        paused.setattr(derivation, "committed", lambda *_arguments: None)
+        commit(writer, {CLINIC: LABELLED, part: citing_part + b"Extracted again.\n"})
+        batch.commit_batch(writer, [], vault_root=stored, lifecycle=batch.Lifecycle(
+            deletes=(write.PageDelete(part, absent_ok=True),),
+        ))
+        assert withheld_from_external(stored, [DIGEST, OPEN]) == {DIGEST}
+    derivation.drain(stored, writer)
+    settle_lineage(stored, writer)
+
+    assert classes(stored, DIGEST) == ("health",)
+    assert withheld_from_external(stored, [DIGEST, OPEN]) == {DIGEST}
+    with request_scope(OWNER):
+        view = sensitivity_lineage.owner_view(stored)
+    assert view["retired_unreadable_names"] == 0
+    reads_as_fresh(stored)
+
+
+def test_a_delete_while_a_labelled_save_backs_off_keeps_the_next_citer_withheld_until_it_is_indexed(stored, writer, monkeypatch):  # noqa: F811
+    """Defect: a delete retires a page's classes while the label that its source just gained waits for a retry, so
+    the note that cites the deleted page is released without that class for good."""
+    restrict_external(stored, HEALTH)
+    commit(writer, {
+        CLINIC: UNLABELLED,
+        SUMMARY: note('title: Visit Summary\ntype: note\nsources: ["[[Clinic Visit]]"]\n'),
+        DIGEST: note('title: Visit Digest\ntype: note\nsources: ["[[Visit Summary]]"]\n'),
+        OPEN: note("title: Harbour Walk\ntype: note\n"),
+    })
+    with monkeypatch.context() as paused:
+        paused.setattr(derivation, "committed", lambda *_arguments: None)
+        commit(writer, {CLINIC: LABELLED})
+    back_off(writer, CLINIC)
+    write.commit(writer, write.StoreChange(write.Origin.GOVERNED, "delete", deletes=(write.PageDelete(SUMMARY),)))
+    derivation.drain(stored, writer)
+    settle_lineage(stored, writer)
+    assert withheld_from_external(stored, [DIGEST, OPEN]) == {DIGEST}
+
+    retry_now(writer, CLINIC)
+    derivation.drain(stored, writer)
+    settle_lineage(stored, writer)
+    assert classes(stored, DIGEST) == ("health",)
+    assert withheld_from_external(stored, [DIGEST, OPEN]) == {DIGEST}
+    reads_as_fresh(stored)
+
+
+def test_a_file_removed_while_the_page_that_embeds_it_fails_to_index_keeps_its_citer_withheld(stored, writer, monkeypatch):  # noqa: F811
+    """Defect: removing a file retires the classes it holds now, while the label that its embedding page just gained
+    waits after failed indexing attempts, so the note that cites the file is released without that class."""
+    import hashlib
+
+    restrict_external(stored, HEALTH)
+    binary = "Knowledge Base/Notes/chart.png"
+    raw = b"fixture image"
+    (stored / binary).parent.mkdir(parents=True, exist_ok=True)
+    (stored / binary).write_bytes(raw)
+    write.commit(writer, write.StoreChange(
+        write.Origin.GOVERNED, "record chart",
+        binaries=(write.BinaryRecord(binary, hashlib.sha256(raw).hexdigest(), len(raw)),),
+    ))
+    commit(writer, {
+        CLINIC: note("title: Clinic Visit\ntype: note\n", f"![[{binary}]]\n"),
+        SUMMARY: note(f'title: Visit Summary\ntype: note\nsources: ["[[{binary}]]"]\n'),
+        OPEN: note("title: Harbour Walk\ntype: note\n"),
+    })
+    settle_lineage(stored, writer)
+    assert withheld_from_external(stored, [SUMMARY, OPEN]) == set()
+    with monkeypatch.context() as paused:
+        paused.setattr(derivation, "committed", lambda *_arguments: None)
+        commit(writer, {CLINIC: note("title: Clinic Visit\ntype: note\nsensitivity: [Health]\n", f"![[{binary}]]\n")})
+    back_off(writer, CLINIC, attempts=derivation.ATTEMPTS)
+    write.commit(writer, write.StoreChange(
+        write.Origin.GOVERNED, "remove chart", binary_deletes=(write.BinaryDelete(binary),),
+    ))
+    derivation.drain(stored, writer)
+    settle_lineage(stored, writer)
+    assert withheld_from_external(stored, [SUMMARY, OPEN]) == {SUMMARY}
+
+    retry_now(writer, CLINIC)
+    derivation.drain(stored, writer)
+    settle_lineage(stored, writer)
+    assert classes(stored, SUMMARY) == ("health",)
+    assert withheld_from_external(stored, [SUMMARY, OPEN]) == {SUMMARY}
+
+
+def test_a_delete_builds_no_filtering_read_overlay_in_its_transaction(stored, writer, monkeypatch):  # noqa: F811
+    """Defect: each delete while saves wait for indexing builds a whole filtering-read overlay inside its write
+    transaction, so a burst of system deletes holds the writer for that work each time."""
+    restrict_external(stored, HEALTH)
+    commit(writer, {CLINIC: UNLABELLED, SUMMARY: note('title: Visit Summary\ntype: note\nsources: ["[[Clinic Visit]]"]\n')})
+    built = []
+    real = sensitivity_lineage.overlay
+    with monkeypatch.context() as paused:
+        paused.setattr(derivation, "committed", lambda *_arguments: None)
+        commit(writer, {CLINIC: LABELLED})
+        paused.setattr(sensitivity_lineage, "overlay", lambda *arguments, **keywords: built.append(1) or real(
+            *arguments, **keywords))
+        write.commit(writer, write.StoreChange(write.Origin.GOVERNED, "delete", deletes=(write.PageDelete(SUMMARY),)))
+    assert built == []
+
+
+def test_only_the_owner_changes_which_relations_carry_a_class(served):  # noqa: F811
+    """Defect: a writer other than the owner lifts the class from every note that cites a labelled page, by saving a
+    relation registry in which the citing relation no longer carries it."""
+    from evermatter import relation_registry
+    from evermatter.governance.principal import RequestPrincipal
+    from evermatter.vocabulary import registry as vocabulary_registry
+
+    restrict_external(served, HEALTH)
+    proposal = relation_registry.saved_document(served)
+    proposal.setdefault("extensions", {})["science.quotes"] = {
+        "parent": "cites", "description": "Quotes a result", "aliases": ["quotes_result"],
+    }
+    expected = vocabulary_registry.load(relation_registry.SPEC, served).content_hash
+    before = sensitivity_lineage.claim_rules(served).digest()
+
+    with request_scope(RequestPrincipal(audience_id="assistant", surface="mcp")), pytest.raises(
+        sensitivity_classes.SensitivityError,
+    ) as refused:
+        relation_registry.save_registry(served, proposal, expected_hash=expected, why="quotes inherit")
+    assert refused.value.code == sensitivity_classes.REMOVAL_CODE
+    assert sensitivity_lineage.claim_rules(served).digest() == before
+
+    with request_scope(OWNER):
+        relation_registry.save_registry(served, proposal, expected_hash=expected, why="quotes inherit")
+    assert sensitivity_lineage.claim_rules(served).inherits("quotes_result")
 
 
 def test_replacing_a_deleted_page_before_indexing_cannot_erase_the_retired_class(stored, writer, monkeypatch):  # noqa: F811
@@ -1345,7 +1501,8 @@ def test_a_fenced_write_that_owes_more_row_proofs_than_one_write_settles_is_refu
     assert revised["outcome"] == "committed"
 
 
-def test_deleting_a_page_whose_classes_are_unknown_keeps_its_citers_withheld(stored, writer):  # noqa: F811
+@pytest.mark.parametrize("saves_waiting", [False, True])
+def test_deleting_a_page_whose_classes_are_unknown_keeps_its_citers_withheld(stored, writer, monkeypatch, saves_waiting):  # noqa: F811
     """Defect: deleting a page whose label cannot be read releases the notes that cite it, though they may still
     disclose a class that the label named."""
     restrict_external(stored, HEALTH)
@@ -1355,7 +1512,13 @@ def test_deleting_a_page_whose_classes_are_unknown_keeps_its_citers_withheld(sto
         SUMMARY: note('title: Visit Summary\ntype: note\nsources: ["[[Odd Label]]"]\n'),
         OPEN: note("title: Harbour Walk\ntype: note\n"),
     })
-    write.commit(writer, write.StoreChange(write.Origin.GOVERNED, "delete", deletes=(write.PageDelete(unregistered),)))
+    with monkeypatch.context() as paused:
+        if saves_waiting:
+            # An unrelated save still waits for indexing, so the delete cannot read final lineage.
+            paused.setattr(derivation, "committed", lambda *_arguments: None)
+            commit(writer, {OPEN: note("title: Harbour Walk\ntype: note\n", "Added the route.\n")})
+        write.commit(writer, write.StoreChange(write.Origin.GOVERNED, "delete", deletes=(write.PageDelete(unregistered),)))
+    derivation.drain(stored, writer)
     settle_lineage(stored, writer)
 
     assert classes(stored, SUMMARY) == (sensitivity_classes.UNKNOWN,)
@@ -1409,7 +1572,7 @@ def test_deletion_before_the_first_lineage_batch_protects_the_remaining_citer(st
     derivation.drain(stored, writer)
     settle_lineage(stored, writer)
     assert withheld_from_external(stored, [SUMMARY]) == {SUMMARY}
-    assert "health" in classes(stored, SUMMARY)
+    assert classes(stored, SUMMARY) == ("health",)
 
 
 def test_a_fenced_write_retries_while_the_store_has_yet_to_create_its_lineage_tables(served, writer, tmp_path, monkeypatch):  # noqa: F811

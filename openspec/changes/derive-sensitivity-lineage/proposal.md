@@ -11,7 +11,7 @@ Pages and Records rows carry sensitivity class labels, but no policy can read th
 - The kernel reads stored effective classes as a subject input. An item whose classes the store cannot prove is withheld; when the store cannot prove lineage for the vault, a filtering read refuses with the retry outcome.
 - A removed item's classes stay under its retired names and the names that its reverse claims named, in durable store data.
 - Records rows, their history and binaries join lineage. Row history keeps the collection floors that applied to it.
-- Under a class policy, only the owner removes a class label.
+- Under a class policy, only the owner removes a class label or changes which relations carry a class.
 - The owner sees lineage state, causes and counts in `memory_settings`, `store-mode status` and `doctor`.
 - The owner can review removed items in `memory_settings`, assess one retired name and restore uncertainty without changing another removal.
 
@@ -29,4 +29,4 @@ Pages and Records rows carry sensitivity class labels, but no policy can read th
 
 ## Impact
 
-The change adds an owner object (owner version 14) and two tables outside it. Database triggers record derivation debt. The store thread derives lineage, and request snapshots use it for release checks. A restricted write can derive its row proof before commit when its collection's owed row count and version gaps fit the write limits, and it refuses with the retry outcome while only waiting rows stop it. While the vault's owed rows exceed the overlay's bound, every restricted Records write refuses with the retry outcome, and an import job pauses until the row tick drains them. Release behaviour changes when an owner adds a class scope. This change takes over tasks 11.1 and 11.2 and the corresponding sensitivity requirements from `make-vault-store-canonical`.
+The change adds an owner object (owner version 14) and five tables outside it: the retired classes, the removals, the retired names with unknown classes, the owner's assessments and the lineage debt. Database triggers record derivation debt. The store thread derives lineage, and request snapshots use it for release checks. A restricted write can derive its row proof before commit when its collection's owed row count and version gaps fit the write limits, and it refuses with the retry outcome while only waiting rows stop it. While the vault's owed rows exceed the overlay's bound, every restricted Records write refuses with the retry outcome, and an import job pauses until the row tick drains them. Release behaviour changes when an owner adds a class scope. This change takes over tasks 11.1 and 11.2 and the corresponding sensitivity requirements from `make-vault-store-canonical`.

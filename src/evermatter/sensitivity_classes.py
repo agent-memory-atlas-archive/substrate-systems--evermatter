@@ -242,6 +242,15 @@ def stored_report(
     return report(vault_root, Classification(classes, BASIS_DECLARED if classes else BASIS_NONE), rel_path=rel_path)
 
 
+def owner_must_make(vault_root: Path) -> bool:
+    """Whether a change that can lift a class is the owner's alone here: the policy holds a class scope, and the
+    current caller is not the owner principal (question 2)."""
+    from .governance import policy, raw_protection
+    from .governance.principal import effective_principal
+
+    return bool(policy.load(Path(vault_root)).class_scope_ids) and not raw_protection.is_owner(effective_principal())
+
+
 def require_owner_removal(
     vault_root: Path, before: Iterable[object], after: Iterable[object], *, item: str,
 ) -> None:
@@ -251,16 +260,11 @@ def require_owner_removal(
     removal lifts a restriction from the item and its citers, so only the owner principal may make it; any
     caller may still add a label. With no class scope in the policy, any writer may remove one.
     """
-    from .governance import policy, raw_protection
-    from .governance.principal import effective_principal
-
     removed = sorted(
         {registry.token(key) for key in before if isinstance(key, str)}
         - {registry.token(key) for key in after if isinstance(key, str)} - {""}
     )
-    if not removed or not policy.load(Path(vault_root)).class_scope_ids:
-        return
-    if raw_protection.is_owner(effective_principal()):
+    if not removed or not owner_must_make(vault_root):
         return
     raise SensitivityError(
         REMOVAL_CODE,

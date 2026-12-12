@@ -70,7 +70,19 @@ When a stored item that holds a class is removed, the store SHALL keep its class
 
 - **WHEN** a note cites a page and the owner removes the page before the store indexes its new class
 - **THEN** the store SHALL protect the note from the deletion transaction onwards, including when a new page takes that path before indexing
-- **AND** the store SHALL preserve unproven inheritance as unknown until the owner assesses the affected names
+- **AND** once every queued save is derived, the note SHALL hold the classes that the removed page's claims name, and no unknown marker
+
+#### Scenario: A delete while a labelled save waits for a retry
+
+- **WHEN** a note cites a page, the page's source gains `health` in a save whose indexing failed and waits for a retry, and the page is deleted
+- **THEN** the note SHALL stay withheld from filtering callers until that save is derived
+- **AND** the note SHALL then hold `health`
+
+#### Scenario: A file is removed while the page that embeds it waits for a retry
+
+- **WHEN** a note cites a file, the page that embeds the file gains `health` in a save whose indexing failed, and the file is removed
+- **THEN** the store SHALL keep the file's lineage, and withhold the note, until that save is derived
+- **AND** the note SHALL then hold `health`
 
 #### Scenario: A delete reaches the store before the first lineage batch
 
@@ -83,7 +95,7 @@ When a stored item that holds a class is removed, the store SHALL keep its class
 - **WHEN** a note cites an unchanged page whose source has a new class awaiting derivation
 - **AND** the owner deletes that page
 - **THEN** the store SHALL retain protection for the note even after it removes the deleted page's edges
-- **AND** the store SHALL use current claim rules even when their change has yet to reach the stored proof
+- **AND** the store SHALL read the deleted page's claims under the claim rules current at the delete, and SHALL resolve them only after the stored proof has caught up with those rules
 
 #### Scenario: A removed page keeps classifying the page that its own claim named
 
@@ -94,6 +106,7 @@ When a stored item that holds a class is removed, the store SHALL keep its class
 
 - **WHEN** the owner deletes a page whose label names no registered class, and a note cites it
 - **THEN** the note keeps the unknown marker after the recheck and stays withheld from filtering callers under a class policy
+- **AND** this holds when other saves still wait for indexing at the delete
 
 ### Requirement: The owner assesses a retired name whose classes are unknown
 

@@ -55,3 +55,13 @@ Under a policy that holds a class scope, only the owner principal SHALL remove a
 
 - **WHEN** under a class policy a caller that may read `health` drops a citation of a `health` page from a page it may write
 - **THEN** the write succeeds, and the page stops holding `health` once the recheck runs
+
+### Requirement: Only the owner changes the claim rules under a class policy
+
+Under a policy that holds a class scope, only the owner principal SHALL save a relation registry change that alters the claim-rules digest, because such a change can lift a class from every item that a relation's claims reach. The store SHALL refuse it for any other caller with the code that refuses a label removal. With no class scope in the policy, the save follows the registry's own rules.
+
+#### Scenario: A connector cannot change which relations carry a class
+
+- **WHEN** under a class policy a non-owner save of the relation registry changes the claim-rules digest, such as an alias for an inheriting relation, an extension under one, or a field bound to one
+- **THEN** the save is refused with the same code as a label removal, and the claim rules stay unchanged
+- **AND** the owner's save of the same change applies

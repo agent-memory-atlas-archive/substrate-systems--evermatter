@@ -226,6 +226,8 @@ class RegistrySpec:
     #: Whether a page's derived rows read this registry. False: a store commit that changes only
     #: its overlay derives no page again, because nothing derived from a page reads it.
     page_input: bool = True
+    #: Refuses a save that only the owner may make, from the overlay text before and after, before anything is written.
+    commit_guard: Callable[[Path, str | None, str], None] | None = None
     instance_id: str = PUBLIC_INSTANCE
     binding_revision: str | None = None
 
@@ -1043,6 +1045,8 @@ def commit(
     if spec.binding_revision is None and spec.instance_id == PUBLIC_INSTANCE:
         spec = instances.select(root, spec, authoring=True)
     path = spec.overlay(root)
+    if spec.commit_guard is not None:
+        spec.commit_guard(root, previous, rendered)
     # Preserve the history writer's held bootstrap before binding an absent root.
     vault._create_parent_dirs_held(root, root, [])
     admission = contract.capture_admission(

@@ -30,7 +30,7 @@
 
 ## 5. Writes and owner state
 
-- [x] 5.1 Refuse a non-owner removal of a class label under a class policy.
+- [x] 5.1 Refuse a non-owner removal of a class label, or a non-owner change of the claim rules, under a class policy.
 - [x] 5.2 Report lineage state in `memory_settings`, `store-mode status`, `doctor` and `explain`, and correct the classification disclosure.
 - [x] 5.3 List each removed item that left a name holding the unknown marker in `memory_settings`, with its label value and names, and let the owner page through removals, assess a name by ID and restore uncertainty in a separate change.
 

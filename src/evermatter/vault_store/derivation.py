@@ -395,6 +395,15 @@ def due(conn: Connection) -> bool:
     ).fetchone() is not None
 
 
+def queued(conn: Connection, besides: Iterable[str] = ()) -> bool:
+    """Whether an intent other than those of ``besides`` waits in the queue, due or waiting for its retry."""
+    rows = _queue_rows(
+        conn, "SELECT 1 FROM store_derivation_queue WHERE path NOT IN (SELECT value FROM json_each(?)) LIMIT 1",
+        (json.dumps(list(besides)),),
+    )
+    return bool(rows)
+
+
 def pending_paths(conn: Connection, paths: list[str]) -> set[str]:
     """Which of ``paths`` still have an intent, failed or not."""
     found: set[str] = set()

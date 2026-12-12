@@ -957,22 +957,25 @@ def test_the_role_refuses_to_unset_a_flannel_mtu_it_applied(tmp_path: Path, inst
 
 
 @pytest.mark.parametrize(
-    "installed,requested,change,refused",
+    "installed,requested,change,refused,removed",
     [
         # A checkout older than the switch: every firewall and the server would
         # go back to VXLAN outside a window, and pod traffic to clear text.
-        ("wireguard", "vxlan", False, True),
+        ("wireguard", "vxlan", False, True, False),
         # A checkout older than a rollback would switch the fleet unreviewed.
-        ("vxlan", "wireguard-native", False, True),
+        ("vxlan", "wireguard-native", False, True, False),
         # The rollback window's own run.
-        ("wireguard", "vxlan", True, False),
-        ("wireguard", "wireguard-native", False, False),
+        ("wireguard", "vxlan", True, False, False),
+        ("wireguard", "wireguard-native", False, False, False),
         # A node before the MTU rollout, or a fresh agent, has no file yet.
-        (None, "wireguard-native", False, False),
+        (None, "wireguard-native", False, False, False),
+        # An agent that remove-agent.yml stopped keeps its VXLAN file until its
+        # server is destroyed; after the switch it must not block every run.
+        ("vxlan", "wireguard-native", False, False, True),
     ],
 )
 def test_the_role_refuses_to_change_the_installed_flannel_backend_outside_a_window(
-    tmp_path: Path, installed: str | None, requested: str, change: bool, refused: bool
+    tmp_path: Path, installed: str | None, requested: str, change: bool, refused: bool, removed: bool
 ) -> None:
     if ANSIBLE_PLAYBOOK is None:
         pytest.skip("set ANSIBLE_PLAYBOOK_BIN for local role execution")
@@ -980,16 +983,22 @@ def test_the_role_refuses_to_change_the_installed_flannel_backend_outside_a_wind
     if installed is not None:
         conf.write_text(json.dumps({"Network": "10.42.0.0/16", "EnableIPv4": True,
                                     "Backend": {"Type": installed, "MTU": 1400}}), encoding="utf-8")
+    marker = tmp_path / "removed"
+    if removed:
+        marker.write_text("", encoding="utf-8")
     checks = [task for task in _yaml(K3S_ROLE / "tasks/flannel_backend.yml") if task["name"] in (
+        "Look for the removal marker on the agent",
         "Read the flannel backend the node runs",
         "Refuse a run that would change the flannel backend outside a window",
     )]
-    assert len(checks) == 2
+    assert len(checks) == 3
+    # The real marker check, pointed at this test's directory instead of /etc.
+    checks[0]["ansible.builtin.stat"]["path"] = str(marker)
     play = tmp_path / "backend-change.yml"
     play.write_text(yaml.safe_dump([{"hosts": "localhost", "gather_facts": False, "tasks": [
         {"ansible.builtin.include_vars": {"file": str(K3S_ROLE / "defaults/main.yml")}},
         {"ansible.builtin.set_fact": {"k3s_flannel_conf_path": str(conf), "k3s_flannel_backend": requested,
-                                      "k3s_flannel_backend_change": change}},
+                                      "k3s_flannel_backend_change": change, "k3s_node_role": "agent"}},
         *checks,
     ]}]))
     result = subprocess.run([str(ANSIBLE_PLAYBOOK), "-i", "localhost,", "-c", "local", str(play)],
@@ -1525,7 +1534,9 @@ def test_join_playbook_skips_a_host_that_removal_marked() -> None:
     validate = _read(K3S_ROLE / "tasks/validate.yml")
     stop = _read(K3S_ROLE / "tasks/remove_stop.yml")
     site = _yaml(ANSIBLE / "site.yml")
-    assert "path: /etc/rancher/k3s/removed" in validate
+    # validate.yml imports flannel_backend.yml, which looks for the marker.
+    assert "path: /etc/rancher/k3s/removed" in _read(K3S_ROLE / "tasks/flannel_backend.yml")
+    assert "ansible.builtin.import_tasks: flannel_backend.yml" in validate
     assert "ansible.builtin.meta: end_host" in validate
     assert "dest: /etc/rancher/k3s/removed" in stop
     harden = next(play for play in site if play["name"].startswith("Harden"))["pre_tasks"]

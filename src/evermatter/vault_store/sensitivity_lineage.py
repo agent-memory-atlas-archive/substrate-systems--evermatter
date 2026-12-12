@@ -729,20 +729,33 @@ def _retire(
 
 def keep_deleted_inputs(tx: sqlite3.Connection, root: Path, paths: Iterable[str]) -> None:
     """A deletion replaces the queued save. Keep its missing protection before losing the only copy of the input."""
-    if not owner_tables_present(tx):
-        return
     deleting = list(paths)
     wanted = json.dumps(deleting)
     # A pending source or a new inheritance rule can invalidate an unchanged page's proof.
-    view = overlay(tx, root, direct_source=deleting[0] if len(deleting) == 1 else None)
+    view = overlay(tx, root)
     uncertain = set(deleting) if view.unsettled else view.withheld.intersection(deleting)
-    rows = tx.execute(
-        "SELECT p.path, i.item_id, CASE WHEN i.content IS NOT p.sha256 OR i.retired = 1 "
-        "OR p.path IN (SELECT value FROM json_each(?2)) THEN p.body END, i.retired "
-        "FROM json_each(?1) j CROSS JOIN store_pages p ON p.path = j.value "
-        "LEFT JOIN sensitivity_items i ON i.key = p.path",
-        (wanted, json.dumps(sorted(uncertain))),
-    )
+    ready = owner_tables_present(tx)
+    priors: dict[str, list[str]] = {}
+    if ready:
+        rows = tx.execute(
+            "SELECT p.path, i.item_id, CASE WHEN i.content IS NOT p.sha256 OR i.retired = 1 "
+            "OR p.path IN (SELECT value FROM json_each(?2)) THEN p.body END, i.retired "
+            "FROM json_each(?1) j CROSS JOIN store_pages p ON p.path = j.value "
+            "LEFT JOIN sensitivity_items i ON i.key = p.path",
+            (wanted, json.dumps(sorted(uncertain))),
+        )
+    else:
+        # The first owner pass may yield to a deletion. Its derived tables still belong to that pass.
+        create_outside_tables(tx)
+        if tx.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'prior_paths'").fetchone():
+            for path, prior in tx.execute(
+                "SELECT path, prior_path FROM prior_paths WHERE path IN (SELECT value FROM json_each(?))", (wanted,),
+            ):
+                priors.setdefault(path, []).append(prior)
+        rows = tx.execute(
+            "SELECT p.path, NULL, p.body, 0 FROM json_each(?) j CROSS JOIN store_pages p ON p.path = j.value",
+            (wanted,),
+        )
     rules = None
     for path, item, body, retired in rows:
         if body is None:
@@ -754,7 +767,7 @@ def keep_deleted_inputs(tx: sqlite3.Connection, root: Path, paths: Iterable[str]
                 held = frozenset(sensitivity_classes.held_keys(root))
                 stored = _stored_relation_claims(tx, rules, deleting)
         parsed = _overlay_parse(path, bytes(body))
-        names, claims = _pending_inputs(path, parsed, rules)
+        names, claims = _pending_inputs(path, parsed, rules, priors.get(path, ()))
         claims.update(stored[path])
         keys = {(name, 0) for name in names} | {(name, reverse) for name, reverse in claims if reverse}
         own = own_classes(parsed.frontmatter, held)
@@ -774,7 +787,8 @@ def keep_deleted_inputs(tx: sqlite3.Connection, root: Path, paths: Iterable[str]
             _retire(tx, path, classes, "SELECT value->>0 AS lookup_key, value->>1 AS reverse FROM json_each(?1)",
                     json.dumps(sorted(keys)), pending=True, label=_unreadable_label(parsed.frontmatter, own),
                     inherited=sensitivity_classes.UNKNOWN not in own)
-    tx.execute("UPDATE sensitivity_items SET retired = 1 WHERE key IN (SELECT value FROM json_each(?))", (wanted,))
+    if ready:
+        tx.execute("UPDATE sensitivity_items SET retired = 1 WHERE key IN (SELECT value FROM json_each(?))", (wanted,))
 
 
 _REMOVED_NAMES = (
@@ -2323,7 +2337,9 @@ def _resolve(conn: sqlite3.Connection, keys: Iterable[str], *, limit: int = -1) 
     )}
 
 
-def _pending_inputs(path: str, page: _Pending, rules: ClaimRules) -> tuple[set[str], Claims]:
+def _pending_inputs(
+    path: str, page: _Pending, rules: ClaimRules, priors: Iterable[str] = (),
+) -> tuple[set[str], Claims]:
     """The names and authored claims that a save can add before its graph rows exist."""
     from .. import memory_refs
 
@@ -2336,7 +2352,7 @@ def _pending_inputs(path: str, page: _Pending, rules: ClaimRules) -> tuple[set[s
         if rules.inherits(relation):
             _claim(claims, target, both=rules.symmetric(relation))
     identity = memory_refs.read_identity(frontmatter).id if frontmatter is not None else None
-    return {PATH_KEY + path} | page_names(path, page.title, identity, ()), claims
+    return {PATH_KEY + path} | page_names(path, page.title, identity, priors), claims
 
 
 def _pending_seeds(

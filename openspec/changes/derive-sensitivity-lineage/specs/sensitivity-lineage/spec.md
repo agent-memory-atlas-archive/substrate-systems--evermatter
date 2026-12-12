@@ -72,6 +72,12 @@ When a stored item that holds a class is removed, the store SHALL keep its class
 - **THEN** the store SHALL protect the note from the deletion transaction onwards, including when a new page takes that path before indexing
 - **AND** the store SHALL preserve unproven inheritance as unknown until the owner assesses the affected names
 
+#### Scenario: A delete reaches the store before the first lineage batch
+
+- **WHEN** a vault upgrades and the owner deletes a classified page before the store creates its derived lineage tables
+- **THEN** the store SHALL preserve the removed page's evidence in the delete transaction
+- **AND** the first lineage pass SHALL protect its remaining citers
+
 #### Scenario: The deleted page has unchanged bytes but a pending dependency
 
 - **WHEN** a note cites an unchanged page whose source has a new class awaiting derivation

@@ -1384,6 +1384,33 @@ def test_a_fenced_write_to_a_collection_that_holds_a_row_with_unknown_sources_is
     assert (refused.value.code, (refused.value.details or {}).get("retryable")) == ("ROW_SOURCES_UNKNOWN", False)
 
 
+def before_lineage_upgrade(writer):  # noqa: F811
+    # The store as a build without lineage left it: no lineage table and no debt trigger.
+    with writer.handle.transaction() as tx:
+        for kind, name in tx.execute("SELECT type, name FROM sqlite_master WHERE type IN ('trigger', 'table') "
+                                     "AND name LIKE 'sensitivity_%' ORDER BY type = 'table'").fetchall():
+            tx.execute(f"DROP {kind.upper()} {name}")
+
+
+def test_deletion_before_the_first_lineage_batch_protects_the_remaining_citer(stored, writer, monkeypatch):  # noqa: F811
+    restrict_external(stored, HEALTH)
+    commit(writer, {CLINIC: LABELLED, SUMMARY: note('type: note\nsources: ["[[Clinic Visit]]"]\n')})
+    before_lineage_upgrade(writer)
+    with monkeypatch.context() as paused:
+        paused.setattr(derivation, "committed", lambda *_arguments: None)
+        write.commit(writer, write.StoreChange(
+            write.Origin.GOVERNED, "delete", deletes=(write.PageDelete(CLINIC),),
+        ))
+    with writer.handle.transaction() as tx:
+        sensitivity_lineage.create_outside_tables(tx)
+        sensitivity_lineage.create_schema(tx)
+        sensitivity_lineage.rebuild(tx, stored)
+    derivation.drain(stored, writer)
+    settle_lineage(stored, writer)
+    assert withheld_from_external(stored, [SUMMARY]) == {SUMMARY}
+    assert "health" in classes(stored, SUMMARY)
+
+
 def test_a_fenced_write_retries_while_the_store_has_yet_to_create_its_lineage_tables(served, writer, tmp_path, monkeypatch):  # noqa: F811
     """Defect: before the owner pass creates the lineage tables, a filtering read answers with the retry outcome and
     a fenced write with "collection was not found", so the writer gives up on a write that the pass makes possible."""
@@ -1393,11 +1420,7 @@ def test_a_fenced_write_retries_while_the_store_has_yet_to_create_its_lineage_ta
 
     restrict_external(served, HEALTH)
     recorder = fenced_recorder(served, tmp_path, monkeypatch)
-    # The store as a build without lineage left it: no lineage table and no debt trigger.
-    with writer.handle.transaction() as tx:
-        for kind, name in tx.execute("SELECT type, name FROM sqlite_master WHERE type IN ('trigger', 'table') "
-                                     "AND name LIKE 'sensitivity_%' ORDER BY type = 'table'").fetchall():
-            tx.execute(f"DROP {kind.upper()} {name}")
+    before_lineage_upgrade(writer)
 
     with request_scope(recorder), pytest.raises(OpError) as refused:
         writer.append_record(CID, item={"title": "Tide table"}, item_key=TIDES_KEY, why="capture")

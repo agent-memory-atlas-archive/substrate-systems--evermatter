@@ -153,7 +153,7 @@ class _Plan:
     naming: list[str] = field(default_factory=list)
     skipped: list[dict[str, str]] = field(default_factory=list)
     #: Files or directories the key-reference scan could not read.
-    body_scan_unreadable: list[str] = field(default_factory=list)
+    body_scan_unreadable: set[str] = field(default_factory=set)
     #: Recorded pages that still have the text they had before the rewrite reached them.
     not_rewritten: list[str] = field(default_factory=list)
     #: A rollback's pages that hold only `evermatter_id` while no record line names their note.
@@ -234,7 +234,7 @@ def _renamed(raw: str, source: str, destination: str) -> str | None:
     return raw[:at] + destination + raw[at + len(source) :]
 
 
-def _outside_notes_naming(root: Path, key: str, unreadable: list[str]) -> Iterator[str]:
+def _outside_notes_naming(root: Path, key: str, unreadable: set[str]) -> Iterator[str]:
     """The notes outside the managed root whose body names `key`, such as a Dataview dashboard.
 
     The job leaves them alone, but a query in one stops matching once the key is renamed. This is
@@ -243,16 +243,16 @@ def _outside_notes_naming(root: Path, key: str, unreadable: list[str]) -> Iterat
     never writes outside the managed root.
     """
 
-    def in_managed_root(child: Path) -> bool:
-        return memory_refs.managed_split(vault_module.relative_posix(child, root)) is not None
-
     def report_unreadable(path: Path) -> None:
-        unreadable.append(vault_module.relative_posix(path, root))
+        unreadable.add(vault_module.relative_posix(path, root))
 
     for path in foreground_priority.yielding_in_bulk(
-        vault_module.walk_vault_md(root, skip=in_managed_root, on_unreadable=report_unreadable)
+        vault_module.walk_vault_md(root, on_unreadable=report_unreadable)
     ):
         rel = vault_module.relative_posix(path, root)
+        # Stat governed entries for scan coverage. The governed reader already opened their content.
+        if memory_refs.managed_split(rel) is not None:
+            continue
         try:
             raw, _guard = vault_module.read_guarded_text(root, path)
         except (OSError, UnicodeDecodeError, vault_module.PathGuardError):
@@ -299,7 +299,7 @@ def _plan(root: Path, direction: _Direction, held: dict[str, _Held]) -> _Plan:
     plan = _Plan()
     seen: set[str] = set()
     holders: dict[str, list[str]] = {}
-    for page in memory_refs.governed_pages(root, plan.skipped):
+    for page in memory_refs.governed_pages(root, plan.skipped, on_unreadable=plan.body_scan_unreadable.add):
         rel, frontmatter = page.rel, page.frontmatter
         # A literal search for the closed key name this job changes, not a reading of meaning.
         if direction.source in page.body:
@@ -444,7 +444,7 @@ def run(vault_root: Path, mode: str, *, dry_run: bool = True, plan_id: str | Non
         "body_names_key": plan.naming,
         "body_scan_unreadable": len(plan.body_scan_unreadable),
         # The paths, so the owner can find the files the query scan could not read.
-        "body_scan_unreadable_paths": plan.body_scan_unreadable,
+        "body_scan_unreadable_paths": sorted(plan.body_scan_unreadable),
         "skipped": plan.skipped,
     }
     if direction.recorded:

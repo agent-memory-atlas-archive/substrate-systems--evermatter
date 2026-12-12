@@ -1276,17 +1276,16 @@ def _run(
         state, error_code = _stopped(live)
         outcome = {}
     except Exception as error:  # noqa: BLE001 - every leaf failure becomes the job's recorded terminal
-        # Work whose outcome is not known did not fail: it may still run, or it may have committed.
-        state = INTERRUPTED if _outcome_unknown(error) else FAILED
+        state = INTERRUPTED if _needs_reconciliation(error) else FAILED
         error_code, outcome = _error_code(error), {"error": _error_record(error)}
     finally:
         _finish(live, state, error_code, outcome)
 
 
-def _outcome_unknown(error: BaseException) -> bool:
-    """Whether ``error`` says that its work may still run or may have committed (``status: uncertain``)."""
+def _needs_reconciliation(error: BaseException) -> bool:
+    """A writer error can leave the mutation unresolved or committed without a full reply."""
     details = getattr(error, "details", None)
-    return isinstance(details, Mapping) and details.get("status") == "uncertain"
+    return isinstance(details, Mapping) and details.get("status") in ("uncertain", "committed")
 
 
 def _error_code(error: BaseException) -> str:

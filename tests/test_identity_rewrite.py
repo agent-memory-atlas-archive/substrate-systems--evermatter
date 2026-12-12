@@ -443,6 +443,8 @@ def test_cell_local_control_starts_only_the_reviewed_plan_for_its_writable_cell(
 
             unreadable = vault / "Dashboard.md"
             unreadable.write_bytes(b"\xff")
+            unreadable_governed = vault / NOTES / "Damaged.md"
+            unreadable_governed.write_bytes(b"\xff")
             inaccessible = vault / "Unavailable"
             inaccessible.mkdir()
             iterdir = Path.iterdir
@@ -456,10 +458,11 @@ def test_cell_local_control_starts_only_the_reviewed_plan_for_its_writable_cell(
                 partial_scan.setattr(Path, "iterdir", restricted_iterdir)
                 first = await terminal(await request("preview", mode=REWRITE))
             assert first["state"] == "completed" and first["planned"] == 1, first
-            assert first["skipped"] == 0
+            assert first["skipped"] == 1
             assert first["mode"] == REWRITE and first["preview"] is True
-            assert first["body_scan_unreadable"] == 2
+            assert first["body_scan_unreadable"] == 3
             unreadable.unlink()
+            unreadable_governed.unlink()
             # A restored job store may contain a good preview from the original cell.
             other_cell = "b" * 16
             with monkeypatch.context() as restored_cell:

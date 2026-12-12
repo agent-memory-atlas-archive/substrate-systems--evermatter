@@ -67,9 +67,12 @@ k3s_flannel_mtu: 1400
 k3s_flannel_backend: wireguard-native
 # A run that would change a node's installed backend stops before it changes
 # anything (tasks/flannel_backend.yml), so a stale checkout cannot undo a switch.
-# Only the switch and rollback runbooks set it, with the --k3s-flannel-backend-change
-# flag of infra/scripts/ansible_with_sops.sh.
+# Only an operator window that changes the backend sets it, with the
+# --k3s-flannel-backend-change flag of infra/scripts/ansible_with_sops.sh.
 k3s_flannel_backend_change: false
+# The interpreter that reads the node's flannel backend for that refusal: the
+# node's system Python, which Ansible itself needs there.
+k3s_flannel_python: /usr/bin/python3
 # Flannel's own WireGuard port. Not flannel's default 51820, which is
 # k3s_wireguard_port on a host that joins over the private-link WireGuard.
 k3s_flannel_wireguard_port: 51830

@@ -981,11 +981,10 @@ def test_the_role_refuses_to_change_the_installed_flannel_backend_outside_a_wind
         conf.write_text(json.dumps({"Network": "10.42.0.0/16", "EnableIPv4": True,
                                     "Backend": {"Type": installed, "MTU": 1400}}), encoding="utf-8")
     checks = [task for task in _yaml(K3S_ROLE / "tasks/flannel_backend.yml") if task["name"] in (
-        "Look for the flannel configuration the node runs",
-        "Read the flannel configuration the node runs",
+        "Read the flannel backend the node runs",
         "Refuse a run that would change the flannel backend outside a window",
     )]
-    assert len(checks) == 3
+    assert len(checks) == 2
     play = tmp_path / "backend-change.yml"
     play.write_text(yaml.safe_dump([{"hosts": "localhost", "gather_facts": False, "tasks": [
         {"ansible.builtin.include_vars": {"file": str(K3S_ROLE / "defaults/main.yml")}},
@@ -1029,7 +1028,7 @@ def test_the_role_refuses_to_drop_the_certificate_cap_the_server_runs(
         config.write_text(yaml.safe_dump(installed), encoding="utf-8")
     checks = [task for task in _yaml(K3S_ROLE / "tasks/flannel_backend.yml") if task["name"] in (
         "Look for the K3s configuration the server runs",
-        "Read the K3s configuration the server runs",
+        "Count the certificate signing caps the server runs",
         "Refuse to drop the certificate signing cap the server runs",
     )]
     assert len(checks) == 3
@@ -1731,6 +1730,7 @@ def test_remove_agent_playbook_orders_its_steps_and_never_forces() -> None:
     plays = _yaml(ANSIBLE / "remove-agent.yml")
     names = [task["name"] for task in _tasks_in_order(plays)]
     order = [
+        "Check what the flannel backend needs on every remaining node",
         "Refuse anything but one inventoried agent",
         "Refuse a node that is not an agent",
         "Refuse unless the cells fit the remaining nodes",

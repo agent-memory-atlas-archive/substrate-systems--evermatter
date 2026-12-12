@@ -58,10 +58,16 @@ Under a policy that holds a class scope, only the owner principal SHALL remove a
 
 ### Requirement: Only the owner changes the claim rules under a class policy
 
-Under a policy that holds a class scope, only the owner principal SHALL save a relation registry change that alters the claim-rules digest, because such a change can lift a class from every item that a relation's claims reach. The store SHALL refuse it for any other caller with the code that refuses a label removal. With no class scope in the policy, the save follows the registry's own rules.
+Under a policy that holds a class scope, only the owner principal SHALL save a relation registry change that alters the claim-rules digest, because it can lift a class from every item that a claim reaches. The store SHALL refuse any other caller, a delegate with an exact approval or a grant included, with the label-removal code and say that the owner must save it. With no class scope, the registry's own rules apply.
 
 #### Scenario: A connector cannot change which relations carry a class
 
 - **WHEN** under a class policy a non-owner save of the relation registry changes the claim-rules digest, such as an alias for an inheriting relation, an extension under one, or a field bound to one
 - **THEN** the save is refused with the same code as a label removal, and the claim rules stay unchanged
 - **AND** the owner's save of the same change applies
+
+#### Scenario: A vocabulary grant does not cover a claim-rule change
+
+- **WHEN** under a class policy a delegate that holds a grant to add relation types saves an extension under an inheriting relation
+- **THEN** the save is refused, and the refusal says that an exact approval or a vocabulary grant does not cover the change and that the owner must save it
+- **AND** the same grant still lets the delegate add a relation type that carries no class

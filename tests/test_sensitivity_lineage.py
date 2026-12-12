@@ -587,6 +587,10 @@ def test_a_delete_while_a_labelled_save_backs_off_keeps_the_next_citer_withheld_
     derivation.drain(stored, writer)
     settle_lineage(stored, writer)
     assert withheld_from_external(stored, [DIGEST, OPEN]) == {DIGEST}
+    with request_scope(OWNER):
+        view = sensitivity_lineage.owner_view(stored)
+    assert view["removals_waiting"] == [{"removed": SUMMARY, "waits_for": [CLINIC]}]
+    assert CLINIC in sensitivity_lineage.owner_sentence(view)
 
     retry_now(writer, CLINIC)
     derivation.drain(stored, writer)
@@ -633,6 +637,146 @@ def test_a_file_removed_while_the_page_that_embeds_it_fails_to_index_keeps_its_c
     settle_lineage(stored, writer)
     assert classes(stored, SUMMARY) == ("health",)
     assert withheld_from_external(stored, [SUMMARY, OPEN]) == {SUMMARY}
+
+
+def cites(title: str, cited: str) -> bytes:
+    return note(f'title: {title}\ntype: note\nsources: ["[[{cited}]]"]\n')
+
+
+def delete(writer, path):  # noqa: F811
+    write.commit(writer, write.StoreChange(write.Origin.GOVERNED, "delete", deletes=(write.PageDelete(path),)))
+
+
+def test_deleting_the_citer_of_a_deleted_page_before_the_tick_keeps_the_class_on_the_next_citer(stored, writer, monkeypatch):  # noqa: F811
+    """Defect: a page is deleted while its source's new label waits for a retry. The label is indexed, and the page
+    that cited the deleted one is deleted before the lineage tick runs. That delete trusts stored lineage, which the
+    first removal has yet to settle, so the note that cites it ends without the class."""
+    restrict_external(stored, HEALTH)
+    commit(writer, {
+        CLINIC: UNLABELLED,
+        SUMMARY: cites("Visit Summary", "Clinic Visit"),
+        DIGEST: cites("Visit Digest", "Visit Summary"),
+        REVIEW: cites("Visit Review", "Visit Digest"),
+        OPEN: note("title: Harbour Walk\ntype: note\n"),
+    })
+    settle_lineage(stored, writer)  # no debt row is left, so only the pending removal makes lineage unfinished
+    with monkeypatch.context() as paused:
+        paused.setattr(derivation, "committed", lambda *_arguments: None)
+        commit(writer, {CLINIC: LABELLED})
+    back_off(writer, CLINIC)
+    delete(writer, SUMMARY)
+    derivation.drain(stored, writer)
+    retry_now(writer, CLINIC)
+    derivation.drain(stored, writer)
+    delete(writer, DIGEST)
+    settle_lineage(stored, writer)
+
+    assert classes(stored, REVIEW) == ("health",)
+    assert withheld_from_external(stored, [REVIEW, OPEN]) == {REVIEW}
+    reads_as_fresh(stored)
+
+
+def test_two_deletes_pass_a_new_label_through_the_live_page_between_them(stored, writer, monkeypatch):  # noqa: F811
+    """Defect: two pages are deleted while a label waits for a retry, and a live page cites the first and is cited by
+    the second. Resolving both reads the live page before it takes the first page's new class, so the note that cites
+    the second deleted page ends without it."""
+    restrict_external(stored, HEALTH)
+    commit(writer, {
+        CLINIC: UNLABELLED,
+        SUMMARY: cites("Visit Summary", "Clinic Visit"),
+        DIGEST: cites("Visit Digest", "Visit Summary"),
+        REVIEW: cites("Visit Review", "Visit Digest"),
+        LINKER: cites("Visit Links", "Visit Review"),
+        OPEN: note("title: Harbour Walk\ntype: note\n"),
+    })
+    with monkeypatch.context() as paused:
+        paused.setattr(derivation, "committed", lambda *_arguments: None)
+        commit(writer, {CLINIC: LABELLED})
+    back_off(writer, CLINIC)
+    delete(writer, SUMMARY)
+    delete(writer, REVIEW)
+    derivation.drain(stored, writer)
+    settle_lineage(stored, writer)
+    assert withheld_from_external(stored, [DIGEST, LINKER, OPEN]) == {DIGEST, LINKER}
+
+    retry_now(writer, CLINIC)
+    derivation.drain(stored, writer)
+    settle_lineage(stored, writer)
+    assert classes(stored, DIGEST) == ("health",)
+    assert classes(stored, LINKER) == ("health",)
+    assert withheld_from_external(stored, [DIGEST, LINKER, OPEN]) == {DIGEST, LINKER}
+    reads_as_fresh(stored)
+
+
+def test_a_page_that_keeps_failing_to_index_does_not_hold_an_unrelated_deletion(stored, writer, monkeypatch):  # noqa: F811
+    """Defect: one page that keeps failing to index holds every pending removal, so the store withholds the citers of
+    each page deleted meanwhile for as long as that page fails, and names no page that the owner could fix."""
+    restrict_external(stored, HEALTH)
+    commit(writer, {
+        CLINIC: UNLABELLED,
+        SUMMARY: cites("Visit Summary", "Clinic Visit"),
+        DIGEST: cites("Visit Digest", "Visit Summary"),
+        TWIN: note("title: Visit Twin\ntype: note\n"),
+        OPEN: note("title: Harbour Walk\ntype: note\n"),
+    })
+    with monkeypatch.context() as paused:
+        paused.setattr(derivation, "committed", lambda *_arguments: None)
+        commit(writer, {TWIN: note("title: Visit Twin\ntype: note\n", "An edit that keeps failing.\n")})
+    back_off(writer, TWIN, attempts=derivation.ATTEMPTS)
+    delete(writer, SUMMARY)
+    derivation.drain(stored, writer)
+    settle_lineage(stored, writer)
+
+    assert withheld_from_external(stored, [DIGEST, OPEN]) == set()
+    with request_scope(OWNER):
+        view = sensitivity_lineage.owner_view(stored)
+    assert (view["removals_pending"], view["removals_waiting"]) == (0, [])
+
+
+def test_a_file_removed_while_its_embedding_page_waits_keeps_its_citer_class_across_a_rollback(stored, tmp_path, monkeypatch):  # noqa: F811
+    """Defect: a file is removed while the label of the page that embeds it waits for indexing. A rollback empties the
+    lineage debt that held the removal, so after a new migration the note that cites the file loses the class."""
+    import hashlib
+
+    from test_vault_store_migration import rollback_apply
+
+    from evermatter.collection_store.writer import CollectionWriter
+
+    restrict_external(stored, HEALTH)
+    binary = "Knowledge Base/Notes/chart.png"
+    raw = b"fixture image"
+    (stored / binary).parent.mkdir(parents=True, exist_ok=True)
+    (stored / binary).write_bytes(raw)
+    with connection.open_writer(connection.store_path(stored), lease_check=lambda: True) as handle:
+        bound = CollectionWriter(stored, handle)
+        write.commit(bound, write.StoreChange(
+            write.Origin.GOVERNED, "record chart",
+            binaries=(write.BinaryRecord(binary, hashlib.sha256(raw).hexdigest(), len(raw)),),
+        ))
+        commit(bound, {
+            CLINIC: note("title: Clinic Visit\ntype: note\n", f"![[{binary}]]\n"),
+            SUMMARY: note(f'title: Visit Summary\ntype: note\nsources: ["[[{binary}]]"]\n'),
+            OPEN: note("title: Harbour Walk\ntype: note\n"),
+        })
+        settle_lineage(stored, bound)
+        with monkeypatch.context() as paused:
+            paused.setattr(derivation, "committed", lambda *_arguments: None)
+            commit(bound, {CLINIC: note("title: Clinic Visit\ntype: note\nsensitivity: [Health]\n", f"![[{binary}]]\n")})
+        back_off(bound, CLINIC)
+        write.commit(bound, write.StoreChange(
+            write.Origin.GOVERNED, "remove chart", binary_deletes=(write.BinaryDelete(binary),),
+        ))
+        assert withheld_from_external(stored, [SUMMARY, OPEN]) == {SUMMARY}
+
+    assert rollback_apply(stored, tmp_path / "export") == 0
+    assert migrate_apply(stored) == 0
+    with connection.open_writer(connection.store_path(stored), lease_check=lambda: True) as handle:
+        settle_lineage(stored, CollectionWriter(stored, handle))
+
+    assert classes(stored, SUMMARY) == ("health",)
+    assert withheld_from_external(stored, [SUMMARY, OPEN]) == {SUMMARY}
+    exported = (tmp_path / "export" / "sensitivity-removals.jsonl").read_text()
+    assert [json.loads(line)["pending"]["binary"] for line in exported.splitlines()] == [binary]
 
 
 def test_a_delete_builds_no_filtering_read_overlay_in_its_transaction(stored, writer, monkeypatch):  # noqa: F811

@@ -1084,6 +1084,12 @@ def commit(
                        prepared=prepared.get(move.dst))
         for record in change.binaries:
             _record_binary(tx, record, revision, audit)
+        removed_binaries = [*(binary.rel for binary in change.binary_deletes), *(move.src for move in change.binary_moves)]
+        if removed_binaries:
+            from . import sensitivity_lineage
+
+            # A removed file's owners may still wait for indexing. Retain its class evidence before its record goes.
+            sensitivity_lineage.keep_removed_binaries(tx, writer.root, removed_binaries)
         for binary in change.binary_deletes:
             _delete_binary(tx, binary, audit)
         for binary_move in change.binary_moves:

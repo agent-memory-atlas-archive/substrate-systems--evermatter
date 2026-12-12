@@ -70,7 +70,7 @@ When a stored item that holds a class is removed, the store SHALL keep its class
 
 - **WHEN** a note cites a page and the owner removes the page before the store indexes its new class
 - **THEN** the store SHALL protect the note from the deletion transaction onwards, including when a new page takes that path before indexing
-- **AND** once every queued save is derived, the note SHALL hold the classes that the removed page's claims name, and no unknown marker
+- **AND** once the saves that the removed page's claims depend on are derived, the note SHALL hold the classes that those claims name, and no unknown marker
 
 #### Scenario: A delete while a labelled save waits for a retry
 
@@ -81,7 +81,7 @@ When a stored item that holds a class is removed, the store SHALL keep its class
 #### Scenario: A file is removed while the page that embeds it waits for a retry
 
 - **WHEN** a note cites a file, the page that embeds the file gains `health` in a save whose indexing failed, and the file is removed
-- **THEN** the store SHALL keep the file's lineage, and withhold the note, until that save is derived
+- **THEN** the store SHALL retire the file's classes in the removal transaction, and withhold the note until that save is derived
 - **AND** the note SHALL then hold `health`
 
 #### Scenario: A delete reaches the store before the first lineage batch
@@ -107,6 +107,33 @@ When a stored item that holds a class is removed, the store SHALL keep its class
 - **WHEN** the owner deletes a page whose label names no registered class, and a note cites it
 - **THEN** the note keeps the unknown marker after the recheck and stays withheld from filtering callers under a class policy
 - **AND** this holds when other saves still wait for indexing at the delete
+
+
+### Requirement: A pending removal resolves once what its claims name is final
+
+When a removal's claims may still bring a class that stored lineage lacks, the store SHALL keep a pending removal. It SHALL resolve it once no pending save can change what the claims name and every pending removal that it depends on resolves with it or earlier. A save that cannot change them SHALL NOT delay it, a failed one included. Only above the request overlay's bound SHALL removals wait for the whole derivation queue. A rollback SHALL keep and export pending removals.
+
+#### Scenario: A file removal survives a rollback before it resolves
+
+- **WHEN** a file is removed while the page that embeds it waits to index a new `health` label, and the owner rolls the store back and migrates again before the removal resolves
+- **THEN** the rollback export SHALL list the pending removal
+- **AND** after the new migration, the note that cites the file SHALL hold `health`
+
+#### Scenario: Deleting the citer of a pending removal
+
+- **WHEN** a page is deleted while the new `health` label of its source waits for a retry, the label is derived, and the page that cited the deleted one is deleted before the lineage tick runs
+- **THEN** the second delete SHALL NOT trust stored lineage, and the note that cites the second page SHALL hold `health`
+
+#### Scenario: A live page between two pending removals
+
+- **WHEN** two pages are deleted while a source's new `health` label waits for a retry, and a live page cites the first deleted page and is cited by the second
+- **THEN** once the label is derived, the live page and the note that cites the second deleted page SHALL hold `health`
+
+#### Scenario: A page that keeps failing to index does not hold an unrelated removal
+
+- **WHEN** one page keeps failing to index, and a page whose claims it cannot change is deleted
+- **THEN** the lineage tick SHALL resolve that removal and release its citers without waiting for the failing page
+- **AND** while a removal waits, `memory_settings` SHALL name the pages and items that it waits for
 
 ### Requirement: The owner assesses a retired name whose classes are unknown
 

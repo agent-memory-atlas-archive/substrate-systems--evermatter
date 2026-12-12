@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import os
 import time
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import pytest
 import test_authorization_session_wire_reconnect as wire
@@ -117,9 +119,27 @@ def _principal(context: authorization_session_lifecycle.AuthorizationSessionCont
     )
 
 
-def test_floor_two_pending_session_activation_and_session_revocation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+@dataclass
+class _Activated:
+    """A vault whose vocabulary authority runs v2, with a delegate's open authorization session."""
+
+    vault: Path
+    registry_path: Path
+    registry_before: bytes
+    now: int
+    audience: str
+    bearer: str
+    replica: Any
+    custody: authorization_custody.AuthorizationCustody
+    context: authorization_session_lifecycle.AuthorizationSessionContext
+    principal: RequestPrincipal
+    authority: vocabulary_authority.VocabularyAuthority
+    manager: writer_lease.LeaseManager
+    control: vocabulary_control.VocabularyControl
+
+
+def _activate_v2(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> _Activated:
+    """Activate v2 for a delegate session that the policy withholds the entity type registry from."""
     vault = tmp_path / "vault"
     init.init_vault(vault)
     registry_path = entity_types.extension_registry_path(vault)
@@ -204,6 +224,25 @@ def test_floor_two_pending_session_activation_and_session_revocation(
         ),
     )
     assert control.activate(principal=principal, body={}).mode == "v2"
+    return _Activated(
+        vault, registry_path, registry_before, now, audience, bearer, replica, custody, context, principal, authority,
+        manager, control,
+    )
+
+
+def test_floor_two_pending_session_activation_and_session_revocation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    activated = _activate_v2(tmp_path, monkeypatch)
+    vault, registry_path, registry_before, now = (
+        activated.vault, activated.registry_path, activated.registry_before, activated.now,
+    )
+    audience, bearer, replica, custody, context = (
+        activated.audience, activated.bearer, activated.replica, activated.custody, activated.context,
+    )
+    principal, authority, manager, control = (
+        activated.principal, activated.authority, activated.manager, activated.control,
+    )
 
     with TestClient(replica) as client:
         token = wire._mint_route_grant_token(
@@ -365,3 +404,52 @@ def test_floor_two_pending_session_activation_and_session_revocation(
     with request_scope(_principal(rotated.context)), pytest.raises(vocabulary_authority.VocabularyAuthorityUnavailable):
         authority.check_eligible(eligible, principal=_principal(rotated.context), now=now)
     assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == after_close
+
+
+def test_a_relation_grant_does_not_let_a_delegate_change_which_relations_carry_a_class(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect: a delegate refused a relation that carries a class is told to ask the owner, and retries with the
+    owner's approval or grant, which no delegate save can use for this change. The owner's own save is proven in
+    `test_sensitivity_lineage`, on a store-mode vault."""
+    from evermatter import relation_registry, sensitivity_classes
+    from evermatter.governance import raw_protection
+    from evermatter.governance.principal import effective_principal
+    from evermatter.vault_store import sensitivity_lineage
+
+    activated = _activate_v2(tmp_path, monkeypatch)
+    # A class scope compiles only in store mode, which this custody fixture does not run; this stands in for one.
+    monkeypatch.setattr(
+        sensitivity_classes, "owner_must_make", lambda _root: not raw_protection.is_owner(effective_principal()),
+    )
+    vault, principal, manager = activated.vault, activated.principal, activated.manager
+    activated.control.grant(
+        principal=principal,
+        body={"actions": ["relation_type.add"], "scope": "vault", "expires_at": activated.now + 60},
+    )
+    schema_command = next(command for command in commands.PRODUCT_COMMANDS if command.name == "schema_memory")
+
+    def save(extension: str, parent: str, alias: str) -> dict:
+        return {
+            "operation": "save-relations",
+            "subject": "relations",
+            "proposal": {"upsert": {extension: {
+                "parent": parent, "description": f"A {parent} relation", "aliases": [alias],
+            }}},
+            "expected_hash": relation_registry.load_registry(vault).extension_hash,
+            "why": "Register the reviewed relation.",
+        }
+
+    with request_scope(principal):
+        manager.invoke(
+            schema_command, (vault,), save("science.needs", "depends_on", "needs_result"),
+            idempotency_key="needs-v1", read_only=False,
+        )
+    assert relation_registry.load_registry(vault).resolve("needs_result") is not None
+
+    quotes = save("science.quotes", "cites", "quotes_result")
+    with request_scope(principal), pytest.raises(sensitivity_classes.SensitivityError) as refused:
+        manager.invoke(schema_command, (vault,), quotes, idempotency_key="quotes-v1", read_only=False)
+    assert refused.value.code == sensitivity_classes.REMOVAL_CODE
+    assert "an exact approval or a vocabulary grant does not cover it" in str(refused.value)
+    assert not sensitivity_lineage.claim_rules(vault).inherits("quotes_result")

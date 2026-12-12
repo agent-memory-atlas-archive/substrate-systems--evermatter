@@ -2082,7 +2082,8 @@ def _require_owner_rule_change(vault_root: Path, previous: str | None, rendered:
         raise sensitivity_classes.SensitivityError(
             sensitivity_classes.REMOVAL_CODE,
             "this save changes which relations carry a sensitivity class. Under the current policy only the vault "
-            "owner may change them; leave those relations as they are, or ask the owner to save the change",
+            "owner may change them, and an exact approval or a vocabulary grant does not cover it: the owner must "
+            "save this change themselves. Leave those relations as they are, or ask the owner to make the change",
         )
 
 

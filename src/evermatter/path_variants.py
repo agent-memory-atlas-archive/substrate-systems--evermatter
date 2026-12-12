@@ -360,6 +360,13 @@ def _plan(root: Path) -> dict[str, Any]:
     }
 
 
+def _members(unit: dict) -> Iterator[dict]:
+    """A capture is one move for cancellation and two paths in the owner's receipt."""
+    yield unit
+    if "original" in unit:
+        yield unit["original"]
+
+
 def preview(vault_root: Path) -> dict[str, Any]:
     """Read-only: each split, every move into its canonical spelling, and the folders the merge removes.
 
@@ -369,7 +376,7 @@ def preview(vault_root: Path) -> dict[str, Any]:
     root = Path(vault_root)
     plan = _plan(root)
     # A job's receipt drops a long list from the report, so each row is also an entry.
-    maintenance_jobs.record_planned((unit["from"], unit["to"]) for unit in plan["moves"])
+    maintenance_jobs.record_planned((file["from"], file["to"]) for unit in plan["moves"] for file in _members(unit))
     maintenance_jobs.record_planned((folder, "removed once empty") for folder in plan["folders"])
     maintenance_jobs.record_planned(
         (
@@ -413,11 +420,12 @@ def apply(vault_root: Path, *, plan_id: str, why: str) -> dict[str, Any]:
         outcome = _move(root, unit)
         if "to" in outcome:
             moved.append(outcome)
-            maintenance_jobs.record_paths([outcome["to"]], committed=True)
+            maintenance_jobs.record_paths([file["to"] for file in _members(outcome)], committed=True)
         else:
             skipped.append(outcome)
             maintenance_jobs.record_planned(
-                [(outcome["path"], f"{outcome['code']}: {outcome['reason']}")], kind=maintenance_jobs.SKIPPED_PAGE
+                [(file["from"], f"{outcome['code']}: {outcome['reason']}") for file in _members(unit)],
+                kind=maintenance_jobs.SKIPPED_PAGE,
             )
     maintenance_jobs.checkpoint("folders", done=total, total=total)
     removed, kept, stopped = _remove_emptied(root, plan["folders"], plan_id, why)
@@ -585,5 +593,9 @@ def _move(root: Path, unit: dict) -> dict:
                 # A page this move rewrites changed between its preview and its commit.
                 continue
             return {"path": unit["from"], "code": error.code, "reason": error.reason}
-        return {"from": result.old_path, "to": result.new_path}
+        moved = {"from": result.old_path, "to": result.new_path}
+        if result.paired_original is not None:
+            original, destination = result.paired_original
+            moved["original"] = {"from": original, "to": destination}
+        return moved
     return {"path": unit["from"], "code": PREVIEW_REQUIRED, "reason": "its referrers kept changing; preview again"}

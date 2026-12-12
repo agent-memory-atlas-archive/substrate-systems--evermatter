@@ -113,6 +113,8 @@ class MoveFileResult:
     inbound_debt: list[dict[str, Any]] | None = None
     #: The edit that settles those links, which the reply's `next_action` carries.
     debt_next_action: str | None = None
+    #: The owner's folder job needs the actual paths after steering. Keep them out of the public move reply.
+    paired_original: tuple[str, str] | None = None
 
     def as_dict(self) -> dict:
         answer = {
@@ -2481,6 +2483,7 @@ def _move_file_local(
             files_touched=reported_touched,
             warnings=warnings,
             semantic=semantic,
+            paired_original=None if restricted else paired_binary,
             pointer_writes=pointer_writes,
             pointer_repointed=[write.reported() for write in (*repoints, *restored)],
             **_kind_report(kind_change, kind_debt),
@@ -2623,6 +2626,7 @@ def _move_file_local(
         files_touched=reported_touched,
         warnings=warnings,
         semantic=semantic,
+        paired_original=None if restricted else paired_binary,
         pointer_writes=pointer_writes,
         pointer_repointed=[write.reported() for write in (*repoints, *restored)],
         # The index outcome covers every rewritten page, so a mover other

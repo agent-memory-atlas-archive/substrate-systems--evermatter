@@ -55,7 +55,7 @@ _KEPT_TABLES = ("store_mode", "store_audit")  # nosemgrep: ep-word-set -- Table 
 _EMPTIED_TABLES = tuple(table for table in schema.VAULT_STORE_TABLES if table not in _KEPT_TABLES)
 #: The lineage debt rows describe the store's derived rows, which the rollback drops; the retired names, what left
 #: them and the owner's assessments are durable store data and stay, as the audit trail does
-#: (`sensitivity_lineage.RETIRED`, `RETIRED_UNKNOWN`, `ASSESSMENTS`).
+#: (`sensitivity_lineage.RETIRED`, `REMOVALS`, `RETIRED_UNKNOWN`, `ASSESSMENTS`).
 _EMPTIED_LINEAGE = (sensitivity_lineage.OWED,)
 #: How many paths a refusal names.
 _PATHS_REPORTED = 5

@@ -128,7 +128,7 @@ REGISTRY: dict[str, Mapped | Excluded] = {
                 "sensitivity_items", "sensitivity_support", "sensitivity_names", "sensitivity_claims",
                 "sensitivity_edges", "sensitivity_work", "sensitivity_retired", "sensitivity_owed"),
     **_excluded("removal evidence and its append-only decision log are restricted to owner settings and rollback",
-                "sensitivity_retired_unknown", "sensitivity_assessments"),
+                "sensitivity_removals", "sensitivity_retired_unknown", "sensitivity_assessments"),
     **_excluded("belongs to SQLite or to the schema migrations", "sqlite_schema", "sqlite_sequence", "alembic_version"),
     **_excluded(
         "a Records table: Records disclosure comes from the collection governance layer",

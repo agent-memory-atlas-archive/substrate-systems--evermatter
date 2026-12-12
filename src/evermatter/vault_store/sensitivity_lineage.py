@@ -57,6 +57,7 @@ TABLES = (
 RETIRED = "sensitivity_retired"
 #: Durable, beside `RETIRED`: for each name that a removed item left with the unknown marker, that item and its own
 #: unreadable `sensitivity` value, so the owner sees what an assessment decides (`retired_unreadable_items`).
+REMOVALS = "sensitivity_removals"
 RETIRED_UNKNOWN = "sensitivity_retired_unknown"
 #: Durable and append-only, beside `RETIRED`: every owner assessment of a retired name (`assess_retired`).
 ASSESSMENTS = "sensitivity_assessments"
@@ -106,16 +107,22 @@ def create_outside_tables(conn: sqlite3.Connection, *, temp: bool = False) -> No
     ) STRICT, WITHOUT ROWID""")
     # `label` is the JSON of the item's own unreadable value, or NULL; `inherited` says it held the marker only through
     # an item it cited.
-    conn.execute(f"""CREATE {table} IF NOT EXISTS {RETIRED_UNKNOWN}(
-        lookup_key TEXT NOT NULL,
-        reverse INTEGER NOT NULL CHECK(reverse IN (0, 1)),
+    conn.execute(f"""CREATE {table} IF NOT EXISTS {REMOVALS}(
+        removal_id TEXT PRIMARY KEY,
         item TEXT NOT NULL,
         label TEXT,
         inherited INTEGER NOT NULL CHECK(inherited IN (0, 1)),
-        removal_id TEXT NOT NULL,
-        name_id TEXT PRIMARY KEY
+        unresolved INTEGER NOT NULL CHECK(unresolved >= 0),
+        settled INTEGER GENERATED ALWAYS AS (unresolved = 0) VIRTUAL
     ) STRICT, WITHOUT ROWID""")
     index = "temp." if temp else ""
+    conn.execute(f"CREATE INDEX IF NOT EXISTS {index}sensitivity_review_order ON {REMOVALS}(settled, removal_id)")
+    conn.execute(f"""CREATE {table} IF NOT EXISTS {RETIRED_UNKNOWN}(
+        lookup_key TEXT NOT NULL,
+        reverse INTEGER NOT NULL CHECK(reverse IN (0, 1)),
+        removal_id TEXT NOT NULL REFERENCES {REMOVALS}(removal_id) DEFERRABLE INITIALLY DEFERRED,
+        name_id TEXT PRIMARY KEY
+    ) STRICT, WITHOUT ROWID""")
     conn.execute(f"CREATE INDEX IF NOT EXISTS {index}sensitivity_by_removal ON {RETIRED_UNKNOWN}(removal_id)")
     conn.execute(f"""CREATE {table} IF NOT EXISTS {OWED}(
         key TEXT PRIMARY KEY,
@@ -241,7 +248,7 @@ def create_schema(conn: sqlite3.Connection, *, temp: bool = False) -> None:
         )
 
 
-_ALL_TABLES = (*TABLES, OWED, RETIRED, RETIRED_UNKNOWN, ASSESSMENTS)
+_ALL_TABLES = (*TABLES, OWED, RETIRED, REMOVALS, RETIRED_UNKNOWN, ASSESSMENTS)
 
 
 def owner_tables_present(conn: sqlite3.Connection) -> bool:
@@ -664,9 +671,15 @@ def _remove(batch: _Batch, key: str) -> None:
         # Even the same path can be removed twice. Each exact spelling and direction needs its own assessment.
         removal = uuid.uuid4().hex
         tx.execute(
-            f"INSERT INTO {RETIRED_UNKNOWN}(lookup_key, reverse, item, label, inherited, removal_id, name_id) "
-            f"SELECT lookup_key, reverse, ?2, ?3, ?4, ?5, lower(hex(randomblob(16))) FROM ({names})",
-            (item, _item_label(tx, key), label, inherited, removal),
+            f"INSERT INTO {RETIRED_UNKNOWN}(lookup_key, reverse, removal_id, name_id) "
+            f"SELECT lookup_key, reverse, ?2, lower(hex(randomblob(16))) FROM ({names})",
+            (item, removal),
+        )
+        # Derive the group from the names actually retained. An item without names needs no review.
+        tx.execute(
+            f"INSERT INTO {REMOVALS}(removal_id, item, label, inherited, unresolved) "
+            f"SELECT ?1, ?2, ?3, ?4, COUNT(*) FROM {RETIRED_UNKNOWN} WHERE removal_id=?1 HAVING COUNT(*) > 0",
+            (removal, _item_label(tx, key), label, inherited),
         )
         tx.execute(
             f"INSERT INTO {RETIRED}(lookup_key, reverse, class, name_id) "
@@ -1750,33 +1763,27 @@ def retired_unreadable_items(
     conn: sqlite3.Connection, limit: int, more: str | None,
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Page over removals, unresolved first. A name ID selects one removal, spelling and direction."""
-    # Seek from the cursor in removal order. Each pass stops at the page limit without sorting the history.
-    positions = {}
-    for group in ("0", "1"):
-        if more and group < more[0]:
-            continue
-        after = more[1:] if more and group == more[0] else ""
-        for (removal,) in conn.execute(
-            f"SELECT u.removal_id FROM {RETIRED_UNKNOWN} u "
-            f"LEFT JOIN {RETIRED} r ON r.lookup_key=u.lookup_key AND r.reverse=u.reverse AND r.name_id=u.name_id "
-            "AND r.class=? WHERE u.removal_id > ? GROUP BY u.removal_id HAVING MAX(r.class IS NOT NULL)=? "
-            "ORDER BY u.removal_id LIMIT ?",
-            (sensitivity_classes.UNKNOWN, after, int(group == "0"), limit + 1 - len(positions)),
-        ):
-            positions[removal] = group + removal
-        if len(positions) > limit:
-            break
-    page = list(positions)[:limit]
-    following = positions[page[-1]] if page and len(positions) > limit else None
+    # The index skips settled history even when the last unreadable name has just been assessed.
+    page = conn.execute(
+        f"SELECT settled, removal_id FROM {REMOVALS} WHERE (settled, removal_id) > (?, ?) "
+        "ORDER BY settled, removal_id LIMIT ?",
+        (int(more[0]) if more else 0, more[1:] if more else "", limit + 1),
+    ).fetchall()
+    following = None
+    if len(page) > limit:
+        page.pop()
+        if page:
+            following = f"{page[-1][0]}{page[-1][1]}"
     rows = conn.execute(
-        "SELECT u.removal_id, u.item, u.label, u.inherited, u.name_id, u.lookup_key, u.reverse, "
+        "SELECT u.removal_id, m.item, m.label, m.inherited, u.name_id, u.lookup_key, u.reverse, "
         "CASE u.reverse WHEN 1 THEN (SELECT COUNT(*) FROM sensitivity_names n WHERE n.lookup_key=u.lookup_key) "
         "ELSE (SELECT COUNT(DISTINCT stater) FROM sensitivity_claims c WHERE c.lookup_key=u.lookup_key "
         "AND c.reverse=0) END, a.assessed, a.actor, a.at "
-        f"FROM json_each(?) m JOIN {RETIRED_UNKNOWN} u ON u.removal_id=m.value "
+        f"FROM json_each(?) p JOIN {REMOVALS} m ON m.removal_id=p.value "
+        f"JOIN {RETIRED_UNKNOWN} u ON u.removal_id=m.removal_id "
         f"LEFT JOIN {ASSESSMENTS} a ON a.seq=(SELECT MAX(seq) FROM {ASSESSMENTS} WHERE name_id=u.name_id) "
-        "ORDER BY m.key, u.lookup_key, u.reverse",
-        (json.dumps(page),),
+        "ORDER BY p.key, u.lookup_key, u.reverse",
+        (json.dumps([removal for _, removal in page]),),
     )
     entries: dict[str, dict[str, Any]] = {}
     for removal, item, label, inherited, name_id, key, reverse, count, given, actor, at in rows:
@@ -1830,11 +1837,11 @@ def assess_retired(root: Path, assessed: Mapping[str, object]) -> None:
         batch = _Batch(tx)
         for name_id, assigned in classes.items():
             origin = tx.execute(
-                f"SELECT lookup_key, reverse FROM {RETIRED_UNKNOWN} WHERE name_id = ?", (name_id,),
+                f"SELECT lookup_key, reverse, removal_id FROM {RETIRED_UNKNOWN} WHERE name_id = ?", (name_id,),
             ).fetchone()
             if origin is None:
                 raise _not_listed(name_id)
-            key, reverse = origin
+            key, reverse, removal = origin
             prior = {row[0] for row in tx.execute(
                 f"DELETE FROM {RETIRED} WHERE lookup_key = ? AND reverse = ? AND name_id = ? RETURNING class",
                 (key, reverse, name_id),
@@ -1847,6 +1854,13 @@ def assess_retired(root: Path, assessed: Mapping[str, object]) -> None:
                 f"INSERT INTO {ASSESSMENTS}(name_id, prior, assessed, actor, at) VALUES (?, ?, ?, ?, ?)",
                 (name_id, json.dumps(sorted(prior)), json.dumps(sorted(assigned)), actor, at),
             )
+            # Update the review order with the same transaction that changes the contribution.
+            unknown = sensitivity_classes.UNKNOWN
+            if (unknown in assigned) != (unknown in prior):
+                tx.execute(
+                    f"UPDATE {REMOVALS} SET unresolved = unresolved + ? WHERE removal_id = ?",
+                    (1 if unknown in assigned else -1, removal),
+                )
             dropped = prior - set(assigned)
             for item in _takers(tx, key, reverse):
                 _take(batch, item, assigned)
@@ -1866,7 +1880,7 @@ def removal_evidence(conn: sqlite3.Connection) -> Iterator[dict[str, Any]]:
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (RETIRED_UNKNOWN,)).fetchone():
         for removal, name_id, key, reverse, item, label, inherited in conn.execute(
             f"SELECT removal_id, name_id, lookup_key, reverse, item, label, inherited FROM {RETIRED_UNKNOWN} "
-            "ORDER BY removal_id, name_id",
+            f"JOIN {REMOVALS} USING(removal_id) ORDER BY removal_id, name_id",
         ):
             yield {"removal_id": removal, "name_id": name_id, "lookup_key": key, "reverse": reverse, "item": item,
                    "label": json.loads(label) if label is not None else None, "inherited": bool(inherited)}

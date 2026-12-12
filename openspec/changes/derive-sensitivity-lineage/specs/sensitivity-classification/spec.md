@@ -26,7 +26,14 @@ A row without classes SHALL omit the report. A result SHALL NOT report a restric
 #### Scenario: A class scope is in force
 
 - **WHEN** the policy holds a scope that selects `health` and an agent captures a page with `sensitivity: [health]`
-- **THEN** `disclosure` names the class scope that restricts the page and the caller's own ceiling for it
+- **THEN** `disclosure` reports the caller's own ceiling and whether a matching class scope limits that caller
+- **AND** only the owner sees which class scopes match
+- **AND** a missing proof gives an unknown effect
+
+#### Scenario: A label matches a scope that grants full access
+
+- **WHEN** an agent captures a page whose only matching class scope grants that caller full access
+- **THEN** the result reports that the class does not limit that caller
 
 ## ADDED Requirements
 

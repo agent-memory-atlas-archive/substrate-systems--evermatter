@@ -103,6 +103,7 @@ def create_outside_tables(conn: sqlite3.Connection, *, temp: bool = False) -> No
         class TEXT NOT NULL,
         reverse INTEGER NOT NULL DEFAULT 0 CHECK(reverse IN (0, 1)),
         name_id TEXT NOT NULL DEFAULT '',
+        pending INTEGER NOT NULL DEFAULT 0 CHECK(pending IN (0, 1)),
         PRIMARY KEY(lookup_key, reverse, name_id, class)
     ) STRICT, WITHOUT ROWID""")
     # `label` is the JSON of the item's own unreadable value, or NULL; `inherited` says it held the marker only through
@@ -116,6 +117,7 @@ def create_outside_tables(conn: sqlite3.Connection, *, temp: bool = False) -> No
         settled INTEGER GENERATED ALWAYS AS (unresolved = 0) VIRTUAL
     ) STRICT, WITHOUT ROWID""")
     index = "temp." if temp else ""
+    conn.execute(f"CREATE INDEX IF NOT EXISTS {index}sensitivity_retired_pending ON {RETIRED}(pending) WHERE pending = 1")
     conn.execute(f"CREATE INDEX IF NOT EXISTS {index}sensitivity_review_order ON {REMOVALS}(settled, removal_id)")
     conn.execute(f"""CREATE {table} IF NOT EXISTS {RETIRED_UNKNOWN}(
         lookup_key TEXT NOT NULL,
@@ -158,6 +160,7 @@ def create_schema(conn: sqlite3.Connection, *, temp: bool = False) -> None:
         key TEXT NOT NULL UNIQUE,
         content TEXT,
         generation INTEGER NOT NULL DEFAULT 0,
+        retired INTEGER NOT NULL DEFAULT 0 CHECK(retired IN (0, 1)),
         label TEXT
     ) STRICT""")
     conn.execute(f"""CREATE {table} IF NOT EXISTS sensitivity_support(
@@ -328,7 +331,7 @@ class ClaimRules:
         return definition is not None and definition.direction == "symmetric"
 
     def digest(self) -> str:
-        """The claim-rules digest (design D7): the inheriting relations with their direction, and the bound fields."""
+        """The claim-rules digest (design D7): the inheriting relations, their aliases and the bound fields."""
         definitions = (*self.registry.core.values(), *self.registry.extensions.values())
         relations = sorted(
             (item.key, item.direction) for item in definitions if self.inherits(item.key)
@@ -337,7 +340,8 @@ class ClaimRules:
             (name, binding.relation, binding.direction)
             for name, binding in self.registry.frontmatter_fields().items() if self.inherits(binding.relation)
         )
-        return hashlib.sha256(json.dumps([relations, fields]).encode()).hexdigest()
+        aliases = sorted((alias, key) for alias, key in self.registry.aliases.items() if self.inherits(key))
+        return hashlib.sha256(json.dumps([relations, aliases, fields]).encode()).hexdigest()
 
 
 def claim_rules(root: Path) -> ClaimRules:
@@ -473,17 +477,24 @@ def _grow(batch: _Batch, item: int, classes: Iterable[str]) -> None:
 
     The walk stops at an item that holds the class already: by the invariant its citers hold it too.
     """
-    tx = batch.tx
     for cls in classes:
-        gained = tx.execute(
-            "WITH RECURSIVE up(id) AS (SELECT ?1 UNION SELECT e.citer FROM sensitivity_edges e "
-            "JOIN up ON e.target = up.id WHERE NOT EXISTS (SELECT 1 FROM sensitivity_support s "
-            "WHERE s.item_id = e.citer AND s.class = ?2)) "
-            "INSERT OR IGNORE INTO sensitivity_support(item_id, class, basis) "
-            f"SELECT id, ?2, '{CITED}' FROM up WHERE id != ?1 RETURNING item_id",
-            (item, cls),
-        )
-        batch.changed.update(citer for (citer,) in gained)
+        _spread(batch, cls, {item})
+
+
+def _spread(batch: _Batch, cls: str, seeds: set[int]) -> None:
+    """Start at a newly classified item or at all the direct citers of a removed name."""
+    if not seeds:
+        return
+    gained = batch.tx.execute(
+        "WITH RECURSIVE up(id) AS (SELECT value FROM json_each(?1) UNION SELECT e.citer FROM sensitivity_edges e "
+        "JOIN up ON e.target = up.id WHERE NOT EXISTS (SELECT 1 FROM sensitivity_support s "
+        "WHERE s.item_id = e.citer AND s.class = ?2)) "
+        "INSERT OR IGNORE INTO sensitivity_support(item_id, class, basis) "
+        f"SELECT id, ?2, '{CITED}' FROM up WHERE NOT EXISTS (SELECT 1 FROM sensitivity_support s "
+        "WHERE s.item_id = up.id AND s.class = ?2) RETURNING item_id",
+        (json.dumps(sorted(seeds)), cls),
+    )
+    batch.changed.update(citer for (citer,) in gained)
 
 
 def _take(batch: _Batch, item: int, classes: Iterable[str]) -> None:
@@ -509,6 +520,46 @@ def _cite(batch: _Batch, citer: int, target: int, stater: int, key: str) -> None
         (citer, target, stater, key),
     )
     _take(batch, citer, _classes(tx, target))
+
+
+def _retired_seeds(conn: sqlite3.Connection) -> set[int] | None:
+    """A pending removal withholds the same existing citers that its settled names will protect."""
+    pending = conn.execute(
+        f"SELECT lookup_key, reverse FROM {RETIRED} WHERE pending = 1 LIMIT ?", (OVERLAY_ITEMS + 1,),
+    ).fetchall()
+    if len(pending) > OVERLAY_ITEMS:
+        return None
+    if not pending:
+        return set()
+    return _retired_targets(conn, pending, limit=OVERLAY_ITEMS + 1)
+
+
+def _retired_targets(conn: sqlite3.Connection, names: list[tuple[str, int]], *, limit: int = -1) -> set[int]:
+    return {row[0] for row in conn.execute(
+        "SELECT DISTINCT id FROM (SELECT c.stater AS id FROM json_each(?1) j CROSS JOIN sensitivity_claims c "
+        "ON c.lookup_key = j.value->>0 AND c.reverse = 0 WHERE j.value->>1 = 0 "
+        "UNION ALL SELECT n.item_id FROM json_each(?1) j CROSS JOIN sensitivity_names n "
+        "ON n.lookup_key = j.value->>0 WHERE j.value->>1 = 1) LIMIT ?2",
+        (json.dumps(names), limit),
+    )}
+
+
+def _spread_removals(tx: sqlite3.Connection, budget: int) -> int:
+    """Propagate each class in one walk, outside the deletion's vault boundary."""
+    rows = tx.execute(
+        f"SELECT lookup_key, reverse, name_id, class FROM {RETIRED} WHERE pending = 1 LIMIT ?", (budget,),
+    ).fetchall()
+    if not rows:
+        return 0
+    batch = _Batch(tx)
+    for cls in {row[3] for row in rows}:
+        names = [(key, reverse) for key, reverse, _, held in rows if held == cls]
+        _spread(batch, cls, _retired_targets(tx, names))
+    tx.executemany(
+        f"UPDATE {RETIRED} SET pending = 0 WHERE lookup_key = ? AND reverse = ? AND name_id = ? AND class = ?", rows,
+    )
+    _finish(batch)
+    return len(rows)
 
 
 def _retired_classes(tx: sqlite3.Connection, keys: Iterable[str], *, claims: bool = False) -> set[str]:
@@ -629,51 +680,37 @@ def _set_claims(batch: _Batch, item: int, claims: Claims) -> None:
         "INSERT INTO sensitivity_claims(stater, lookup_key, reverse, target) VALUES (?, ?, ?, ?)",
         [(item, key, reverse, claims[key, reverse]) for key, reverse in added],
     )
-    for key, reverse in sorted(added):
-        for (other,) in tx.execute(
-            "SELECT item_id FROM sensitivity_names WHERE lookup_key = ?", (key,),
-        ).fetchall():
-            if reverse:
-                _cite(batch, other, item, item, key)
-            else:
-                _cite(batch, item, other, item, key)
+    for key, reverse, other in tx.execute(
+        "SELECT n.lookup_key, json_extract(j.value, '$[1]'), n.item_id FROM json_each(?) j "
+        "CROSS JOIN sensitivity_names n ON n.lookup_key = json_extract(j.value, '$[0]')",
+        (json.dumps(sorted(added)),),
+    ):
+        if reverse:
+            _cite(batch, other, item, item, key)
+        else:
+            _cite(batch, item, other, item, key)
     _take(batch, item, _retired_classes(tx, [key for key, reverse in added if not reverse]))
 
 
-def _remove(batch: _Batch, key: str) -> None:
-    """Forget the item at `key`: its names and its reverse claims keep its classes as retired names and retired claims,
-    and its citers are rechecked."""
-    tx = batch.tx
-    row = tx.execute("SELECT item_id FROM sensitivity_items WHERE key = ?", (key,)).fetchone()
-    if row is None:
-        return
-    item = row[0]
-    # The unknown marker retires like a class: an item whose classes were unknown may have held any class, so its
-    # citers stay withheld, and so do a later namesake's, as for any retired class.
-    classes = _classes(tx, item)
-    names = (
-        "SELECT lookup_key, 0 AS reverse FROM sensitivity_names WHERE item_id = ?1 "
-        "UNION SELECT lookup_key, 1 FROM sensitivity_claims WHERE stater = ?1 AND reverse = 1"
-    )
+def _retire(
+    tx: sqlite3.Connection, key: str, classes: set[str], names: str, source: int | str,
+    *, pending: bool = False, label: str | None = None, inherited: bool = False,
+) -> None:
+    """Keep classes by exact name and direction. An early deletion also owes propagation to existing citers."""
     known = classes - {sensitivity_classes.UNKNOWN}
     if known:
         tx.execute(
-            f"INSERT OR IGNORE INTO {RETIRED}(lookup_key, reverse, class) "
-            f"SELECT n.lookup_key, n.reverse, c.value FROM ({names}) n, json_each(?2) c",
-            (item, json.dumps(sorted(known))),
+            f"INSERT OR IGNORE INTO {RETIRED}(lookup_key, reverse, class, pending) "
+            f"SELECT n.lookup_key, n.reverse, c.value, ?3 FROM ({names}) n, json_each(?2) c",
+            (source, json.dumps(sorted(known)), int(pending)),
         )
     if sensitivity_classes.UNKNOWN in classes:
-        label, inherited = tx.execute(
-            "SELECT label, NOT EXISTS(SELECT 1 FROM sensitivity_support WHERE item_id = ?1 AND class = ?2 "
-            f"AND basis = '{OWN}') FROM sensitivity_items WHERE item_id = ?1",
-            (item, sensitivity_classes.UNKNOWN),
-        ).fetchone()
         # Even the same path can be removed twice. Each exact spelling and direction needs its own assessment.
         removal = uuid.uuid4().hex
         tx.execute(
             f"INSERT INTO {RETIRED_UNKNOWN}(lookup_key, reverse, removal_id, name_id) "
             f"SELECT lookup_key, reverse, ?2, lower(hex(randomblob(16))) FROM ({names})",
-            (item, removal),
+            (source, removal),
         )
         # Derive the group from the names actually retained. An item without names needs no review.
         tx.execute(
@@ -682,10 +719,87 @@ def _remove(batch: _Batch, key: str) -> None:
             (removal, _item_label(tx, key), label, inherited),
         )
         tx.execute(
-            f"INSERT INTO {RETIRED}(lookup_key, reverse, class, name_id) "
-            f"SELECT lookup_key, reverse, ?, name_id FROM {RETIRED_UNKNOWN} WHERE removal_id = ?",
-            (sensitivity_classes.UNKNOWN, removal),
+            f"INSERT INTO {RETIRED}(lookup_key, reverse, class, name_id, pending) "
+            f"SELECT lookup_key, reverse, ?, name_id, ? FROM {RETIRED_UNKNOWN} WHERE removal_id = ?",
+            (sensitivity_classes.UNKNOWN, int(pending), removal),
         )
+
+
+def keep_deleted_inputs(tx: sqlite3.Connection, root: Path, paths: Iterable[str]) -> None:
+    """A deletion replaces the queued save. Keep its missing protection before losing the only copy of the input."""
+    if not owner_tables_present(tx):
+        return
+    wanted = json.dumps(list(paths))
+    # Only an unindexed revision needs its bytes. A queued delete can also disappear behind a new save at this path.
+    rows = tx.execute(
+        "SELECT p.path, i.item_id, CASE WHEN i.content IS NOT p.sha256 OR i.retired = 1 "
+        f"OR EXISTS(SELECT 1 FROM {OWED} o WHERE o.key = p.path) THEN p.body END, i.retired "
+        "FROM json_each(?) j CROSS JOIN store_pages p ON p.path = j.value "
+        "LEFT JOIN sensitivity_items i ON i.key = p.path",
+        (wanted,),
+    )
+    rules = None
+    for path, item, body, retired in rows:
+        if body is None:
+            _retire_stored(tx, path, item)
+            continue
+        if rules is None:
+            with _owner_lineage_inputs(root):
+                rules = claim_rules(root)
+                held = frozenset(sensitivity_classes.held_keys(root))
+        parsed = _overlay_parse(path, bytes(body))
+        names, claims = _pending_inputs(path, parsed, rules)
+        keys = {(name, 0) for name in names} | {(name, reverse) for name, reverse in claims if reverse}
+        own = own_classes(parsed.frontmatter, held)
+        classes = set(own)
+        if item is not None and not retired:
+            classes |= _classes(tx, item)
+            keys.update(tx.execute(_REMOVED_NAMES, (item,)))
+        classes |= _retired_classes(tx, names, claims=True)
+        # A missing edge can carry an additional class. Keep uncertainty for the owner instead of losing it.
+        if (any(not reverse for _, reverse in claims)
+                or tx.execute(
+                    "SELECT 1 FROM json_each(?) j CROSS JOIN sensitivity_claims c "
+                    "ON c.lookup_key = j.value AND c.reverse = 1 LIMIT 1", (json.dumps(sorted(names)),),
+                ).fetchone()):
+            classes.add(sensitivity_classes.UNKNOWN)
+        if classes:
+            _retire(tx, path, classes, "SELECT value->>0 AS lookup_key, value->>1 AS reverse FROM json_each(?1)",
+                    json.dumps(sorted(keys)), pending=True, label=_unreadable_label(parsed.frontmatter, own),
+                    inherited=sensitivity_classes.UNKNOWN not in own)
+    tx.execute("UPDATE sensitivity_items SET retired = 1 WHERE key IN (SELECT value FROM json_each(?))", (wanted,))
+
+
+_REMOVED_NAMES = (
+    "SELECT lookup_key, 0 AS reverse FROM sensitivity_names WHERE item_id = ?1 "
+    "UNION SELECT lookup_key, 1 FROM sensitivity_claims WHERE stater = ?1 AND reverse = 1"
+)
+
+
+def _retire_stored(tx: sqlite3.Connection, key: str, item: int) -> None:
+    # The unknown marker retires like a class: an item whose classes were unknown may have held any class, so its
+    # citers stay withheld, and so do a later namesake's, as for any retired class.
+    classes = _classes(tx, item)
+    label, inherited = None, False
+    if sensitivity_classes.UNKNOWN in classes:
+        label, inherited = tx.execute(
+            "SELECT label, NOT EXISTS(SELECT 1 FROM sensitivity_support WHERE item_id = ?1 AND class = ?2 "
+            f"AND basis = '{OWN}') FROM sensitivity_items WHERE item_id = ?1",
+            (item, sensitivity_classes.UNKNOWN),
+        ).fetchone()
+    _retire(tx, key, classes, _REMOVED_NAMES, item, label=label, inherited=inherited)
+
+
+def _remove(batch: _Batch, key: str) -> None:
+    """Forget the item at `key`: its names and its reverse claims keep its classes as retired names and retired claims,
+    and its citers are rechecked."""
+    tx = batch.tx
+    row = tx.execute("SELECT item_id, retired FROM sensitivity_items WHERE key = ?", (key,)).fetchone()
+    if row is None:
+        return
+    item = row[0]
+    if not row[1]:
+        _retire_stored(tx, key, item)
     _drop_edges(batch, "target = ?1 OR citer = ?1 OR stater = ?1", (item,))
     for table, column in (("sensitivity_claims", "stater"), ("sensitivity_names", "item_id"),
                           ("sensitivity_support", "item_id"), ("sensitivity_work", "item_id")):
@@ -699,7 +813,7 @@ def _rekey(tx: sqlite3.Connection, old: str, new: str) -> bool:
     """Give the item at `old` the key `new`, so a move keeps its rows; False when no item can take it."""
     if tx.execute("SELECT 1 FROM sensitivity_items WHERE key = ?", (new,)).fetchone() is not None:
         return False
-    return tx.execute("UPDATE sensitivity_items SET key = ? WHERE key = ?", (new, old)).rowcount == 1
+    return tx.execute("UPDATE sensitivity_items SET key = ? WHERE key = ? AND retired = 0", (new, old)).rowcount == 1
 
 
 def _finish(batch: _Batch, *, row_collections: Iterable[str] = ()) -> None:
@@ -746,18 +860,22 @@ def _finish(batch: _Batch, *, row_collections: Iterable[str] = ()) -> None:
 # ---------------------------------------------------------------------------------------------- pages
 
 
-def _page_frontmatter(path: str, body: bytes) -> Mapping[str, Any] | None:
-    """The page's frontmatter, `{}` for a file that holds none, None when it does not parse."""
+def _page_input(path: str, body: bytes) -> tuple[Mapping[str, Any] | None, str | None]:
+    """Use the same title before and after indexing, including pages that recall never indexes."""
     from .. import vault
 
     if not path.lower().endswith(".md"):
-        return {}
+        return {}, None
     try:
+        text = vault.markdown_lf(body.decode("utf-8"))
         # Strict: the lenient parse reads YAML that does not parse as no frontmatter, so as no class.
-        frontmatter, _, _ = vault.parse_frontmatter(body.decode("utf-8"), strict=True)
-    except (UnicodeDecodeError, vault.FrontmatterError):
-        return None
-    return frontmatter if isinstance(frontmatter, Mapping) else None
+        frontmatter, prose, _ = vault.parse_frontmatter(text, strict=True)
+    except UnicodeDecodeError:
+        return None, None
+    except vault.FrontmatterError:
+        return None, vault.display_title_from_bytes(body, path)
+    return (frontmatter if isinstance(frontmatter, Mapping) else None,
+            vault.resolve_display_title(frontmatter, prose, path))
 
 
 def derive_pages(
@@ -780,10 +898,16 @@ def derive_pages(
     wanted = list(dict.fromkeys(paths))
     bodies = {path: source(path) for path in wanted}
     gone = [path for path, body in bodies.items() if body is None]
+    existing = dict(tx.execute(
+        "SELECT key, retired FROM sensitivity_items WHERE key IN (SELECT value FROM json_each(?))",
+        (json.dumps(wanted),),
+    ))
     for path, body in bodies.items():
         if body is None:
             continue
-        if tx.execute("SELECT 1 FROM sensitivity_items WHERE key = ?", (path,)).fetchone() is None:
+        if existing.get(path):
+            _remove(batch, path)
+        if path not in existing or existing[path]:
             moved = _moved_from(tx, path, gone)
             if moved is not None and _rekey(tx, moved, path):
                 gone.remove(moved)
@@ -812,12 +936,11 @@ def _derive_page(batch: _Batch, rules: ClaimRules, held: frozenset[str], path: s
     tx = batch.tx
     item = _item(tx, path)
     batch.derived.add(item)
-    frontmatter = _page_frontmatter(path, body)
-    title_row = tx.execute("SELECT title FROM pages WHERE path = ?", (path,)).fetchone()
+    frontmatter, title = _page_input(path, body)
     identity = tx.execute("SELECT exomem_id FROM identities WHERE path = ?", (path,)).fetchone()
     priors = [row[0] for row in tx.execute("SELECT prior_path FROM prior_paths WHERE path = ?", (path,))]
     _set_names(batch, item, {PATH_KEY + path} | page_names(
-        path, title_row[0] if title_row else None, identity[0] if identity else None, priors,
+        path, title, identity[0] if identity else None, priors,
     ))
     claims = stored_relation_claims(tx, rules, path)
     if frontmatter is not None:
@@ -939,24 +1062,29 @@ class _Collections:
                     found.setdefault(name, []).append(version)
         return {name for name, versions in found.items() if bisect_left(versions, start) < bisect_left(versions, end)}
 
+    def prefetch(self, ids: Iterable[str]) -> None:
+        """Read each distinct current manifest once, even when every pending row belongs to a different collection."""
+        wanted = sorted(set(ids) - self._held.keys())
+        if not wanted:
+            return
+        for cid, edition, manifest, source, layout, view, text, schema_json in self.tx.execute(
+            "SELECT j.value, c.manifest_version, c.manifest_path, c.source_path, c.layout, c.view_mode, "
+            "m.manifest_text, m.schema_json FROM json_each(?) j "
+            "LEFT JOIN collections c ON c.collection_id = j.value "
+            "LEFT JOIN collection_manifests m ON m.collection_id = c.collection_id "
+            "AND m.manifest_version = c.manifest_version", (json.dumps(wanted),),
+        ):
+            fields = None if text is None else self._fields(text, schema_json)
+            if edition is not None:
+                self._editions[cid, edition] = fields
+            shared = _shared_row_view(manifest, source, layout, view) if edition is not None else None
+            self._held[cid] = fields or (), shared
+
     def of(self, cid: str) -> tuple[tuple[LinkDeclaration, ...], str | None]:
         """The inheriting link fields of collection `cid`, and the page that shows all its rows, if one does."""
-        found = self._held.get(cid)
-        if found is None:
-            found = self._held[cid] = self._read(cid)
-        return found
-
-    def _read(self, cid: str) -> tuple[tuple[LinkDeclaration, ...], str | None]:
-        row = self.tx.execute(
-            "SELECT manifest_version, manifest_path, source_path, layout, view_mode "
-            "FROM collections WHERE collection_id = ?", (cid,),
-        ).fetchone()
-        if row is None:
-            return (), None
-        edition, manifest_path, source_path, layout, view_mode = row
-        # The page that shows every row is the one `collection_store.governance._row_policy_path` places them at.
-        shared = _shared_row_view(manifest_path, source_path, layout, view_mode)
-        return self.at(cid, edition) or (), shared
+        if cid not in self._held:
+            self.prefetch((cid,))
+        return self._held[cid]
 
     def at(self, cid: str, edition: int) -> tuple[LinkDeclaration, ...] | None:
         """The old declarations remain authoritative for row versions written under this manifest."""
@@ -1070,22 +1198,25 @@ def derive_rows(tx: sqlite3.Connection, root: Path, row_ids: Iterable[int], *,
     batch = _Batch(tx)
     proven_collections: set[str] = set()
     row_ids = tuple(dict.fromkeys(row_ids))
-    for row_id in row_ids:
-        found = tx.execute(
-            "SELECT r.collection_id, r.item_key, r.row_version, r.values_json, r.body, r.encoding, "
+    for start in range(0, len(row_ids), TICK_ITEMS):
+        chunk = row_ids[start:start + TICK_ITEMS]
+        rows = {rid: fields for rid, *fields in tx.execute(
+            "SELECT r.row_id, r.collection_id, r.item_key, r.row_version, r.values_json, r.body, r.encoding, "
             "r.view_path, r.governance_json, e.dependency_current_complete, "
-            f"{_ROW_ORIGIN}, c.manifest_version FROM item_rows r "
+            f"{_ROW_ORIGIN}, c.manifest_version FROM json_each(?) j CROSS JOIN item_rows r ON r.row_id = j.value "
             f"JOIN collections c ON c.collection_id = r.collection_id {_ROW_ORIGIN_JOIN}"
             " LEFT JOIN version_identity v ON v.row_id = r.row_id AND v.row_version = r.row_version "
-            "LEFT JOIN audit_effects e ON e.txn_id = v.txn_id AND e.row_id = r.row_id AND e.version_after = r.row_version "
-            "WHERE r.row_id = ?", (row_id,),
-        ).fetchone()
-        if found is None:
-            _remove(batch, row_key(row_id))
-            _remove(batch, history_key(row_id))
-        else:
-            _derive_row(batch, known, held, row_id, *found)
-            proven_collections.add(found[0])
+            "LEFT JOIN audit_effects e ON e.txn_id = v.txn_id AND e.row_id = r.row_id AND e.version_after = r.row_version",
+            (json.dumps(chunk),),
+        )}
+        known.prefetch(row[0] for row in rows.values())
+        for row_id in chunk:
+            if (found := rows.get(row_id)) is None:
+                _remove(batch, row_key(row_id))
+                _remove(batch, history_key(row_id))
+            else:
+                _derive_row(batch, known, held, row_id, *found)
+                proven_collections.add(found[0])
     keys = [row_key(row_id) for row_id in row_ids]
     tx.execute(f"DELETE FROM {OWED} WHERE key IN (SELECT value FROM json_each(?))", (json.dumps(keys),))
     _finish(batch, row_collections=proven_collections)
@@ -1315,19 +1446,12 @@ def _recheck_one(batch: _Batch, item: int, cls: str) -> None:
     batch.changed.update(lost)
 
 
-def page_debt(conn: sqlite3.Connection) -> list[str]:
+def page_debt(conn: sqlite3.Connection, limit: int) -> list[str]:
     """The pages that a derivation without the page step left behind, oldest key first."""
-    return [row[0] for row in conn.execute(f"SELECT key FROM {OWED} WHERE key < '/' OR key >= '0' ORDER BY key")]
-
-
-def repay_pages(tx: sqlite3.Connection, root: Path, limit: int) -> int:
-    """Derive the lineage of up to `limit` pages that carry a debt row, from their stored bytes."""
-    if not owner_tables_present(tx):
-        return 0
-    paths = page_debt(tx)[:limit]
-    if paths:
-        derive_pages(tx, root, paths, stored_page_source(tx))
-    return len(paths)
+    return [row[0] for row in conn.execute(
+        f"SELECT key FROM {OWED} WHERE key < '/' UNION ALL SELECT key FROM {OWED} WHERE key >= '0' "
+        "ORDER BY key LIMIT ?", (limit,),
+    )]
 
 
 def rebuild(tx: sqlite3.Connection, root: Path) -> None:
@@ -1363,6 +1487,9 @@ def owe_every_row(tx: sqlite3.Connection) -> None:
 
 def generation(conn: sqlite3.Connection, key: str) -> int | None:
     """The item's lineage generation, which a stored scope set records; None for a store without lineage tables."""
+    batch = _CONN.get()
+    if batch is not None and batch[0] is conn and key in batch[1]:
+        return batch[1][key].generation
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sensitivity_items'").fetchone() is None:
         return None
     row = conn.execute("SELECT generation FROM sensitivity_items WHERE key = ?", (key,)).fetchone()
@@ -1407,7 +1534,8 @@ def due(conn: sqlite3.Connection) -> bool:
     if not owner_tables_present(conn):
         return False
     return bool(conn.execute(
-        f"SELECT EXISTS(SELECT 1 FROM {OWED}) OR EXISTS(SELECT 1 FROM sensitivity_work)"
+        f"SELECT EXISTS(SELECT 1 FROM {OWED}) OR EXISTS(SELECT 1 FROM sensitivity_work) "
+        f"OR EXISTS(SELECT 1 FROM {RETIRED} WHERE pending = 1)"
     ).fetchone()[0])
 
 
@@ -1472,8 +1600,8 @@ def settle(root: Path, writer) -> str:
             return rederive.DONE
         rules = claim_rules(root)
         held = frozenset(sensitivity_classes.held_keys(root))
-        budget = TICK_ITEMS
-        pages = page_debt(tx)[:budget]
+        budget = TICK_ITEMS - _spread_removals(tx, TICK_ITEMS)
+        pages = page_debt(tx, budget)
         if pages:
             derive_pages(tx, root, pages, stored_page_source(tx), rules=rules, held=held)
             budget -= len(pages)
@@ -1495,14 +1623,17 @@ def settle(root: Path, writer) -> str:
 # ---------------------------------------------------------------------------------------------- the reader
 
 #: The connection that a derivation reads lineage through, inside its own transaction (`reading`).
-_CONN: ContextVar[sqlite3.Connection | None] = ContextVar("sensitivity_lineage_connection", default=None)
+_CONN: ContextVar[tuple[sqlite3.Connection, dict[str, _Held]] | None] = ContextVar(
+    "sensitivity_lineage_connection", default=None,
+)
 _MEMO_KEY = (__name__, "classes")
 
 
 @contextmanager
-def reading(conn: sqlite3.Connection) -> Iterator[None]:
+def reading(conn: sqlite3.Connection, keys: list[str] | None = None) -> Iterator[None]:
     """Read lineage through `conn` for the length of the block: a derivation sees its own transaction."""
-    token = _CONN.set(conn)
+    # Only a scope pass pins classes across its batch. Derivation can change them inside a transaction.
+    token = _CONN.set((conn, _read(conn, keys) if keys else {}))
     try:
         yield
     finally:
@@ -1516,6 +1647,7 @@ class _Held:
     content: str | None
     page_sha256: str | None
     classes: tuple[str, ...] | None
+    generation: int | None = None
 
 
 def _read(conn: sqlite3.Connection, keys: list[str]) -> dict[str, _Held]:
@@ -1527,15 +1659,15 @@ def _read(conn: sqlite3.Connection, keys: list[str]) -> dict[str, _Held]:
     pages = trusted_views.source(conn, "store_pages_meta")
     for start in range(0, len(keys), _KEYS_PER_QUERY):
         chunk = keys[start:start + _KEYS_PER_QUERY]
-        for key, content, sha256, owed, classes in conn.execute(
-            "SELECT k.value, i.content, p.sha256, "
+        for key, content, sha256, revision, owed, classes in conn.execute(
+            "SELECT k.value, i.content, p.sha256, i.generation, "
             f"EXISTS(SELECT 1 FROM {OWED} o WHERE o.key = k.value), "
             "(SELECT json_group_array(DISTINCT s.class) FROM sensitivity_support s WHERE s.item_id = i.item_id) "
             "FROM json_each(?) k JOIN sensitivity_items i ON i.key = k.value "
             f"LEFT JOIN {pages} p ON p.path = k.value",
             (json.dumps(chunk),),
         ):
-            found[key] = _Held(content, sha256, None if owed else tuple(sorted(json.loads(classes or "[]"))))
+            found[key] = _Held(content, sha256, None if owed else tuple(sorted(json.loads(classes or "[]"))), revision)
     return found
 
 
@@ -1599,9 +1731,10 @@ def page_classes(root: Path, path: str, content: str | None = None) -> tuple[str
     """
     from . import mode, read
 
-    conn = _CONN.get()
-    if conn is not None:
-        held = _read(conn, [path])[path]
+    batch = _CONN.get()
+    if batch is not None:
+        conn, rows = batch
+        held = rows.get(path) or _read(conn, [path])[path]
     else:
         memo = read.request_memo(root)
         if memo is not None:
@@ -1917,7 +2050,8 @@ def compare_with_fresh(root: Path, limit: int = 20) -> dict[str, Any]:
         found = figures(conn)
         waiting = conn.execute(
             "SELECT (SELECT COUNT(*) FROM store_derivation_queue) + "
-            f"(SELECT COUNT(*) FROM {OWED}) + (SELECT COUNT(*) FROM sensitivity_work)"
+            f"(SELECT COUNT(*) FROM {OWED}) + (SELECT COUNT(*) FROM sensitivity_work) + "
+            f"(SELECT COUNT(*) FROM {RETIRED} WHERE pending = 1)"
         ).fetchone()[0]
         create_outside_tables(conn, temp=True)
         create_schema(conn, temp=True)
@@ -2093,13 +2227,15 @@ def owner_sentence(view: Mapping[str, Any]) -> str | None:
                 "which items inherit one; a store-mode migration or restart starts it.")
     if view["state"] == "unsettled":
         return f"Connectors cannot read pages yet because {view['reason']}; they can again once it finishes."
-    waiting = view["waiting_for_indexing"] + view["rows_waiting"]
+    waiting, rows = view["waiting_for_indexing"], view["rows_waiting"]
     unreadable = view["unreadable_labels"] + view["inheriting_unreadable"]
-    if not waiting and not unreadable:
+    if not waiting and not rows and not unreadable:
         return None
     causes = []
     if waiting:
-        causes.append(f"{waiting} {'is' if waiting == 1 else 'are'} being indexed")
+        causes.append(f"{waiting} {'item depends' if waiting == 1 else 'items depend'} on pending indexing")
+    if rows:
+        causes.append(f"{rows} {'row awaits' if rows == 1 else 'rows await'} a class check")
     if unreadable:
         causes.append(f"{unreadable} {'names or cites' if unreadable == 1 else 'name or cite'} a sensitivity "
                       "label that cannot be read")
@@ -2148,6 +2284,7 @@ class _Pending:
     the targets of its body links."""
 
     frontmatter: Mapping[str, Any] | None
+    title: str | None
     relations: tuple[tuple[str, str], ...]
     links: tuple[str, ...]
 
@@ -2157,18 +2294,18 @@ def _overlay_parse(path: str, body: bytes) -> _Pending:
     while a failed page stays queued; the claim rules and the class registry are applied by the caller."""
     from .. import markdown_relations, vault
 
-    frontmatter = _page_frontmatter(path, body)
+    frontmatter, title = _page_input(path, body)
     if not path.lower().endswith(".md"):
-        return _Pending(frontmatter, (), ())
+        return _Pending(frontmatter, title, (), ())
     try:
         text = body.decode("utf-8")
     except UnicodeDecodeError:
-        return _Pending(None, (), ())
+        return _Pending(None, None, (), ())
     # Legacy bullets count too: an overlay that over-reads a claim withholds more, never less.
     found = markdown_relations.scan_markdown_relations(text, include_legacy=True).candidates
     relations = tuple((candidate.raw_kind or "", candidate.target) for candidate in found if candidate.target)
     links = tuple(dict.fromkeys(match.group(0)[2:-2].strip() for match in vault.find_body_wikilinks(text)))
-    return _Pending(frontmatter, relations, links)
+    return _Pending(frontmatter, title, relations, links)
 
 
 def _resolve(conn: sqlite3.Connection, keys: Iterable[str], *, limit: int = -1) -> set[int]:
@@ -2177,6 +2314,22 @@ def _resolve(conn: sqlite3.Connection, keys: Iterable[str], *, limit: int = -1) 
         "SELECT DISTINCT item_id FROM sensitivity_names WHERE lookup_key IN (SELECT value FROM json_each(?)) LIMIT ?",
         (wanted, limit),
     )}
+
+
+def _pending_inputs(path: str, page: _Pending, rules: ClaimRules) -> tuple[set[str], Claims]:
+    """The names and authored claims that a save can add before its graph rows exist."""
+    from .. import memory_refs
+
+    claims: Claims = {}
+    frontmatter = page.frontmatter
+    if frontmatter is not None:
+        claims.update(frontmatter_claims(rules, frontmatter))
+        claims.update(parent_claims(path, frontmatter))
+    for relation, target in page.relations:
+        if rules.inherits(relation):
+            _claim(claims, target, both=rules.symmetric(relation))
+    identity = memory_refs.read_identity(frontmatter).id if frontmatter is not None else None
+    return {PATH_KEY + path} | page_names(path, page.title, identity, ()), claims
 
 
 def _pending_seeds(
@@ -2191,7 +2344,7 @@ def _pending_seeds(
     that it embeds. Each step reads every pending page in one statement: a burst of saves must not multiply the
     statements of every filtering read.
     """
-    from .. import epistemic_graph, memory_refs
+    from .. import epistemic_graph
 
     paths = sorted(pending)
     if not paths:
@@ -2227,16 +2380,8 @@ def _pending_seeds(
     stated = _stored_relation_claims(conn, rules, paths)
     names_of: dict[str, set[str]] = {}
     for path in paths:
-        frontmatter, claims = pending[path].frontmatter, stated[path]
-        if frontmatter is not None:
-            claims.update(frontmatter_claims(rules, frontmatter))
-            claims.update(parent_claims(path, frontmatter))
-        for relation, target in pending[path].relations:
-            if rules.inherits(relation):
-                _claim(claims, target, both=rules.symmetric(relation))
-        title = frontmatter.get("title") if frontmatter is not None else None
-        identity = memory_refs.read_identity(frontmatter).id if frontmatter is not None else None
-        names = {PATH_KEY + path} | page_names(path, str(title) if isinstance(title, str) else None, identity, ())
+        names, new_claims = _pending_inputs(path, pending[path], rules)
+        stated[path].update(new_claims)
         names_of[path] = names - names_held.get(items.get(path), set())
     forward = {path: {key for key, reverse in stated[path] if not reverse} for path in paths}
     every_forward: set[str] = set().union(*forward.values())
@@ -2340,7 +2485,7 @@ def _row_seeds(conn: sqlite3.Connection, owed_rows: list[int], rules: ClaimRules
     symmetric: dict[str, tuple[LinkDeclaration, ...]] = {}
     reverse_rows: dict[tuple[int, int], tuple[LinkDeclaration, ...]] = {}
     pages = trusted_views.source(conn, "pages")
-    for row_id, version, cid, item_key, path, title, known in conn.execute(
+    rows = conn.execute(
         "SELECT r.row_id, r.row_version, r.collection_id, "
         "r.item_key, r.view_path, p.title, i.item_id "
         "FROM json_each(?) j CROSS JOIN item_rows r ON r.row_id = j.value "
@@ -2348,7 +2493,9 @@ def _row_seeds(conn: sqlite3.Connection, owed_rows: list[int], rules: ClaimRules
         "LEFT JOIN sensitivity_items i ON i.key = o.key AND o.cited = 1 "
         f"LEFT JOIN {pages} p ON p.path = r.view_path",
         (json.dumps(owed_rows),),
-    ):
+    ).fetchall()
+    collections.prefetch(row[2] for row in rows)
+    for row_id, version, cid, item_key, path, title, known in rows:
         if known is not None:
             seeds.add(known)
         fields, shared = collections.of(cid)
@@ -2441,6 +2588,10 @@ def overlay(conn: sqlite3.Connection, root: Path) -> Overlay:
         return Overlay("more saved binaries wait for lineage than one read can check", frozenset())
     if binaries:
         seeds.update(_binary_seeds(conn, binaries))
+    removed = _retired_seeds(conn)
+    if removed is None:
+        return Overlay("more removed names wait for lineage than one read can check", frozenset())
+    seeds |= removed
     linked: set[str] = set()
     pending = {path: parsed for path, parsed in derivation.underived_parsed(conn, None, _PARSE_KIND, _overlay_parse).items()
                if parsed is not None}

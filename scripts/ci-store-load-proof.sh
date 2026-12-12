@@ -5,14 +5,14 @@ case "$1" in
   run)
     name=$2
     shift 2
-    if [[ -z "$REPORT_RECIPIENT" ]]; then
-      exec "$@"
-    fi
     if "$@" > "$RUNNER_TEMP/$name.log" 2>&1; then
       echo "Drill step passed."
     else
       status=$?
-      echo "Drill step failed. See the encrypted log."
+      echo "Drill step failed."
+      if [[ -n "$REPORT_RECIPIENT" ]]; then
+        echo "Check the encrypted log when the upload finishes."
+      fi
       exit "$status"
     fi
     ;;

@@ -1072,6 +1072,11 @@ def commit(
                 tx, put, revision, audit, prepared=prepared.get(put.rel),
                 unchanged_sha256=expected.sha256 if expected is not None else None,
             )
+        if change.deletes:
+            from . import sensitivity_lineage
+
+            # Deleting a page supersedes its pending save. Retain its class evidence before the bytes disappear.
+            sensitivity_lineage.keep_deleted_inputs(tx, writer.root, (page.rel for page in change.deletes))
         for page in change.deletes:
             _delete_page(tx, page, audit)
         for move in change.moves:

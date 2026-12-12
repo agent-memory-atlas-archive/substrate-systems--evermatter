@@ -52,6 +52,8 @@ Alternatives: a read-time class view composed at every deciding route (rejected:
 
 ### D2. Claims resolve by name and take every match
 
+The pending check and the page step read the same title from the stored bytes. Both use the first heading or filename when the frontmatter omits the title. This works even when recall excludes the page. A relation alias can activate an existing claim. The digest includes the aliases for inheriting relations so the store rebuilds the proof when a match changes.
+
 One function reads an item's claims from declared relations. A claim matches the graph's path, stem and title keys, identities, canonical references, prior paths, and retired names. The store drops an edge to the citing item itself. Other items that match the same name still contribute their classes.
 
 A reverse claim makes every item that answers to its name a citer of the item that states it. That claim outlives its stater as a retired claim. An item that answers to the claimed name keeps the removed item's classes, and a later item that takes the name inherits them, as a claim on a retired name does.
@@ -61,6 +63,10 @@ A reverse claim makes every item that answers to its name a citer of the item th
 The page step updates lineage in the derivation transaction after the graph rows. Each new class reaches every transitive citer in one recursive statement. Removing an own label keeps its class as provisional cited support and queues a recheck. The store thread rechecks reachability from an own holder, a retired name that the item claims, or a retired claim on a name that the item answers to, and removes unsupported classes. Every committed snapshot keeps each target's classes on all its citers.
 
 A removal never releases an item that held a class through a claim that the removed item stated. Before the store drops the removed item's edges, it writes the item's names and its reverse claims, each with the item's classes, to `sensitivity_retired`. The recheck of each former citer then seeds from those rows.
+
+Deletion can replace a queued save. A new page at the same path can also replace a queued deletion. The delete transaction records the existing proof before discarding the bytes and marks the old item as retired. Derivation drops that item's edges before it gives a replacement its own identity. It never creates a second assessment for a deletion the writer has already recorded.
+
+When the saved revision has no proof, the writer reads its names, reverse claims and labels from the bytes. It retains the old classes and names too. An unresolved inheritance can add a class, so the writer retains uncertainty for the owner. It keeps no page body in the retirement tables. A partial index identifies the contributions that still need propagation. The read overlay withholds the affected citers until the store thread propagates the classes. The usual overlay limit applies to both the names and the reached items. This keeps the graph walk outside the delete transaction.
 
 An unreadable label leaves an unknown marker under every name and reverse claim. It can withhold later citers even if the owner restores and corrects the removed page. The store records the removal in `sensitivity_removals` and its names in `sensitivity_retired_unknown`. A removal has a new `removal_id` even if an earlier removal used the same path. Each spelling, lookup type and direction of that removal has its own `name_id`. An assessment by title could silently release another removed item's citers, including an item outside the current page.
 

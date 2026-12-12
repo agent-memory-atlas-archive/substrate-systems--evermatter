@@ -444,6 +444,77 @@ def test_a_body_edit_to_a_cited_page_adds_no_refusal(stored, writer, monkeypatch
         assert sensitivity_lineage.overlay(reader, stored) == sensitivity_lineage.Overlay(None, frozenset())
 
 
+def test_the_receipt_separates_a_matching_class_from_a_limit_on_this_caller(stored, writer):  # noqa: F811
+    restrict_external(stored, HEALTH)
+    commit(writer, {CLINIC: LABELLED, OPEN: UNLABELLED})
+    with request_scope(OWNER), policy.request_policy_snapshot(), read.request_snapshot(stored):
+        owner = sensitivity_classes.disclosure(stored, CLINIC)
+        unrelated = sensitivity_classes.disclosure(stored, OPEN)
+    assert owner["matching_class_scopes"] == [SCOPE_ID] and owner["classes_restrict"] is False
+    assert unrelated["matching_class_scopes"] == [] and unrelated["classes_restrict"] is False
+    with request_scope(EXTERNAL), policy.request_policy_snapshot(), read.request_snapshot(stored):
+        restricted = sensitivity_classes.disclosure(stored, CLINIC)
+        public = sensitivity_classes.disclosure(stored, OPEN)
+    assert restricted["classes_restrict"] is True and restricted["your_ceiling"] == 0
+    assert public["classes_restrict"] is False
+    assert SCOPE_ID not in json.dumps(restricted) and "matching_class_scopes" not in restricted
+
+
+def test_an_alias_that_activates_a_stored_claim_invalidates_its_proof():
+    from evermatter import relation_registry
+
+    def rules(aliases):
+        registry = relation_registry.load_registry(proposal={"schema_version": 1, "extensions": {
+            "science.quotes": {"parent": "cites", "description": "Quotes a result", "aliases": aliases},
+        }})
+        return sensitivity_lineage.ClaimRules(registry)
+
+    before, after = rules([]), rules(["quotes_result"])
+    assert not before.inherits("quotes_result") and after.inherits("quotes_result")
+    assert before.digest() != after.digest()
+
+
+def test_a_pending_heading_can_make_an_existing_citation_private(stored, writer, monkeypatch):  # noqa: F811
+    restrict_external(stored, HEALTH)
+    commit(writer, {SUMMARY: note('title: Visit Summary\ntype: note\nsources: ["[[Intake Report]]"]\n')})
+    assert not withheld_from_external(stored, [SUMMARY])
+    with monkeypatch.context() as paused:
+        paused.setattr(derivation, "committed", lambda *_arguments: None)
+        commit(writer, {CLINIC: note("type: note\nsensitivity: [health]\n", "# Intake Report\n")})
+        assert withheld_from_external(stored, [SUMMARY]) == {SUMMARY}
+
+
+def test_deletion_before_derivation_keeps_the_new_class(stored, writer, monkeypatch):  # noqa: F811
+    restrict_external(stored, HEALTH)
+    commit(writer, {CLINIC: UNLABELLED, SUMMARY: note('type: note\nsources: ["[[Clinic Visit]]"]\n')})
+    assert not withheld_from_external(stored, [SUMMARY])
+    with monkeypatch.context() as paused:
+        paused.setattr(derivation, "committed", lambda *_arguments: None)
+        commit(writer, {CLINIC: LABELLED})
+        write.commit(writer, write.StoreChange(
+            write.Origin.GOVERNED, "remove the source", deletes=(write.PageDelete(CLINIC),),
+        ))
+        assert withheld_from_external(stored, [SUMMARY]) == {SUMMARY}
+    derivation.drain(stored, writer)
+    settle_lineage(stored, writer)
+    assert withheld_from_external(stored, [SUMMARY]) == {SUMMARY}
+
+
+def test_replacing_a_deleted_page_before_indexing_cannot_erase_the_retired_class(stored, writer, monkeypatch):  # noqa: F811
+    restrict_external(stored, HEALTH)
+    commit(writer, {CLINIC: LABELLED, SUMMARY: note('type: note\nsources: ["[[Clinic Visit]]"]\n')})
+    with monkeypatch.context() as paused:
+        paused.setattr(derivation, "committed", lambda *_arguments: None)
+        write.commit(writer, write.StoreChange(
+            write.Origin.GOVERNED, "delete", deletes=(write.PageDelete(CLINIC),),
+        ))
+        commit(writer, {CLINIC: UNLABELLED})
+    derivation.drain(stored, writer)
+    settle_lineage(stored, writer)
+    assert withheld_from_external(stored, [CLINIC, SUMMARY]) == {SUMMARY}
+    reads_as_fresh(stored)
+
+
 def test_a_pending_claim_on_a_retired_name_withholds_unchanged_citers(stored, writer, monkeypatch):  # noqa: F811
     """A pending page can gain a retired class before its unchanged citer's stored classification moves."""
     restrict_external(stored, HEALTH)

@@ -137,9 +137,10 @@ def _refresh(tx: Connection, root: Path, basis: scope_sets.Basis, paths: list[st
     """Derive the row of each path from the store's bytes; a path the store no longer holds loses its row."""
     found: set[str] = set()
     for start in range(0, len(paths), read.KEYS_PER_QUERY):
-        chunk = json.dumps(paths[start:start + read.KEYS_PER_QUERY])
-        # The rows read each page's classes in this transaction, not at another snapshot.
-        with sensitivity_lineage.reading(tx):
+        batch = paths[start:start + read.KEYS_PER_QUERY]
+        chunk = json.dumps(batch)
+        # Read classes and their generations together at the scope pass's snapshot.
+        with sensitivity_lineage.reading(tx, batch if basis.policy.class_scope_ids else None):
             for path, sha256, simple, subject, body in tx.execute(_PAGES, (chunk, page_admission.FACTS_VERSION)).fetchall():
                 found.add(path)
                 if simple:

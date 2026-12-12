@@ -168,7 +168,7 @@ def report(vault_root: Path, classification: Classification, *, rel_path: str | 
     out: dict[str, Any] = {
         "classes": list(classification.classes),
         "basis": classification.basis,
-        "disclosure": disclosure(vault_root, rel_path),
+        "disclosure": disclosure(vault_root, rel_path, declared=classification.classes),
     }
     if classification.skipped:
         out["skipped_defaults"] = {
@@ -179,35 +179,43 @@ def report(vault_root: Path, classification: Classification, *, rel_path: str | 
     return out
 
 
-def disclosure(vault_root: Path, rel_path: str | None) -> dict[str, Any]:
-    """What governs who reads a page now, read from the live governance state.
+def disclosure(
+    vault_root: Path, rel_path: str | None, *, declared: tuple[str, ...] | None = None,
+) -> dict[str, Any]:
+    """Report the caller's ceiling and the class scopes that apply. Only the owner sees scope identities."""
+    from .governance import egress, membership, policy, raw_protection
 
-    With no policy every client signed in as the owner reads the page. With a policy the caller's own ceiling
-    for the page is the policy's answer; a class restricts a page only when a policy scope selects by class.
-    The statement names no scope: scope ids are policy structure, which only the owner inspects.
-    """
-    from .governance import egress, policy
-
-    loaded = policy.load(Path(vault_root))
+    root = Path(vault_root)
+    loaded = policy.load(root)
     if loaded.empty:
         return {
             "governance": "off",
             "statement": "Governance is off, so every client signed in as the owner reads this page.",
         }
-    level = None if rel_path is None else egress.release_level_for(Path(vault_root), rel_path, record=False)
-    restricts = bool(loaded.class_scope_ids)
+    level = None if rel_path is None else egress.release_level_for(root, rel_path, record=False, policy=loaded)
+    result: dict[str, Any] = {"governance": "on", "your_ceiling": "unknown" if level is None else level}
+    if not loaded.class_scope_ids and not loaded.blocked:
+        return {**result, "classes_restrict": False,
+                "statement": "Governance is on. No policy scope selects a sensitivity class."}
+    basis = egress.release_basis(root)
+    effective = membership.effective_classes(root, rel_path, loaded) if rel_path else None
+    try:
+        scopes = membership.class_scopes(loaded, declared if rel_path is None else effective)
+    except membership.ClassesUnproven:
+        scopes = None
+    if not loaded.blocked and not basis.withheld and raw_protection.is_owner(basis.who) and scopes is not None:
+        result["matching_class_scopes"] = sorted(scopes)
+    if loaded.blocked or basis.withheld or level is None or effective is None or scopes is None:
+        return {**result, "classes_restrict": None,
+                "statement": "Governance is on. The effect of sensitivity classes on your access is still unknown."}
+    restricted = bool(scopes) and level < policy.DISCLOSURE_MAX and (
+        egress.scope_set_level(basis, scopes) < policy.DISCLOSURE_MAX
+    )
     return {
-        "governance": "on",
-        "your_ceiling": "unknown" if level is None else level,
-        "classes_restrict": restricts,
-        "statement": (
-            "Governance is on. The ceiling is yours alone, from the current policy. The policy selects pages by "
-            "sensitivity class: a page that holds a selected class, or cites a page or record that holds one, "
-            "is withheld from every caller that the policy restricts."
-            if restricts else
-            "Governance is on. The ceiling is yours alone, from the current policy; no policy scope selects "
-            "pages by sensitivity class, so the class restricts nothing by itself."
-        ),
+        **result,
+        "classes_restrict": restricted,
+        "statement": ("A sensitivity class limits your access to this page." if restricted else
+                      "The current sensitivity rules do not limit your access to this page."),
     }
 
 

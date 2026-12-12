@@ -66,6 +66,12 @@ When a stored item that holds a class is removed, the store SHALL keep its class
 - **WHEN** the owner removes a page labelled `health` that a note cites
 - **THEN** the note keeps `health`, also after an owner pass, and after a store-mode rollback and a new migration
 
+#### Scenario: Deletion replaces a pending save or a replacement reuses the path
+
+- **WHEN** a note cites a page and the owner removes the page before the store indexes its new class
+- **THEN** the store SHALL protect the note from the deletion transaction onwards, including when a new page takes that path before indexing
+- **AND** the store SHALL preserve unproven inheritance as unknown until the owner assesses the affected names
+
 #### Scenario: A removed page keeps classifying the page that its own claim named
 
 - **WHEN** the owner deletes a page labelled `health` that names another page through a symmetric inheriting relation or a reverse-bound field

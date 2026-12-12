@@ -702,6 +702,7 @@ class _Load:
         self.stop = threading.Event()
         self.threads: list[threading.Thread] = []
         self.completed = 0
+        self.unknown = 0
         self.failed: dict[str, int] = {}
         self.contended_turns: list[list[int]] = []
 
@@ -758,6 +759,8 @@ class _Load:
             for _, _, error in results:
                 if error is None:
                     self.completed += 1
+                elif error == "unknown":
+                    self.unknown += 1
                 else:
                     self.failed[error] = self.failed.get(error, 0) + 1
         self.arm.settle()
@@ -772,7 +775,7 @@ class _Load:
             ready.wait()
             started = time.perf_counter()
             try:
-                server_transfer._preserve_under_guard(
+                receipt = server_transfer._preserve_under_guard(
                     self.arm.vault,
                     preserve.preserve_stream,
                     scope="Harness",
@@ -787,6 +790,9 @@ class _Load:
                 )
             except Exception as error:  # noqa: BLE001 - all failed attempts disqualify the measurement
                 return started, time.perf_counter(), str(getattr(error, "code", type(error).__name__))
+            # The preservation receipt can be unknown even after a write commits.
+            if receipt.get("state") not in {"stored", "already_stored"}:
+                return started, time.perf_counter(), "unknown"
             return started, time.perf_counter(), None
 
     def report(self) -> dict[str, Any] | None:
@@ -794,6 +800,7 @@ class _Load:
             return None
         return {
             "uploads_completed": self.completed,
+            "uploads_unknown": self.unknown,
             "uploads_failed": dict(self.failed),
             "turns_during_all_uploads_by_pass": self.contended_turns,
         }
@@ -947,7 +954,7 @@ def _compare(raw: list[dict], contention: str, repeat: int) -> dict[str, Any]:
             if metrics["unavailable"] or metrics["cold_unavailable"]:
                 valid = False
             if uploads and (
-                load["uploads_failed"] or load["uploads_completed"] != uploads * repeat
+                load["uploads_failed"] or load["uploads_unknown"] or load["uploads_completed"] != uploads * repeat
                 or len(load["turns_during_all_uploads_by_pass"]) != repeat
                 or not all(load["turns_during_all_uploads_by_pass"])
             ):
@@ -992,10 +999,14 @@ def run(
         for rows in records.values():
             rows.append({"pair": pair + 1, "order": list(order), "load": {}, "window": {}})
         for shape in order:
-            child = subprocess.run(
-                [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--measure-arm"],
-                input=json.dumps(dict(settings, shape=shape)).encode(), env=env, stdout=subprocess.PIPE, check=True,
-            )
+            # A background rebuild can outlive the child's scratch context during interpreter shutdown.
+            with tempfile.TemporaryDirectory(prefix="lexical-home-") as home:
+                isolated = dict(env, HOME=home, XDG_STATE_HOME=home, XDG_CONFIG_HOME=home, XDG_CACHE_HOME=home)
+                child = subprocess.run(
+                    [sys.executable, "-I", "-B", str(Path(__file__).resolve()), "--measure-arm"],
+                    input=json.dumps(dict(settings, shape=shape)).encode(),
+                    env=isolated, stdout=subprocess.PIPE, check=True,
+                )
             report = json.loads(child.stdout)
             outside.extend(report.pop("outside_reads"))
             builds.append({"pair": pair + 1, "shape": shape, "setup_seconds": report.pop("setup_seconds"),
@@ -1147,7 +1158,8 @@ def _print_report(report: dict) -> None:
                 for code, count in load["uploads_failed"].items():
                     failed[code] = failed.get(code, 0) + count
             print(
-                f"  uploads completed {sum(load['uploads_completed'] for load in loads)}, failed {failed or 0}"
+                f"  uploads completed {sum(load['uploads_completed'] for load in loads)}, "
+                f"unknown {sum(load['uploads_unknown'] for load in loads)}, failed {failed or 0}"
             )
     reads = report["outside_reads"]
     print(

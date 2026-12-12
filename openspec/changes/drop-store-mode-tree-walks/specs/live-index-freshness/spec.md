@@ -2,13 +2,22 @@
 
 ### Requirement: The listing cache serves listings only when the premise is proven
 
-The listing cache SHALL serve a corpus listing only in the `on` state. It SHALL start `unproven` for a vault, and turn `on` after a startup probe passes or after a whole comparison finds the premise holding. The probe SHALL run only in a dedicated subfolder of the vault's machine-local state folder, never in the vault, when that folder is writable and on the vault's volume, once the subfolder's modification time is older than the racy window. A failed probe SHALL turn the cache `off`.
+The listing cache SHALL serve a corpus listing only in the `on` state. It SHALL start `unproven`, and turn `on` after a startup probe passes or a whole comparison finds the premise holding, unless a mismatch record exists. It SHALL probe only in a dedicated subfolder of the vault's machine-local state folder, never in the vault, when that folder is writable and on the vault's volume, after the subfolder's time is older than the racy window. A failed probe SHALL turn the cache `off`.
 
 #### Scenario: A filesystem whose folder times do not move
 
 - **WHEN** the startup probe creates and removes an entry and the folder's key does not move
 - **THEN** the cache turns `off` with the probe's reason
 - **AND** every corpus read lists every folder as today
+
+### Requirement: Only the serving process probes
+
+Only the serving process SHALL run the startup probe, on a background thread, off the request path. A CLI process SHALL NOT probe.
+
+#### Scenario: Requests do not wait for the probe
+
+- **WHEN** the service starts on a store-mode vault and a request arrives while the probe runs
+- **THEN** the request reads with the cache `unproven` and lists every folder as today
 
 ### Requirement: The existing users of the listing cache obey its off state
 
@@ -21,7 +30,7 @@ The full listings that the artifact census and `vault_listing` read SHALL obey t
 
 ### Requirement: A comparison turns the listing cache off on a mismatch
 
-A comparison SHALL find a mismatch when an owned folder's names differ from its cached listing while its stats before and after the listing equal the cached key, the cached listing is not racy, and its modification and change times are older than the racy window. On any mismatch the cache SHALL turn `off` for that vault and record the mismatch, and every read SHALL list every folder as today. A later process SHALL honour the record: its probe alone SHALL NOT turn the cache on.
+A comparison SHALL find a mismatch when an owned folder's names differ from its cached listing while its stats before and after the listing equal the cached key, the cached listing is not racy, and its modification and change times are older than the racy window. On any mismatch the cache SHALL turn `off` for that vault and record the mismatch, and every read SHALL list every folder as today.
 
 #### Scenario: The sweep finds a frozen folder
 
@@ -36,9 +45,18 @@ A comparison SHALL find a mismatch when an owned folder's names differ from its 
 
 #### Scenario: A process without a sweep still compares
 
-- **WHEN** no sweep has compared within one reconcile interval in the serving process
+- **WHEN** no sweep has compared within one reconcile interval in the serving process, the cache is `unproven` or `on`, and corpus reads used it since the last comparison
 - **THEN** the serving process lists every owned folder off the request path and compares each with the cache
 - **AND** requests keep their cached reads meanwhile
+
+### Requirement: A mismatch record keeps the cache off
+
+A later process SHALL honour a mismatch record: neither a passing probe nor a whole comparison SHALL turn the cache on while the record exists. Only the rollback setting's reset or a change of the vault root's device SHALL clear the record.
+
+#### Scenario: A whole comparison does not clear a mismatch record
+
+- **WHEN** a mismatch record exists for a vault and a later whole comparison finds no mismatch
+- **THEN** the cache stays `off` until the rollback reset or a change of the vault's volume
 
 ### Requirement: A stale listing lasts at most one reconcile interval
 
@@ -61,7 +79,7 @@ The sweep's owned walk SHALL hand each owned folder's listing to the listing cac
 
 ### Requirement: Store status says the listing cache's state
 
-The serving process SHALL write the listing cache's state for the vault to `store_meta` when the state changes and after each whole comparison. Store status SHALL show that record from any process: the state and its reason, the probe's outcome, the last whole comparison and mismatch, the entries held, its hits and misses, and the as-of time. Each value SHALL show as unknown before its first measurement, never as 0. A status command SHALL NOT report its own process's cache as the vault's state.
+The serving process SHALL write the listing cache's state to `store_meta` when the state changes and after each whole comparison. Store status SHALL show it from any process: the state and reason, the probe's outcome, the last whole comparison and mismatch, the entries held, whether the cap is reached, the hits and misses, and the as-of time. Each value SHALL show as unknown before its first measurement, never as 0. A status command SHALL NOT report its own process's cache as the vault's state.
 
 #### Scenario: Status after a mismatch
 
@@ -72,7 +90,12 @@ The serving process SHALL write the listing cache's state for the vault to `stor
 
 - **WHEN** a CLI process runs store status while the service's cache is on
 - **THEN** it shows the service's state with the record's as-of time
-- **AND** it states that the CLI's own reads start with an empty cache
+- **AND** it states that the CLI's own reads take no cache
+
+#### Scenario: Status at the cap
+
+- **WHEN** a vault's cache has reached its cap
+- **THEN** status shows "cap reached" with its as-of time
 
 #### Scenario: Status when no serving process has written a record
 

@@ -31,6 +31,16 @@ A corpus read is a read through `corpus_paths` or `corpus_sources`, or one of th
 - **WHEN** a corpus read has filled the cache and a caller of `walk_vault_md` that is not a corpus read walks the same store-mode vault
 - **THEN** that caller lists every folder as today and yields the page files
 
+### Requirement: Only the serving process takes the listing cache
+
+Only the serving process SHALL hand the listing cache to a corpus read. A corpus read in a CLI process SHALL take no cache and SHALL list every folder as today.
+
+#### Scenario: A CLI find walks as today
+
+- **WHEN** a CLI process runs find on a store-mode vault while the service's cache is on
+- **THEN** the CLI's read lists every folder as today
+- **AND** its results equal today's walk
+
 ### Requirement: A cached listing is stale when its key moves or it is racy
 
 A cached listing SHALL be stale when the folder's device, inode, modification time or change time differs from its key, or when the folder reports no inode. A cached listing SHALL also be stale when the folder's modification or change time lay within the racy window of the moment that it was listed. The racy window SHALL be one constant that covers the coarsest timestamp resolution of a filesystem that the service supports.
@@ -41,9 +51,19 @@ A cached listing SHALL be stale when the folder's device, inode, modification ti
 - **THEN** the next corpus read lists the new folder
 - **AND** its results equal today's walk
 
+### Requirement: A cached corpus listing is stale when the ownership configuration changes
+
+A cached corpus listing SHALL be stale when the ownership configuration that the read classifies by differs from the one that it was filled under: the bound layout with its unmanaged names, the managed root's name, the collection profiles or the reserved registry.
+
+#### Scenario: A layout edit makes every corpus listing stale
+
+- **WHEN** a person adds a top-level folder or a top-level file to `unmanaged` in the vault layout record, and no listed folder's time moves
+- **THEN** the next corpus read lists the owned folders again and judges each entry by the new layout
+- **AND** its results equal today's walk
+
 ### Requirement: The listing cache keeps every entry that a caller judges
 
-The listing cache SHALL keep, for each owned folder, the name and listed kind of each folder, link, reparse point, entry of unknown kind and non-page Markdown file, and a digest of every listed name. Each caller's entry rule SHALL judge every cached entry as it judges a listed one, with a fresh `lstat` of each folder entry and of each file entry that its name rule admits. When the fresh `lstat` and the cached kind disagree, the `lstat` SHALL decide.
+For each owned folder the listing cache SHALL keep the name and listed kind of each folder, link (symlink or junction), entry of unknown kind and non-page Markdown file, and a digest of every listed name. Each caller's entry rule SHALL judge every cached entry as it judges a listed one, with a fresh `lstat` of each folder entry and of each file entry that its name rule admits. When the fresh `lstat` and the cached kind disagree, the `lstat` SHALL decide.
 
 #### Scenario: Pages and plain files are not held
 
@@ -86,12 +106,12 @@ A store-mode corpus read SHALL reach a folder only from its parent's entries, ju
 
 ### Requirement: The cache's memory is bounded
 
-The listing cache SHALL live in the process that reads. Each vault's corpus listings SHALL hold at most a configured number of folders and kept entries, and SHALL evict the least recently used folder past it. The cache SHALL hold the listings of at most a fixed number of vaults per process and evict the least recently used vault whole. An evicted folder SHALL be listed at its next read.
+The listing cache SHALL live in the serving process. Each vault's corpus listings SHALL hold at most a configured number of folders and kept entries. At the cap the cache SHALL admit no new folder and SHALL NOT evict a folder within the vault; a folder that it does not hold SHALL be listed at every read. The cache SHALL hold the listings of at most a fixed number of vaults per process and evict the least recently used vault whole.
 
-#### Scenario: Eviction costs a listing, not a wrong answer
+#### Scenario: The cap costs listings, not a wrong answer
 
-- **WHEN** a vault's cache passes its cap and evicts a folder
-- **THEN** the next corpus read lists that folder again
+- **WHEN** a vault's owned folders and kept entries pass the cap
+- **THEN** the cache keeps serving the folders that it holds and lists every other folder at each read
 - **AND** its results equal today's walk
 
 ### Requirement: Without the cache a corpus read walks as today

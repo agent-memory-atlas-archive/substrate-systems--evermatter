@@ -113,7 +113,7 @@ The lexical catalogue also holds rows for files that the store does not own: not
 
 **Records overview.** The service should return the full visible inventory inside the caller’s existing request allowance on a vault with many collections and many observations per collection. Compare repeated served inspections of the same synthetic store, including reflected and pending observations. Compare the returned inventories as well as elapsed time. Report a missed deadline or incomplete read separately.
 
-Routing considers all visible claims because a second collection can make a match ambiguous. The reader scans the shared projection once and retains observation entries only for requested collections. It resolves their references together. A collection's reflecting records share one key admission lookup under the same reader and audience.
+Routing considers all visible claims because a second collection can make a match ambiguous. The reader scans the shared projection once and retains observation entries only for requested collections. Coverage uses the observation references in those entries after checking visibility and due dates. It skips reference resolution for unrelated review findings. A collection's reflecting records share one key admission lookup under the same reader and audience.
 
 ### D4. Markdown is a projection
 

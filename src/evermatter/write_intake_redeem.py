@@ -697,7 +697,7 @@ def _retry_settlement(vault_root: Path, intake_id: str, pending: _PendingSettlem
         return {
             "user_summary": summary,
             **({"mutated": False} if pending.committed is False else {"committed": None}),
-            "redeemed": {"ref": ref, "state": pending.restore},
+            "redeemed": {"ref": ref, "state": refusal[0] if refusal else pending.restore},
         }
     if pending.incomplete is not None:
         ending = (write_intake.FAILED, write_intake.INCOMPLETE_SAVE, pending.incomplete, None)

@@ -471,14 +471,20 @@ def test_a_kept_save_whose_redeem_was_refused_with_overrides_says_wherever_it_is
 
     correction = _redeem(ref, {"options": {"shade": "blue"}, "why": "record the corrected entry"})
     if retry_receipt:
+        # A failed save can still retain its arguments. Its next refusal must report the new state.
+        with sqlite3.connect(write_intake.store_path(vault)) as conn:
+            conn.execute("UPDATE intake SET state = ? WHERE state = ?", (write_intake.FAILED, kept.KEPT))
+
         def unavailable(*_args, **_kwargs):
             raise sqlite3.OperationalError("receipt unavailable")
 
         with monkeypatch.context() as blocked:
             blocked.setattr(write_intake_redeem, "_end", unavailable)
             _mcp_call(mcp, "manage_memory", correction)
-    _mcp_call(mcp, "manage_memory", correction)
+    reply = _mcp_call(mcp, "manage_memory", correction)
     with_overrides = offered()
+    if retry_receipt:
+        assert reply["redeemed"]["state"] == with_overrides[0]["state"] == kept.KEPT
     _mcp_call(mcp, "manage_memory", _redeem(ref, {}))
     without = offered()
 

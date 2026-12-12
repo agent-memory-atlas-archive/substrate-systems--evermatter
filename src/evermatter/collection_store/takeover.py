@@ -344,14 +344,15 @@ def replica_adoptability(metadata, raw_marker, *, intent_only=False):
 
 
 def _kept_create(raw_intent, raw_marker):
-    """Whether an adopted tenure keeps and finishes the stored intent ``raw_intent``: a routine create that the marker
-    has not named yet.
+    """Keep a routine create until the adopter proves the replica and flushes even a visible target marker.
 
     The replica carries the create's transaction, because the intent commits with it, and the intent names no
     store instance, so the adopted tenure cuts it over as its own (design D9).
     """
     intent = authority.parse_pending_create(raw_intent)
-    return authority.routine_create(intent) and intent["expected_marker"].encode() == raw_marker
+    return authority.routine_create(intent) and raw_marker in (
+        intent["expected_marker"].encode(), intent["target_marker"].encode(),
+    )
 
 
 def decide(*, marker, raw_marker, recorded, local, local_relation, staged, token, creating=False):

@@ -1807,12 +1807,11 @@ class _PostCommitOutcomeUncertain(OpError):
     #: was claimed and its stable result ref could be resolved.
     advisory_result_ref: str | None = None
 
-    def __init__(
-        self, *, message: str = "the mutation committed data but its exact terminal result could not be persisted",
-        remediation: str = "Do not rerun with a new identity; reconcile and retry only with the same identity.",
-    ) -> None:
+    def __init__(self) -> None:
         super().__init__(
-            "MUTATION_COMMITTED_ACKNOWLEDGEMENT_UNCERTAIN", message, remediation,
+            "MUTATION_COMMITTED_ACKNOWLEDGEMENT_UNCERTAIN",
+            "the mutation committed data but its exact terminal result could not be persisted",
+            "Do not rerun with a new identity; reconcile and retry only with the same identity.",
             details={"status": "committed", "committed": True},
         )
 
@@ -1872,6 +1871,33 @@ def parts_unapplied(
     error.args = (f"{code}: {message}",)
     error.details = {**error.details, "fate": fate, **details}
     return error
+
+
+class _HeadUnreported(_PartialResultLost):
+    """A commit that only its own store holds, because the coordinator has not recorded the store's head yet.
+
+    Its claim keeps `_AwaitingHeadReport`, so a same-identity retry repeats the leaf's head report and answers saved
+    only once that report succeeds. It keeps the acknowledgement code, which asks for that retry.
+    """
+
+    def __init__(self, *, message: str, remediation: str, fate: str) -> None:
+        super().__init__(None)
+        self.message, self.remediation = message, remediation
+        self.args = (f"{self.code}: {message}",)
+        self.details = {**self.details, "fate": fate}
+
+
+def head_unreported(*, message: str, remediation: str, fate: str) -> OpError:
+    """The failure of a leaf that committed locally and could not report its store's head, in its own words."""
+    return _HeadUnreported(message=message, remediation=remediation, fate=fate)
+
+
+class _AwaitingHeadReport:
+    """The `canonically_committed` claim of a `_HeadUnreported` commit: its retry repeats the head report first.
+
+    Left `executing`, the claim read as outcome unknown once its owner was gone; `committed_uncertain` read as saved
+    while only the local store held the commit. An older release cannot decode this value, so it refuses the claim.
+    """
 
 
 @contextmanager
@@ -4334,6 +4360,7 @@ class IdempotencyStore:
         claim_input: tuple[str, str | None] | None = None,
         on_unsettled_refusal: Callable[[Exception], None] | None = None,
         unknown_hold: Callable[[], Any] | None = None,
+        confirm_head_report: Callable[[], None] | None = None,
     ) -> Any:
         """Run `operation` once under the idempotency claim for `key`.
 
@@ -4342,7 +4369,8 @@ class IdempotencyStore:
         the claim's delete site, where an abandoned request keeps its input. `unknown_hold` is given for a call that
         the intake can keep: when the call meets its own unknown terminal, it reads the intake rows that may hold the
         call and returns their answer, a result or a refusal to raise, or None, which ends the terminal and runs the
-        call (OpenSpec settle-unknown-save-outcomes, decision 2).
+        call (OpenSpec settle-unknown-save-outcomes, decision 2). `confirm_head_report` repeats a `_HeadUnreported`
+        leaf's head report for its retry, and raises that leaf's error again while the report fails.
         """
         from . import source_result_custody
 
@@ -4411,6 +4439,12 @@ class IdempotencyStore:
                     requested_commit=stored.requested_commit,
                     attempt=stored.attempt,
                 )
+            if disposition == "canonical_resume" and isinstance(stored, _AwaitingHeadReport):
+                if confirm_head_report is None:
+                    raise _mutation_outcome_unknown_error()
+                confirm_head_report()
+                self._settle_head_report(key, digest)
+                return self._replay("committed_uncertain", _CommittedResultLost(), on_replay)
             if disposition == "canonical_resume":
                 if resume_canonically_committed is None:
                     raise _mutation_outcome_unknown_error()
@@ -4510,10 +4544,13 @@ class IdempotencyStore:
                             leaf_returned = True
                             # The error's own `committed` is no proof: some raisers fire before or without a commit.
                             if self._commit_proven(commit_observed, commit_evidence, digest, attempt):
-                                self._persist_committed_uncertain(
-                                    key, digest, attempt, commit_evidence, operation_error,
-                                    reconciled=reconcile_abandoned,
-                                )
+                                if isinstance(operation_error, _HeadUnreported):
+                                    self._persist_head_unreported(key, digest, attempt)
+                                else:
+                                    self._persist_committed_uncertain(
+                                        key, digest, attempt, commit_evidence, operation_error,
+                                        reconciled=reconcile_abandoned,
+                                    )
                                 raise
                             raise _unobserved_commit_error() from operation_error
                         committed_failure = _committed_failure_payload(operation_error)
@@ -5597,6 +5634,37 @@ class IdempotencyStore:
                 )
         except Exception:  # noqa: BLE001 - the raise that follows still reports the commit
             logger.warning("could not record a committed mutation whose result was lost", exc_info=True)
+            return
+        self._notify_waiters()
+
+    def _persist_head_unreported(self, key: str, digest: str, attempt: _ExecutionAttempt) -> None:
+        """Keep a `_HeadUnreported` commit's claim for a retry that repeats the head report. Never raises."""
+        try:
+            with self._connect() as conn:
+                conn.execute(
+                    "UPDATE mutations SET state = 'canonically_committed', result = ?, owner = NULL, updated_at = ? "
+                    "WHERE key = ? AND digest = ? AND state = 'executing' AND attempt_id = ?",
+                    (pickle.dumps(_AwaitingHeadReport()), self.clock(), key, digest, attempt.attempt_id),
+                )
+        except Exception:  # noqa: BLE001 - the raise that follows still reports the commit
+            logger.warning("could not record a commit whose head the coordinator lacks", exc_info=True)
+            return
+        self._notify_waiters()
+
+    def _settle_head_report(self, key: str, digest: str) -> None:
+        """Record a reported `_AwaitingHeadReport` claim as `committed_uncertain`: saved, with its reply lost.
+
+        A failure leaves the claim to the next retry, which reports the head again. Never raises.
+        """
+        try:
+            with self._connect() as conn:
+                conn.execute(
+                    "UPDATE mutations SET state = 'committed_uncertain', result = NULL, owner = NULL, updated_at = ? "
+                    "WHERE key = ? AND digest = ? AND state = 'canonically_committed'",
+                    (self.clock(), key, digest),
+                )
+        except Exception:  # noqa: BLE001 - this retry's answer stands on the report that just succeeded
+            logger.warning("could not record a commit whose head the coordinator now holds", exc_info=True)
             return
         self._notify_waiters()
 
@@ -8272,6 +8340,12 @@ class LeaseManager:
         exact_commit_evidence = partial(
             self.exact_commit_evidence, receipt_vault_root, receipt_key_digest)
 
+        def confirm_head_report() -> None:
+            """Repeat the head report of a collection create whose first call could not make it (`_HeadUnreported`)."""
+            from .collection_store import admission as store_admission
+
+            store_admission.confirm_pending_create(self._collection_store)
+
         def legacy_graph_pending_proof(candidate: Any) -> bool:
             """Authorize only the retired row's exact coherent graph epoch."""
             try:
@@ -8773,6 +8847,7 @@ class LeaseManager:
                         claim_input=claim_input,
                         on_unsettled_refusal=keep_unsettled_refusal,
                         unknown_hold=hold_unknown if key is not None and kept_capture is not None else None,
+                        confirm_head_report=confirm_head_report,
                 )
 
             try:

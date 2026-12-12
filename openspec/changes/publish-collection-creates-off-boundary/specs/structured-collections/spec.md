@@ -132,6 +132,8 @@ This narrows the bootstrap sentence of "Collection store snapshots are consisten
 
 - **WHEN** a create commits locally and the writer cannot report its head before answering
 - **THEN** the writer SHALL report the committed but uncertain outcome and preserve the original request identity for reconciliation
+- **AND** a local commit alone SHALL NOT settle a queued or redeemed save as applied
+- **AND** a retry with the same identity SHALL repeat the head report and settle the save as stored only after the report succeeds
 
 #### Scenario: A crash during the outside copy
 
@@ -172,7 +174,7 @@ This narrows the bootstrap sentence of "Collection store snapshots are consisten
 - **AND** recovery verifies the covering publication, installed replica digest and compatibility floor before clearing the intent
 - **AND** recovery verifies and flushes the installed marker and its directory before it clears the intent
 - **AND** a failed flush leaves the intent available to retry
-- **AND** an adopter whose marker is the intent's target adopts and clears the intent
+- **AND** an adopter keeps that intent through the restamp and clears it only after the same checks
 
 #### Scenario: A replica with an unrelated marker still refuses
 
@@ -187,7 +189,7 @@ This narrows the bootstrap sentence of "Collection store snapshots are consisten
 
 ### Requirement: An adoption keeps a routine create's intent
 
-When an adopter or a restore installs a replica that carries a routine create's intent and the marker is the intent's expected marker, the takeover SHALL keep the intent while it restamps the store. Its admission publication SHALL record the published head, epoch and intent digest again before admission. When the marker is the intent's target, the takeover SHALL clear the intent, as before.
+When an adopter or a restore installs a replica that carries a routine create's intent and the marker is the intent's expected or target marker, the takeover SHALL keep the intent while it restamps the store. Its admission publication SHALL record the published head, epoch and intent digest again before admission. A visible target marker SHALL still require coverage and a successful directory flush before cleanup.
 
 #### Scenario: An adopted store finishes the create
 
@@ -198,7 +200,7 @@ When an adopter or a restore installs a replica that carries a routine create's 
 #### Scenario: An adoption at the target marker clears the intent
 
 - **WHEN** an adopter installs a replica that carries a create's intent, and the marker is the intent's target
-- **THEN** the restamp clears the intent, as before
+- **THEN** the adopter SHALL retain the routine intent until its own publication covers the create and it flushes the installed marker and directory
 
 ### Requirement: The coalesced replica copy ends only on a named event
 

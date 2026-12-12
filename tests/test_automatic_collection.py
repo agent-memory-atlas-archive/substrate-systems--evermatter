@@ -28,6 +28,7 @@ from test_collection_store_service import (
     late_clock,
     published,
     routed,
+    store_meta,
     use_adopter_state,
 )
 from test_collection_store_service import call as served_call
@@ -570,7 +571,10 @@ def test_a_first_row_whose_head_cannot_be_reported_keeps_a_local_commit_without_
         outage.setattr(service.manager.client, "renew", disconnected)
         with pytest.raises(OpError) as lost:
             served_ledger(service, mutation_request_id=request, idempotency_key="interrupted")
+        from evermatter import write_intake_kept
+
         assert lost.value.code == "MUTATION_COMMITTED_ACKNOWLEDGEMENT_UNCERTAIN"
+        assert write_intake_kept.commit_answer(lost.value) is None
     late[0] = waiting[0] = False
     collection_id = ledger_id(service)
     _until(lambda: collection_id in routed(service.root), seconds=60)
@@ -662,6 +666,45 @@ def test_a_successor_finishes_a_pending_create_with_its_first_row_once(service, 
         started.stop()
 
 
+def test_an_adopter_flushes_the_visible_marker_before_retiring_the_intent(service, monkeypatch, tmp_path):
+    root = service.root
+    replace = admission._replace_marker
+    flushed = []
+
+    def interrupted(*args):
+        replace(*args)
+        raise OSError("the directory flush did not complete")
+
+    with monkeypatch.context() as outage:
+        outage.setattr(admission, "_replace_marker", interrupted)
+        def still_unavailable(*args):
+            raise OSError("the directory still cannot be flushed")
+
+        outage.setattr(admission, "_flush_installed_marker", still_unavailable)
+        assert served_ledger(service)["created_collection"]["status"] == "pending"
+        collection_id = ledger_id(service)
+        _until(lambda: collection_id in routed(root), seconds=60)
+        service.stop()
+    assert installed(root, f"SELECT 1 FROM store_meta WHERE key = '{authority.PENDING_CREATE}'")
+    use_adopter_state(monkeypatch, tmp_path)
+    runtime._SERVERS.pop(root, None)
+    runtime._SERVED.pop(root, None)
+    flush = admission._flush_installed_marker
+
+    def witnessed(*args):
+        flush(*args)
+        flushed.append(collection_id)
+
+    monkeypatch.setattr(admission, "_flush_installed_marker", witnessed)
+    started = Service(root, writer_lease.start_server_lifecycle())
+    try:
+        _until(lambda: started.manager.status().get("collection_store", {}).get("status") == "admitted", seconds=60)
+        _until(lambda: authority.PENDING_CREATE not in store_meta(root), seconds=60)
+        assert flushed and ledger_rows(started) == ["first"]
+    finally:
+        started.stop()
+
+
 @pytest.mark.parametrize("failing", ["recovery check", "preparation check"])
 def test_a_failure_after_the_create_commit_answers_for_its_row(service, monkeypatch, failing):
     """Defect: a failure after the commit answered for the collection alone, so the caller resent a saved row."""
@@ -687,6 +730,50 @@ def test_a_failure_after_the_create_commit_answers_for_its_row(service, monkeypa
     collection_id = ledger_id(service)
     late[0] = False
     _until(lambda: collection_id in routed(service.root), seconds=60)
+    assert ledger_rows(service) == ["first"]
+
+
+def test_a_queued_create_waits_for_a_report_before_confirming_the_first_row(service, monkeypatch):
+    """Defect: a queued first row whose head report failed read as saved, or its retry ended as outcome unknown."""
+    from evermatter import write_intake
+
+    late, waiting = _pending(monkeypatch)
+    renew = service.manager.client.renew
+
+    def disconnected(token, **claims):
+        if authority.PENDING_CREATE in store_meta(service.root):
+            raise OSError("the coordinator is unreachable")
+        return renew(token, **claims)
+
+    def state():
+        return write_intake.read(service.root, ref=ref)["queued_write"]
+
+    try:
+        with monkeypatch.context() as outage:
+            outage.setattr(service.manager.client, "renew", disconnected)
+            with _store_thread_held_with_intake_on(service, monkeypatch):
+                receipt = served_ledger(service, idempotency_key="report-outage")
+            ref = receipt["queued_write"]["ref"]
+            def retried_in_the_outage():
+                queued = state()
+                # The second attempt meets the kept claim, not the leaf: it must stay uncertain as well.
+                return queued["state"] in {"applied", "failed"} or (
+                    queued["attempts"] >= 2 and queued["state"] == "queued"
+                    and queued.get("last_wait_reason") == "MUTATION_COMMITTED_ACKNOWLEDGEMENT_UNCERTAIN")
+
+            _until(retried_in_the_outage, seconds=60)
+            assert state()["state"] in {"queued", "applying"}, state()
+        _until(lambda: state()["state"] in {"applied", "failed"}, seconds=60)
+        assert state()["state"] == "applied", state()
+        head = service.manager.client.status().collection_store_head
+        with closing(connection.open_reader(connection.store_path(service.root))) as reader:
+            latest = reader.execute("SELECT MAX(commit_seq) FROM txns WHERE collection_id = ?",
+                                    (ledger_id(service),)).fetchone()[0]
+        assert head and latest and head.commit_seq >= latest
+    finally:
+        late[0] = waiting[0] = False
+        write_intake.stop(service.root)
+    _until(lambda: ledger_id(service) in routed(service.root), seconds=60)
     assert ledger_rows(service) == ["first"]
 
 

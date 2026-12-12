@@ -299,9 +299,10 @@ def create_new(session, manager, manifest_path, manifest_text, *, why, request_i
                         routine = kept and fence is not None and fence.enrolled and authority.routine_create(intent)
                         if runtime is not None and intent is not None and not routine:
                             runtime._admitted_token = None
+        if routine:
+            # Even a failed preparation check can release a committed receipt through intake.
+            confirm_pending_create(runtime)
         if prepared["status"] == "unavailable":
-            if routine:
-                confirm_pending_create(runtime)
             return prepared
         if routine:
             return _finish_routine(session, fence_client, fence, token)
@@ -1677,7 +1678,8 @@ def confirm_pending_create(runtime):
                 return
     except Exception:  # noqa: BLE001 - a reporting failure cannot undo the local transaction
         logger.warning("could not report a pending collection before acknowledgement", exc_info=True)
-    raise writer_lease._PostCommitOutcomeUncertain(
+    raise writer_lease.head_unreported(
+        fate="Only this store can confirm the local commit until the coordinator receives its head.",
         message="This store kept the collection locally but could not confirm the save with its coordinator.",
         remediation="Keep this store available. Check the original request before retrying with the same identity.",
     )
@@ -1687,7 +1689,6 @@ def _routine_pending(runtime, result, reason, *, publication=None):
     """A routine create that the marker does not name yet: the publisher copies the store at once (D2)."""
     if runtime._publisher is not None:
         runtime._publisher.due_now()
-    confirm_pending_create(runtime)
     return {**result, "status": "pending", "reason": reason, **({"publication": publication} if publication else {})}
 
 
@@ -1767,6 +1768,7 @@ def _routine_replay(session, fence_client, manifest_path, request_id, arguments)
         head = chain.recorded_head(reader)
     result = {"status": "pending", "collection_id": intent["collection_id"], "txn_id": intent["txn_id"],
               "receipt": receipt, "head": {"commit_seq": head[0], "head_hash": head[1]}}
+    confirm_pending_create(runtime)
     if not due:
         return _replayed(_routine_pending(runtime, result, "the vault replica does not carry the create yet"))
     session.runtime()

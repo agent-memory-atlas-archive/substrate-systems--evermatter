@@ -8,33 +8,37 @@ Write these tests first. Each one fails on today's code where it says so, and pa
   - Proof: today's `walk_md`, `walk_vault_md`, `_walk_kb` and both census walks each run over it, and the test records their yields as the baseline.
 - [ ] 1.3 Add a parity test for every caller listed in the design's Context and for both census walks. Compare each store-mode read, on a cold and on a warm cache, with the baseline of 1.2 minus the store-owned paths, after each change that D7 lists.
   - Proof: each read equals the baseline after group 3, including after the hard link made in another folder, the folder replaced at the same path and the racy double change.
-- [ ] 1.4 Add a store-mode count test: a find, an activation and an audit, each run twice on an unchanged vault, at two vault sizes with the same unowned files.
+- [ ] 1.4 Add a store-mode count test: a find, an activation and an audit, each run twice on an unchanged vault, at two vault sizes with the same unowned files. Set every fixture folder's times older than the racy window, or inject the clock.
   - Proof: on today's code the second run lists every owned folder. After group 3 the second run lists no owned folder, stats each owned folder once, and both sizes make the same numbers of `listings` and `entries` events. After a file is created in one owned folder, the next run lists that folder and no other owned folder.
-- [ ] 1.5 Add the self-disabling tests of design D7: a probe that fails on frozen folder times, a sweep comparison that finds a mismatch after the times freeze, a later process that honours the mismatch record, and a read that compares once an interval passed without a sweep.
+- [ ] 1.5 Add the self-disabling tests of design D7: a probe that fails on frozen folder times, a sweep comparison that finds a mismatch after the times freeze, a later process that honours the mismatch record, and a comparing read that runs off the request path once an interval passed without a sweep.
   - Proof: each test reads the state and reason that D3 names, and every read after the cache turns `off` equals today's walk.
-- [ ] 1.6 Add a file-mode test: find, activation and audit on a file-mode vault walk as today.
+- [ ] 1.6 Add a store-mode test on one direct caller of `walk_vault_md`, `epistemic_graph._disk_vault_entries`, run after a corpus read has filled the cache.
+  - Proof: it yields the page files, before and after group 3.
+- [ ] 1.7 In the `windows-held-filesystem` job, run `ownership.iter_owned`, a sweep and the relayout inventory over a store-mode vault with a junction below the managed root, on each Python version in the job.
+  - Proof: on Python 3.11 today's code enters the junction. After 2.2, both walks skip it as a junction, and the sweep keeps the stored pages below it.
+- [ ] 1.8 Add a file-mode test: find, activation and audit on a file-mode vault walk as today.
   - Proof: their `listings` events and results equal today's, except `_walk_kb`'s entry rule (D5).
 
 ## 2. The shared walker (D5)
 
 - [ ] 2.1 Add the shared walker to `find_corpus`, with an entry rule composed of a name rule, the reserved test and a kind test, and the `skip` test. Make `walk_md`, `walk_vault_md`, `_walk_kb` and both census walks use it, each with its own entry rule. Apply the name rule first, then `lstat` each folder entry and each admitted file entry.
   - Proof: the baseline of 1.2 is unchanged for `walk_md`, `walk_vault_md` and both census walks, including the excluded folder, and the recorder shows no `lstat` of a plain file that the name rule refuses.
-- [ ] 2.2 Add the junction test from `st_reparse_tag` to `entry_kind`, so it holds on every supported Python version.
-  - Proof: in the `windows-held-filesystem` job, `walk_md` and `_walk_kb` refuse the junction at every level on each Python version that the job runs.
+- [ ] 2.2 Make `entry_kind` read `st_reparse_tag` from the `lstat` that it gets, on every supported Python version, and drop its `os.path.isjunction` call.
+  - Proof: in the `windows-held-filesystem` job, `walk_md` and `_walk_kb` refuse the junction at every level on each Python version that the job runs, and test 1.7 passes.
 - [ ] 2.3 Give `_walk_kb` the shared reserved and kind tests and the conflict-copy test, and add the conflict-copy and reserved tests to `_kb_walk_member`.
   - Proof: on the fixture, `_walk_kb` no longer yields the symlinked, hard-linked, conflict-copy or reserved entries, in both modes.
 
 ## 3. The listing cache (D1 to D4)
 
-- [ ] 3.1 Add the listing cache to `find_corpus`: per owned folder, the key, the racy flag and every non-page entry's name and kind, under a per-vault entry cap and a process-wide cap with least-recently-used eviction. Make the shared walker take the cache for folders that `owns_folder` owns, in store mode, and add the rollback setting.
-  - Proof: tests 1.3 and 1.4 pass, and an eviction test shows that an evicted folder is listed again with equal output.
-- [ ] 3.2 Add the startup probe in the vault's machine-local state folder, when it is writable and on the vault's volume, and the states of design D3.
-  - Proof: the probe tests of 1.5 pass, and a vault whose state folder lies on another volume reads `unproven` with no probe target.
-- [ ] 3.3 Add the comparison: give `ownership.iter_owned` an optional listing callback, pass the cache's comparison from `file_watcher._sweep_store`, and make a read compare when no sweep compared within one reconcile interval.
+- [ ] 3.1 Move the listing cache of `governance/artifact_census.py` into `listing_cache.py`, keeping its stamp, racy rule and eight-vault limit, and give its listings a kind. Add the corpus kind of design D2: folders, links, reparse points, unknown kinds and non-page Markdown, with a name digest, under a per-vault cap on folders plus kept entries. Make the shared walker take the cache for folders that `owns_folder` owns, only when `corpus_paths`, `corpus_sources` or a census walk passes it, and add the rollback setting.
+  - Proof: the artifact census and `vault_listing` tests pass unchanged, tests 1.3, 1.4 and 1.6 pass, and an eviction test shows that an evicted folder is listed again with equal output.
+- [ ] 3.2 Add the guard of design D3 to `listing_cache.py`: the states, and the startup probe in a dedicated subfolder of the vault's machine-local state folder, when it is writable and on the vault's volume. Make the full kind obey `off`.
+  - Proof: the probe tests of 1.5 pass, a vault whose state folder lies on another volume reads `unproven` with no probe target, and with the cache `off` the artifact census and `vault_listing` list every folder and keep their output.
+- [ ] 3.3 Add the comparison: give `ownership.iter_owned` an optional listing callback, pass the cache's comparison from `file_watcher._sweep_store`, and run a comparing read off the request path when no sweep compared within one reconcile interval.
   - Proof: the comparison tests of 1.5 pass, and the importer's report and rows on the fixture equal today's.
-- [ ] 3.4 Make the serving process write the `vault_store_listing_cache` record, and add D4's line to store status.
+- [ ] 3.4 Make the serving process write the `vault_store_listing_cache` record, with the hits and misses, and add D4's line to store status.
   - Proof: a test reads `unknown` for each value before any record, and each value with its as-of time after them. A status from a process without a watcher shows the serving process's record and states that its own reads start with an empty cache.
-- [ ] 3.5 Ship 3.1 to 3.4 first with no state serving a listing, then let the `on` state serve, as the Migration Plan says.
+- [ ] 3.5 Ship 3.1 to 3.4 first with no state serving a corpus listing, then let the `on` state serve once the Migration Plan's evidence for step 3 holds.
   - Proof: in the first release the counts of 1.4 equal today's and status reports the cache's state; in the second they pass as 1.4 says.
 
 ## 4. Measurement

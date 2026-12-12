@@ -2,7 +2,7 @@
 
 ### Requirement: A store-mode corpus read lists an owned folder only when its cached listing is stale
 
-In store mode, while the listing cache is on for the vault, a corpus read SHALL NOT list a folder that the store owns by the ownership rule unless that folder's cached listing is stale. The read SHALL stat every owned folder that it reaches, and SHALL list every folder that the store does not own, the collection layers included.
+A corpus read is a read through `corpus_paths` or `corpus_sources`, or one of the two census walks that prove a cached corpus current. In store mode, while the listing cache is on for the vault, a corpus read SHALL NOT list a folder that the store owns by the ownership rule unless that folder's cached listing is stale. The read SHALL stat every owned folder that it reaches, and SHALL list every folder that the store does not own, the collection layers included.
 
 #### Scenario: A repeated find lists no owned folder
 
@@ -26,9 +26,14 @@ In store mode, while the listing cache is on for the vault, a corpus read SHALL 
 - **WHEN** a folder changes twice within one tick of its filesystem's timestamp, the first change before a read lists it and the second after
 - **THEN** the next corpus read lists the folder again and returns the second change
 
+#### Scenario: A direct walker caller still sees page files
+
+- **WHEN** a corpus read has filled the cache and a caller of `walk_vault_md` that is not a corpus read walks the same store-mode vault
+- **THEN** that caller lists every folder as today and yields the page files
+
 ### Requirement: A cached listing is stale when its key moves or it is racy
 
-A cached listing SHALL be stale when the folder's device, inode or modification time differs from its key, or when the folder reports no inode. A cached listing SHALL also be stale when the folder's modification time lay within the racy window of the moment that it was listed. The racy window SHALL be the coarsest timestamp resolution of a filesystem that the service supports.
+A cached listing SHALL be stale when the folder's device, inode, modification time or change time differs from its key, or when the folder reports no inode. A cached listing SHALL also be stale when the folder's modification or change time lay within the racy window of the moment that it was listed. The racy window SHALL be one constant that covers the coarsest timestamp resolution of a filesystem that the service supports.
 
 #### Scenario: A replaced folder is listed again
 
@@ -38,7 +43,12 @@ A cached listing SHALL be stale when the folder's device, inode or modification 
 
 ### Requirement: The listing cache keeps every entry that a caller judges
 
-The listing cache SHALL keep, for each owned folder, the name and kind of every entry that `os.scandir` reports, except a Markdown-named entry whose path the ownership rule makes a page. Each caller's entry rule SHALL judge every cached entry as it judges a listed one, with a fresh `lstat` of each folder entry and of each file entry that its name rule admits. When the fresh `lstat` and the cached kind disagree, the `lstat` SHALL decide.
+The listing cache SHALL keep, for each owned folder, the name and listed kind of each folder, link, reparse point, entry of unknown kind and non-page Markdown file, and a digest of every listed name. Each caller's entry rule SHALL judge every cached entry as it judges a listed one, with a fresh `lstat` of each folder entry and of each file entry that its name rule admits. When the fresh `lstat` and the cached kind disagree, the `lstat` SHALL decide.
+
+#### Scenario: Pages and plain files are not held
+
+- **WHEN** a corpus read lists an owned folder that holds pages, a non-Markdown attachment and a dot-named Markdown file
+- **THEN** the cache holds the dot-named Markdown file and the folder's name digest, and neither the pages nor the attachment
 
 #### Scenario: Dot-named entries and part folders are read
 
@@ -76,7 +86,7 @@ A store-mode corpus read SHALL reach a folder only from its parent's entries, ju
 
 ### Requirement: The cache's memory is bounded
 
-The listing cache SHALL live in the process that reads. Each vault's cache SHALL hold at most a configured number of entries and SHALL evict the least recently used folder past it. A process that serves many vaults SHALL also cap the entries of all vaults together and evict the least recently read vault whole. An evicted folder SHALL be listed at its next read.
+The listing cache SHALL live in the process that reads. Each vault's corpus listings SHALL hold at most a configured number of folders and kept entries, and SHALL evict the least recently used folder past it. The cache SHALL hold the listings of at most a fixed number of vaults per process and evict the least recently used vault whole. An evicted folder SHALL be listed at its next read.
 
 #### Scenario: Eviction costs a listing, not a wrong answer
 
@@ -122,6 +132,12 @@ Every corpus walk SHALL refuse a symlinked or junction folder, a symlinked file,
 
 - **WHEN** a folder below the managed root is a junction on Windows
 - **THEN** every corpus walk refuses it, on each supported Python version
+
+#### Scenario: The sweep keeps stored pages below a junction
+
+- **WHEN** a folder below the managed root of a store-mode vault becomes a junction on Windows, on each supported Python version
+- **THEN** the sweep's owned walk and the relayout inventory skip it and report it as a junction
+- **AND** the sweep keeps the stored pages below it
 
 ### Requirement: Each corpus walk keeps its own name rule
 

@@ -76,6 +76,20 @@ When a stored item that holds a class is removed, the store SHALL keep its class
 - **WHEN** the owner deletes a page whose label names no registered class, and a note cites it
 - **THEN** the note keeps the unknown marker after the recheck and stays withheld from filtering callers under a class policy
 
+### Requirement: The owner assesses a retired name whose classes are unknown
+
+`memory_settings` SHALL list, for the owner alone, each retired name that holds the unknown marker and the number of items that take classes from it. The owner SHALL be able to set the classes of a listed name there. The store SHALL replace only the marker, SHALL give the assessed classes to the name's citers before a recheck lifts the marker, and SHALL refuse the change from any other caller.
+
+#### Scenario: The owner assesses a removed page's name
+
+- **WHEN** the owner deletes a page whose label names no registered class, a later note cites its title, and the owner sets the classes of that name in `memory_settings`
+- **THEN** `memory_settings` listed the name with its citers before the change, and after the recheck the note holds exactly the assessed classes
+
+#### Scenario: A restricted caller assesses a retired name
+
+- **WHEN** a caller from whom a class policy withholds anything sets the classes of a listed retired name
+- **THEN** the change refuses by name, and the name's citers keep the unknown marker
+
 ### Requirement: Lineage follows every change
 
 A page derivation SHALL update the lineage of each page it derives, refreshes or removes in its own transaction. It SHALL give a new class to every transitive citer in that transaction. A database trigger SHALL record lineage debt in the Records item transaction when the write changes a value that the row's lineage reads. The store thread SHALL derive the pending lineage. At every committed snapshot, every citer SHALL hold every class its target holds.
@@ -133,6 +147,11 @@ Under a class policy, the store SHALL check a restricted row write against deriv
 
 - **WHEN** a restricted caller writes to a collection that holds a row whose classes are unknown, and whose known classes would not withhold it
 - **THEN** the write refuses at once with a non-retryable error that says rows of the collection come from sources the store cannot assess and names the owner's repair, and every restricted write to that collection refuses the same way until the owner repairs or retracts the row
+
+#### Scenario: A running import meets a row with unknown classes
+
+- **WHEN** the collection of a restricted caller's running import gains a row whose classes are unknown
+- **THEN** the job pauses with that error's code and repair, its continuation refuses the same way, and the same continuation resumes the job once the owner repairs or retracts the row
 
 #### Scenario: A store that has yet to create its lineage tables
 

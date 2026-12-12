@@ -75,6 +75,10 @@ _CLASS_SETTINGS: dict[str, str] = {klass: name for name, (klass, _m) in _ENVELOP
 #: The setting names `change` and `reset` accept.
 SETTING_NAMES: tuple[str, ...] = ("involvement", "notices", *_ENVELOPE_SETTINGS)
 
+#: The change that sets the classes of the names that the owner's lineage view lists under the same key
+#: (`sensitivity_lineage.assess_retired`). It acts on store data and has no default, so `reset` does not take it.
+LINEAGE_CHANGE = "sensitivity_lineage"
+
 _REVISION = re.compile(r"(?:missing|[0-9a-f]{64})\Z")
 
 #: What each MCP session was last shown — a fingerprint of all setting values
@@ -459,12 +463,28 @@ def _apply_change(vault_root: Path, change: dict[str, Any], context: str | None,
                     "INVALID_SETTINGS_ARGUMENTS",
                     f"{name} is one of {list(envelope.RANGES[klass])}.",
                 )
+        elif name == LINEAGE_CHANGE:
+            if not isinstance(value, dict) or not value or not all(isinstance(key, str) for key in value):
+                raise OpError(
+                    "INVALID_SETTINGS_ARGUMENTS",
+                    f'{LINEAGE_CHANGE} sets the classes of names that it lists, such as '
+                    f'{{"{LINEAGE_CHANGE}": {{"<name>": ["<class>"]}}}}; an empty list means none.',
+                )
         else:
             raise OpError(
                 "INVALID_SETTINGS_ARGUMENTS",
-                f"unknown setting {name!r}. Settings are {list(SETTING_NAMES)}.",
+                f"unknown setting {name!r}. Settings are {[*SETTING_NAMES, LINEAGE_CHANGE]}.",
             )
 
+    if LINEAGE_CHANGE in change:
+        # First: the store checks the names and the caller, and its refusal must leave the other settings unwritten.
+        from . import sensitivity_classes
+        from .vault_store import sensitivity_lineage
+
+        try:
+            sensitivity_lineage.assess_retired(vault_root, change[LINEAGE_CHANGE])
+        except sensitivity_classes.SensitivityError as error:
+            raise OpError(error.code, error.reason) from error
     for name, value in change.items():
         if name == "involvement":
             revision = prominence_preferences.inspect(vault_root)["revision"]
@@ -483,6 +503,8 @@ def _apply_change(vault_root: Path, change: dict[str, Any], context: str | None,
                         "INVALID_SETTINGS_ARGUMENTS",
                         f"the notice change was refused ({str(error).split(':', 1)[0]}).",
                     ) from error
+        elif name == LINEAGE_CHANGE:
+            continue
         else:
             klass, _meanings = _ENVELOPE_SETTINGS[name]
             try:

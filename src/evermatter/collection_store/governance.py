@@ -457,14 +457,15 @@ class RowsUnproven(RowRefusal):
 class RowsUnassessed(RowRefusal):
     """Rows whose proven classes are unknown: no tick changes them, so a retry never helps."""
 
+    CODE = "ROW_SOURCES_UNKNOWN"
+    REASON = ("rows in this collection come from sources whose sensitivity the store cannot assess, so their classes "
+              "are unknown and a caller with sensitivity limits cannot write here")
+    REPAIR = ("ask the owner to run this write, or to fix or retract the unreadable items, or to assess the names "
+              "of removed ones, that memory settings lists under sensitivity_lineage")
+
     def outcome(self) -> Exception:
         return collections.CollectionError(
-            "ROW_SOURCES_UNKNOWN",
-            "rows in this collection come from sources whose sensitivity the store cannot assess, so their classes "
-            "are unknown and a caller with sensitivity limits cannot write here; the owner can run this write, or "
-            "fix or retract the items that memory settings lists as unreadable",
-            {"at": "collection", "repair": "ask the owner to run this write, or to fix or retract the items that "
-             "memory settings lists under sensitivity_lineage as unreadable", "retryable": False},
+            self.CODE, f"{self.REASON}; {self.REPAIR}", {"at": "collection", "repair": self.REPAIR, "retryable": False},
         )
 
 

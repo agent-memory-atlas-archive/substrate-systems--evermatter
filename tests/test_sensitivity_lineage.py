@@ -1293,3 +1293,102 @@ def test_a_fenced_write_retries_while_the_store_has_yet_to_create_its_lineage_ta
     with request_scope(recorder), pytest.raises(OpError) as refused:
         writer.append_record(CID, item={"title": "Tide table"}, item_key=TIDES_KEY, why="capture")
     assert (refused.value.code, refused.value.details["status"]) == ("COLLECTION_STORE_BUSY", "retryable")
+
+
+def test_a_removed_page_whose_label_cannot_be_read_is_listed_and_only_the_owner_can_assess_its_name(served, writer):  # noqa: F811
+    """Defect: once a page whose label cannot be read is deleted, every later note that cites its title is withheld
+    for good. The owner's settings list nothing to fix, and no call can change what the removed name holds."""
+    from evermatter.cli_ops import OpError
+
+    restrict_external(served, HEALTH)
+    odd = "Knowledge Base/Notes/Odd Label.md"
+    commit(writer, {
+        odd: note("title: Odd Label\ntype: note\nsensitivity: [not-a-registered-class]\n"),
+        SUMMARY: note('title: Visit Summary\ntype: note\nsources: ["[[Odd Label]]"]\n'),
+        OPEN: note("title: Harbour Walk\ntype: note\n"),
+    })
+    write.commit(writer, write.StoreChange(write.Origin.GOVERNED, "delete", deletes=(write.PageDelete(odd),)))
+    later = "Knowledge Base/Notes/Later Note.md"
+    commit(writer, {
+        "Knowledge Base/Notes/Odd Label Rewritten.md": note("title: Odd Label\ntype: note\n"),
+        later: note('title: Later Note\ntype: note\nsources: ["[[Odd Label]]"]\n'),
+    })
+    settle_lineage(served, writer)
+    assert withheld_from_external(served, [SUMMARY, later, OPEN]) == {SUMMARY, later}
+
+    with request_scope(OWNER):
+        view = sensitivity_lineage.owner_view(served)
+    assert {"name": "odd label", "citers": 2} in view.get("retired_unreadable_name_items", [])
+
+    # A caller with limits may not decide what the removed page held: an empty list would release its citers.
+    assessment = {"sensitivity_lineage": {"odd label": ["health"]}}
+    with request_scope(EXTERNAL), pytest.raises(OpError) as refused:
+        memory_settings.op_memory_settings(served, change=assessment)
+    assert refused.value.code == sensitivity_classes.REMOVAL_CODE
+    settle_lineage(served, writer)
+    assert classes(served, later) == (sensitivity_classes.UNKNOWN,)
+
+    with request_scope(OWNER):
+        memory_settings.op_memory_settings(served, change=assessment)
+    settle_lineage(served, writer)
+    assert classes(served, SUMMARY) == classes(served, later) == ("health",)
+    with request_scope(OWNER):
+        assert sensitivity_lineage.owner_view(served)["inheriting_unreadable"] == 0
+    reads_as_fresh(served)
+
+
+def test_a_fenced_import_that_meets_a_row_with_unknown_sources_pauses_by_name(served, writer, tmp_path, monkeypatch):  # noqa: F811
+    """Defect: a fenced import whose collection gains a row with unknown sources pauses as "the login or access
+    ended", and its continuation answers with a retryable refusal, so the person retries a job that only the
+    owner can unblock."""
+    from test_collection_store_writer import CID
+
+    from evermatter import auth_sessions, structured_collections
+    from evermatter.cli_ops import OpError
+    from evermatter.collection_store import importer
+    from evermatter.record_memory import record_memory
+
+    restrict_external(served, HEALTH)
+    recorder = fenced_recorder(served, tmp_path, monkeypatch)
+    # The fenced principal has no login of its own; the job's login check is not under test here.
+    monkeypatch.setattr(auth_sessions, "origin_login_state_sync",
+                        lambda _who, *, require_owner=False: auth_sessions.OriginLogin.VALID)
+    tides = "Knowledge Base/Sources/Harbour Tides.md"
+    scan = "Knowledge Base/Sources/Clinic Scan.md"
+    commit(writer, {
+        tides: note(f"title: Harbour Tides\ntype: source\nexomem_id: {memory_refs.new_id()}\n", TIDES),
+        # A legacy Source has readable bytes but no identity with which to bind its incarnation.
+        scan: note("title: Clinic Scan\ntype: source\n"),
+    })
+    settle_lineage(served, writer)
+
+    def ask(**body):
+        with request_scope(recorder):
+            return record_memory(served, "import", collection=CID, import_request=body)
+
+    job = ask(mode="start", source_ref=tides, format="markdown-table", mapping={
+        "table": 0, "fields": {"title": "Title", "count": {"from": "Count", "type": "integer"}}, "on_invalid": "skip",
+        "coverage": {name: {"classification": None} for name in ("Title", "Count")}})
+    with request_scope(OWNER):
+        unassessed = writer.append_record(CID, item={"title": "Unassessed follow-up"}, item_key=FOLLOW_UP,
+                                          sources=(scan,), why="capture")
+    settle_lineage(served, writer)
+    importer.run_jobs(served)
+    paused = ask(mode="status", continuation=job["continuation"])
+    assert (paused["state"], paused["reason"], (paused["error"] or {}).get("code")) == (
+        "partial", "authority_lost", "ROW_SOURCES_UNKNOWN")
+    assert "owner" in paused["message"]
+    with pytest.raises((OpError, structured_collections.CollectionError)) as refused:
+        ask(mode="start", continuation=job["continuation"])
+    assert (refused.value.code, (refused.value.details or {}).get("retryable")) == ("ROW_SOURCES_UNKNOWN", False)
+
+    # The owner repairs the row by dropping the Source it cannot assess, and the same continuation resumes the job.
+    with request_scope(OWNER):
+        writer.update_record(CID, item_key=FOLLOW_UP, changes={"title": "Assessed follow-up"}, why="correct",
+                             expected_item_version=unassessed["after_item_hash"],
+                             expected_container_hash=owner_guards(writer, CID)["expected_container_hash"])
+    settle_lineage(served, writer)
+    assert ask(mode="start", continuation=job["continuation"])["state"] == "running"
+    importer.run_jobs(served)
+    done = ask(mode="status", continuation=job["continuation"])
+    assert (done["state"], done["error"]) == ("complete", None)

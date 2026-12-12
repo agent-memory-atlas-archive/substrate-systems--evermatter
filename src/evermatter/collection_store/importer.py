@@ -142,6 +142,8 @@ _START = {"row": 0, "byte": 0, "state": {}}
 _RESUMABLE = ("authority_lost", "time_cap")
 _SESSION_STORE = "IMPORT_SESSION_STORE_UNAVAILABLE"
 _LINEAGE_PENDING = "IMPORT_LINEAGE_PENDING"
+#: A batch's outcome, and a fresh check's verdict, when rows of the job's collection have unknown classes.
+_UNASSESSED = "rows_unassessed"
 _INVALID_VALUE = "IMPORT_VALUE_INVALID"
 # Fixed writer/store protocol refusals a later tick outlives; other batch errors fail the job.
 STORE_STATE = writer_lease.TRANSIENT_WRITER_CODES | frozenset(
@@ -455,6 +457,14 @@ def _ordered_location_keys(writer, manifest, request: _Request) -> list[str]:
 
 class _Lost(Exception):
     """Authority, source release or lineage no longer holds; the batch must not commit."""
+
+
+class _RowsUnassessed(_Lost):
+    """Rows of the job's collection have unknown classes, so the bound principal cannot write there until the owner
+    repairs or retracts them; the batch must not commit (derive-sensitivity-lineage D4).
+
+    A durable pause, as for any lost authority, since no tick lifts it; the job records the cause and its repair.
+    """
 
 
 class _Unreadable(Exception):
@@ -2695,17 +2705,24 @@ _WINDOW, _SESSION = "window", "authorization_session"
 
 
 def _message(
-    state: str, reason: str | None, deadline: tuple[int, str] | None, blocked: str | None = None
+    state: str, reason: str | None, deadline: tuple[int, str] | None, code: str | None = None
 ) -> str | None:
-    """What an agent repeats to the person: a running job without a deadline, and each pause the job's own limits cause."""
+    """What an agent repeats to the person: a running job without a deadline, and each pause the job's own limits cause.
+
+    `code` is the code of the pause's recorded error, if any.
+    """
     if state == "running" and deadline is None:
         return "This import runs until it finishes, while the login that started it stays valid."
+    if reason == "authority_lost" and code == governance.RowsUnassessed.CODE:
+        return (f"Rows already in this collection have unknown sensitivity classes, so this login cannot add rows "
+                f"there. To resume, {governance.RowsUnassessed.REPAIR}; then a continuation resumes it from the same "
+                "row.")
     if reason == "authority_lost":
         return (
             "The login or access that started this import ended. A continuation from a current login "
             "resumes it from the same row."
         )
-    if reason == "store_unavailable" and blocked == _LINEAGE_PENDING:
+    if reason == "store_unavailable" and code == _LINEAGE_PENDING:
         return (
             "The store is still deciding which rows of this collection inherit a sensitivity class. "
             "The import resumes on its own once it has."
@@ -2775,9 +2792,12 @@ def _status(writer, job: _Job, mode: str, **extra: Any) -> dict[str, Any]:
     elif state == "running" and _deadline_passed(job):
         state, reason = "partial", "time_cap"
     elif state == "running":
-        checked["authority"] = _verdict(writer, job)
-        if checked["authority"] == "lost":
+        verdict = _verdict(writer, job)
+        checked["authority"] = "lost" if verdict == _UNASSESSED else verdict
+        if verdict == "lost":
             state, reason = "partial", "authority_lost"
+        elif verdict == _UNASSESSED:
+            state, reason, error = "partial", "authority_lost", _unassessed(checkpoint)
     bound = job.binding["source"]
     position = {"row": checkpoint["row"], "byte": checkpoint["byte"]}
     exported = {}
@@ -2785,7 +2805,7 @@ def _status(writer, job: _Job, mode: str, **extra: Any) -> dict[str, Any]:
         position.update(member=checkpoint["member"], member_row=checkpoint["member_row"])
     if "members" in bound:
         exported["members"] = {"selected": len(bound["members"]["sha256"]), **progress["members"]}
-    message = _message(state, reason, deadline, blocked)
+    message = _message(state, reason, deadline, (error or {}).get("code"))
     total = bound["members"]["bytes"] if "members" in bound else bound["bytes"]
     if deadline:
         limit = {"expires_at": _iso(deadline[0])}
@@ -2896,7 +2916,8 @@ def _grant(writer, job: _Job, operation) -> None:
     (``_holds``) and release of the exact bound source digest. A session store that
     cannot be read raises ``_Unreadable``, and collection rows that wait for their
     lineage proof raise ``_LineagePending``, each only after every other check, so a
-    definite loss is never reported as a wait.
+    definite loss is never reported as a wait. Rows with unknown classes raise
+    ``_RowsUnassessed`` after the other losses, which name the more basic repair.
     """
     bound = job.binding
     login = auth_sessions.origin_login_state_sync(job.principal())
@@ -2911,11 +2932,13 @@ def _grant(writer, job: _Job, operation) -> None:
         raise _Lost
     if not _owns(operation.who, job):
         raise _Lost
-    pending = False
+    pending = unassessed = False
     try:
         operation.require_collection(job.collection_id, complete=True)
     except governance.RowsUnproven:
         pending = True
+    except governance.RowsUnassessed:
+        unassessed = True
     except collections.CollectionError as error:
         raise _Lost from error
     if operation.failed or not _holds(
@@ -2925,6 +2948,8 @@ def _grant(writer, job: _Job, operation) -> None:
     source = bound["source"]
     if not operation.allows_file(source["ref"], content_sha256=_content_proof(source)):
         raise _Lost
+    if unassessed:
+        raise _RowsUnassessed
     if login is auth_sessions.OriginLogin.UNREADABLE:
         raise _Unreadable
     if pending:
@@ -2963,7 +2988,7 @@ def _authorize(writer, job: _Job, *, prove: bool) -> Source:
 
 
 def _verdict(writer, job: _Job) -> str:
-    """What a fresh check finds for a durably running job: current, unverified or lost.
+    """What a fresh check finds for a durably running job: current, unverified, lost, or ``_UNASSESSED``.
 
     A restarted host knows only the durable row; status reports this instead, so
     it never shows a bare running that the first tick turns into a pause.
@@ -2981,6 +3006,8 @@ def _verdict(writer, job: _Job) -> str:
         if proof is None:
             return "unverified"
         proof.guard.recheck(writer.root)
+    except _RowsUnassessed:
+        return _UNASSESSED
     except (_Lost, vault.PathGuardError):
         return "lost"
     except (_Unreadable, _LineagePending):
@@ -3630,7 +3657,7 @@ _TRACED_JOBS = 64
 _traced: dict[str, None] = {}
 
 
-def _pause(root: Path, writer, job: _Job, reason: str) -> str:
+def _pause(root: Path, writer, job: _Job, reason: str, error: dict | None = None) -> str:
     """Record ``_step``'s pause, or defer it to the next tick when the record fails.
 
     A pause that could not be written is not a failed job: the job stays running,
@@ -3640,7 +3667,7 @@ def _pause(root: Path, writer, job: _Job, reason: str) -> str:
     traceback, and later ticks stay one line.
     """
     try:
-        return _settle(root, writer, job, "partial", reason)
+        return _settle(root, writer, job, "partial", reason, error)
     except Exception as error:  # noqa: BLE001 - never escalated to a job failure
         code = getattr(error, "code", None)
         # Any refusal that carries a code is an expected state, the store's BUSY OpError included.
@@ -3657,13 +3684,22 @@ def _pause(root: Path, writer, job: _Job, reason: str) -> str:
         return "deferred"
 
 
-def _authorized_now(writer, job: _Job) -> bool:
+def _lost_now(writer, job: _Job) -> str | None:
+    """The batch outcome when the job's authority no longer holds, else None."""
     try:
         with _snapshot(writer):
             _authorize(writer, job, prove=False)
-        return True
+        return None
+    except _RowsUnassessed:
+        return _UNASSESSED
     except _Lost:
-        return False
+        return "authority_lost"
+
+
+def _unassessed(checkpoint: dict) -> dict[str, Any]:
+    """The error that a pause for rows with unknown classes records: the status names its repair by the code."""
+    return {"code": governance.RowsUnassessed.CODE, "at": "collection", "row": checkpoint["row"],
+            "byte": checkpoint["byte"]}
 
 
 @dataclass(frozen=True, slots=True)
@@ -3820,6 +3856,8 @@ def _step(root: Path, writer, job_id: str) -> str:
             outcome = _batch(root, writer, job)
         finally:
             _between(writer, job.id)
+    if outcome == _UNASSESSED:
+        return _pause(root, writer, job, "authority_lost", _unassessed(job.checkpoint))
     if outcome == "authority_lost":
         # An expired authorization session is the only deadline that also fails a batch's grant
         # check; a run window that closed mid-batch keeps the reason at the authority actually lost.
@@ -3840,7 +3878,7 @@ def _step(root: Path, writer, job_id: str) -> str:
 
 
 def _batch(root: Path, writer, job: _Job) -> str:
-    """One batch as the bound principal: ``batch``, ``paused`` (a stop) or ``authority_lost``."""
+    """One batch as the bound principal: ``batch``, ``paused`` (a stop), ``authority_lost`` or ``_UNASSESSED``."""
     from .preview import _mutate
 
     _phase(writer, job, "reading")
@@ -3873,6 +3911,8 @@ def _batch(root: Path, writer, job: _Job) -> str:
                 batch = _next_batch(
                     reader, plan, [], order, deadline=time.monotonic() + BATCH_SECONDS, cells=cells)
         batch.columns = None if cells is None else cells.report()
+    except _RowsUnassessed:
+        return _UNASSESSED
     except (_Lost, OSError, vault.PathGuardError):
         return "authority_lost"
     sequence = job.checkpoint["batch"]
@@ -3904,11 +3944,13 @@ def _batch(root: Path, writer, job: _Job) -> str:
         )
         _timed(writer, job.id, batch, held, mutation_lock.last_mutation_timing(boundary))
         return "batch"
+    except _RowsUnassessed:
+        return _UNASSESSED
     except _Lost:
         return "authority_lost"
     except (collections.CollectionError, vault.PathGuardError):
-        if not _authorized_now(writer, job):
-            return "authority_lost"
+        if (lost := _lost_now(writer, job)) is not None:
+            return lost
         raise
 
 
@@ -4480,7 +4522,7 @@ def _continue(root: Path, writer, collection: str, request: _Request) -> dict[st
     """
     with writer.read_snapshot():
         job = _visible(writer, collection, request.job_id)
-        lapsed = job.state == "running" and (_deadline_passed(job) or _verdict(writer, job) == "lost")
+        lapsed = job.state == "running" and (_deadline_passed(job) or _verdict(writer, job) in ("lost", _UNASSESSED))
     if job.state == "running" and not lapsed:
         return _status(writer, job, "start")
     if not (lapsed or (job.state == "partial" and job.reason in _RESUMABLE)):
@@ -4499,6 +4541,9 @@ def _continue(root: Path, writer, collection: str, request: _Request) -> dict[st
     try:
         with _snapshot(writer):
             _authorize(writer, job, prove=True)
+    except _RowsUnassessed:
+        unassessed = governance.RowsUnassessed
+        _refuse(unassessed.CODE, unassessed.REASON, at="import_request.continuation", repair=unassessed.REPAIR)
     except _Lost:
         _refuse(
             "IMPORT_AUTHORITY_UNAVAILABLE",
@@ -4526,7 +4571,9 @@ def _continue(root: Path, writer, collection: str, request: _Request) -> dict[st
     with writer._mutation():
         now = _now()
         cursor = writer._execute(
+            # A resumed job keeps no error from its pause (`_unassessed`).
             "UPDATE import_jobs SET binding_json=?,state='running',reason=NULL,window_started=?,window_expires=?,"
+            "progress_json=json_set(progress_json,'$.error',json('null')),"
             "updated_at=? WHERE job_id=? AND state IN ('partial','running')",
             (_json(job.binding), now, now + JOB_WINDOW_SECONDS, _stamp(), job.id),
         )

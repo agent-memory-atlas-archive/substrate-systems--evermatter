@@ -32,9 +32,10 @@
 
 - [x] 5.1 Refuse a non-owner removal of a class label under a class policy.
 - [x] 5.2 Report lineage state in `memory_settings`, `store-mode status`, `doctor` and `explain`, and correct the classification disclosure.
+- [x] 5.3 List each retired name that holds the unknown marker in `memory_settings`, and let the owner alone assess its classes there.
 
 ## 6. Proof and delivery
 
 - [ ] 6.1 Add lineage layouts to the registered-read canary and equality runs, the lineage equality sequence, one canary per deciding route and the review cases.
-- [ ] 6.2 Add the class layouts to the hosted store-load drill and dispatch it once. Accept when every class cell meets its bar, including the canonical p99 hold bar for restricted class-hub row publications and the filtering-read p99 with 256 pages pending derivation.
+- [ ] 6.2 Add the class layouts to the hosted store-load drill and dispatch it once. Accept when every class cell meets its bar, including the canonical p99 hold bar for restricted class-hub row publications and the filtering-read p99 with 256 pages pending derivation. Measure how long filtering reads refuse after an owner change owes every row of a collection above 2,048 rows.
 - [ ] 6.3 Add a user note and the scaffold text. Review, merge, release and archive.

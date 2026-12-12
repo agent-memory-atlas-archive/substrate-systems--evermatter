@@ -880,9 +880,36 @@ def describe_refused(store, request):
     return error.value.as_public_dict()
 
 
-def test_sql_stays_off_by_default_before_activation(world, sql_config):
+def test_a_supported_personal_install_can_query_without_config(world, sql_config, monkeypatch):
+    monkeypatch.delenv("EVERMATTER_CLOUD_CELL", raising=False)
+    monkeypatch.delenv("EVERMATTER_HOSTED_CELL", raising=False)
     sql_config.unlink()
-    assert refused(world, "SELECT 1")["code"] == "QUERY_UNAVAILABLE"
+    if not sql_worker.ENFORCES_LIMITS:
+        assert refused(world, "SELECT 1")["code"] == "QUERY_UNAVAILABLE"
+        return
+    assert sql(world, "SELECT 1")["rows"] == [[1]]
+    sql_config.write_text('{"collections": {}}')
+    assert sql(world, "SELECT 1")["rows"] == [[1]]
+
+
+@pytest.mark.parametrize("cell", ["EVERMATTER_CLOUD_CELL", "EVERMATTER_HOSTED_CELL"])
+def test_a_managed_cell_requires_explicit_sql_opt_in(sql_config, monkeypatch, cell):
+    monkeypatch.setenv(cell, "1")
+    assert governed_sql.setting()["on"] is True
+    sql_config.unlink()
+    assert governed_sql.setting()["default"] == "off"
+    assert governed_sql.availability_error().code == "QUERY_UNAVAILABLE"
+
+
+@pytest.mark.parametrize("feature", ["limits", "strict_names"])
+def test_a_missing_runtime_guarantee_keeps_the_default_off(sql_config, monkeypatch, feature):
+    sql_config.unlink()
+    if feature == "limits":
+        monkeypatch.setattr(sql_worker, "ENFORCES_LIMITS", False)
+    else:
+        monkeypatch.setattr(sql_policy, "STRICT_NAMES", False)
+    assert governed_sql.setting()["on"] is False
+    assert governed_sql.setting()["default"] == "off"
 
 
 @pytest.mark.parametrize("enforced", [False, True])

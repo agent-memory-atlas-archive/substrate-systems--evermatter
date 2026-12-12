@@ -242,7 +242,24 @@ Paged `describe` SHALL build only listed relations within the read cap. It SHALL
 
 ### Requirement: The SQL mode can be turned off
 
-The setting `collections.sql_queries` SHALL turn the SQL mode off. With the setting off, a request with `sql` or `describe` SHALL return `QUERY_UNAVAILABLE`, naming the setting and how to turn it on. The setting SHALL default to off until the real-model agent check passes and a hard time bound is released and verified on the installed release (requirement "A hard time bound gates the default").
+The owner SHALL be able to disable SQL with `collections.sql_queries`. When disabled, `sql` and `describe` SHALL return `QUERY_UNAVAILABLE` with the setting and how to enable it.
+
+After the agent and hard time bound checks pass, SQL SHALL default to on only for personal installs with strict SQLite names and verified worker memory and file size limits.
+
+#### Scenario: Managed defaults
+
+- **WHEN** Cloud or Hosted runs without an explicit SQL opt-in
+- **THEN** the service keeps SQL off
+
+#### Scenario: Local default
+
+- **WHEN** a supported personal installation has no SQL setting and the installed checks have passed
+- **THEN** the caller can run a governed SQL query without configuring the mode
+
+#### Scenario: Unreadable settings
+
+- **WHEN** the configuration is invalid, unreadable or a symbolic link with no target
+- **THEN** SQL stays off and the JSON grammar still works
 
 #### Scenario: Turned off
 

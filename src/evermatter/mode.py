@@ -165,11 +165,21 @@ def config_path() -> Path:
 
 def read_config() -> dict:
     """Parsed config dict; `{}` when missing or corrupt. Never raises."""
+    return read_config_if_valid() or {}
+
+
+def read_config_if_valid() -> dict | None:
+    """Return an empty object for a new installation and None for an unreadable configuration."""
     try:
-        data = json.loads(config_path().read_text("utf-8"))
-    except Exception:  # noqa: BLE001 — missing/corrupt config must degrade to default
-        return {}
-    return data if isinstance(data, dict) else {}
+        path = config_path()
+        try:
+            data = json.loads(path.read_text("utf-8"))
+        except FileNotFoundError:
+            # A missing symlink target can hide an explicit opt-out.
+            return None if path.is_symlink() else {}
+    except Exception:  # noqa: BLE001 — callers must still work when the machine config cannot be read
+        return None
+    return data if isinstance(data, dict) else None
 
 
 def int_setting(name: str, default: int) -> int:

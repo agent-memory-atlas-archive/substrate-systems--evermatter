@@ -20,7 +20,7 @@ from collections.abc import Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
 
-from .. import capabilities, mode, vault
+from .. import capabilities, cloud_cell, mode, vault
 from .. import structured_collections as collections
 from ..collection_store import capability, derived_rows, field_admission, ownership
 from ..collection_store import connection as store_connection
@@ -30,7 +30,6 @@ from .route import Refusal
 from .runtime import MAX_RESULT_BYTES, Deadline, QueryError, QueryLimits, wire_bytes
 from .sql_copy import Column, Need, Relation
 
-#: The setting that turns the SQL mode on; it stays off until the machine's owner sets it.
 SETTING = "collections.sql_queries"
 _SECTION, _KEY = SETTING.split(".")
 #: The rows one reply returns at most: a JSON grammar row page's bound, as the byte cap is the query route's.
@@ -53,10 +52,21 @@ WHEN = ("Use SQL for joins, computed values, windows and set operations. Use the
         "saved views and telling a null from a missing field.")
 
 
+def _default_enabled() -> bool:
+    return sql_policy.STRICT_NAMES and sql_worker.ENFORCES_LIMITS and cloud_cell.store_identity()["kind"] == "personal"
+
+
 def enabled() -> bool:
-    """Whether the machine's owner turned the SQL mode on: ``{"collections": {"sql_queries": true}}``."""
-    section = mode.read_config().get(_SECTION)
-    value = section.get(_KEY) if isinstance(section, dict) else None
+    """Honor the owner's choice, including an opt-out that a damaged config could hide."""
+    config = mode.read_config_if_valid()
+    if config is None:
+        return False
+    section = config.get(_SECTION, {})
+    if not isinstance(section, dict):
+        return False
+    if _KEY not in section:
+        return _default_enabled()
+    value = section[_KEY]
     return value is True or value == "on"
 
 
@@ -64,7 +74,7 @@ def setting() -> dict:
     """The SQL mode's setting as the contract states it: its name, its state and how to turn it on."""
     warning = ("" if sql_worker.ENFORCES_LIMITS else
                " This platform lacks verified resource limits. One SQL statement can exhaust the service's memory.")
-    return {"name": SETTING, "on": enabled(), "default": "off",
+    return {"name": SETTING, "on": enabled(), "default": "on" if _default_enabled() else "off",
             "turn_on": f"The machine's owner sets {json.dumps({_SECTION: {_KEY: True}})} in this machine's "
                        f"Evermatter config file.{warning}"}
 

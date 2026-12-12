@@ -255,7 +255,9 @@ The generic skill's Records reference gains a short passage on when to use SQL. 
 
 `query_records` takes the statement as `options.query = {"version": 1, "sql": …}`, without `collection`. A request that also gives `collection` or another query-shaping key or argument is refused with `QUERY_ARGUMENT_CONFLICT`. The refusal says that the statement names its own relations.
 
-The setting `collections.sql_queries` turns the SQL mode off. When it is off, a `sql` key returns `QUERY_UNAVAILABLE`, which names the setting and how to turn it on. It ships off, and a later change turns it on after the real-model agent check passes and the hard time bound of task 6.1 is released and verified on the installed release (the parent's rule that capabilities stay default-off until their gates pass).
+The machine's owner can disable SQL with `collections.sql_queries`. When SQL is off, a `sql` key returns `QUERY_UNAVAILABLE` with the setting and how to enable it.
+
+After the installed checks pass, personal Linux installs enable SQL by default when SQLite enforces strict names and the worker enforces both resource limits. Cloud and Hosted keep SQL off unless the operator sets `collections.sql_queries` to true. A missing file uses the default. An unreadable or damaged file might contain an explicit opt-out, so it leaves SQL off. The JSON grammar remains available.
 
 The sandbox stays SQLite whatever engine holds the store, because it holds copies, so agent SQL keeps one dialect. A Postgres dialect would be a later change with its own governed relations, for example security-barrier views under a role that may only SELECT.
 

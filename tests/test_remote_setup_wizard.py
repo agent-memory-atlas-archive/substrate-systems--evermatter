@@ -500,7 +500,7 @@ def test_invalid_or_mismatched_github_identity_fails_before_write(
     ("existing", "expected"),
     [
         ("EVERMATTER_WRITER_LEASE_TOKEN=writer-only\nEVERMATTER_WRITER_LEASE_URL=https://c\nEVERMATTER_WRITER_LEASE_VAULT_ID=main\nEVERMATTER_WRITER_LEASE_REPLICA_ID=replica-a\nEVERMATTER_OAUTH_STORAGE_URL=https://c\nEVERMATTER_OAUTH_STORAGE_NAMESPACE=main\n", "writer-only"),
-        ("EVERMATTER_OAUTH_STORAGE_TOKEN=oauth-only\nEVERMATTER_OAUTH_STORAGE_URL=http://127.0.0.1:80/\nEVERMATTER_WRITER_LEASE_URL=http://127.0.0.1\nEVERMATTER_WRITER_LEASE_VAULT_ID=main\nEVERMATTER_WRITER_LEASE_REPLICA_ID=replica-a\nEVERMATTER_OAUTH_STORAGE_NAMESPACE=main\n", "oauth-only"),
+        ("EVERMATTER_OAUTH_STORAGE_TOKEN=oauth-only\nEVERMATTER_OAUTH_STORAGE_URL=http://127.0.0.1:80/.\nEVERMATTER_WRITER_LEASE_URL=http://127.0.0.1\nEVERMATTER_WRITER_LEASE_VAULT_ID=main\nEVERMATTER_WRITER_LEASE_REPLICA_ID=replica-a\nEVERMATTER_OAUTH_STORAGE_NAMESPACE=main\n", "oauth-only"),
         ("EVERMATTER_WRITER_LEASE_URL=https://c\nEVERMATTER_WRITER_LEASE_VAULT_ID=main\nEVERMATTER_WRITER_LEASE_REPLICA_ID=replica-a\nEVERMATTER_OAUTH_STORAGE_URL=https://c\nEVERMATTER_OAUTH_STORAGE_NAMESPACE=main\n", None),
     ],
 )
@@ -522,14 +522,14 @@ def test_ha_setup_preserves_or_generates_one_matching_storage_credential(
     assert values["EVERMATTER_WRITER_LEASE_TOKEN"] not in output
 
 
-@pytest.mark.parametrize("storage", ["separate", ""])
-def test_split_storage_never_receives_the_local_lease_token(tmp_path: Path, storage: str) -> None:
+@pytest.mark.parametrize(("suffix", "storage"), [("", "separate"), ("", ""), ("?query", "separate"), ("#", "separate")])
+def test_split_storage_never_receives_the_local_lease_token(tmp_path: Path, suffix: str, storage: str) -> None:
     env_path = tmp_path / ".env"
     original = (
         "EVERMATTER_WRITER_LEASE_URL=http://127.0.0.1:8000\n"
         "EVERMATTER_WRITER_LEASE_VAULT_ID=main\n"
         "EVERMATTER_WRITER_LEASE_REPLICA_ID=local\n"
-        "EVERMATTER_OAUTH_STORAGE_URL=https://state.example.org\n"
+        f"EVERMATTER_OAUTH_STORAGE_URL=https://state.example.org{suffix}\n"
         "EVERMATTER_WRITER_LEASE_TOKEN=local-only\n"
         f"EVERMATTER_OAUTH_STORAGE_TOKEN={storage}\n"
     )
@@ -537,7 +537,7 @@ def test_split_storage_never_receives_the_local_lease_token(tmp_path: Path, stor
 
     code, _, _ = _run(env_path)
 
-    if not storage:
+    if suffix or not storage:
         assert code == 2
         assert env_path.read_text() == original
         return

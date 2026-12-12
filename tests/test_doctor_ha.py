@@ -160,10 +160,12 @@ def test_ha_profile_accepts_separate_storage_credentials(vault: Path, monkeypatc
     assert checks["ha.auth.credentials_match"].status == "pass"
 
 
+@pytest.mark.parametrize("suffix", ["", "/.", "/prefix/.."])
 def test_ha_profile_rejects_mismatched_storage_credentials(
-    vault: Path, monkeypatch: pytest.MonkeyPatch
+    vault: Path, monkeypatch: pytest.MonkeyPatch, suffix: str
 ) -> None:
     _set_ha_env(monkeypatch)
+    monkeypatch.setenv("EVERMATTER_OAUTH_STORAGE_URL", _COORDINATOR + suffix)
     monkeypatch.setenv("EVERMATTER_OAUTH_STORAGE_TOKEN", "different-secret")
 
     report = doctor_module.doctor(vault=str(vault), profile="ha")

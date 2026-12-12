@@ -502,7 +502,14 @@ def run_remote_setup(
                 f"{', '.join(missing_ha)}. No changes were written."
             )
             return 2
-        shared = doctor_module.shared_coordinator_endpoint(writer_url, storage_url)
+        try:
+            shared = doctor_module.shared_coordinator_endpoint(writer_url, storage_url)
+        except ValueError:
+            print_fn(
+                "setup --remote: use HTTP or HTTPS coordinator URLs with an optional path. "
+                "Remove user information, queries and fragments. No changes were written."
+            )
+            return 2
         storage_credential = _existing("EVERMATTER_OAUTH_STORAGE_TOKEN").strip()
         if not shared and not storage_credential:
             print_fn(

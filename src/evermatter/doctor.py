@@ -3511,21 +3511,27 @@ def shared_coordinator_endpoint(writer_url: str, storage_url: str) -> bool:
     from ipaddress import ip_address
     from urllib.parse import urlsplit
 
+    import httpx
+
     def endpoint(url: str):
-        parts = urlsplit(url.strip())
-        if parts.scheme not in {"http", "https"} or not parts.hostname or parts.username is not None:
+        base = url.strip()
+        parts = urlsplit(base)
+        if not parts.hostname or parts.username is not None or "?" in base or "#" in base:
+            raise ValueError("Expected a coordinator HTTP origin and optional path prefix")
+        # HTTPX normalises dot segments after the state client appends its route.
+        request = httpx.URL(f"{base.rstrip('/')}/v1/state")
+        if request.scheme not in {"http", "https"} or not request.host:
             raise ValueError("Expected a coordinator HTTP origin and optional path prefix")
         # Never resolve a hostname to share a credential. DNS can point distinct services at one address.
-        host = parts.hostname
+        host = request.host
         if ":" in host:
             host = str(ip_address(host))
-        port = parts.port if parts.port is not None else (443 if parts.scheme == "https" else 80)
-        return parts.scheme, host, port, parts.path.rstrip("/"), parts.query, parts.fragment
+        return request.scheme, host, request.port, request.raw_path
 
     try:
         return endpoint(writer_url) == endpoint(storage_url)
-    except ValueError:
-        return False
+    except httpx.InvalidURL as error:
+        raise ValueError("Invalid coordinator URL") from error
 
 
 def _check_ha_env() -> list[DoctorCheck]:
@@ -3596,10 +3602,17 @@ def _check_ha_env() -> list[DoctorCheck]:
         coordinator = os.environ.get("EVERMATTER_LEASE_COORDINATOR_TOKEN", "").strip()
         writer = os.environ.get("EVERMATTER_WRITER_LEASE_TOKEN", "").strip()
         storage = os.environ.get("EVERMATTER_OAUTH_STORAGE_TOKEN", "").strip()
-        shared = shared_coordinator_endpoint(
-            os.environ.get("EVERMATTER_WRITER_LEASE_URL", ""),
-            os.environ.get("EVERMATTER_OAUTH_STORAGE_URL", ""),
-        )
+        try:
+            shared = shared_coordinator_endpoint(
+                os.environ.get("EVERMATTER_WRITER_LEASE_URL", ""),
+                os.environ.get("EVERMATTER_OAUTH_STORAGE_URL", ""),
+            )
+        except ValueError:
+            checks.append(_check(
+                "ha.auth.endpoint", "fail", "A coordinator URL is invalid.",
+                "Use HTTP or HTTPS with an optional path. Remove user information, queries and fragments.",
+            ))
+            return checks
         credentials_match = bool(writer and storage and coordinator == writer and (not shared or storage == writer))
         checks.append(_check(
             "ha.auth.credentials_match",

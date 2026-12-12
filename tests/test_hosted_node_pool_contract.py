@@ -166,17 +166,18 @@ def test_site_hardens_every_node_first_then_runs_server_then_agents() -> None:
     # Every WireGuard key exists before any node lists its peers only when the
     # private-link play runs each task on every node: no serial.
     assert "serial" not in link
+    # The play checks the flannel backend on every node before any task
+    # changes a node: a node that cannot run the backend, or a stale checkout
+    # that would undo the backend or the certificate cap, then stops the run
+    # while every node still admits the backend K3s runs.
+    assert link["any_errors_fatal"] is True
     assert link["tasks"][0]["ansible.builtin.include_role"] == {
         "name": "k3s",
-        "tasks_from": "private_link.yml",
+        "tasks_from": "flannel_backend.yml",
     }
-    # The same play checks the flannel backend on every node before the next
-    # play changes a firewall: a node that cannot run the backend then stops
-    # the run while every node still admits the backend K3s runs.
-    assert link["any_errors_fatal"] is True
     assert link["tasks"][1]["ansible.builtin.include_role"] == {
         "name": "k3s",
-        "tasks_from": "flannel_backend.yml",
+        "tasks_from": "private_link.yml",
     }
     # Tang serves before a dedicated agent binds to it, and that agent's
     # storage is unlocked before its K3s agent starts.
@@ -956,6 +957,97 @@ def test_the_role_refuses_to_unset_a_flannel_mtu_it_applied(tmp_path: Path, inst
 
 
 @pytest.mark.parametrize(
+    "installed,requested,change,refused",
+    [
+        # A checkout older than the switch: every firewall and the server would
+        # go back to VXLAN outside a window, and pod traffic to clear text.
+        ("wireguard", "vxlan", False, True),
+        # A checkout older than a rollback would switch the fleet unreviewed.
+        ("vxlan", "wireguard-native", False, True),
+        # The rollback window's own run.
+        ("wireguard", "vxlan", True, False),
+        ("wireguard", "wireguard-native", False, False),
+        # A node before the MTU rollout, or a fresh agent, has no file yet.
+        (None, "wireguard-native", False, False),
+    ],
+)
+def test_the_role_refuses_to_change_the_installed_flannel_backend_outside_a_window(
+    tmp_path: Path, installed: str | None, requested: str, change: bool, refused: bool
+) -> None:
+    if ANSIBLE_PLAYBOOK is None:
+        pytest.skip("set ANSIBLE_PLAYBOOK_BIN for local role execution")
+    conf = tmp_path / "flannel-net-conf.json"
+    if installed is not None:
+        conf.write_text(json.dumps({"Network": "10.42.0.0/16", "EnableIPv4": True,
+                                    "Backend": {"Type": installed, "MTU": 1400}}), encoding="utf-8")
+    checks = [task for task in _yaml(K3S_ROLE / "tasks/flannel_backend.yml") if task["name"] in (
+        "Look for the flannel configuration the node runs",
+        "Read the flannel configuration the node runs",
+        "Refuse a run that would change the flannel backend outside a window",
+    )]
+    assert len(checks) == 3
+    play = tmp_path / "backend-change.yml"
+    play.write_text(yaml.safe_dump([{"hosts": "localhost", "gather_facts": False, "tasks": [
+        {"ansible.builtin.include_vars": {"file": str(K3S_ROLE / "defaults/main.yml")}},
+        {"ansible.builtin.set_fact": {"k3s_flannel_conf_path": str(conf), "k3s_flannel_backend": requested,
+                                      "k3s_flannel_backend_change": change}},
+        *checks,
+    ]}]))
+    result = subprocess.run([str(ANSIBLE_PLAYBOOK), "-i", "localhost,", "-c", "local", str(play)],
+                            capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    if refused:
+        assert result.returncode != 0, result.stdout
+        assert f"but this checkout requests {requested}" in result.stdout, result.stdout
+    else:
+        assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    "controller_manager_args,duration,refused",
+    [
+        # Group variables without the cap: the run would render the server
+        # configuration without it and restart the server.
+        (["cluster-signing-duration=1h"], "", True),
+        (["cluster-signing-duration=1h"], "1h", False),
+        # A server that never had the cap.
+        (None, "", False),
+        # A first install has no configuration yet.
+        ("absent", "", False),
+    ],
+)
+def test_the_role_refuses_to_drop_the_certificate_cap_the_server_runs(
+    tmp_path: Path, controller_manager_args: list[str] | str | None, duration: str, refused: bool
+) -> None:
+    if ANSIBLE_PLAYBOOK is None:
+        pytest.skip("set ANSIBLE_PLAYBOOK_BIN for local role execution")
+    config = tmp_path / "config.yaml"
+    if controller_manager_args != "absent":
+        installed = {"cluster-init": True, "kube-apiserver-arg": ["service-account-max-token-expiration=24h"],
+                     "kubelet-arg": ["image-gc-high-threshold=75"]}
+        if controller_manager_args is not None:
+            installed["kube-controller-manager-arg"] = controller_manager_args
+        config.write_text(yaml.safe_dump(installed), encoding="utf-8")
+    checks = [task for task in _yaml(K3S_ROLE / "tasks/flannel_backend.yml") if task["name"] in (
+        "Look for the K3s configuration the server runs",
+        "Read the K3s configuration the server runs",
+        "Refuse to drop the certificate signing cap the server runs",
+    )]
+    assert len(checks) == 3
+    play = tmp_path / "cap.yml"
+    play.write_text(yaml.safe_dump([{"hosts": "localhost", "gather_facts": False, "tasks": [
+        {"ansible.builtin.include_vars": {"file": str(K3S_ROLE / "defaults/main.yml")}},
+        {"ansible.builtin.set_fact": {"k3s_config_path": str(config), "k3s_cluster_signing_duration": duration}},
+        *checks,
+    ]}]))
+    result = subprocess.run([str(ANSIBLE_PLAYBOOK), "-i", "localhost,", "-c", "local", str(play)],
+                            capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    if refused:
+        assert result.returncode != 0 and "this run would drop the cap" in result.stdout, result.stdout
+    else:
+        assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
     "backend,rc,lines,leftover,recreates",
     [
         ("vxlan", 0, ["1350", "FLANNEL_NETWORK=10.42.0.0/16", "FLANNEL_MTU=1350"], False, False),
@@ -1133,12 +1225,13 @@ def test_a_revert_to_vxlan_passes_validation_and_rewrites_the_installed_file(tmp
         "src": str(K3S_ROLE / "templates/flannel-net-conf.json.j2"), "dest": "{{ k3s_flannel_conf_path }}",
         "mode": install["ansible.builtin.template"]["mode"]}
 
-    def converge(backend: str) -> dict:
+    def converge(backend: str, change: bool) -> dict:
         play = tmp_path / f"{backend}.yml"
         play.write_text(yaml.safe_dump([{"hosts": "localhost", "gather_facts": False, "tasks": [
             {"ansible.builtin.include_vars": {"file": str(K3S_ROLE / "defaults/main.yml")}},
             {"ansible.builtin.set_fact": {
                 "k3s_flannel_backend": backend, "k3s_flannel_mtu": 1400, "k3s_flannel_conf_path": str(conf),
+                "k3s_flannel_backend_change": change, "k3s_config_path": str(server),
                 "k3s_flannel_wireguard_modprobe": ["/usr/bin/true"],
                 "k3s_server_token": "s" * 32, "private_node_ip": "10.0.0.2",
                 "k3s_resolved_private_interface": "eth0",
@@ -1156,11 +1249,12 @@ def test_a_revert_to_vxlan_passes_validation_and_rewrites_the_installed_file(tmp
         assert result.returncode == 0, result.stdout + result.stderr
         return json.loads(outcome.read_text(encoding="utf-8"))
 
-    converge("wireguard-native")
+    converge("wireguard-native", change=False)
     assert json.loads(conf.read_text(encoding="utf-8"))["Backend"]["Type"] == "wireguard"
     assert _yaml(server)["flannel-backend"] == "wireguard-native"
 
-    assert converge("vxlan") == {"recreates": True}
+    # The rollback window passes the flag that lets a run change the backend.
+    assert converge("vxlan", change=True) == {"recreates": True}
     assert json.loads(conf.read_text(encoding="utf-8"))["Backend"] == {"Type": "vxlan", "MTU": 1400}
     reverted = _yaml(server)
     assert "flannel-backend" not in reverted and reverted["flannel-conf"] == str(conf)

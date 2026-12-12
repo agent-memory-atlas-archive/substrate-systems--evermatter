@@ -123,7 +123,7 @@ A drain SHALL keep one or two fresh pending paths of a revision together. Failed
 - **AND** it starts no further batch past its deadline and leaves pending paths due for the next start
 
 ### Requirement: A stretch of derivation fits its slice
-A drain with a deadline SHALL estimate the pages that fit from the last transaction's cost per page. A writer without a measurement SHALL start with one page. The whole-revision rules above take precedence over both estimates. A drain with time to start SHALL take at least one page when due work exists.
+A drain with a deadline SHALL estimate the pages that fit from the last batch's selection and derivation time per page. A failed batch SHALL leave individual retries for a later turn if the deadline has passed. A writer without a measurement SHALL start with one page. The whole-revision rules above take precedence over both estimates. A drain with time to start SHALL take at least one page when due work exists.
 
 #### Scenario: A turn after a start derives one slice of a large backlog
 - **WHEN** the store thread starts with due intents that take many slices to derive, one of them failed before

@@ -1105,13 +1105,10 @@ def test_a_page_whose_derivation_failed_runs_apart_from_the_pages_of_a_later_sav
     assert batches == [[failing], sorted([LARGE, SMALL])]
 
 
-def test_a_failed_batch_that_outlasts_a_slice_still_settles_one_page_of_its_revision(
+def test_a_failed_batch_after_the_deadline_leaves_every_retry_for_the_next_turn(
     served, writer, monkeypatch  # noqa: F811
 ):
-    """A save of a good and a bad page whose batch fails only after more than a slice. The drain
-    took the deadline before it derived either page alone, so both intents stayed as they were and
-    the next drain took the same batch again: the good page never derived, the bad one never
-    failed, and every read waited for them."""
+    """An overrun leaves no time for another transaction. The next drain must separate the pages."""
     good, bad = "Knowledge Base/Notes/Aaa Good.md", "Knowledge Base/Notes/Zzz Bad.md"
     real = derive.derive_paths
 
@@ -1136,10 +1133,9 @@ def test_a_failed_batch_that_outlasts_a_slice_still_settles_one_page_of_its_revi
             )
 
     derivation.drain(served.resolve(), writer, deadline=time.monotonic() + derivation.SLICE_SECONDS)
-    after_one = store_rows(served, "SELECT path FROM store_derivation_queue")
-    derivation.drain(served.resolve(), writer, deadline=time.monotonic() + derivation.SLICE_SECONDS)
+    assert set(store_rows(served, "SELECT path FROM store_derivation_queue")) == {(good,), (bad,)}
+    derivation.drain(served.resolve(), writer)
 
-    assert after_one == [(bad,)], "the first drain derived the good page"
     assert store_rows(served, "SELECT path, attempts, failed_code FROM store_derivation_queue") == [
         (bad, 1, derivation.FAILED)
     ]

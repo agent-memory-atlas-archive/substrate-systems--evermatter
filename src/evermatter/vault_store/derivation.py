@@ -749,16 +749,14 @@ def drain(
 
     The deadline is a target. A drain overruns it by the first page whatever that page costs, by a
     batch whose pages cost more than the last batch's average, by a one-intent batch that resumes a
-    dependency pass over up to ``BATCH_PAGES`` linking pages, by the first page of a failed batch, by
+    dependency pass over up to ``BATCH_PAGES`` linking pages, by
     a revision that it keeps whole, and by a first batch whose revision fits a slice but not the time
     left. ``_note_long`` logs each step that outlasts a slice.
 
     A refusal to start a transaction (lease lost, store handed off) stops the drain and leaves every
     intent as it was. A batch that raises is rolled back and each of its intents is marked
     (``_record_failure``), so that none is taken in a batch again; its paths then run one by one, so
-    a single bad page only delays itself. The first of them runs whatever the deadline, so that a
-    batch that fails after the deadline still settles an intent; the others run while a page still
-    fits, and the next drain takes the rest alone.
+    a single bad page only delays itself. Retry while a page fits. The next drain takes the rest alone.
     """
     root = Path(root)
     result = Drained()
@@ -778,6 +776,7 @@ def drain(
                 # A turn that would yield before its first page would let a slow page starve.
                 limit = 1
             try:
+                began = time.monotonic()
                 batch = _next_batch(writer, from_revision, limit, whole_through=kept, wait=taken)
                 if batch is None:
                     # The next revision fits a slice but not what is left of this one.
@@ -792,7 +791,9 @@ def drain(
                         yielded = True
                         break
                     continue
-                began = time.monotonic()
+                if taken and deadline is not None and time.monotonic() >= deadline:
+                    yielded = True
+                    break
                 completed = _derive(root, writer, batch, result)
                 _measured(writer, len(batch), time.monotonic() - began, deadline)
                 taken = True
@@ -803,8 +804,8 @@ def drain(
                     break
                 if completed or len(batch) == 1:
                     continue
-                for position, intent in enumerate(batch):
-                    if result.stopped or (position and not _batch_limit(writer, deadline)):
+                for intent in batch:
+                    if result.stopped or not _batch_limit(writer, deadline):
                         break
                     began = time.monotonic()
                     _derive(root, writer, [intent], result)
@@ -838,8 +839,7 @@ def _estimated_pages(writer: CollectionWriter, seconds: float) -> int:
 
 
 def _measured(writer: CollectionWriter, pages: int, seconds: float, deadline: float | None) -> None:
-    """Keep the cost of one page of the transaction that a drain with a deadline just ran, which sizes
-    its next batch. A drain without one sizes nothing, so it leaves the measure to the drains that do."""
+    """Size the next batch from selection and derivation time per page in this one."""
     if deadline is not None:
         writer.handle.derivation_page_seconds = seconds / max(pages, 1)
     _note_long("batch", pages, "pages", seconds)
@@ -904,9 +904,10 @@ def _next_batch(
     A revision with more runs whole up to ``whole_through``. After it, a revision with more than a
     slice holds runs in pieces of ``limit``, and a smaller one runs whole, or returns None when
     ``wait``, for the next stretch to take whole."""
+    # The revision index already orders ties by rowid. Sorting by path re-reads a bulk save on every slice.
     first = writer.connection.execute(
         f"SELECT {_INTENT_COLUMNS} FROM store_derivation_queue WHERE {_DUE} "
-        "AND revision >= ? ORDER BY revision, path LIMIT 1",
+        "AND revision >= ? ORDER BY revision, rowid LIMIT 1",
         (_stamp(_now()), from_revision),
     ).fetchone()
     if first is None:
@@ -915,7 +916,7 @@ def _next_batch(
         return [_Intent(*first)]
     rows = writer.connection.execute(
         f"SELECT {_INTENT_COLUMNS} FROM store_derivation_queue WHERE {_DUE} "
-        "AND revision >= ? AND attempts = 0 ORDER BY revision, path LIMIT ?",
+        "AND revision >= ? AND attempts = 0 ORDER BY revision, rowid LIMIT ?",
         (_stamp(_now()), from_revision, limit + 1),
     ).fetchall()
     intents = [_Intent(*row) for row in rows]
@@ -929,7 +930,7 @@ def _next_batch(
         if not intents and (last <= whole_through or fits):
             rows = writer.connection.execute(
                 f"SELECT {_INTENT_COLUMNS} FROM store_derivation_queue WHERE {_DUE} "
-                "AND attempts = 0 AND revision = ? ORDER BY path",
+                "AND attempts = 0 AND revision = ? ORDER BY rowid",
                 (_stamp(_now()), last),
             ).fetchall()
             intents = [_Intent(*row) for row in rows]
@@ -1159,8 +1160,8 @@ def _record_failure(writer: CollectionWriter, batch: list[_Intent], error: Excep
 
     A batch of several intents cannot say which of them failed: each is marked (attempts 1, no
     reason code and no retry time), and so stays due and still holds a reader back, but
-    ``_next_batch`` takes an intent that has attempts alone from then on. The drain runs them one by
-    one at once, and a later turn takes the rest the same way, so one bad page never fails the batch
+    ``_next_batch`` takes an intent that has attempts alone from then on. The drain retries them while
+    time remains. A later turn takes the rest the same way, so one bad page never fails the batch
     of the others again. The mark counts no attempt: a page's own failures are the ones that make it
     failed, as before a batch was marked. The mark survives a restart, as the queue does.
     """

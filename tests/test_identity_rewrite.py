@@ -460,10 +460,14 @@ def test_cell_local_control_starts_only_the_reviewed_plan_for_its_writable_cell(
             assert (vault / rel).read_bytes() == original
 
             preview = await terminal(await request("preview", mode=REWRITE))
+            other_preview = await terminal(await request("preview", mode=REWRITE))
             approved = {"mode": REWRITE, "run_id": preview["run_id"], "why": "complete the reviewed rename"}
             inspected = await _call(client, "check_memory", {"kind": "maintenance-job", "run_id": preview["run_id"]})
             with _boundary_held(vault):
                 started = await request("start", **approved)
+                assert await request("start", **{**approved, "run_id": other_preview["run_id"]}) == {
+                    "error": "MAINTENANCE_JOB_ACTIVE",
+                }
                 refused = await _call(client, "repair_memory", {
                     "kind": REWRITE, "dry_run": False, "why": approved["why"],
                     "plan_id": inspected["receipt"]["result"]["plan_id"],
@@ -472,8 +476,10 @@ def test_cell_local_control_starts_only_the_reviewed_plan_for_its_writable_cell(
             written = await terminal(started)
             assert written["state"] == "completed" and written["committed"] == 1
             assert written["preview"] is False
+            monkeypatch.setenv("EVERMATTER_CLOUD_READ_ONLY", "1")
             retried = await request("start", **approved)
             assert retried == {"run_id": written["run_id"], "state": "completed", "started": False}
+            monkeypatch.delenv("EVERMATTER_CLOUD_READ_ONLY")
             assert _keys(vault, rel) == {CURRENT: identity}
 
             undo = await terminal(await request("preview", mode=ROLLBACK))

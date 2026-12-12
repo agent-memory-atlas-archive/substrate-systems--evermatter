@@ -87,8 +87,8 @@ PREVIEW_JOB_MODES = JOB_MODES - {"collections-store"}  # nosemgrep: ep-word-set 
 #: Marks a preview in a row's flags. It is a flag, not a column, because the dedupe key already includes
 #: the flags (an identical running preview joins, a write never does) and the store needs no migration.
 _PREVIEW_FLAG = "preview"
-# Keep operator jobs apart from public jobs. A write records its preview run ID here for safe retries.
-_OPERATOR_REQUEST = "operator_request"
+# Keep operator jobs apart from public jobs when their arguments otherwise match.
+_OPERATOR_JOB = "operator_job"
 MODE_STATUS = "maintenance-job"
 MODE_CANCEL = "maintenance-job-cancel"
 # Internal job mode. Access is bound to the Source preview admission proof.
@@ -558,7 +558,7 @@ def _view(
     }
     flags = json.loads(row["flags"])
     preview = bool(flags.pop(_PREVIEW_FLAG, False))
-    flags.pop(_OPERATOR_REQUEST, None)
+    flags.pop(_OPERATOR_JOB, None)
     view: dict[str, Any] = {
         "run_id": row["run_id"],
         "mode": row["mode"],
@@ -849,7 +849,7 @@ def source_preview_held_evidence(
 
 
 def start_leaf(
-    command: Any, injected: tuple[Any, ...], kwargs: Mapping[str, Any], *, preview_run_id: str | None = None,
+    command: Any, injected: tuple[Any, ...], kwargs: Mapping[str, Any], *, run_id: str | None = None,
 ) -> Callable[..., Any]:
     """The leaf that replaces a plan-bound command's own on a request-bound surface.
 
@@ -870,7 +870,7 @@ def start_leaf(
         if arguments.get("mode") == identity_rewrite.REWRITE_MODE and is_job_write(arguments):
             # Admission must run before deduplication can return another caller's write handle.
             identity_rewrite.require_operator_start()
-        return _start(command, injected, arguments, principal, admitted_surface, preview_run_id)
+        return _start(command, injected, arguments, principal, admitted_surface, run_id)
 
     return start
 
@@ -881,7 +881,7 @@ def _start(
     kwargs: dict[str, Any],
     principal: Any,
     admitted_surface: Any,
-    preview_run_id: str | None,
+    run_id: str | None,
 ) -> dict[str, Any]:
     from . import capabilities, identity_rewrite
 
@@ -894,7 +894,7 @@ def _start(
         flags[_PREVIEW_FLAG] = True
     surface = admitted_surface.surface if admitted_surface is not None else SURFACE
     if surface == identity_rewrite.CLOUD_OPERATOR_SURFACE:
-        flags[_OPERATOR_REQUEST] = preview_run_id or ""
+        flags[_OPERATOR_JOB] = True
     job, started = _claim(
         vault_root,
         mode=mode,
@@ -905,6 +905,7 @@ def _start(
         surface=surface,
         audience=principal.audience_id,
         launch=lambda live: _launch(live, command, injected, kwargs, principal, admitted_surface),
+        run_id=run_id,
     )
     handle = {
         "run_id": job["run_id"],
@@ -928,6 +929,7 @@ def _claim(
     surface: str,
     audience: str,
     launch: Callable[[_Live], threading.Thread],
+    run_id: str | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Record the one running job, or join an identical one, and launch a new job's thread.
 
@@ -944,7 +946,8 @@ def _claim(
             details={"status": "terminal", "committed": False},
         )
     flags_json = _canonical(flags)
-    run_id = uuid.uuid4().hex
+    caller_supplied_id = run_id is not None
+    run_id = run_id or uuid.uuid4().hex
     source_preview = mode == _SOURCE_PREVIEW
     lock = request_budget.locked(_LIVE_LOCK) if source_preview else _LIVE_LOCK
     with lock, _store(
@@ -953,13 +956,14 @@ def _claim(
         conn.execute("BEGIN IMMEDIATE")
         try:
             _record_orphans(conn)
-            if flags.get(_OPERATOR_REQUEST):
-                # The client may lose a start reply even after this transaction commits.
-                previous = conn.execute(
-                    "SELECT * FROM jobs WHERE mode = ? AND flags = ? AND plan_id = ? AND surface = ? "
-                    "ORDER BY seq DESC LIMIT 1", (mode, flags_json, plan_id, surface),
-                ).fetchone()
+            if caller_supplied_id:
+                # Another retry may have claimed this ID while the caller read the preview.
+                previous = conn.execute("SELECT * FROM jobs WHERE run_id = ?", (run_id,)).fetchone()
                 if previous is not None:
+                    if (previous["mode"], previous["flags"], previous["plan_id"], previous["surface"]) != (
+                        mode, flags_json, plan_id, surface,
+                    ):
+                        raise OpError("MAINTENANCE_JOB_ID_CONFLICT", "Take a fresh preview and check it before starting.")
                     conn.commit()
                     return _job_view(conn, previous, full=False), False
             if source_preview:
@@ -973,7 +977,7 @@ def _claim(
                     return dict(previous), False
             running = conn.execute("SELECT * FROM jobs WHERE state = ? ORDER BY seq", (RUNNING,)).fetchall()
             for row in running:
-                if row["mode"] == mode and row["flags"] == flags_json and row["plan_id"] == plan_id:
+                if not caller_supplied_id and row["mode"] == mode and row["flags"] == flags_json and row["plan_id"] == plan_id:
                     conn.commit()
                     if source_preview:
                         return {"run_id": row["run_id"], "state": RUNNING}, False

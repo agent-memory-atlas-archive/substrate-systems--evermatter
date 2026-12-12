@@ -8,6 +8,7 @@ import json
 import os
 import socket
 import struct
+import uuid
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -27,6 +28,11 @@ _MODES = (identity_rewrite.REWRITE_MODE, identity_rewrite.ROLLBACK_MODE)
 
 def _address(cell_id: str) -> str:
     return f"\0evermatter-identity-rewrite-v1-{cell_id}"
+
+
+def _write_run_id(preview_run_id: str) -> str:
+    # Use the job store's primary key so receipt recovery never scans retained history.
+    return uuid.uuid5(uuid.NAMESPACE_OID, f"{_SURFACE}:{preview_run_id}").hex
 
 
 class IdentityRewriteControl:
@@ -72,10 +78,8 @@ class IdentityRewriteControl:
                 return self._start(mode, dry_run=True)
             if operation not in ("start", "status") or not isinstance(run_id, str) or not run_id:
                 raise ValueError("a start or status request needs a run ID")
-            view = maintenance_jobs.job_status(self._vault_root, run_id)
-            if view["mode"] not in _MODES or view["surface"] != _SURFACE:
-                raise OpError("NOT_FOUND", "No operator identity rewrite has this run ID.")
             if operation == "status":
+                view = self._job_status(run_id)
                 result = {key: view[key] for key in (
                     "run_id", "mode", "preview", "state", "progress", "error_code", "planned", "committed", "skipped_changed",
                     "outcome_unknown",
@@ -89,21 +93,39 @@ class IdentityRewriteControl:
                     elif isinstance(paths, dict):
                         result[key] = paths.get("omitted")
                 return result
+            mode = request.get("mode")
+            why = request.get("why")
+            if mode not in _MODES or not isinstance(why, str) or not why.strip():
+                raise ValueError("a start needs a rewrite or rollback mode and a reason")
+            write_run_id = _write_run_id(run_id)
+            try:
+                previous = self._job_status(write_run_id)
+            except OpError as error:
+                if error.code != "NOT_FOUND":
+                    raise
+            else:
+                if previous["mode"] != mode or previous["preview"]:
+                    raise OpError("MAINTENANCE_MODE_MISMATCH", "Name the mode shown in the reviewed preview.")
+                return {"run_id": write_run_id, "state": previous["state"], "started": False}
             if cloud_cell.cloud_read_only_enabled():
                 raise OpError("CLOUD_CELL_READ_ONLY", "Wait until the cell serves writes.")
+            view = self._job_status(run_id)
             if not view["preview"] or view["state"] != maintenance_jobs.COMPLETED:
                 raise OpError("MAINTENANCE_PLAN_REQUIRED", "Use the run ID of a completed preview.")
-            if request.get("mode") != view["mode"]:
+            if mode != view["mode"]:
                 raise OpError("MAINTENANCE_MODE_MISMATCH", "Name the mode shown in the reviewed preview.")
-            why = request.get("why")
-            if not isinstance(why, str) or not why.strip():
-                raise ValueError("a start needs a reason")
             return self._start(
-                view["mode"], dry_run=False, preview_run_id=run_id,
+                mode, dry_run=False, run_id=write_run_id,
                 plan_id=view["receipt"]["result"]["plan_id"], why=why.strip(),
             )
 
-    def _start(self, mode: str, *, dry_run: bool, preview_run_id: str | None = None, **arguments: Any) -> dict[str, Any]:
+    def _job_status(self, run_id: str) -> dict[str, Any]:
+        view = maintenance_jobs.job_status(self._vault_root, run_id)
+        if view["mode"] not in _MODES or view["surface"] != _SURFACE:
+            raise OpError("NOT_FOUND", "No operator identity rewrite has this run ID.")
+        return view
+
+    def _start(self, mode: str, *, dry_run: bool, run_id: str | None = None, **arguments: Any) -> dict[str, Any]:
         from . import capabilities, commands
 
         command = next(command for command in commands.PRODUCT_COMMANDS if command.name == "maintain_memory")
@@ -118,7 +140,7 @@ class IdentityRewriteControl:
                 replace(command, leaf=leaf) if mode == identity_rewrite.REWRITE_MODE and not dry_run else command,
                 (self._vault_root,),
                 {"mode": mode, "dry_run": dry_run, **arguments},
-                preview_run_id=preview_run_id,
+                run_id=run_id,
             )
             handle = start()
         return {key: handle[key] for key in ("run_id", "state", "started")}

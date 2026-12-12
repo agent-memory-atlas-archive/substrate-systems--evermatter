@@ -651,19 +651,37 @@ def _sign_out_main(service: str | None) -> int:
 
 
 def _save_main(argv: list[str], *, client_factory=None, upload_transport=None) -> int:
-    """`evermatter save <link>`: fetch the media behind a link on this device and keep it as a Source."""
+    """`evermatter save <link>`: fetch the media behind a link on this device and keep it as a Source.
+
+    With `--file`, it keeps a media file that the person already holds instead, and makes no request to the link's site.
+    """
     parser = argparse.ArgumentParser(
         prog="evermatter save",
         description=(
             "Download the media behind a link on this device, with your browser login when asked, "
-            "and keep it as a Source in your personal service."
+            "and keep it as a Source in your personal service. With --file, keep the file you already hold "
+            "for the link instead; nothing is downloaded."
         ),
     )
     parser.add_argument("link", help="the post's address")
     parser.add_argument("--note", default="", help="your note, kept with the Source")
     parser.add_argument("--browser", default=None, help="read your login from this browser, as NAME or NAME:PROFILE")
     parser.add_argument("--service", default=None, help="the service's MCP URL (default: your agent client's registration)")
+    parser.add_argument("--file", default=None, help="a media file you already hold for this link; nothing is downloaded")
+    parser.add_argument("--info", default=None, help="with --file: the metadata JSON that your downloader wrote, with comments if you want them kept")
+    parser.add_argument("--kind", default=None, help="with --file: the source kind, as a slug, when the link's provider names none")
+    parser.add_argument("--discussion-scope", default=None, help="with --file: the Evidence scope for the comments, instead of the service's")
+    parser.add_argument("--discussion-category", default=None, help="with --file: the Evidence category for the comments, instead of the service's")
     args = parser.parse_args(argv)
+    needs_file = [flag for flag, value in (
+        ("--info", args.info), ("--kind", args.kind), ("--discussion-scope", args.discussion_scope),
+        ("--discussion-category", args.discussion_category)) if value]
+    if args.file and args.browser:
+        conflict = "--browser cannot be used with --file, which makes no request to the link's site; leave out --browser"
+    elif needs_file and not args.file:
+        conflict = f"{needs_file[0]} is for a file you hold; add --file PATH, or leave out {needs_file[0]}"
+    else:
+        conflict = None
 
     try:
         from . import link_save
@@ -679,10 +697,20 @@ def _save_main(argv: list[str], *, client_factory=None, upload_transport=None) -
     from . import cli_sign_in
 
     try:
-        outcome = asyncio.run(link_save.run(
-            args.link, note=args.note, browser=args.browser, service=args.service,
-            client_factory=client_factory, upload_transport=upload_transport,
-        ))
+        if conflict:
+            raise link_save.LinkSaveError("OPTION_INVALID", conflict)
+        if args.file:
+            outcome = asyncio.run(link_save.run_file(
+                args.link, media=args.file, info=args.info, kind=args.kind,
+                discussion_scope=args.discussion_scope, discussion_category=args.discussion_category,
+                note=args.note, service=args.service,
+                client_factory=client_factory, upload_transport=upload_transport,
+            ))
+        else:
+            outcome = asyncio.run(link_save.run(
+                args.link, note=args.note, browser=args.browser, service=args.service,
+                client_factory=client_factory, upload_transport=upload_transport,
+            ))
     except link_save.LinkSaveError as error:
         print(f"Not saved: {error.message}\nDiagnostics:\n  code: {error.code}", file=sys.stderr)
         return 1
@@ -1355,6 +1383,11 @@ def _send_upload_session(
             if payload.get("code") == "SOURCE_OUTCOME_UNKNOWN":
                 print("attach: the Source outcome is unknown. Run the same command again to check its receipt",
                       file=sys.stderr)
+                return 1
+            if payload.get("code") == "EVIDENCE_OUTCOME_UNKNOWN":
+                # The session record stays, so the same command picks up this session and reads its receipt.
+                print("attach: the bytes are held and the Evidence outcome is unknown. Run the same command again "
+                      "to check its receipt", file=sys.stderr)
                 return 1
             # The service holds every byte; the session record stays so the next run retries the commit.
             print(f"attach: the upload is held but not preserved yet ({payload.get('code')}); "
@@ -2072,12 +2105,6 @@ def _doctor_main(argv: list[str]) -> int:
         "Default is fully offline.",
     )
     parser.add_argument(
-        "--replica-url",
-        action="append",
-        default=None,
-        help="with --profile ha --probe: replica origin to inspect; repeat once per replica",
-    )
-    parser.add_argument(
         "--canary-observes-another-service",
         action="store_true",
         help="this run checks a service other than the default one; the host's recall canary "
@@ -2095,7 +2122,6 @@ def _doctor_main(argv: list[str]) -> int:
         vault=args.vault,
         profile=args.profile,
         probe=args.probe,
-        replica_urls=args.replica_url,
         canary_observes_another_service=args.canary_observes_another_service,
     )
     if args.json:
@@ -2926,6 +2952,7 @@ def _collections_main(argv: list[str]) -> int:
         print("collections: set --vault or EVERMATTER_VAULT_PATH", file=sys.stderr)
         return 2
 
+    from . import writer_lease
     from .cli_ops import OpError
     from .collection_store import admission, owner
     from .collection_store.connection import CollectionStoreError
@@ -2999,7 +3026,7 @@ def _collections_main(argv: list[str]) -> int:
                 result = admission.adopt_local_route(Path(args.vault), why=args.why, preview_id=args.preview_id,
                                                      acknowledge_skipped=args.acknowledge_skipped)
             print(json.dumps(result, sort_keys=True))
-    except (CollectionError, CollectionStoreError, OpError, OSError) as error:
+    except (CollectionError, CollectionStoreError, OpError, OSError, writer_lease.LeaseSettingsRefused) as error:
         code, message = getattr(error, "code", type(error).__name__), str(error)
         print(message if message.startswith(f"{code}:") else f"{code}: {message}", file=sys.stderr)
         return 1
@@ -3271,7 +3298,12 @@ def _lease_main(argv: list[str]) -> int:
 
     from . import writer_lease
 
-    config = writer_lease.LeaseConfig.from_env()
+    try:
+        config = writer_lease.LeaseConfig.from_env()
+    except ValueError as exc:
+        # from_env refuses settings only through ValueError, and its message starts with the code.
+        _lease_print_error(str(exc), as_json=args.json)
+        return 1
     if not config.enabled:
         _lease_print_error(
             "writer-lease coordination is not configured (EVERMATTER_WRITER_LEASE_URL unset).",
@@ -3923,7 +3955,7 @@ def _init_main(argv: list[str]) -> int:
     parser.add_argument(
         "--force",
         action="store_true",
-        help=f"Overlay the scaffold even if {managed_root_label()} exists (existing files kept).",
+        help="Replace the scaffold files in an existing vault.",
     )
     parser.add_argument(
         "--layout",
@@ -3935,22 +3967,31 @@ def _init_main(argv: list[str]) -> int:
 
     from . import init as init_module
     from .cli_ops import OpError
+    from .collection_store import admission
+    from .collection_store.connection import CollectionStoreError
+    from .governance.principal import library_scope
     from .vault_store import cli_fence
 
     vault = args.vault or os.environ.get("EVERMATTER_VAULT_PATH") or "."
     cli_fence.require("init", Path(vault))
     try:
-        report = init_module.init_vault(Path(vault), force=args.force, vault_layout=args.layout)
+        with library_scope():
+            report = init_module.init_vault(Path(vault), force=args.force, vault_layout=args.layout)
     except FileExistsError as e:
         print(f"evermatter init: {e}", file=sys.stderr)
         return 1
     except OpError as error:
         print(f"evermatter init: {error.message}\n{error.remediation}", file=sys.stderr)
         return 1
+    except CollectionStoreError as error:
+        print(f"evermatter init: {error}", file=sys.stderr)
+        return 1
     # In `root` the managed root is the vault root, which has no folder name to print.
     label = "vault" if report["layout"] == Layout.ROOT else managed_root_rel()
     print(f"Initialized {label} at {report['kb']}")
     print(f"  {len(report['created'])} files created + the typed folder tree.")
+    if note := admission.pending_publication_note(report.get("lease_reason")):
+        print(f"evermatter init: {note}", file=sys.stderr)
     if (storage := report.get("original_storage")) is not None:
         if storage["layout"] == "shared":
             print("  Originals are stored once, however many filings share their bytes.")

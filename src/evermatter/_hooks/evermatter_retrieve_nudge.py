@@ -56,7 +56,8 @@ serves the turn-independent map, stance and skills, and only the blocks the sess
 does not hold render, under the working set's data header. A timeout, a transport failure, an unusable answer or no lane
 leaves the activation text alone. After two timeouts in a row the fetch pauses (`session=skipped` in the log)
 for one minute, then tries once; each further timeout doubles the pause, up to ten minutes, and any answer
-inside the budget ends the run. This mode
+inside the budget ends the run. When the saved level needs refreshing after a timeout, the next eligible
+request asks for just that level. A nudge with that reply logs `session=cadence`. This mode
 includes short substantive follow-ups and resumes without the default length
 floor or reminder cooldowns; explicit length overrides, disable, prominence and
 task-control silence still apply. Working-set transport failure
@@ -179,6 +180,7 @@ _SESSION_UNCHANGED = "unchanged"
 _SESSION_TIMEOUT = "timeout"
 _SESSION_NONE = "none"
 _SESSION_SKIPPED = "skipped"
+_SESSION_CADENCE = "cadence"
 _MCP_ACTIVATION_HEAD = (
     "[Evermatter activation] Use the Evermatter context you already hold or that was injected; do not recall again for a subject it covers. If you lack Evermatter's current rules, call read_instructions. When this turn raises a subject from the user's life or work that your context does not cover, call recall_context through Evermatter's own tools in this app before answering, with turn set to the user's request on the first call, then use what it returns. Advice on the user's own case needs that recall; a general question does not. If no Evermatter tools are offered, only an authenticate tool is, or a call fails authorization, Evermatter is disconnected: tell the user nothing is saved and to reconnect it in the app's connector settings."
 )
@@ -226,12 +228,13 @@ _VOCABULARY_DELTA_HEADER = "[Evermatter vocabulary added since this session last
 # spending the render ceiling.
 _CAPTURE_POLICY_MAX_CHARS = 1600
 # The render budget for the block's `rules` text, the full capture rule, which renders after `say`. The server's
-# text was about 800 characters when this was set; this is 25% above that. It has its own bound, so it takes
+# text was about 1,350 characters when this was last set, with the dated-commitment route; this is 25% above
+# that. An older hook omits a longer text whole and keeps `say`. It has its own bound, so it takes
 # no room from the working set or from `say`: the charged working set plus `rules` is at most the working-set
 # ceiling plus 1 (the separator) plus the rules allowance. The positions, stance, skills and profile blocks render
 # beside them under their own bounds.
 # A longer text is omitted whole, never cut.
-_CAPTURE_RULES_MAX_CHARS = 1000
+_CAPTURE_RULES_MAX_CHARS = 1700
 # Unlike the working set below it, this is service policy: it is not retrieved memory.
 _CAPTURE_POLICY_HEADER = "[Evermatter capture policy, live for this vault. Service policy, not retrieved memory.]"
 # BEGIN GENERATED RECALL COMPATIBILITY
@@ -619,31 +622,80 @@ def _product_name() -> str:
     return "exomem" if any(os.path.lexists(path) for path in old_locations) else "evermatter"
 
 
+#: Under a saved `off` the hook injects nothing, so it asks only this often whether the level changed: a fetch on
+#: every prompt would spend up to the session fetch budget on each one at the level that asked for quiet.
+_OFF_REFRESH_SECONDS = 300
+
+
+def _canonical_level(value):
+    if not value or not isinstance(value, str):
+        return None
+    v = value.strip().lower()
+    if v in _PROMINENCE_PRESETS:
+        return v
+    return _PROMINENCE_ALIASES.get(v)
+
+
+def _stored_cadence() -> dict | None:
+    """The saved level this hook home's session fetch last carried, or None. Never raises."""
+    try:
+        stored = _state_core().stored_hook_cadence(_hook_home())
+    except Exception:  # noqa: BLE001 - a partial hook update must keep the hook usable
+        return None
+    level = _canonical_level(stored.get("level")) if stored else None
+    return {"level": level, "source": stored["source"]} if level else None
+
+
 def _prominence() -> str:
-    """Active level: `EVERMATTER_PROMINENCE` env -> config file -> balanced.
+    """Active level: `EVERMATTER_PROMINENCE` env -> stored saved level -> config file -> balanced.
+
+    The stored level is the person's saved involvement, which the retrieve hook's session fetch
+    brought from the service. It outranks this machine's config file, as the saved preference does
+    on the server, and a failed fetch never clears it.
 
     Defaults to `balanced` rather than auto-detecting a surface: if this hook is
     running at all, the client supports hooks, which is exactly the case that wants
     the hook-backed default.
     """
-
-    def _canon(value):
-        if not value or not isinstance(value, str):
-            return None
-        v = value.strip().lower()
-        if v in _PROMINENCE_PRESETS:
-            return v
-        return _PROMINENCE_ALIASES.get(v)
-
-    from_env = _canon(os.environ.get("EVERMATTER_PROMINENCE"))
+    from_env = _canonical_level(os.environ.get("EVERMATTER_PROMINENCE"))
     if from_env:
         return from_env
+    stored = _stored_cadence()
+    if stored:
+        return stored["level"]
     try:
         data = json.loads(_config_path().read_text("utf-8"))
-        from_config = _canon(data.get("prominence")) if isinstance(data, dict) else None
+        from_config = _canonical_level(data.get("prominence")) if isinstance(data, dict) else None
     except Exception:  # noqa: BLE001 — missing/corrupt config must degrade to default
         from_config = None
     return from_config or "balanced"
+
+
+def _record_hook_cadence(block) -> None:
+    """Keep the saved level the service just carried, for both hooks to resolve from. Never raises.
+
+    Only a block whose source is a saved preference is kept as a level, so the file can never hold an operator
+    environment, a config file or a default. A block that says no saved level is in force clears it. Nothing
+    else does: a failed, slow or older-service fetch sends no block and leaves the stored one, so a flaky
+    network cannot change a person's cadence.
+    """
+    if not isinstance(block, dict):
+        return
+    try:
+        core = _state_core()
+    except Exception:  # noqa: BLE001 - hook must never break prompt submission
+        return
+    if block.get("source") == core.HOOK_CADENCE_NONE:
+        # The service says no saved level is in force: the stored one stops outranking the config file.
+        document = {"source": core.HOOK_CADENCE_NONE, "received_at": int(time.time())}
+    elif block.get("source") in core.HOOK_CADENCE_SOURCES and _canonical_level(block.get("level")):
+        document = {"level": _canonical_level(block.get("level")), "source": block["source"], "received_at": int(time.time())}
+    else:
+        return
+    try:
+        core.write_nudge_file(core.hook_cadence_path(_hook_home()), json.dumps(document).encode("utf-8"))
+    except Exception:  # noqa: BLE001 - hook must never break prompt submission
+        pass
 
 
 def _hook_client() -> str:
@@ -1299,8 +1351,14 @@ def _gather_packet_with_lane(
     )
 
 
+#: Names this request as the hook's own session fetch, the only request the service answers with the saved level
+#: (`hook_cadence_carrier.HEADER`). The service reads it on the REST door alone, so an agent's own recall never gets it.
+_SESSION_FETCH_HEADERS = {"x-evermatter-hook-session": "1"}
+_CADENCE_HEADERS = {**_SESSION_FETCH_HEADERS, "x-evermatter-hook-cadence-only": "1"}
+
+
 def _session_context_packet(
-    session_id: str, cwd: str, continuity: str, max_chars: int, deadline: float
+    session_id: str, cwd: str, continuity: str, max_chars: int, deadline: float, *, cadence_only: bool = False
 ) -> tuple[dict | None, str]:
     """Native activation's session-context request, from credential discovery to the answer.
 
@@ -1318,7 +1376,8 @@ def _session_context_packet(
         sent = _attribution_with_native_skills(attribution(session_id, cwd))
         packet = _fetch_packet_via_rest(
             "", lane, continuity, deadline - time.monotonic(), sent,
-            max_chars=max_chars, retry=False, **_local_origin(lane),
+            max_chars=max_chars, retry=False, headers=_CADENCE_HEADERS if cadence_only else _SESSION_FETCH_HEADERS,
+            **_local_origin(lane),
         )
         return packet, lane.name
     except Exception:  # noqa: BLE001 - hook must never break prompt submission
@@ -1953,6 +2012,7 @@ def _fetch_packet_via_rest(
     conversation: dict | None = None,
     max_chars: int | None = None,
     retry: bool = True,
+    headers: dict | None = None,
 ) -> dict | None:
     """One POST to the local REST facade's `/api/recall_context`.
 
@@ -1979,6 +2039,9 @@ def _fetch_packet_via_rest(
     body without the identity fields `repository` and `workspace`, which a service
     one release behind refuses and every later field it knows. Both requests share
     `timeout`.
+
+    `headers` ride on every request as given. The session fetch names itself with one: a header, never a body
+    field, so a service that does not know it ignores it instead of refusing the request with a 400.
     """
     if base_url is None:
         port = _rest_port()
@@ -2002,7 +2065,9 @@ def _fetch_packet_via_rest(
         if remaining <= 0:
             return None
         try:
-            status, raw = lane.post(f"{base_url}/api/recall_context", request_body, remaining)
+            status, raw = lane.post(
+                f"{base_url}/api/recall_context", request_body, remaining, **({"headers": headers} if headers else {})
+            )
             if status == 400 and (extra or sent):
                 continue
             if status != 200:
@@ -3062,6 +3127,100 @@ def _format_subject_records_block(block: object, max_chars: int) -> str:
         none_shown=lambda pairs: f"- {pairs} ledger {'tally' if pairs == 1 else 'tallies'} not shown." if pairs else "")
 
 
+#: The agenda's share of the render ceiling, one part in this many; it mirrors the server's reserve
+#: (`agenda.RESERVE_SHARE`, pinned by a test) so the hook shows what the server held room for and no more.
+_AGENDA_SHARE = 4
+#: The agenda block's row parts in their order, and its list of ended titles. This file runs without the package,
+#: so it keeps its own copy of `agenda.PARTS` and `agenda.ENDED`, which a test pins.
+_AGENDA_PARTS = ("today", "waiting", "overdue", "next_days")
+_AGENDA_ENDED = "ended_open"
+
+
+def _agenda_row_text(row: dict) -> str:
+    """One dated item on one line: its quoted title, the collection it sits in, its state and its dates.
+
+    The title is the owner's own text, so it is JSON-quoted and cannot read as part of the hook's own lines.
+    """
+    title = json.dumps(str(row.get("title") or ""), ensure_ascii=False)
+    place = f" in {json.dumps(str(row['in']), ensure_ascii=False)}" if row.get("in") else ""
+    facts = "; ".join(
+        f"{label} {row[key]}" for key, label in (("state", "state"), ("starts", "starts"), ("ends", "ends"), ("due", "due"))
+        if row.get(key))
+    return f"{title}{place}" + (f" ({facts})" if facts else "") + (f" [{row['id']}]" if row.get("id") else "")
+
+
+def _agenda_tally(block: dict) -> str:
+    counts = block["counts"] if isinstance(block.get("counts"), dict) else {}
+    return ", ".join(f"{counts[part]} {part.replace('_', ' ')}" for part in (*_AGENDA_PARTS, _AGENDA_ENDED)
+                     if counts.get(part))
+
+
+def _agenda_heading(block: dict, *, compact: bool = False) -> str:
+    if block.get("available") is False:
+        if compact:
+            return "- agenda: unavailable."
+        return _packet_line("agenda (unavailable)", str(block.get("reason") or "it could not be read"), "")
+    tally = _agenda_tally(block)
+    unchecked = block["unchecked"] if isinstance(block.get("unchecked"), dict) else {}
+
+    def detail(found: list | int) -> str | int:
+        if isinstance(found, list):
+            return len(found) if compact else ", ".join(map(str, found))
+        return found
+
+    checked = "; ".join(f"{name.replace('_', ' ')} {detail(found)}" for name, found in unchecked.items())
+    day = str(block.get("day") or "") if not compact else ""
+    head = (f"{day}: " if day else "") + (tally or "no dated, waiting or overdue items found") + (
+        f". Not fully checked: {checked}" if checked else "")
+    return _packet_line("agenda", head + ". File collections unchecked.", "")
+
+
+def _agenda_lines(block: dict) -> tuple[list[str], int]:
+    """The agenda heading, each item on its own line, and the number of items the server did not include."""
+    lines = [_agenda_heading(block)]
+    if block.get("available") is False:
+        return lines, 0
+    for part in _AGENDA_PARTS:
+        for row in block.get(part) or ():
+            if isinstance(row, dict):
+                lines.append(_packet_line(f"agenda {part.replace('_', ' ')}", _agenda_row_text(row), ""))
+    ended = [str(title) for title in block.get(_AGENDA_ENDED) or ()]
+    if ended:
+        lines.append(_packet_line("agenda ended but open", "; ".join(json.dumps(title, ensure_ascii=False) for title in ended), ""))
+    cut = block["cut"] if isinstance(block.get("cut"), dict) else {}
+    return lines, cut["rows"] if type(cut.get("rows")) is int else 0
+
+
+def _format_agenda_block(block: object, max_chars: int) -> str:
+    """`_agenda_lines` cut to whole lines under ``max_chars``, with a last line counting what none shows.
+
+    The server has already cut the block to its reserve; this is the hook's own render ceiling. When no whole line
+    fits, one short line still says the agenda holds items.
+    """
+    if not isinstance(block, dict):
+        return ""  # no agenda in the packet: a caller that is not the owner, or an older service
+    lines, unlisted = _agenda_lines(block)
+
+    def no_rows_shown(items: int) -> str:
+        heading = _agenda_heading(block, compact=True)
+        if items:
+            counted = heading + f" {items} dated {'item' if items == 1 else 'items'} not shown."
+            if len(counted) <= max_chars:
+                return counted
+        if len(heading) <= max_chars:
+            return heading
+        if block.get("available") is False:
+            return "- agenda: unavailable."
+        tally = _agenda_tally(block)
+        if tally:
+            brief = f"- agenda: {tally}. Check incomplete."
+            if len(brief) <= max_chars:
+                return brief
+        return "- agenda: check incomplete."
+
+    return _cut_whole_lines(lines, unlisted, max_chars, leading=1, none_shown=no_rows_shown)
+
+
 def _record_row_text(row: dict) -> str:
     """One served row on one line: its key (quoted) or its record ref, then its values, every string quoted.
 
@@ -3595,6 +3754,9 @@ def _format_map_with_slice(packet: dict, max_chars: int, last_generation: str, l
         action = _COMPAT_NEXT_ACTION.get("slice_empty", "")
     action = action if len(action) <= min(240, max_chars - len(reset) - (1 if reset else 0)) else ""
     room = max_chars - len(action) - (1 if action else 0) - len(reset) - (1 if reset else 0)
+    # The agenda is retrieved memory like the map, so its lines come out of the same ceiling, before the map's.
+    agenda_text = _format_agenda_block(packet.get("agenda"), min(max_chars // _AGENDA_SHARE, max(room - 1, 0)))
+    room -= len(agenda_text) + (1 if agenda_text else 0)
     # The service records an upkeep item delivered when it attaches it, so it claims room before the map's floor:
     # a map with no room keeps the old token and arrives on the next prompt, while a dropped item is lost.
     # This layout frames upkeep with no header of its own, so none is charged.
@@ -3624,7 +3786,7 @@ def _format_map_with_slice(packet: dict, max_chars: int, last_generation: str, l
     # on a leading yes/no question opened every first answer with the person's position when its block came first,
     # and in 1 of 8 when it came last. Do not move it back.
     parts = (
-        reset, positions_text, stance_text, upkeep, skills_text, profiles_text, registers_text, text, task, turn, tally,
+        reset, positions_text, agenda_text, stance_text, upkeep, skills_text, profiles_text, registers_text, text, task, turn, tally,
         current, action,
     )
     return "\n".join(part for part in parts if part), complete, stance_complete, shown
@@ -3639,8 +3801,8 @@ def _map_is_held(block: dict, last_generation: str) -> bool:
 def _format_session_context(packet: dict, max_chars: int, last_generation: str, last_stance: str = "") -> tuple[str, bool, bool, bool]:
     """The blocks of an empty-turn packet that the caller does not already hold, under the session-context header.
 
-    An empty turn compiles no turn stage, so the packet carries only the turn-independent map, stance and skills
-    (and upkeep from a service older than this hook). A block the caller holds renders nothing at all, not even
+    An empty turn compiles no turn stage, so the packet carries only the turn-independent map, stance, skills and
+    owner's agenda (and upkeep from a service older than this hook). A block the caller holds renders nothing at all, not even
     the pointer that the working set keeps for it: session context that has not changed costs the prompt nothing.
     Whatever does render follows the data header, so a stance, upkeep or skills line never reaches the agent
     unframed.
@@ -3648,12 +3810,15 @@ def _format_session_context(packet: dict, max_chars: int, last_generation: str, 
     Returns the block, whether the map rendered whole, whether the stance did, and whether the map reached the
     agent in any form. The last decides the token: a token names the map held, and the service then answers it
     `unchanged`, so a changed map must not be acknowledged unseen. Room goes first to an upkeep item, which the
-    service records delivered when it attaches it, then to the map. A map with no room keeps the old token and
-    comes back on the next prompt. The stance, the skills and the domain profiles and registers have their own bounds, so none takes this room.
+    service records delivered when it attaches it, then to the owner's agenda (at most a quarter of the ceiling), then
+    to the map. A map with no room keeps the old token and comes back on the next prompt. The stance, the skills and the domain profiles and registers have their own bounds, so none takes this room.
     """
     room = max_chars - len(_SESSION_CONTEXT_HEADER)
     upkeep = "\n".join(_bounded_lines(_upkeep_lines(packet), room, header=""))
     room -= len(upkeep) + (1 if upkeep else 0)
+    # The empty-turn packet carries the owner's agenda too; it is the day, so it renders each time, before the map.
+    agenda_text = _format_agenda_block(packet.get("agenda"), min(max_chars // _AGENDA_SHARE, max(room - 1, 0)))
+    room -= len(agenda_text) + (1 if agenda_text else 0)
     block = packet["map"]
     stance = packet.get("stance")
     stance_text, stance_complete = ("", True) if _stance_is_held(stance, last_stance) else _format_stance_block(stance, last_stance)
@@ -3662,7 +3827,8 @@ def _format_session_context(packet: dict, max_chars: int, last_generation: str, 
     skills_text = _format_skills_block(packet.get("skills"))
     profiles_text = _format_domain_profiles_block(packet.get("domain_profiles"))
     registers_text = _format_domain_registers_block(packet.get("domain_registers"))
-    body = [part for part in (stance_text, upkeep, skills_text, profiles_text, registers_text, map_text) if part]
+    body = [part for part in (agenda_text, stance_text, upkeep, skills_text, profiles_text, registers_text, map_text)
+            if part]
     return ("\n".join([_SESSION_CONTEXT_HEADER, *body]) if body else ""), complete, stance_complete, held or bool(map_text)
 
 
@@ -3769,6 +3935,16 @@ def _format_working_set_block(packet: dict, max_chars: int, last_generation: str
         return ""
     if isinstance(packet.get("map"), dict):
         return _format_map_with_slice(packet, max_chars, last_generation)[0]
+    # A packet with no map still carries the owner's agenda, which leads as it does beside a map.
+    agenda_text = _format_agenda_block(packet.get("agenda"), max_chars // _AGENDA_SHARE)
+    rest = _format_without_map(packet, max_chars - (len(agenda_text) + 1 if agenda_text else 0))
+    return "\n".join(part for part in (agenda_text, rest) if part)
+
+
+def _format_without_map(packet: dict, max_chars: int) -> str:
+    """The abstained and anchors-only renders, which `_format_working_set_block` puts after the agenda."""
+    if max_chars <= 0:
+        return ""
     reason = _abstention_reason(packet)
     if packet.get("abstained"):
         if reason == "ambiguous":
@@ -4739,6 +4915,82 @@ class _ContextFetch(NamedTuple):
     session: str
 
 
+def _cadence_refresh_due() -> bool:
+    """An Off refresh can touch the file without renewing the answer. Only receipt time counts here."""
+    try:
+        core = _state_core()
+        answer = core.stored_hook_cadence(_hook_home(), max_age=_OFF_REFRESH_SECONDS)
+        return not answer or (answer["source"] != core.HOOK_CADENCE_NONE and not _canonical_level(answer.get("level")))
+    except (AttributeError, OSError, TypeError, ValueError):
+        return True
+
+
+def _bounded_session_fetch(
+    session_id: str, cwd: str, continuity: str, max_chars: int, started: float, timeouts_path, timeouts,
+    *, refresh_off: bool = False,
+) -> tuple[dict | None, str] | None:
+    """The session-context request joined against its budget, and its outcome recorded. `None` is a timeout."""
+    deadline = started + SESSION_CONTEXT_BUDGET_SECONDS
+    request = (session_id, cwd, continuity, max_chars, deadline)
+
+    def fetch():
+        cadence_only = refresh_off or (timeouts[0] > 0 and _cadence_refresh_due())
+        return _session_context_packet(*request, cadence_only=cadence_only)
+
+    gathered = _bounded(fetch, deadline - time.monotonic())
+    # A worker can return as the join expires. Neither a late packet nor a socket timeout is an on-time answer.
+    if time.monotonic() >= deadline:
+        gathered = None
+    # Written here, on the prompt's thread: the worker may still run past the deadline and writes nothing.
+    _record_session_fetch(timeouts_path, timeouts, timed_out=gathered is None)
+    return gathered
+
+
+def _refresh_saved_cadence(session_id: str, data: dict) -> None:
+    """Under `off`, still ask the service for the saved level, so a person who turns involvement back up is heard.
+
+    Only when `off` came from a stored saved level (no operator environment says it) and the hook runs native
+    activation. It sends no token and keeps no map, stance or token state, so nothing is marked as shown that
+    the agent never saw: the packet is read for its `hook_cadence` and discarded. At most once per
+    `_OFF_REFRESH_SECONDS` for the hook home, and it shares the session fetch's own backoff, so an unreachable
+    service costs no more than it does at any other level. Never raises.
+    """
+    try:
+        if _canonical_level(os.environ.get("EVERMATTER_PROMINENCE")) or _stored_cadence() is None:
+            return
+        # Under Off only, even a failed attempt starts the next quiet window.
+        if time.time() - _state_core().hook_cadence_path(_hook_home()).stat().st_mtime < _OFF_REFRESH_SECONDS:
+            return
+        if not _prompt(data).strip() or _is_task_control_event(data) or _inject_mode() != _MCP_MODE:
+            return
+        started = time.monotonic()
+        timeouts_path = _session_timeouts_path(session_id)
+        timeouts = _read_session_timeouts(timeouts_path)
+        if _session_fetch_held_off(timeouts):
+            return
+        gathered = _bounded_session_fetch(
+            session_id, str(data.get("cwd") or ""), "", _working_set_max_chars(), started, timeouts_path, timeouts,
+            refresh_off=True,
+        )
+        if gathered is not None and isinstance(gathered[0], dict):
+            _record_hook_cadence(gathered[0].get("hook_cadence"))
+        # Any outcome starts the next window: an answer with no block rewrites nothing, and would otherwise
+        # leave the old time in place and send a fetch on every prompt.
+        _touch_hook_cadence()
+    except Exception:  # noqa: BLE001 - hook must never break prompt submission
+        pass
+
+
+def _touch_hook_cadence() -> None:
+    """Rewrite the stored record unchanged, through the private writer, so its time marks this ask. Never raises."""
+    try:
+        core = _state_core()
+        path = core.hook_cadence_path(_hook_home())
+        core.write_nudge_file(path, core.read_nudge_file(path, core.HOOK_CADENCE_MAX_BYTES, private=True))
+    except Exception:  # noqa: BLE001 - hook must never break prompt submission
+        pass
+
+
 def _fetch_context(session_id: str, data: dict, turn: str, *, session_only: bool = False) -> _ContextFetch:
     """One `recall_context` fetch, rendered and recorded. Never raises.
 
@@ -4781,15 +5033,9 @@ def _fetch_context(session_id: str, data: dict, turn: str, *, session_only: bool
         gathered = None
         if session_only:
             max_chars = _working_set_max_chars() if max_chars is None else max_chars
-            deadline = started + SESSION_CONTEXT_BUDGET_SECONDS
-            request = (session_id, str(data.get("cwd") or ""), continuity, max_chars, deadline)
-            gathered = _bounded(lambda: _session_context_packet(*request), deadline - time.monotonic())
-            # The request's own socket timeout is the budget that remains, so a silent service can end the worker
-            # at the deadline before the join gives up: no packet at or after the deadline is a timeout too.
-            if gathered is not None and gathered[0] is None and time.monotonic() >= deadline:
-                gathered = None
-            # Written here, on the prompt's thread: the worker may still run past the deadline and writes nothing.
-            _record_session_fetch(timeouts_path, timeouts, timed_out=gathered is None)
+            gathered = _bounded_session_fetch(
+                session_id, str(data.get("cwd") or ""), continuity, max_chars, started, timeouts_path, timeouts
+            )
             packet, lane = gathered if gathered is not None else (None, "none")
         else:
             packet, lane = _gather_packet_with_lane(
@@ -4804,6 +5050,11 @@ def _fetch_context(session_id: str, data: dict, turn: str, *, session_only: bool
             )
         packet_available = isinstance(packet, dict)
         packet = packet if isinstance(packet, dict) else {}
+        if session_only:
+            _record_hook_cadence(packet.get("hook_cadence"))
+            if packet.get("hook_cadence_only") is True:
+                # The agent received no session context. Leave every delivery marker and token alone.
+                return _ContextFetch(False, lane, 0, "", "", False, _SESSION_CADENCE)
         hit_count = len(packet.get("anchors") or ())
         delta, delta_delivered = _owed_vocabulary_delta(packet, session_id) if packet_available else (None, False)
         delta_text = _vocabulary_delta_text(delta, _VOCABULARY_DELTA_MAX_CHARS) if delta else ""
@@ -5000,6 +5251,7 @@ def _prompt_context(data: dict) -> str:
         return ""
     preset = _PROMINENCE_PRESETS[_prominence()]
     if preset is None:  # prominence=off — the user asked for explicit invocation only
+        _refresh_saved_cadence(str(data.get("session_id") or data.get("sessionId") or ""), data)
         return ""
 
     prompt = _prompt(data)
@@ -5082,6 +5334,10 @@ def _prompt_context(data: dict) -> str:
         # The agent still decides what to recall for the turn. What the hook adds is the turn-independent
         # session context that changed, which costs one cheap empty-turn call and no user text.
         fetched = _fetch_context(session_id, data, "", session_only=True)
+        if _PROMINENCE_PRESETS[_prominence()] is None:
+            # The fetch just stored `off` after the level was chosen from an expired record or the
+            # config file; the person's saved `off` binds this prompt, not only the next one.
+            return ""
         lane, session, policy_text = "mcp", fetched.session, fetched.policy_text
         additional_context = _mcp_activation_context()
         if fetched.block:

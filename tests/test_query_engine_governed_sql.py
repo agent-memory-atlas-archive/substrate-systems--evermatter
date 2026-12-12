@@ -82,11 +82,12 @@ def owner():
 
 
 @pytest.fixture(autouse=True)
-def sql_on(tmp_path, monkeypatch):
-    """The SQL mode is off until the owner turns it on, so every test here turns it on."""
-    config = tmp_path / "sql-on-config.json"
+def sql_config(tmp_path, monkeypatch):
+    """Use an explicit opt-in except when testing the setting itself."""
+    config = tmp_path / "sql-config.json"
     config.write_text(json.dumps({"collections": {"sql_queries": True}}))
     monkeypatch.setenv("EVERMATTER_CONFIG_PATH", str(config))
+    return config
 
 
 def sql(store, statement, who=OWNER, **query):
@@ -860,10 +861,15 @@ def describe_refused(store, request):
     return error.value.as_public_dict()
 
 
+def test_sql_stays_off_by_default_before_activation(world, sql_config):
+    sql_config.unlink()
+    assert refused(world, "SELECT 1")["code"] == "QUERY_UNAVAILABLE"
+
+
 @pytest.mark.parametrize("enforced", [False, True])
-def test_sql_stays_off_until_the_owner_sets_it_and_leaves_the_json_grammar(world, tmp_path, monkeypatch, enforced):
+def test_an_opt_out_stops_sql_but_leaves_the_json_grammar(world, sql_config, monkeypatch, enforced):
     monkeypatch.setattr(sql_worker, "ENFORCES_LIMITS", enforced)
-    monkeypatch.setenv("EVERMATTER_CONFIG_PATH", str(tmp_path / "no-config.json"))
+    sql_config.write_text(json.dumps({"collections": {"sql_queries": False}}))
     error = refused(world, "SELECT 1")
     assert error["code"] == "QUERY_UNAVAILABLE"
     assert '{"collections": {"sql_queries": true}}' in error["repair"]
@@ -877,6 +883,22 @@ def test_sql_stays_off_until_the_owner_sets_it_and_leaves_the_json_grammar(world
         rows = invoke_command(command, world.root, action="query", collection=DIARY,
                               query={"version": 1, "select": ["title"]})["rows"]
     assert len(rows) == 3
+
+
+def test_a_damaged_config_cannot_reopen_a_cached_query(world, sql_config):
+    statement = "SELECT title FROM Diary"
+    sql(world, statement)
+    assert sql(world, statement)["sources"][0]["cached"]
+    for damaged in ('{"collections": {"sql_queries": false', '[]', '{"collections": null}'):
+        sql_config.write_text(damaged)
+        assert refused(world, statement)["code"] == "QUERY_UNAVAILABLE"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="The local Linux service can use a config symlink")
+def test_a_config_symlink_with_a_missing_target_keeps_sql_off(world, sql_config):
+    sql_config.unlink()
+    sql_config.symlink_to(sql_config.with_name("unavailable.json"))
+    assert refused(world, "SELECT 1")["code"] == "QUERY_UNAVAILABLE"
 
 
 def test_a_statement_beside_a_collection_or_shaping_argument_is_refused_before_it_runs(world):
@@ -1364,8 +1386,8 @@ def test_an_open_import_member_invalidates_the_sql_release_without_a_store_commi
         assert not releasable()
 
 
-def test_disabled_sql_refuses_while_the_store_thread_is_busy(service, tmp_path, monkeypatch):
-    monkeypatch.setenv("EVERMATTER_CONFIG_PATH", str(tmp_path / "no-config.json"))
+def test_disabled_sql_refuses_while_the_store_thread_is_busy(service, sql_config):
+    sql_config.write_text(json.dumps({"collections": {"sql_queries": False}}))
     entered, release = Event(), Event()
 
     def occupy_store():
@@ -1387,8 +1409,8 @@ def test_disabled_sql_refuses_while_the_store_thread_is_busy(service, tmp_path, 
             occupied.result(timeout=10)
 
 
-def test_disabled_sql_refuses_when_the_coordinator_is_unavailable(service, tmp_path, monkeypatch):
-    monkeypatch.setenv("EVERMATTER_CONFIG_PATH", str(tmp_path / "no-config.json"))
+def test_disabled_sql_refuses_when_the_coordinator_is_unavailable(service, sql_config, monkeypatch):
+    sql_config.write_text(json.dumps({"collections": {"sql_queries": False}}))
     command = next(command for command in commands.COMMANDS if command.name == "record_memory")
     with monkeypatch.context() as outage:
         outage.setattr(LeaseCoordinatorClient, "status", _coordinator_unreachable)

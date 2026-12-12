@@ -70,6 +70,7 @@ from .kbdir import (
     managed_root_label,
     managed_split,
     managed_split_parts,
+    managed_splitter,
     managed_state,
 )
 from .log_events import log_event
@@ -317,8 +318,8 @@ def governed_frontmatter_reason(
 #:
 #: A dot-directory, so it inherits the treatment every other non-note directory
 #: in the vault already gets -- from Obsidian, and from any other indexer the
-#: user runs -- instead of exomem having to ask each of them separately.
-#: `VAULT_SCAN_SKIP_DIRS` already excludes `_Schema` from exomem's own index, but
+#: user runs -- instead of Evermatter having to ask each of them separately.
+#: `VAULT_SCAN_SKIP_DIRS` already excludes `_Schema` from Evermatter's own index, but
 #: nothing else honours that, so 265 KB of shipped documentation sat in the note
 #: namespace and ranked above real notes in a second tool's search (#488).
 #:
@@ -365,7 +366,7 @@ VAULT_SCAN_SKIP_DIRS = CORPUS_EXCLUDED_DIR_NAMES | {
     # The shipped contract's new home (#488). It has to be skipped here for
     # the same reason `_Schema` is: `find(scope="vault")` reaches through
     # this walk, and moving 265 KB of product-owned markdown out of the note
-    # namespace would only relocate the pollution if exomem's own vault-wide
+    # namespace would only relocate the pollution if Evermatter's own vault-wide
     # search started indexing it at the new path.
     SHIPPED_SCHEMA_DIRNAME,
     # Holds only JSON receipts, which the Markdown-only corpus walk never yields.
@@ -641,7 +642,7 @@ def shipped_schema_root(vault_root: Path) -> Path:
 
 
 def _is_vault(path: Path) -> bool:
-    """Whether this directory is an exomem vault.
+    """Whether this directory is an Evermatter vault.
 
     Either sentinel counts. This function decides whether `resolve_vault`,
     `product_invoke`, `doctor` and the hosted runtime will speak to a directory
@@ -4464,7 +4465,7 @@ def _recheck_rollback_directory_guards(
 #: ERROR_ACCESS_DENIED (5) for a target already marked delete-pending. Both are
 #: *transient by nature*: the holder is a reader that closes microseconds later.
 #:
-#: exomem's own derived-index readers no longer pin canonical pages -- see
+#: Evermatter's own derived-index readers no longer pin canonical pages -- see
 #: `read_bytes_without_pinning` -- but this writer cannot assume it is the only
 #: process on a user's vault. Obsidian, OneDrive, a backup agent and an
 #: antivirus scanner all open Markdown files, and on Windows any one of them
@@ -8539,7 +8540,7 @@ def resolve_under_vault(
     `must_be_under_kb` additionally refuses any target that resolves OUTSIDE
     the managed root (checked on the resolved path, so `<managed root>/../x`
     can't sneak a write to a vault-root sibling of KB). Governed content writers
-    (`create`/`append`) set it — exomem only ever authors under the managed root.
+    (`create`/`append`) set it — Evermatter only ever authors under the managed root.
 
     `refuse_withheld` is for write doors. A restricted writer's target is decided
     first, from scope sets alone, so a withheld, an absent and a read-only target
@@ -8732,6 +8733,184 @@ def _is_curated_top_level(vault_root: Path, head: str) -> bool:
         )
     except Exception:  # noqa: BLE001 — access policy is best-effort here
         return False
+
+
+def kb_folder_pages(rel_paths: Iterable[str]) -> dict[str, tuple[str, ...]]:
+    """The pages under each first folder of the managed root, by that folder's `free_name_key`.
+
+    `rel_paths` are vault-relative page paths. A page that sits directly in the managed root, or
+    outside it, belongs to no folder. The key, not the spelling, names a folder: the vault holds two
+    spellings that share a key as one folder, and `[[people/Kit Vale]]` reaches `People/`.
+    """
+    below = managed_splitter()
+    found: dict[str, list[str]] = {}
+    for rel in rel_paths:
+        rest = below(rel)
+        if rest is not None and "/" in rest:
+            found.setdefault(free_name_key(rest.split("/", 1)[0]), []).append(rel)
+    return {key: tuple(pages) for key, pages in found.items()}
+
+
+def candidate_folder_pages(
+    candidates_by_key: Mapping[str, Iterable[WikilinkCandidate]],
+) -> dict[str, tuple[str, ...]]:
+    """`kb_folder_pages` over the pages that resolver maps hold."""
+    return kb_folder_pages(
+        candidate.path for candidates in candidates_by_key.values() for candidate in candidates
+    )
+
+
+def slashed_path_check(
+    vault_root: Path,
+    folders: Callable[[], Mapping[str, Iterable[str]]],
+    visible: Callable[[str], bool] | None = None,
+    *,
+    names_type_folders: bool = True,
+) -> Callable[[str], bool]:
+    """Whether a slashed wikilink page part (`wikilink_page_key`) reads as a path, not a title.
+
+    A target written under a prefixed managed root (``Knowledge Base/People/x``) is a path. Otherwise
+    its first segment decides: one that names a curated sibling tree, or a folder of the managed root
+    that holds a page the caller may see, makes ``Projects/new-plan`` a path; anything else is a title
+    that happens to hold a slash, like ``Tidal / Ledger Works``.
+
+    The folders come from page paths, never from probing the directory, so a folder whose pages are
+    all withheld (`visible`) reads as absent and a link to it behaves as if those pages did not
+    exist. A curated tree is configuration (`_access.yaml`), not page data, so it names no page.
+    `folders` (`kb_folder_pages`) is read once, on the first target that it decides, and each first
+    segment is decided once: build one check per sweep or request, and a folder created later is
+    seen by the next one.
+
+    `names_type_folders` also reads a one-slash link into a folder that an entity type declares as a
+    path, for the callers that name an Entity from the link. A caller that rewrites the link's spelling
+    turns it off: such a folder sits below `Entities/`, so no managed-root path can address it.
+    """
+    pages: Mapping[str, Iterable[str]] | None = None
+
+    def in_folder(key: str) -> Iterable[str]:
+        nonlocal pages
+        if pages is None:
+            pages = folders()
+        return pages.get(key, ())
+
+    return _slashed_path_check(vault_root, in_folder, visible, names_type_folders)
+
+
+def indexed_slashed_path_check(
+    vault_root: Path,
+    entries: tuple[tuple[str, str], ...],
+    visible: Callable[[str], bool] | None,
+    *,
+    names_type_folders: bool = True,
+) -> Callable[[str], bool]:
+    """Use the corpus's path order to consider only pages under the requested folder.
+
+    The first folders are found by skipping from one to the next in the sorted paths, so the cost
+    follows the number of folders, not of pages; the pages of one folder are then read in place.
+    """
+    root = managed_join("")
+    folders: dict[str, list[tuple[str, int, int]]] | None = None
+
+    def folders_by_key() -> dict[str, list[tuple[str, int, int]]]:
+        nonlocal folders
+        if folders is None:
+            folders = {}
+            index = bisect.bisect_left(entries, root, key=operator.itemgetter(0))
+            while index < len(entries) and entries[index][0].startswith(root):
+                head, slash, _ = entries[index][0][len(root) :].partition("/")
+                if not slash:  # a page directly in the managed root belongs to no folder
+                    index += 1
+                    continue
+                # "0" is the character after "/", so this is the first path past the folder.
+                end = bisect.bisect_left(entries, root + head + "0", lo=index, key=operator.itemgetter(0))
+                folders.setdefault(free_name_key(head), []).append((head, index, end))
+                index = end
+        return folders
+
+    def in_folder(key: str) -> Iterator[str]:
+        for head, start, end in folders_by_key().get(key, ()):
+            # A root-layout vault can have unmanaged trees even when their paths are in the resolver.
+            if managed_split(managed_join(head + "/")) is not None:
+                for index in range(start, end):
+                    yield entries[index][0]
+
+    return _slashed_path_check(vault_root, in_folder, visible, names_type_folders)
+
+
+def _slashed_path_check(
+    vault_root: Path,
+    in_folder: Callable[[str], Iterable[str]],
+    visible: Callable[[str], bool] | None,
+    names_type_folders: bool,
+) -> Callable[[str], bool]:
+    held: dict[str, bool] = {}
+    # Only a prefixed managed root marks a path by its spelling: in `root` every path splits under it,
+    # so there the first folder decides, as it does for a link written without the prefix.
+    prefixed = bool(managed_join(""))
+
+    declared: frozenset[str] | None = None
+
+    def names_declared_type_folder(head: str) -> bool:
+        """Whether `head` is the folder of an entity type the vault's registry declares."""
+        nonlocal declared
+        if declared is None:
+            from . import semantic_contract
+
+            declared = frozenset(
+                free_name_key(definition.folder)
+                for definition in semantic_contract.entity_type_registry(vault_root).active_definitions
+            )
+        return free_name_key(head) in declared
+
+    def is_path(cleaned: str) -> bool:
+        if prefixed and managed_split(cleaned) is not None:
+            return True
+        head = cleaned.split("/", 1)[0]
+        # `[[People/Kai Brandt]]` reaches `Entities/People/` through the resolver's trailing-path step:
+        # a type folder sits below `Entities/`, so it is no top folder of the managed root. The registry
+        # declares it, so it is configuration like a curated tree and names no page.
+        # One slash only: `Type/Name` is the spelling an Entity link takes; a deeper link names a page.
+        if names_type_folders and head and cleaned.count("/") == 1 and names_declared_type_folder(head):
+            return True
+        if head not in held:
+            if not head:
+                held[head] = False
+            elif _is_curated_top_level(vault_root, head):
+                held[head] = True
+            else:
+                held[head] = any(visible is None or visible(rel) for rel in in_folder(free_name_key(head)))
+        return held[head]
+
+    return is_path
+
+
+def resolver_path_check(
+    resolver: Any, vault_root: Path, visible: Callable[[str], bool] | None
+) -> Callable[[str], bool]:
+    """`slashed_path_check` over the pages that `resolver`'s maps hold, kept on the resolver.
+
+    The resolver's `folder_memo` holds the folders and the last check, so a batch of links costs
+    one pass over the maps and one visibility decision per first segment, whoever `visible` is.
+    A patch to the maps drops the memo; a resolver without one pays that pass for each call.
+    """
+    memo = getattr(resolver, "folder_memo", None)
+    if memo is None:
+        memo = {}
+    held = memo.get("check")
+    # `==`, not `is`: a bound method such as `GraphView.allowed` is a new object on each attribute read.
+    if held is not None and held[0] == visible:
+        return held[1]
+
+    def folders() -> Mapping[str, Iterable[str]]:
+        if "folders" not in memo:
+            memo["folders"] = candidate_folder_pages(resolver.candidates_by_key)
+        return memo["folders"]
+
+    # The fallback promotes a link to `<managed root>/<link>`, which no type folder satisfies, so only a
+    # folder that holds a page the caller may see counts here.
+    check = slashed_path_check(vault_root, folders, visible, names_type_folders=False)
+    memo["check"] = (visible, check)
+    return check
 
 
 def in_append_only_tree(rel_path: str) -> str | None:
@@ -10679,15 +10858,21 @@ class WikilinkResolution:
         return {"status": self.status, count: len(witnesses), "witnesses": [item.path for item in witnesses]}
 
 
+def wikilink_key_stages(cleaned: str) -> list[tuple[str, str]]:
+    """The `(axis, key)` lookups that resolve the page key `cleaned` (`wikilink_page_key`), in order."""
+    stages = [("path", cleaned), ("path", managed_join(cleaned))]
+    if "/" not in cleaned:
+        stages.append(("stem", cleaned))
+    # A title may hold "/" ("Garden / greenhouse plan"), so a slashed name that names no path is
+    # tried as a title too; a file stem never holds one.
+    stages.append(("title", title_key(cleaned)))
+    return stages
+
+
 def wikilink_lookup_stages(target: str) -> list[tuple[str, str]]:
     """The `(axis, key)` lookups that resolve `target`, in precedence order; none for a blank one."""
     cleaned = wikilink_page_key(split_wikilink_target(target)[0])
-    if not cleaned:
-        return []
-    stages = [("path", cleaned), ("path", managed_join(cleaned))]
-    if "/" not in cleaned:
-        stages.extend((("stem", cleaned), ("title", title_key(cleaned))))
-    return stages
+    return wikilink_key_stages(cleaned) if cleaned else []
 
 
 def select_wikilink(
@@ -10745,11 +10930,11 @@ _MACHINERY_FOLDER_NAMES = tuple(
 #: The basename index of the machinery folders' loose Markdown files, by vault root. A walk of a trash or archive
 #: folder grows with use, so a writer reads it once and keeps it. Managed-page patches never change it, because a
 #: patch adds or drops a page of the corpus, which skips these folders. It is dropped when a resolver is built from
-#: disk, when an Exomem writer places or removes a file below such a folder (`machinery_changed`, called by
+#: disk, when an Evermatter writer places or removes a file below such a folder (`machinery_changed`, called by
 #: the lifecycle move and the generic file writer in `reserved_paths` and by `find.on_resolver_files_changed`), and
-#: on an event gap. An edit made outside Exomem below such a folder is seen at the next such drop only: the
+#: on an event gap. An edit made outside Evermatter below such a folder is seen at the next such drop only: the
 #: file watcher passes the resolver no event for these folders. The cost of the delay is a short link that Obsidian
-#: may resolve to the trashed file, while Exomem resolves the same link to the managed page.
+#: may resolve to the trashed file, while Evermatter resolves the same link to the managed page.
 _MACHINERY_ON_DISK: dict[Path, dict[str, list[str]]] = {}
 
 
@@ -10964,6 +11149,7 @@ class WikilinkResolver:
         self.stems: dict[str, tuple[str, ...]] = {}
         self.titles: dict[str, tuple[str, ...]] = {}
         self.candidates_by_key: dict[str, tuple[WikilinkCandidate, ...]] = {}
+        self.folder_memo: dict[str, Any] = {}
         # Obsidian's link index of the pages above (`obsidian_links.build_index`): the basename key of each
         # visible Markdown page, mapped to the sorted paths that hold it. Every patch keeps it in step, as it
         # keeps `stems`, and it persists the same way: a bucket is replaced and never edited, so a fork's copy
@@ -11054,6 +11240,7 @@ class WikilinkResolver:
         resolver.stems = dict(stems)
         resolver.titles = dict(titles)
         resolver.candidates_by_key = dict(candidates_by_key)
+        resolver.folder_memo = {}
         resolver.link_index = (
             dict(link_index)
             if link_index is not None
@@ -11084,6 +11271,9 @@ class WikilinkResolver:
         copy.publication = self.publication
         copy._prior_claims = self._prior_claims
         copy.bound_claims = self.bound_claims
+        # The folders are never edited once built, so a fork shares them; its own patches drop them.
+        if "folders" in self.folder_memo:
+            copy.folder_memo["folders"] = self.folder_memo["folders"]
         return copy
 
     def prior_claims(self) -> Any:
@@ -11175,6 +11365,7 @@ class WikilinkResolver:
         self.publication = None
         self._link_names = None
         self._prior_claims = None
+        self.folder_memo = {}
         self.candidates_by_key[no_ext] = tuple(
             sorted(
                 (
@@ -11201,6 +11392,7 @@ class WikilinkResolver:
         self.publication = None
         self._link_names = None
         self._prior_claims = None
+        self.folder_memo = {}
         _discard_from_bucket(self.link_index, obsidian_links.basename_key(rel_path), rel_path)
         remaining = tuple(candidate for candidate in previous if candidate.path != rel_path)
         if remaining:
@@ -11592,12 +11784,14 @@ def _prior_path_claimants(
     *,
     targeted: bool,
     visible: Callable[[str], bool] | None,
+    claimants: Callable[[str], Iterable[str]] | None = None,
 ) -> list[WikilinkCandidate]:
     """The visible live pages that left the path `cleaned`, as written or under the managed root."""
-    claims = _current_claims(resolver, vault_root)
+    if claimants is None:
+        claimants = _current_claims(resolver, vault_root).claimants
     for key in (cleaned, managed_join(cleaned)):
         claimed = _live_claimants(
-            claims.claimants(key), resolver, contains, targeted=targeted, visible=visible
+            claimants(key), resolver, contains, targeted=targeted, visible=visible
         )
         if claimed:
             return claimed
@@ -11610,10 +11804,12 @@ def prior_path_pages(
     resolver: WikilinkResolver,
     *,
     visible: Callable[[str], bool] | None,
+    claimants: Callable[[str], Iterable[str]] | None = None,
 ) -> list[str]:
     """The live pages whose lineage names the path `value`, as a link to that path resolves it.
 
     A page that `visible` hides counts for nothing, so a hidden page reads as no page.
+    A caller may supply `claimants` from one indexed lookup for a batch of links.
     """
     cleaned = wikilink_page_key(split_wikilink_target(value)[0])
     if "/" not in cleaned:
@@ -11622,7 +11818,7 @@ def prior_path_pages(
         candidate.path
         for candidate in _prior_path_claimants(
             cleaned, vault_root, resolver, resolver.full_paths.__contains__,
-            targeted=False, visible=visible,
+            targeted=False, visible=visible, claimants=claimants,
         )
     ]
 
@@ -11762,6 +11958,13 @@ def _normalize_wikilink(
     def _selected(
         matches: list[WikilinkCandidate], kind: str,
     ) -> tuple[str, str | None, WikilinkCandidate | None]:
+        if strict and "/" in cleaned and kind in ("title", "obsidian rule"):
+            from .collection_store import aliases
+
+            # A row still owns its alias. Check only when a later match could turn it into a file.
+            reserved = retired(cleaned) if retired is not None else aliases.stored_link_targets(vault_root, (cleaned,))
+            if reserved:
+                raise UnresolvedWikilinkError(f"wikilink {target!r} does not resolve to a file in the vault")
         if len(matches) == 1:
             candidate = matches[0]
             return _wikilink_path_key(candidate.path) + anchor, None, candidate
@@ -11798,6 +12001,9 @@ def _normalize_wikilink(
 
     if not targeted:
         def prepared(axis: str, key: str) -> WikilinkMatches:
+            if axis == "title" and "/" in cleaned:
+                # The spec tries a slashed name's title after its prior and retired paths (below).
+                return WikilinkMatches((), True)
             return WikilinkMatches(tuple(_stage_candidates(resolver, contains, axis, key, visible=visible)), True)
 
         selected = select_wikilink(target, prepared)
@@ -11826,6 +12032,15 @@ def _normalize_wikilink(
         if found is not None:
             return _wikilink_path_key(found) + anchor, None, None
 
+    # A title that holds "/" comes after every path step, so a path that a page left or a collection
+    # retired is never taken by a page titled like it.
+    if not targeted and "/" in cleaned:
+        for axis, key in wikilink_lookup_stages(target):
+            if axis == "title":
+                titled = _stage_candidates(resolver, contains, axis, key, visible=visible)
+                if titled:
+                    return _selected(titled, axis)
+
     # 3. Bare name (no `/`): stem match first, then frontmatter title, then a prior stem,
     # which never wins over a live name.
     if "/" not in cleaned:
@@ -11846,8 +12061,9 @@ def _normalize_wikilink(
     # directly without prefix manipulation:
     # - already starts with the managed root → keep
     # - already starts with a read-only sibling tree (per _access.yaml) → keep
-    # - has a path separator → promote to `<managed root>/<rest>`
-    # - bare name → leave as-is (audit's bare-name lookup will try later)
+    # - a path under a folder that holds a page the caller may see → promote to `<managed root>/<rest>`
+    # - otherwise (a bare name, or a title that holds a slash) → leave as-is: it is a
+    #   forward reference to a title, which the title lookup tries later
     if strict:
         raise UnresolvedWikilinkError(
             f"wikilink {target!r} does not resolve to any file in the vault"
@@ -11856,10 +12072,13 @@ def _normalize_wikilink(
         fallback = cleaned
     elif "/" in cleaned and _is_curated_top_level(vault_root, cleaned.split("/", 1)[0]):
         fallback = cleaned
-    elif "/" in cleaned:
-        fallback = managed_join(cleaned)
     else:
         fallback = cleaned
+        # A targeted caller with no resolver holds no maps to say which folders hold a page it may see,
+        # and building them is the index cost the targeted path avoids: its forward reference stays as written.
+        if "/" in cleaned and resolver is not None:
+            if resolver_path_check(resolver, vault_root, visible)(cleaned):
+                fallback = managed_join(cleaned)
     return fallback + anchor, (f"wikilink {target!r} does not resolve to any file in the vault"), None
 
 
@@ -12324,7 +12543,7 @@ def append_frontmatter_list_item(text: str, key: str, value: str) -> str:
 def _find_log_separator(log_text: str) -> tuple[int, str]:
     """Locate the log's header separator whatever line endings the file carries.
 
-    exomem emits `log.md` with LF, but any Windows editor that rewrites the
+    Evermatter emits `log.md` with LF, but any Windows editor that rewrites the
     file leaves CRLF behind, and the separator then carries a CR before each
     LF. Both callers degrade silently when the lookup misses: `prepend_log_entry`
     appends the entry at the bottom instead of below the header, and

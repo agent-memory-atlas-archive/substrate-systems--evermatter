@@ -144,17 +144,22 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 # project anchors and map refs there. The total rounds the merged wire up to 10.
 # `decide_review_item` explains that a read-first save needs a new request after the agent reports the target.
 # Its ceiling and the total round the resulting wire size up to 10.
-TOTAL_BUDGET = 37_410
+# `create_note.content` and `add_observation.text` carry the one sentence that tells a client with no skill to wikilink
+# each identity a text names and to create the Entity of the one it is about, 192 B each, counting the separating space (teach-linking-on-public-writes);
+# the total and the `create_note` and `add_observation` ceilings round the measured wire up to 10.
+# `save_source.options` names `link` (add-link-capture-local-file), so an agent that holds the person's own media
+# file can attach its provider record; the total and the save_source ceiling round the merged wire up to 10.
+TOTAL_BUDGET = 37_820
 
 #: Per-tool ceilings for the tools that discovery lists.
 TOOL_CEILINGS: dict[str, int] = {
-    "add_observation": 1940,
+    "add_observation": 1980,
     "add_plan_item": 500,
     # Plain wording (speak-plainly-to-agents): ceilings follow measured size; the total stays fixed.
     # `held` names the full held id, 1,577 B (2026-12-05, save-path-answers).
     "add_record": 1580,
     "cancel_uploads": 600,
-    "create_note": 2060,
+    "create_note": 2230,
     "decide_review_item": 1200,
     "download_files": 550,
     # Claim-level supersede/assess/link actions joined edit_note on 2026-11-24
@@ -186,8 +191,9 @@ TOOL_CEILINGS: dict[str, int] = {
     # it refuses took it to 1,627 B on 2026-12-09.
     "save_episode": 1630,
     "save_evidence": 1650,
-    # The one-call fetch sentence took it to 1,913 B on 2026-12-06 (acquire-sources-from-links).
-    "save_source": 1920,
+    # The one-call fetch sentence took it to 1,913 B on 2026-12-06 (acquire-sources-from-links); `options.link`
+    # (add-link-capture-local-file) takes it to 1,948 B.
+    "save_source": 1950,
     # `people`, the restriction to pictures of named people, took it to 1,401 B on 2026-11-27 (add-face-search).
     "search_memory": 1450,
     # A pointer to edit_note's supersede_observation joined 2026-11-24

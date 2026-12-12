@@ -355,6 +355,7 @@ CASE_KEYS = {
     "git",
     "embeddings",
     "semantic_segments",
+    "custom_instructions",
 }
 
 
@@ -502,6 +503,13 @@ def validate_case(case: dict) -> None:
     if client in skills_client.SKILL_CLIENT_MODES and files:
         raise SystemExit(
             f"case {case['id']}: a {client} case cannot carry `files`; that client cannot attach them"
+        )
+    if "custom_instructions" in case and (
+        case["custom_instructions"] is not True or client != "openai-mcp"
+    ):
+        raise SystemExit(
+            f"case {case['id']}: `custom_instructions` is `true` on an `openai-mcp` case only; "
+            f"remove it, or set `client` to `openai-mcp` (this case's client is {client})"
         )
     if "embeddings" in case and not isinstance(case["embeddings"], bool):
         raise SystemExit(f"case {case['id']}: `embeddings` is a boolean")
@@ -2833,13 +2841,16 @@ def play_openai(
     """Run one OpenAI Agents SDK session on the seeded vault (``openai_actor.py``), as `play_claude` returns it.
 
     ``skills=False`` is the ``openai-mcp`` client: no scaffold skill text, only the arm's server instructions.
+    A ``custom_instructions`` case also gets the arm's learning instruction, as a user's custom instructions hold it.
     """
+    arm_text = run_arm_side(arm, root, "instructions", arm_env=arm_env)
     return openai_actor.play(
         case,
         arm,
         root,
         record,
-        server_instructions=run_arm_side(arm, root, "instructions", arm_env=arm_env)["server"],
+        server_instructions=arm_text["server"],
+        custom_instructions=arm_text["learning_instruction"] if case.get("custom_instructions") else None,
         model=model,
         max_turns=max_turns,
         timeout=SESSION_TIMEOUT_SECONDS,

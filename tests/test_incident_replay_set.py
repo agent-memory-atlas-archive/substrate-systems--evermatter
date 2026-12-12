@@ -194,6 +194,54 @@ def test_an_unknown_top_level_key_is_refused(tmp_path: Path) -> None:
         incidents.load_cases(None, base)
 
 
+def test_custom_instructions_are_refused_on_a_client_that_is_not_openai_mcp(tmp_path: Path) -> None:
+    """Only the openai-mcp actor lays a user's custom instructions; on another client the key would sit unread."""
+    base = _cases_dir(tmp_path)
+    document = json.loads((base / "file.json").read_text())
+    document["cases"][0]["client"] = "claude"
+    document["cases"][0]["custom_instructions"] = True
+    (base / "file.json").write_text(json.dumps(document))
+    with pytest.raises(SystemExit, match=r"`custom_instructions`.*set `client` to `openai-mcp`"):
+        incidents.load_cases(None, base)
+
+
+def _lay_instructions(monkeypatch, tmp_path: Path, case: dict) -> tuple[str, dict]:
+    from membench.outcome.incidents import openai_actor
+
+    seen = {}
+
+    async def converse(spec, root, instructions, turns, model, max_turns, record, trace):
+        seen["instructions"] = instructions
+        return ["answer"] * len(turns)
+
+    monkeypatch.setattr(openai_actor, "converse", converse)
+    monkeypatch.setattr(openai_actor, "mcp_server", lambda *args: {})
+    monkeypatch.setattr(openai_actor, "record_spend", lambda model, usage: "not recorded")
+    record: dict = {}
+    # The real arm-side read: the instructions come from the arm's own code, no model is called.
+    incidents.play_openai(
+        case, REPO_ROOT, tmp_path, tmp_path, record, model="m", max_turns=1, skills=False
+    )
+    return seen["instructions"], record
+
+
+def test_a_custom_instructions_case_lays_the_arms_learning_instruction_first(monkeypatch, tmp_path: Path) -> None:
+    """A unit that dropped the learning instruction would replay a chat client without the user's custom instructions."""
+    import hashlib
+
+    from evermatter.prominence import LEARNING_INSTRUCTION
+
+    case = {"id": "c", "prompt": "turn", "pass": {}, "client": "openai-mcp", "custom_instructions": True}
+    laid, record = _lay_instructions(monkeypatch, tmp_path, case)
+    assert laid.startswith("# The user's custom instructions\n\n" + LEARNING_INSTRUCTION)
+    assert "\n\n# Exomem server instructions\n\n" in laid
+    assert record["custom_instructions_sha256"] == hashlib.sha256(LEARNING_INSTRUCTION.encode()).hexdigest()
+
+    plain, record = _lay_instructions(monkeypatch, tmp_path, {**case, "custom_instructions": False})
+    assert not plain.startswith("# The user's custom instructions")
+    assert record["custom_instructions_sha256"] is None
+
+
 def _line(kind: str, **extra) -> dict:
     line = {
         "case": "c",

@@ -90,6 +90,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+import urllib.request
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -370,7 +371,9 @@ class ReadAudit:
         if path.startswith((":memory:", "file::memory:")):
             return
         if path.startswith("file:"):  # SQLite's URI form
-            path = urllib.parse.unquote(urllib.parse.urlsplit(path).path)
+            uri = urllib.parse.urlsplit(path)
+            authority = f"//{uri.netloc}" if uri.netloc and uri.netloc.lower() != "localhost" else ""
+            path = urllib.request.url2pathname(authority + uri.path)
         # Python does not give the hook a directory descriptor for relative paths.
         path = os.path.normpath(os.path.join(os.getcwd(), path))
         # "/" is where a guarded writer starts walking down to its file; its parts are audited as they open.
@@ -670,21 +673,20 @@ def _store_arm(
     def stage(turn: str, selection: dict) -> tuple[list, str]:
         # What activation builds for a restricted caller: its release view, one admission over it,
         # and the request's read snapshot. The checkpoint is the catalogue's own.
-        with request_scope(external):
+        with request_scope(external), store_read.request_snapshot(vault, catch_up=True):
             view = egress.reader_view(vault, keep=egress.visible_page_filter(vault))
             admission = working_set_runtime.request_admission(
                 vault, view, lifecycle_statuses.Basis(vault)
             )
-            with store_read.request_snapshot(vault):
-                return working_set_runtime.lexical_evidence(
-                    vault,
-                    turn,
-                    rows,
-                    limit=8,
-                    recall_checkpoint=None,
-                    selection=selection,
-                    query_context=admission,
-                )
+            return working_set_runtime.lexical_evidence(
+                vault,
+                turn,
+                rows,
+                limit=8,
+                recall_checkpoint=None,
+                selection=selection,
+                query_context=admission,
+            )
 
     setup = {
         "build_s": migrated - started,

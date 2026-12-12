@@ -234,24 +234,28 @@ Before the window, prepare two things:
 
 1. Freeze deployments with [Freeze and thaw deployments](#freeze-and-thaw-deployments). Start no platform deploy, cell image release, host join or other playbook until the last step is done.
 2. On the inventory server, run `sudo k3s kubectl get nodes -o name`. Thaw and stop unless it returns exactly the server's Kubernetes node name.
-3. On the server, check that flannel runs at the MTU rollout's 1350: `ssh exomem-admin@<server> 'cat /sys/class/net/flannel.1/mtu'`. If it does not, thaw deployments and finish the MTU rollout first. Then run `git fetch origin && git diff --quiet "${gate_commit:?}" origin/main -- infra/ansible`. If it fails, thaw deployments and run the gate first.
+3. On the server, check that flannel runs at the MTU rollout's 1350: `ssh exomem-admin@<server> 'cat /sys/class/net/flannel.1/mtu'`. If it does not, thaw deployments and finish the MTU rollout first. Then run `git fetch origin && git diff --quiet "${gate_commit:?}" origin/main -- infra/ansible infra/contracts infra/scripts`. If it fails, thaw deployments and run the gate first.
 4. Merge the reviewed commit only now, then run steps 4 and 5 of [Select the merged commit](#select-the-merged-commit). The inventory must still name that server.
 5. Move the prepared rollback PR onto `main` with [Move the rollback PR onto main](#move-the-rollback-pr-onto-main). Its CI then runs during the checks below.
 6. Add `k3s_cluster_signing_duration: 1h` to the maintained `infra/ansible/group_vars/hosted_nodes.yml` in the checkout that you run the gate from. Copy it into the selected checkout as step 1 of [Select the merged commit](#select-the-merged-commit) does. The convergence then applies the certificate cap with the same restart, and every later run keeps it.
-7. Converge the inventory server with the backend change flag, without which the role refuses to change the backend that the server runs: `infra/scripts/ansible_with_sops.sh --inventory infra/ansible/inventory.yml "${fleet_vars[@]}" --k3s-flannel-backend-change -- --limit "${inventory_server:?}"`. *Rehearsed: k3s-link check 13.*
-8. On the inventory server, read the flannel backend: `sudo k3s kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name} {.metadata.annotations.flannel\.alpha\.coreos\.com/backend-type}{"\n"}{end}'`. *Rehearsed: k3s-link check 13.*
-9. On the server, read flannel's WireGuard device: `ssh exomem-admin@<server> 'sudo wg show flannel-wg listen-port; cat /sys/class/net/flannel-wg/mtu; grep FLANNEL_MTU /run/flannel/subnet.env; ls /sys/class/net; sudo grep -c cluster-signing-duration=1h /etc/rancher/k3s/config.yaml'`. *Rehearsed: k3s-link check 13, except the certificate cap.*
-10. On the server, list the firewall rules: `ssh exomem-admin@<server> 'sudo ufw show added'`.
-11. On the inventory server, list cell pods: `sudo k3s kubectl get pods --all-namespaces --selector app.kubernetes.io/name=exomem-cell`. For a missing or unready expected cell, follow [Cell unavailable](#cell-unavailable).
-12. In the checkout that you run the gate from, move to `main` and confirm that it carries the switch: `git fetch origin && git checkout --detach origin/main && grep -x 'k3s_flannel_backend: wireguard-native' infra/ansible/roles/k3s/defaults/main.yml`. The next routine gate run then cannot undo the switch.
-13. Thaw deployments with [Freeze and thaw deployments](#freeze-and-thaw-deployments).
+7. In the selected checkout, run step 5 of [Select the merged commit](#select-the-merged-commit) again. If it prints anything other than the merge commit and `on-main`, run its step 4 again, then this step.
+8. Converge the inventory server with the backend change flag, without which the role refuses to change the backend that the server runs: `infra/scripts/ansible_with_sops.sh --inventory infra/ansible/inventory.yml "${fleet_vars[@]}" --k3s-flannel-backend-change -- --limit "${inventory_server:?}"`. *Rehearsed: k3s-link check 13.*
+9. On the inventory server, read the flannel backend: `sudo k3s kubectl get nodes -o jsonpath='{range .items[*]}{.metadata.name} {.metadata.annotations.flannel\.alpha\.coreos\.com/backend-type}{"\n"}{end}'`. *Rehearsed: k3s-link check 13.*
+10. On the server, read flannel's WireGuard device: `ssh exomem-admin@<server> 'sudo wg show flannel-wg listen-port; cat /sys/class/net/flannel-wg/mtu; grep FLANNEL_MTU /run/flannel/subnet.env; ls /sys/class/net; sudo grep -c cluster-signing-duration=1h /etc/rancher/k3s/config.yaml'`. *Rehearsed: k3s-link check 13, except the certificate cap.*
+11. On the server, list the firewall rules: `ssh exomem-admin@<server> 'sudo ufw show added'`.
+12. On the inventory server, list cell pods: `sudo k3s kubectl get pods --all-namespaces --selector app.kubernetes.io/name=exomem-cell`. For a missing or unready expected cell, follow [Cell unavailable](#cell-unavailable).
+13. In the checkout that you run the gate from, move to `main` and confirm that it carries the switch: `git fetch origin && git checkout --detach origin/main && grep -x 'k3s_flannel_backend: wireguard-native' infra/ansible/roles/k3s/defaults/main.yml`. The next routine gate run then cannot undo the switch.
+14. Convert the prepared rollback PR back to a draft, so that nobody merges it by mistake: `gh pr ready <rollback PR> --undo`.
+15. Thaw deployments with [Freeze and thaw deployments](#freeze-and-thaw-deployments).
 
 Expected result: the run reports "Require the flannel device and new pods at
-the configured MTU" as passed; a rerun after a recovery may skip it, and steps 8
-and 9 then decide. Step 8 prints `wireguard`. Step 9 prints
+the configured MTU" as passed; a rerun after a recovery may skip it, and steps 9
+and 10 then decide. Step 7 prints the merge commit and `on-main`. Step 9 prints
+`wireguard`. Step 10 prints
 `51830`, `1320` and `FLANNEL_MTU=1320`, no `flannel.1` in the device list, and `1` for the certificate cap.
-Step 10 succeeds, prints `Added user rules`, and shows no `Exomem K3s inter-node` rule on 8472. Step 11 shows every cell pod running and ready.
-Step 12 prints `k3s_flannel_backend: wireguard-native`.
+Step 11 succeeds, prints `Added user rules`, and shows no `Exomem K3s inter-node` rule on 8472. Step 12 shows every cell pod running and ready.
+Step 13 prints `k3s_flannel_backend: wireguard-native`. After step 14, the
+rollback PR shows as a draft.
 
 The rehearsal also shows what the live checks cannot. A capture on the link
 during a cross-node HTTP request holds flannel's WireGuard UDP and no HTTP in
@@ -275,12 +279,12 @@ convergence. A rerun recreates a device whose MTU or backend differs from the
 configuration, but not a device that is missing.
 
 1. If that node has neither `flannel-wg` nor `flannel.1` (`ssh exomem-admin@<node> 'ls /sys/class/net'`), restart K3s on it, which creates the device from the configuration on disk: `ssh exomem-admin@<node> 'sudo systemctl restart k3s'`, or `k3s-agent` on an agent.
-2. Run step 7 again.
-3. Repeat steps 8 to 11. The rerun may skip the device check, so steps 8 and 9 decide: a missing device fails the recovery even when the rerun succeeds.
-4. When steps 8 to 11 pass, run steps 12 and 13. Until then, keep deployments frozen.
-5. If the device check fails again, or step 8 or 9 fails, roll the backend back in this window. Keep this freeze and its record: in place of the rollback's step 1, run only steps 11 to 14 of [Freeze and thaw deployments](#freeze-and-thaw-deployments).
+2. Run steps 7 and 8 again.
+3. Repeat steps 9 to 12. The rerun may skip the device check, so steps 9 and 10 decide: a missing device fails the recovery even when the rerun succeeds.
+4. When steps 9 to 12 pass, run steps 13 to 15. Until then, keep deployments frozen.
+5. If the device check fails again, or step 9 or 10 fails, roll the backend back in this window. Keep this freeze and its record: in place of the rollback's step 1, run only steps 11 to 14 of [Freeze and thaw deployments](#freeze-and-thaw-deployments).
 
-Expected result: steps 8 to 11 pass and deployments thaw, or the rollback starts with deployments still frozen.
+Expected result: steps 9 to 12 pass and deployments thaw, or the rollback starts with deployments still frozen.
 
 ### Check an agent's join after the switch
 
@@ -291,7 +295,7 @@ checks after [Add the host](#add-the-host) or
 [Add a node](cloud-node-pool.md#add-a-node) joins the first agent, and after
 each later join.
 
-1. On the inventory server, read the new node's backend with the command of step 8 of [Switch the flannel backend](#switch-the-flannel-backend).
+1. On the inventory server, read the new node's backend with the command of step 9 of [Switch the flannel backend](#switch-the-flannel-backend).
 2. On the server, read the WireGuard peers: `ssh exomem-admin@<server> 'sudo wg show flannel-wg endpoints; sudo wg show flannel-wg latest-handshakes'`.
 3. Probe pod traffic from the server to the new node. The probe needs no cell, so it works on an agent that runs none yet.
    1. In the server admin session, start a probe pod on the new node, with the pause image of the pinned K3s. Kubectl may print a Pod Security warning, which does not stop the pod:
@@ -307,7 +311,7 @@ two minutes. In step 3, the pod's IP prints, and the ping reports `3 received`
 and `0% packet loss`.
 
 If a check fails, first read the server's own backend with the command of
-step 8 of [Switch the flannel backend](#switch-the-flannel-backend). If the
+step 9 of [Switch the flannel backend](#switch-the-flannel-backend). If the
 server prints `vxlan`, a run from a checkout older than the switch reverted
 it. Take the new agent out as below, then run
 [Switch the flannel backend](#switch-the-flannel-backend) again before the
@@ -441,7 +445,10 @@ repository merges by squash only, so stack the PR on the switch branch: its
 diff is then the rollback commit alone. Right after the switch merges, move the
 PR onto `main` with [Move the rollback PR onto main](#move-the-rollback-pr-onto-main),
 so that its CI runs during the switch's checks. A failed switch then waits
-only for that CI run and the merge. The rollback is a reviewed commit that
+only for that CI run and the merge. A switch that passed leaves the PR as a
+draft. To roll back later, rebase it onto `main` in its own checkout, mark it
+ready with `gh pr ready <rollback PR>`, and get its review and CI before the
+window. The rollback is a reviewed commit that
 sets `k3s_flannel_backend` back to `vxlan` and keeps `k3s_flannel_mtu` set.
 Keep `k3s_cluster_signing_duration: 1h` in the maintained group variables; step
 1 of [Select the merged commit](#select-the-merged-commit) copies them in. A run then writes the
@@ -459,9 +466,9 @@ Include the node that prompted rollback even if its serving pod is gone.
 1. Freeze deployments with [Freeze and thaw deployments](#freeze-and-thaw-deployments). Start no platform deploy, cell image release, host join or other playbook until the last step is done.
 2. Merge the rollback commit, then run steps 4 and 5 of [Select the merged commit](#select-the-merged-commit).
 3. Converge every node in one run, with the backend change flag that lets it change the backend each node runs: `infra/scripts/ansible_with_sops.sh --inventory infra/ansible/inventory.yml "${fleet_vars[@]}" --k3s-flannel-backend-change`. `site.yml` checks every node's backend and converges every node's firewall first, then the server, then each agent one at a time. Pod traffic between the server and an agent stops until that agent's run ends. *Rehearsed: k3s-link check 17.*
-4. Read every node's flannel backend with the command of step 8 above. *Rehearsed: k3s-link check 17.*
+4. Read every node's flannel backend with the command of step 9 above. *Rehearsed: k3s-link check 17.*
 5. On each node, read the device: `ssh exomem-admin@<node> 'cat /sys/class/net/flannel.1/mtu; grep FLANNEL_MTU /run/flannel/subnet.env; ls /sys/class/net'`. *Rehearsed: k3s-link check 17.*
-6. On each node, list the firewall rules as in step 10 above, and list the cell pods as in step 11 above.
+6. On each node, list the firewall rules as in step 11 above, and list the cell pods as in step 12 above.
 7. Check pod traffic from cellctl to each expected node outside its own node.
    1. In the server admin session, list serving pods and cellctl:
       `sudo k3s kubectl get pods --all-namespaces --selector app.kubernetes.io/name=exomem-cell --field-selector metadata.name=cell-0 --output wide`
@@ -477,7 +484,7 @@ Include the node that prompted rollback even if its serving pod is gone.
       The cell's network policy permits this request from cellctl.
       *The rehearsal checks the link with retained pods and mixed MTUs (k3s-link check 17).*
 8. Restart nothing: a pod that started under WireGuard has the smaller pod MTU, 1320, which fits the VXLAN path.
-9. If `docs/cloud-security-model.md` states that pod traffic between nodes is encrypted, correct it in a reviewed commit. Name the rollback, its date and VXLAN as the backend.
+9. If `docs/cloud-security-model.md` or the [privacy page](https://evermatter.ai/privacy) states that pod traffic between nodes is encrypted, correct each in a reviewed change. The privacy page lives in a separate repository. Name the rollback, its date and VXLAN as the backend.
 10. Thaw deployments with [Freeze and thaw deployments](#freeze-and-thaw-deployments).
 
 If the run fails at a node's device check, it stops before the nodes after it,
@@ -499,7 +506,10 @@ node into recovery before closing the rollback.
 #### Move the rollback PR onto main
 
 Run this right after the switch PR merges, while the rollback PR is still
-stacked on the switch branch.
+stacked on the switch branch. Run it in a separate checkout or worktree that
+holds the rollback branch, never in the selected checkout of
+[Select the merged commit](#select-the-merged-commit). The rebase checks the
+rollback branch out, so the switch's next converge would run from it.
 
 1. Rebase the rollback commit onto `main`: `git fetch origin && git rebase --onto origin/main "$(gh pr view <switch PR> --json headRefOid --jq .headRefOid)" <rollback branch>`.
 2. Retarget the PR: `gh pr edit <rollback PR> --base main`.

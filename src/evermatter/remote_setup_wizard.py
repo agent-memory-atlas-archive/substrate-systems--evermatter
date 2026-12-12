@@ -468,9 +468,10 @@ def run_remote_setup(
         signing_key = generate_signing_key()
         report("signing_key", "[done] generated")
 
-    # Shared sign-in state lives in the writer lease's authenticated local
-    # coordinator. When it is configured, converge all three credential views to
-    # one value. Reject conflicts before touching the environment file.
+    from .remote_oauth_storage import storage_endpoint
+    from .writer_lease import single_host_origin
+
+    # Only services on the same coordinator share a credential. Validate the settings before writing.
     writer_url = _existing("EVERMATTER_WRITER_LEASE_URL").strip()
     writer_vault_id = _existing("EVERMATTER_WRITER_LEASE_VAULT_ID").strip()
     writer_replica_id = _existing("EVERMATTER_WRITER_LEASE_REPLICA_ID").strip()
@@ -502,11 +503,17 @@ def run_remote_setup(
                 f"{', '.join(missing_ha)}. No changes were written."
             )
             return 2
+    try:
+        single_host_origin(writer_url or None, _existing("EVERMATTER_WRITER_LEASE_TOPOLOGY").strip())
+    except ValueError as error:
+        print_fn(f"setup --remote: {error}. No changes were written.")
+        return 2
+    if shared_auth:
         try:
-            shared = doctor_module.shared_coordinator_endpoint(writer_url, storage_url)
+            shared = storage_endpoint(writer_url) == storage_endpoint(storage_url)
         except ValueError:
             print_fn(
-                "setup --remote: use HTTP or HTTPS coordinator URLs with an optional path. "
+                "setup --remote: use an HTTP or HTTPS OAuth storage URL with an optional path. "
                 "Remove user information, queries and fragments. No changes were written."
             )
             return 2

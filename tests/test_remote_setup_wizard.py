@@ -497,18 +497,27 @@ def test_invalid_or_mismatched_github_identity_fails_before_write(
 
 
 @pytest.mark.parametrize(
-    ("existing", "expected"),
+    ("credential", "storage", "expected"),
     [
-        ("EVERMATTER_WRITER_LEASE_TOKEN=writer-only\nEVERMATTER_WRITER_LEASE_URL=https://c\nEVERMATTER_WRITER_LEASE_VAULT_ID=main\nEVERMATTER_WRITER_LEASE_REPLICA_ID=replica-a\nEVERMATTER_OAUTH_STORAGE_URL=https://c\nEVERMATTER_OAUTH_STORAGE_NAMESPACE=main\n", "writer-only"),
-        ("EVERMATTER_OAUTH_STORAGE_TOKEN=oauth-only\nEVERMATTER_OAUTH_STORAGE_URL=http://127.0.0.1:80/.\nEVERMATTER_WRITER_LEASE_URL=http://127.0.0.1\nEVERMATTER_WRITER_LEASE_VAULT_ID=main\nEVERMATTER_WRITER_LEASE_REPLICA_ID=replica-a\nEVERMATTER_OAUTH_STORAGE_NAMESPACE=main\n", "oauth-only"),
-        ("EVERMATTER_WRITER_LEASE_URL=https://c\nEVERMATTER_WRITER_LEASE_VAULT_ID=main\nEVERMATTER_WRITER_LEASE_REPLICA_ID=replica-a\nEVERMATTER_OAUTH_STORAGE_URL=https://c\nEVERMATTER_OAUTH_STORAGE_NAMESPACE=main\n", None),
+        ("EVERMATTER_WRITER_LEASE_TOKEN=writer-only", "http://127.0.0.1", "writer-only"),
+        ("EVERMATTER_OAUTH_STORAGE_TOKEN=oauth-only", "http://127.0.0.1:80/.", "oauth-only"),
+        ("", "http://127.0.0.1", None),
     ],
 )
 def test_ha_setup_preserves_or_generates_one_matching_storage_credential(
-    tmp_path: Path, existing: str, expected: str | None
+    tmp_path: Path, credential: str, storage: str, expected: str | None
 ) -> None:
     env_path = tmp_path / ".env"
-    env_path.write_text(existing, encoding="utf-8")
+    env_path.write_text(
+        f"{credential}\n"
+        "EVERMATTER_WRITER_LEASE_TOPOLOGY=single-host\n"
+        "EVERMATTER_WRITER_LEASE_URL=http://127.0.0.1\n"
+        "EVERMATTER_WRITER_LEASE_VAULT_ID=main\n"
+        "EVERMATTER_WRITER_LEASE_REPLICA_ID=replica-a\n"
+        f"EVERMATTER_OAUTH_STORAGE_URL={storage}\n"
+        "EVERMATTER_OAUTH_STORAGE_NAMESPACE=main\n",
+        encoding="utf-8",
+    )
 
     code, output, _ = _run(env_path)
 
@@ -526,7 +535,7 @@ def test_ha_setup_preserves_or_generates_one_matching_storage_credential(
 def test_split_storage_never_receives_the_local_lease_token(tmp_path: Path, suffix: str, storage: str) -> None:
     env_path = tmp_path / ".env"
     original = (
-        "EVERMATTER_WRITER_LEASE_URL=http://127.0.0.1:8000\n"
+        "EVERMATTER_WRITER_LEASE_TOPOLOGY=single-host\nEVERMATTER_WRITER_LEASE_URL=http://127.0.0.1:8000\n"
         "EVERMATTER_WRITER_LEASE_VAULT_ID=main\n"
         "EVERMATTER_WRITER_LEASE_REPLICA_ID=local\n"
         f"EVERMATTER_OAUTH_STORAGE_URL=https://state.example.org{suffix}\n"
@@ -547,13 +556,26 @@ def test_split_storage_never_receives_the_local_lease_token(tmp_path: Path, suff
     assert values["EVERMATTER_OAUTH_STORAGE_TOKEN"] == storage
 
 
+@pytest.mark.parametrize("topology", ["", "single-host"])
+def test_setup_leaves_unsupported_writer_settings_unchanged(tmp_path: Path, topology: str) -> None:
+    env_path = tmp_path / ".env"
+    original = (
+        f"EVERMATTER_WRITER_LEASE_TOPOLOGY={topology}\n"
+        "EVERMATTER_WRITER_LEASE_URL=http://127.0.0.1/prefix\n"
+    )
+    env_path.write_text(original, encoding="utf-8")
+    code, _, checks = _run(env_path)
+    assert code == 2 and not checks
+    assert env_path.read_text() == original
+
+
 def test_ha_setup_conflicting_credentials_fail_before_any_write(tmp_path: Path) -> None:
     env_path = tmp_path / ".env"
     original = (
-        "EVERMATTER_WRITER_LEASE_URL=https://c\n"
+        "EVERMATTER_WRITER_LEASE_TOPOLOGY=single-host\nEVERMATTER_WRITER_LEASE_URL=http://127.0.0.1\n"
         "EVERMATTER_WRITER_LEASE_VAULT_ID=main\n"
         "EVERMATTER_WRITER_LEASE_REPLICA_ID=replica-a\n"
-        "EVERMATTER_OAUTH_STORAGE_URL=https://c\n"
+        "EVERMATTER_OAUTH_STORAGE_URL=http://127.0.0.1\n"
         "EVERMATTER_OAUTH_STORAGE_NAMESPACE=main\n"
         "EVERMATTER_WRITER_LEASE_TOKEN=one\n"
         "EVERMATTER_OAUTH_STORAGE_TOKEN=two\n"

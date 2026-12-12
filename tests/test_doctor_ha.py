@@ -282,6 +282,20 @@ def test_ha_probe_distinguishes_rejected_storage_credential(
     assert "secret" not in doctor_module.render_human(report)
 
 
+def test_an_invalid_storage_route_stops_the_client_and_probe(vault: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from evermatter.remote_oauth_storage import RemoteOAuthStorage
+
+    _set_ha_env(monkeypatch)
+    url = "https://state.example.org/folder#state"
+    monkeypatch.setenv("EVERMATTER_OAUTH_STORAGE_URL", url)
+    monkeypatch.setattr(doctor_module, "_probe_state", lambda *_args: pytest.fail("unexpected request"))
+    monkeypatch.setattr(doctor_module, "_check_writer_lease", lambda **_kwargs: [])
+    report = doctor_module.doctor(vault=str(vault), profile="ha", probe=True)
+    assert any(check.id == "ha.auth.storage_credential" and check.status == "fail" for check in report.checks)
+    with pytest.raises(ValueError):
+        RemoteOAuthStorage(url=url, namespace="main")
+
+
 def test_ha_probe_distinguishes_storage_outage(
     vault: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

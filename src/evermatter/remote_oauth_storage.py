@@ -17,6 +17,29 @@ from typing import Any, SupportsFloat
 import httpx
 
 
+def storage_endpoint(url: str) -> tuple[str, str, int | None, bytes]:
+    """Validate the base before any client sends a bearer and compare the effective state routes."""
+    from ipaddress import ip_address
+    from urllib.parse import urlsplit
+
+    base = url.strip()
+    parts = urlsplit(base)
+    if not parts.hostname or parts.username is not None or "?" in base or "#" in base:
+        raise ValueError("Expected a coordinator HTTP origin and optional path prefix")
+    # HTTPX normalises dot segments after the state client appends its route.
+    try:
+        request = httpx.URL(f"{base.rstrip('/')}/v1/state")
+    except httpx.InvalidURL:
+        raise ValueError("Invalid OAuth storage URL") from None
+    if request.scheme not in {"http", "https"} or not request.host:
+        raise ValueError("Expected a coordinator HTTP origin and optional path prefix")
+    # Never resolve a hostname to share a credential. DNS can point distinct services at one address.
+    host = request.host
+    if ":" in host:
+        host = str(ip_address(host))
+    return request.scheme, host, request.port, request.raw_path
+
+
 def configured_storage_url() -> str:
     """The shared storage URL that the environment sets, or "" when it sets none.
 
@@ -50,7 +73,8 @@ class RemoteOAuthStorage:
         cache_ttl: float = 300.0,
         transport: httpx.AsyncBaseTransport | None = None,
     ):
-        self.url = url.rstrip("/")
+        storage_endpoint(url)
+        self.url = url.strip().rstrip("/")
         self.namespace = namespace
         self.token = token
         self.timeout = timeout

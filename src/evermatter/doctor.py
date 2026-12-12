@@ -3506,35 +3506,8 @@ def _check_remote_owner_former_audience(vault_root: Path | None) -> list[DoctorC
     )]
 
 
-def shared_coordinator_endpoint(writer_url: str, storage_url: str) -> bool:
-    """Only a single configured endpoint shares the lease and OAuth bearer."""
-    from ipaddress import ip_address
-    from urllib.parse import urlsplit
-
-    import httpx
-
-    def endpoint(url: str):
-        base = url.strip()
-        parts = urlsplit(base)
-        if not parts.hostname or parts.username is not None or "?" in base or "#" in base:
-            raise ValueError("Expected a coordinator HTTP origin and optional path prefix")
-        # HTTPX normalises dot segments after the state client appends its route.
-        request = httpx.URL(f"{base.rstrip('/')}/v1/state")
-        if request.scheme not in {"http", "https"} or not request.host:
-            raise ValueError("Expected a coordinator HTTP origin and optional path prefix")
-        # Never resolve a hostname to share a credential. DNS can point distinct services at one address.
-        host = request.host
-        if ":" in host:
-            host = str(ip_address(host))
-        return request.scheme, host, request.port, request.raw_path
-
-    try:
-        return endpoint(writer_url) == endpoint(storage_url)
-    except httpx.InvalidURL as error:
-        raise ValueError("Invalid coordinator URL") from error
-
-
 def _check_ha_env() -> list[DoctorCheck]:
+    from .remote_oauth_storage import storage_endpoint
     from .writer_lease import LeaseConfig
 
     checks: list[DoctorCheck] = []
@@ -3603,9 +3576,8 @@ def _check_ha_env() -> list[DoctorCheck]:
         writer = os.environ.get("EVERMATTER_WRITER_LEASE_TOKEN", "").strip()
         storage = os.environ.get("EVERMATTER_OAUTH_STORAGE_TOKEN", "").strip()
         try:
-            shared = shared_coordinator_endpoint(
-                os.environ.get("EVERMATTER_WRITER_LEASE_URL", ""),
-                os.environ.get("EVERMATTER_OAUTH_STORAGE_URL", ""),
+            shared = storage_endpoint(os.environ.get("EVERMATTER_WRITER_LEASE_URL", "")) == storage_endpoint(
+                os.environ.get("EVERMATTER_OAUTH_STORAGE_URL", "")
             )
         except ValueError:
             checks.append(_check(
@@ -3682,6 +3654,15 @@ def _check_ha_auth_probes(*, prefix: str = "ha.auth") -> list[DoctorCheck]:
             "Set EVERMATTER_OAUTH_STORAGE_URL, its namespace, and EVERMATTER_OAUTH_STORAGE_TOKEN.",
         )]
 
+    from .remote_oauth_storage import storage_endpoint
+
+    try:
+        storage_endpoint(url)
+    except ValueError:
+        return [_check(
+            f"{prefix}.storage_credential", "fail", "The OAuth storage URL is invalid.",
+            "Set EVERMATTER_OAUTH_STORAGE_URL to an HTTP or HTTPS base without credentials, query or fragment.",
+        )]
     checks: list[DoctorCheck] = []
     try:
         anonymous_status, _ = _probe_state(url, namespace, None)
@@ -3730,7 +3711,7 @@ def _check_ha_auth_probes(*, prefix: str = "ha.auth") -> list[DoctorCheck]:
                 f"{prefix}.storage_credential",
                 "fail",
                 "Coordinator rejected the configured auth-storage credential.",
-                "Set the same bearer on coordinator, writer lease, and OAuth storage.",
+                "Set EVERMATTER_OAUTH_STORAGE_TOKEN to the bearer required by the OAuth storage endpoint.",
             ))
         elif authenticated_status == 200:
             checks.append(_check(

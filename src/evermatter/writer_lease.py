@@ -2460,13 +2460,13 @@ def refuse_unsupported_settings() -> None:
 
 
 def _configured_origin(values: Mapping[str, str]) -> str | None:
-    return _single_host_origin(
+    return single_host_origin(
         values.get("EVERMATTER_WRITER_LEASE_URL", "").strip() or None,
         values.get("EVERMATTER_WRITER_LEASE_TOPOLOGY", "").strip(),
     )
 
 
-def _single_host_origin(url: str | None, topology: str) -> str | None:
+def single_host_origin(url: str | None, topology: str) -> str | None:
     """The coordinator origin that the operator's settings name, or None when they name no coordinator.
 
     Each vault is owned by one machine; other machines reach it through the connector. An unset topology

@@ -83,6 +83,9 @@ _HOLD_MARGIN_SECONDS = 120
 _SAVE_TEXT = "save the text with content and keep url"
 _LINK_ONLY_FIX = f"keep the item itself on your device: save its file with files, or {_SAVE_TEXT}"
 _STILL_WORKING_STEP = "answer the person now; call read_page with `ref` once, when they next ask"
+#: How many times a job asks for a landed save's reply until it names the Source, and the wait between two.
+_CAPTURE_REPLIES = 3
+_CAPTURE_REPLY_WAIT_SECONDS = 0.5
 #: How often the call re-asks the earlier-save check while the index is unready, inside its answer window.
 _EARLIER_SAVE_POLL_SECONDS = 0.25
 #: How long a job waits for an unready check before it fetches: a cold index is a first-seconds
@@ -1390,7 +1393,7 @@ class _Job:
     def _capture(self, principal: Any, arguments: dict[str, Any]) -> dict[str, Any]:
         """File through the normal write path, as the owner who asked. The job's id is the identity, so a crash repeats it once."""
         from . import schema as schema_module
-        from . import write_intake, writer_lease
+        from . import write_intake, write_intake_kept, writer_lease
 
         if not self.acquirer.running(self.record["id"]) or not _record_open(
                 self.vault_root, self.record["id"], self.acquirer.token(self.record["id"])):
@@ -1400,11 +1403,29 @@ class _Job:
             (self.vault_root, schema_module.load_source_schema(self.vault_root)) if command.needs_schema
             else (self.vault_root,))
         descriptor = write_intake.restore_surface(self.record.get("surface"), command.name)
-        with writer_lease.as_background_work():
-            reply = write_intake.invoke_in_background(
-                principal, descriptor, command, *injected, idempotency_key=f"link-acquire:{self.record['id']}",
-                idempotency_principal_scope=principal.audience_id, mutation_request_id=str(uuid.uuid4()), **arguments)
-        return _filed(self.vault_root, reply)
+        # The reply filter withholds a page that background work rewrites while it looks, and a reply can be lost after
+        # its commit, so a save that landed can name no Source. The same identity replays the stored result: asking
+        # again never saves twice, and nothing a repeat answers takes back that the save landed.
+        landed = False
+        for attempt in range(_CAPTURE_REPLIES):
+            if attempt:
+                time.sleep(_CAPTURE_REPLY_WAIT_SECONDS)
+            try:
+                with writer_lease.as_background_work():
+                    filed = _filed(self.vault_root, write_intake.invoke_in_background(
+                        principal, descriptor, command, *injected, idempotency_key=f"link-acquire:{self.record['id']}",
+                        idempotency_principal_scope=principal.audience_id, mutation_request_id=str(uuid.uuid4()),
+                        **arguments))
+            except Exception as error:
+                if landed:
+                    break
+                if write_intake_kept.commit_answer(error) is not True:
+                    raise
+                filed = {"source": None}
+            if filed.get("source") is not None or (filed.get("queued_write") is not None and not landed):
+                return filed
+            landed = True
+        return {"source": None}
 
 
 def _staging(vault_root: Path) -> Path:
@@ -1463,9 +1484,14 @@ def _carried(request: Mapping[str, Any], reservation: Mapping[str, Any] | None) 
 
 
 def _filed(vault_root: Path, reply: Any) -> dict[str, Any]:
-    """What a capture reply says: the queued-write ref of a save that waits, or the Source page it filed."""
+    """What a capture reply says: the queued-write ref of a save that waits, or the Source page it filed.
+
+    `source` is None when the save landed and the reply names no page: the caller may not see it, or not yet.
+    """
     from . import memory_refs, write_intake
 
+    if reply is None:
+        return {"source": None}  # the filter withholds the whole reply when it names a page the caller may not see
     if not isinstance(reply, Mapping):
         raise RuntimeError("the capture reply was not an object")
     queued = reply.get("queued_write")
@@ -1476,7 +1502,9 @@ def _filed(vault_root: Path, reply: Any) -> dict[str, Any]:
     # A saved file's Source page is its `page`; the reply's own `path` names the stored original beside it.
     path = first.get("page") or reply.get("path")
     if not isinstance(path, str):
-        raise RuntimeError("the capture reply named no Source")
+        if first.get("outcome") == "failed":
+            raise RuntimeError("the capture reply named a file it did not store")
+        return {"source": None}
     ref = first.get("ref") or reply.get("ref")
     if not isinstance(ref, str):
         with contextlib.suppress(OSError):

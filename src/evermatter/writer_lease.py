@@ -5006,7 +5006,9 @@ class IdempotencyStore:
             if report_head is None or read_timeout is not None:
                 return "owed", None
             try:
-                report_head(stored.binding, stored.request_id)
+                # Without the request id: a sweep needs only the standing, so it skips the receipt read and its
+                # collection authorization. A retry reads the receipt from the settled record (`head_receipt`).
+                report_head(stored.binding, None)
             except _HeadUnreported:
                 return "owed", None
             except Exception:  # noqa: BLE001 - a lost commit, or an unreadable store, stays for the owner
@@ -6758,6 +6760,8 @@ class LeaseManager:
         # publish-collection-creates-off-boundary, D11), so no request waits on the coordinator.
         self._store_head_acknowledged: CollectionStoreHead | None = None
         self._store_renewal_failed = False
+        # Whether a store renewal is in its head report or coordinator call, which it makes holding `_report_lock`.
+        self._store_renewing = False
         # When the renewer's current wait ends, on this host's monotonic clock; None while it renews or is stopped.
         self._renew_due_at: float | None = None
         self._mutation_timeout_seconds = (
@@ -9932,43 +9936,65 @@ class LeaseManager:
         return store_admission.recorded_receipt(self._collection_store, request_id)
 
     def _renew_collection_store(self, token: int, *, due_only=False) -> CollectionStoreHead | None:
+        """Report the store's head with a renewal. `due_only` renews only when no store renewal runs and the last one
+        is an interval old; code under the vault boundary checks that way."""
         if not self.config.enabled:
+            return
+        if due_only and not self._store_renewal_due(token):
+            # Checked before `_report_lock`, which a running renewal holds across its coordinator call: that renewal
+            # (an early one that a create asked for, say) keeps the lease fresh, so a check need not wait for it.
             return
         with self._report_lock:
             with self._lock:
                 if self._fencing_token != token:
                     self._raise_fenced(token)
-                if (due_only and self._last_renew_monotonic is not None
-                        and time.monotonic() - self._last_renew_monotonic
-                        < self._renew_interval_seconds()):
+                if due_only and not self._renewal_interval_passed():
                     return
+                self._store_renewing = True
             try:
-                head = self._collection_store.report_head(token)
-                record = self.client.renew(
-                    token, collection_store_capability=COLLECTION_STORE_CAPABILITY,
-                    collection_store_head=head,
-                )
-            except Exception:
+                try:
+                    head = self._collection_store.report_head(token)
+                    record = self.client.renew(
+                        token, collection_store_capability=COLLECTION_STORE_CAPABILITY,
+                        collection_store_head=head,
+                    )
+                except Exception:
+                    with self._lock:
+                        self._note_renewal_failed()
+                        self._store_renewal_failed = True
+                    raise
                 with self._lock:
-                    self._note_renewal_failed()
-                    self._store_renewal_failed = True
-                raise
-            with self._lock:
-                if self._fencing_token != token:
-                    self._raise_fenced(token)
-                if (not record.granted or record.holder != self.config.replica_id
-                        or record.fencing_token != token):
-                    self._fencing_token = None
-                    self._expires_at = None
-                    self._raise_fenced(token)
-                self._note_grant(record.expires_at)
-                self._last_renew_monotonic = time.monotonic()
-                self._store_renewal_failed = False
-                self._record_lease_op("renew", "granted")
-                if head is None or record.collection_store_head != head:
-                    return None
-                self._store_head_acknowledged = head
-                return head
+                    if self._fencing_token != token:
+                        self._raise_fenced(token)
+                    if (not record.granted or record.holder != self.config.replica_id
+                            or record.fencing_token != token):
+                        self._fencing_token = None
+                        self._expires_at = None
+                        self._raise_fenced(token)
+                    self._note_grant(record.expires_at)
+                    self._last_renew_monotonic = time.monotonic()
+                    self._store_renewal_failed = False
+                    self._record_lease_op("renew", "granted")
+                    if head is None or record.collection_store_head != head:
+                        return None
+                    self._store_head_acknowledged = head
+                    return head
+            finally:
+                # Cleared after the grant is noted, so a due check that follows a granted renewal finds it fresh.
+                with self._lock:
+                    self._store_renewing = False
+
+    def _store_renewal_due(self, token: int) -> bool:
+        """Whether a due-only check must renew: no store renewal runs, and the last renewal is an interval old."""
+        with self._lock:
+            if self._fencing_token != token:
+                self._raise_fenced(token)
+            return not self._store_renewing and self._renewal_interval_passed()
+
+    def _renewal_interval_passed(self) -> bool:
+        """With the lock held: whether a renewal interval has passed since the last renewal, or none happened."""
+        return (self._last_renew_monotonic is None
+                or time.monotonic() - self._last_renew_monotonic >= self._renew_interval_seconds())
 
     def _release_unadmitted_store(self, token, *, closing, deadline=None, cancelled=None):
         """A token with no store commits to publish has no head to flush and must not hold the lease.
@@ -10274,12 +10300,19 @@ class LeaseManager:
     def _renewal_wait(self, stop: threading.Event, interval: float) -> bool:
         """Wait for the next renewal, and say whether `stop` ended the wait.
 
-        The wait lasts one interval, or less once `request_store_renewal` asks for an early renewal.
+        The wait lasts one interval, or less once `request_store_renewal` asks for an early renewal. A request kept
+        while the last renewal ran ends it at once, unless that renewal failed.
         """
         if not isinstance(stop, _RenewalStop):
             return stop.wait(interval)
+        if self._store_renewal_failed:
+            # Through an outage only the schedule retries, so the follow-up that the failed renewal kept is dropped.
+            stop.renew_requested.clear()
+            if stop.is_set():
+                return True  # a stop that the clear raced with
         self._renew_due_at = time.monotonic() + interval
         stop.renew_requested.wait(interval)
+        # A request cleared here is covered: the renewal that starts now reads the head after its commit.
         stop.renew_requested.clear()
         self._renew_due_at = None
         return stop.is_set()
@@ -10287,14 +10320,17 @@ class LeaseManager:
     def request_store_renewal(self) -> None:
         """Ask the renewer to renew now, so that a commit whose head the coordinator lacks can settle sooner.
 
-        It never waits, so the store thread and a holder of the vault boundary may call it. It does nothing while a
-        renewal runs or is due, or after the last store renewal failed: through an outage only the renewer's own
-        schedule retries, so requests add no attempt that holds `_report_lock`.
+        It never waits, so the store thread and a holder of the vault boundary may call it. A request that arrives
+        while a renewal runs is kept: one follow-up renewal starts right after that renewal, and requests coalesce, so
+        at most one follow-up is pending. It does nothing while a renewal is due, or after the last store renewal
+        failed: through an outage only the renewer's own schedule retries, so requests add no attempt that holds
+        `_report_lock`.
         """
         due_at, stop = self._renew_due_at, self._stop
-        if (self._store_renewal_failed or due_at is None or due_at <= time.monotonic()
-                or not isinstance(stop, _RenewalStop)):
+        if self._store_renewal_failed or not isinstance(stop, _RenewalStop) or stop.is_set():
             return
+        if due_at is not None and due_at <= time.monotonic():
+            return  # the renewal that starts now reads the head after this request's commit
         stop.renew_requested.set()
 
     def acknowledged_store_head(self) -> CollectionStoreHead | None:

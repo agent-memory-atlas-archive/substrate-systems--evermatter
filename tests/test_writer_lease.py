@@ -3960,6 +3960,63 @@ def test_an_unreported_commit_whose_record_cannot_be_written_answers_unknown(
     assert retry.value.code == "MUTATION_OUTCOME_UNKNOWN" and calls == [1]
 
 
+def test_a_renewal_request_during_a_renewal_starts_one_follow_up_that_reports_the_newer_head(tmp_path: Path) -> None:
+    """Defect: the renewer dropped a request that arrived while a renewal ran, so a create that committed after that
+    renewal read the store's head had its head acknowledged only a whole renewal interval later."""
+    store_id, instance_id = "8a5f3a52-7f4e-4c4f-9a43-4d0b6f1c2e11", "1d6b0a4e-3c2f-4b8e-9f1a-2e7d5c9b8a01"
+    before, after = (writer_lease_module.CollectionStoreHead(store_id, instance_id, seq, character * 64)
+                     for seq, character in ((1, "a"), (2, "b")))
+    current, renewed, pending = [before], [], []
+    first_started, first_resumed, follow_up = threading.Event(), threading.Event(), threading.Event()
+
+    class Store:
+        def report_head(self, token: int) -> object:
+            return current[0]
+
+    class Client:
+        def renew(self, token: int, *, collection_store_capability: str, collection_store_head: object) -> LeaseRecord:
+            renewed.append(collection_store_head)
+            if len(renewed) == 1:
+                first_started.set()
+                assert first_resumed.wait(_HOLD_SECONDS)
+            else:
+                # Both requests made during the first renewal ask for this one follow-up, and for nothing more.
+                pending.append(manager._stop.renew_requested.is_set())
+                follow_up.set()
+            return LeaseRecord("desktop", time.time() + 3600, token, True, collection_store_head=collection_store_head)
+
+    # A long interval: only a request can start a renewal within the test.
+    manager = LeaseManager(LeaseConfig(url="https://lease.example", vault_id="main", replica_id="desktop",
+                                       ttl_seconds=3600, state_dir=tmp_path), client=Client())
+    manager._fencing_token = 1
+    manager._collection_store = Store()
+    renewer = threading.Thread(target=manager._renew_loop, daemon=True)
+    renewer.start()
+    try:
+        deadline = time.monotonic() + _OBSERVE_SECONDS
+        while manager._renew_due_at is None:
+            assert time.monotonic() < deadline, "the renewer never began its wait"
+            time.sleep(0.01)
+        manager.request_store_renewal()
+        assert first_started.wait(_OBSERVE_SECONDS)
+        # A create commits after the running renewal read the store's head, and asks twice.
+        current[0] = after
+        manager.request_store_renewal()
+        manager.request_store_renewal()
+        first_resumed.set()
+
+        assert follow_up.wait(_OBSERVE_SECONDS), "the request made during a renewal was dropped"
+        assert renewed == [before, after] and pending == [False]
+        deadline = time.monotonic() + _OBSERVE_SECONDS
+        while manager.acknowledged_store_head() != after:
+            assert time.monotonic() < deadline, "the follow-up's head was never acknowledged"
+            time.sleep(0.01)
+    finally:
+        first_resumed.set()
+        manager._stop.set()
+        renewer.join(timeout=_HOLD_SECONDS)
+
+
 def test_uncommitted_result_is_completed_without_a_graph_receipt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

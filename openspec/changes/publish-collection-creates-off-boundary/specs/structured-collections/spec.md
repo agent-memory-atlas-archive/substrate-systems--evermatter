@@ -136,7 +136,7 @@ This narrows the bootstrap sentence of "Collection store snapshots are consisten
 - **AND** a local commit alone SHALL NOT settle a queued or redeemed save as applied
 - **AND** the request's record SHALL name the create's store, commit sequence and head hash, under a state that a release since v0.217.0 reads as an unknown outcome
 - **AND** a retry with the same identity, the redeem sweep and the queued-save sweep SHALL settle the save as stored only after the coordinator has acknowledged a head at or after the commit and the live store still holds that commit
-- **AND** each sweep SHALL read such a record again on every pass until it settles
+- **AND** each sweep SHALL read such a record again on later passes until it settles, and records that stay owed SHALL NOT keep a sweep from older records
 - **AND** every retry after the save settled, by a retry or by a sweep, SHALL return the request's receipt when the live store holds it
 
 #### Scenario: The live store no longer holds an unreported create

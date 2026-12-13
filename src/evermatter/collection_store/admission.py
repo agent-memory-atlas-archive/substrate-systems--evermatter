@@ -2006,7 +2006,6 @@ def _publish_current_epoch(session, writer, token, *, unchanged=None, seconds=No
     from ..vault_store import marker as vault_marker
     from . import legacy_originals
 
-    manager = session.manager
     if deadline is None:
         deadline = time.monotonic() + (PUBLICATION_SECONDS if seconds is None else seconds)
     check = _publication_authority(session, token)
@@ -2022,9 +2021,7 @@ def _publish_current_epoch(session, writer, token, *, unchanged=None, seconds=No
         # grant exceeds; a new epoch would only force a copy no adopter reads (A3). No copy
         # is made, so no new published head needs checking against the chain.
         head = json.loads(unchanged.evidence[0])
-        with manager._report_lock:
-            session.require(token)
-            manager._collection_store.record_admission(token)
+        _record_admission(session, token)
         return replica.PublicationResult("published", head["commit_seq"], head["head_hash"])
     pending = replica.recover_replica(session.root, writer.handle, authority_check=check, deadline=deadline)
     if pending.status != "published" and (pending.reason is not None or writer.connection.execute(
@@ -2042,10 +2039,21 @@ def _publish_current_epoch(session, writer, token, *, unchanged=None, seconds=No
     if published.status == "published":
         if chain.verify_store_chain(writer.connection) != (published.commit_seq, published.head_hash):
             raise CollectionStoreError("COLLECTION_STORE_CREATE_CONFLICT", "publication did not reach current head")
-        with manager._report_lock:
-            session.require(token)
-            manager._collection_store.record_admission(token)
+        _record_admission(session, token)
     return published
+
+
+def _record_admission(session, token):
+    """Admit ``token``'s tenure once its epoch is published."""
+    manager = session.manager
+    if manager._collection_store.admission_recorded(token):
+        # A routine create's tenure kept its admission (D1). Skip `_report_lock`: the renewal that the create asked
+        # for holds it across its coordinator call.
+        session.require(token)
+        return
+    with manager._report_lock:
+        session.require(token)
+        manager._collection_store.record_admission(token)
 
 
 def _require_fence(fence, target, code="COLLECTION_STORE_MARKER_CONFLICT"):

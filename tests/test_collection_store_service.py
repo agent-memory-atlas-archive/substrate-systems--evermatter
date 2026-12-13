@@ -300,11 +300,36 @@ def _served_vault(tmp_path, monkeypatch, c_text=None):
     return root
 
 
+def _acknowledged_before_head_checks(monkeypatch):
+    """Hold each head check of a routine create (D11) while it would answer that the head is still owed, until the
+    renewer has had a head acknowledged that covers the commit or its last store renewal failed.
+
+    A create asks the renewer for that renewal and never waits for it, so without this hold a reply that a test reads
+    as confirmed, or as uncertain in an outage, would depend on which thread runs first.
+    """
+    confirm = admission.confirm_pending_create
+
+    def acknowledged(runtime, binding):
+        if runtime is not None:
+            manager = runtime.manager
+
+            def settled():
+                return manager._store_renewal_failed or admission._head_standing(
+                    runtime, binding, manager.acknowledged_store_head()) != "owed"
+
+            # Under the per-test timeout: the renewer's own schedule renews within one interval.
+            _until(settled, seconds=30)
+        return confirm(runtime, binding)
+
+    monkeypatch.setattr(admission, "confirm_pending_create", acknowledged)
+
+
 @pytest.fixture
 def service(tmp_path, monkeypatch, request):
     """A/B in files, summary C enrolled offline by the owner, then the service started without the operator
     credential, all under a release that enables records-summary-v1. A test replaces C's manifest by
     parametrizing `service` indirectly with the text."""
+    _acknowledged_before_head_checks(monkeypatch)
     root = _served_vault(tmp_path, monkeypatch, getattr(request, "param", None))
     with coordinator(tmp_path / "coordinator.sqlite"):
         assert offline_create(root, tmp_path / "c.md", manifest_path(), why="new store collection") == 0
@@ -1679,6 +1704,47 @@ def test_a_copy_failure_other_than_time_still_waits(service, monkeypatch, tmp_pa
     finally:
         with suppress(OpError):
             adopter.stop()
+
+
+def test_a_routine_create_never_waits_under_the_vault_for_the_renewal_it_requests(service, monkeypatch):
+    """Defect: a create asked the renewer for an early renewal when its intent committed, then waited under the vault
+    boundary for that renewal's coordinator call, because its later steps took the report lock that the renewal holds
+    across the call."""
+    root, manager = service.root, service.manager
+    renew, request, confirm = manager.client.renew, manager.request_store_renewal, admission.confirm_pending_create
+    in_call, left = threading.Event(), threading.Event()
+    began, held = [], []
+
+    def slow_coordinator(token, **claims):
+        if authority.PENDING_CREATE in store_meta(root) and not left.is_set():
+            in_call.set()
+            # The renewal holds the report lock until the create has left the vault boundary. The bound breaks a hang
+            # and stays under the lease's time to live, which the held renewal cannot extend.
+            held.append(left.wait(15))
+        return renew(token, **claims)
+
+    def requesting():
+        request()
+        if not in_call.is_set():
+            # The create goes on under the vault boundary only once its renewal is in the coordinator call.
+            began.append(in_call.wait(30))
+
+    def leaving(runtime, binding):
+        # The create's head check runs after the vault boundary ends.
+        left.set()
+        return confirm(runtime, binding)
+
+    monkeypatch.setattr(manager.client, "renew", slow_coordinator)
+    monkeypatch.setattr(manager, "request_store_renewal", requesting)
+    monkeypatch.setattr(admission, "confirm_pending_create", leaving)
+
+    try:
+        created = create_daily(root)
+    except OpError as error:
+        created = error
+
+    assert began == [True] and held == [True]
+    assert not isinstance(created, OpError) and operational(created)["status"] == "committed"
 
 
 def test_a_resent_create_does_not_hold_the_vault(service, monkeypatch):

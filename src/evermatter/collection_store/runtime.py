@@ -590,6 +590,11 @@ class CollectionStoreRuntime:
             self._identity = identity
             self._takeover = self._refused = None
 
+    def admission_recorded(self, token):
+        """Whether ``record_admission(token)`` would change nothing, as for a tenure that kept its admission."""
+        return (self._admitted_token == token and self._takeover is None and self._refused is None
+                and not self._handed_off and self._publisher is not None)
+
     def record_admission(self, token):
         self._admitted_token = token
         self._takeover = self._refused = None
@@ -723,6 +728,11 @@ class CollectionStoreRuntime:
                 self._retire_drain_until = until
         try:
             while True:
+                with manager._lock:
+                    if self._handle is None and not (manager._store_borrowers or manager._store_handoff):
+                        # Nothing to close, so skip `_report_lock`: a store renewal holds it across its coordinator
+                        # call, and a create under the vault boundary retires here after it asks for one (D11).
+                        return True
                 # The report lock comes before the manager lock, so the wait holds neither.
                 with manager._report_lock, manager._lock:
                     if (not (manager._store_borrowers or manager._store_handoff)

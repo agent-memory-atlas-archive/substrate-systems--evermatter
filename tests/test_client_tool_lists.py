@@ -47,7 +47,7 @@ def _tool_list(mcp, principal) -> dict:
     return result.structured_content["tool_list"]
 
 
-def test_a_client_that_kept_an_older_list_is_told_to_refresh_its_connector(monkeypatch, mcp):
+def test_a_client_that_kept_an_older_list_is_told_to_refresh_its_connector(monkeypatch, mcp, vault):
     _verified_client(monkeypatch)
     principal = resolve_mcp_principal()
     assert principal.client_binding is not None
@@ -72,6 +72,11 @@ def test_a_client_that_kept_an_older_list_is_told_to_refresh_its_connector(monke
     # Refreshing the connector lists again, and the client then has this release's list.
     asyncio.run(mcp.list_tools())
     assert _tool_list(mcp, principal)["state"] == "current"
+
+    # A damaged record is unknown, not a failed read_instructions.
+    [record] = client_tool_lists._store(vault).glob("*.json")
+    record.write_text("[]", encoding="utf-8")
+    assert _tool_list(mcp, principal)["state"] == "unknown"
 
 
 def test_a_connection_without_a_verified_binding_is_not_tracked(mcp, vault):

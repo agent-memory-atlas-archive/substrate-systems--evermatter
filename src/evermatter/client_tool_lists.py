@@ -97,7 +97,8 @@ def status(vault_root: Path) -> dict:
         last = json.loads((_store(vault_root) / f"{_stem(binding)}.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         last = None
-    if last is None:
+    # A record that is not the object `listed` writes says nothing about the client; every topic call reads it.
+    if not isinstance(last, dict):
         return {
             "state": "unknown", "binding": named,
             "say": "No tool list is on record for this connection's client, so whether it is this release's is "

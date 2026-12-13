@@ -463,6 +463,8 @@ def test_an_original_scale_view_larger_than_a_tile_is_refused_with_the_tile_call
     assert error["code"] == "IMAGE_NEEDS_TILES" and "never shrunk" in error["message"]
     # The first listed call starts at the top-left tile, spelled however the serving surface writes a call.
     assert "'tile': [[0, 0]" in error["message"] or "tile=[[0, 0]" in error["message"]
+    # Each listed call names its grid, and the refusal warns, as a tile reply does, that tiling it all takes calls.
+    assert "tile_side" in error["message"] and "more than one call's" in error["message"]
     assert all(block.type == "text" for block in result.content)
 
 
@@ -853,9 +855,23 @@ def test_read_instructions_says_what_image_views_do_here_or_why_none_are_served(
         # No client name on this call: the default row sizes its images, and its source is named.
         assert contract["client_class"]["name"] == "default"
         assert contract["client_class"]["source"]["url"].startswith("https://")
+        assert "set_by_setting" not in contract["client_class"]
+        # A value a setting replaced is not credited to the row's documentation.
+        monkeypatch.setenv("EVERMATTER_IMAGE_VIEW_MAX_CALL_BYTES", "600000")
+        with request_scope(owner_principal(surface="mcp")):
+            answer = asyncio.run(mcp.call_tool("read_instructions", {"topic": "media.image"}, run_middleware=True))
+        overridden = answer.structured_content["contract"]["client_class"]
+        assert overridden["call_bytes"] == 600000 and overridden["set_by_setting"] == ["call_bytes"]
+        assert "call_bytes" not in overridden["source"]["covers"]
     else:
         assert contract == {"served": False, "reason": contract["reason"]}
         assert "image-view engine" in contract["reason"]
+        # The other withheld media operations answer the same way, from the same table.
+        for topic, engine in (("media.video", "video-frames engine"), ("media.preview", "previews engine")):
+            with request_scope(owner_principal(surface="mcp")):
+                other = asyncio.run(mcp.call_tool("read_instructions", {"topic": topic}, run_middleware=True))
+            assert other.structured_content["contract"]["served"] is False
+            assert engine in other.structured_content["contract"]["reason"]
 
 
 @pytest.fixture(params=["personal", "cloud"])
@@ -894,9 +910,10 @@ def test_every_tile_of_a_generated_image_reassembles_its_upright_decode(tiling, 
     canvas = Image.new(upright.mode, upright.size)
     replies = []
     while wanted:
-        result = _call(mcp, {"kind": "image", "path": path, "tile": wanted})
+        result = _call(mcp, {"kind": "image", "path": path, "tile": wanted, "tile_side": grid["side"]})
         meta = result.structured_content
         assert meta.get("images"), meta
+        assert meta["tile_grid"] == grid
         replies.append(meta)
         for entry, block in zip(meta["images"], result.content[1:], strict=True):
             assert block.mime_type == "image/png" and entry["wire_bytes"] == len(block.data) <= 200000
@@ -910,6 +927,7 @@ def test_every_tile_of_a_generated_image_reassembles_its_upright_decode(tiling, 
     assert canvas.tobytes() == upright.tobytes(), path_kind
     # The grid's worst case is past one call whatever the pixels, so every reply names the whole-original link.
     assert replies[0]["original_link"].startswith("https://archive.example/download?grant=")
+    assert "original_link" in replies[0]["whole_original"]
     if kind == "flat":
         assert len(replies) == 1, "flat tiles are measured, so one call holds them all"
     else:
@@ -917,3 +935,42 @@ def test_every_tile_of_a_generated_image_reassembles_its_upright_decode(tiling, 
         [stopped, *bounded] = replies[0]["tiles_not_shown"]
         assert "measured_wire_bytes" in stopped and all("bound_wire_bytes" in item for item in bounded)
         assert "did not fit in this call" in replies[0]["outcome"]
+        assert "tile_side" in replies[0]["next_call"]
+
+
+def test_a_tile_call_counts_in_the_grid_it_names(tiling, vault):
+    """A tile pair names a box only within its grid: after a limit change the same pair must not show another box."""
+    from evermatter import preserve
+
+    _path_kind, mcp = tiling
+    path = preserve.preserve(
+        vault, scope="Test", category="photo", filename="grid.png", content_stream=io.BytesIO(_noise_png(1000, 700)),
+        text="A generated image.",
+    ).path
+    [first] = _call(mcp, {"kind": "image", "path": path}).structured_content["images"]
+    side = first["tile_grid"]["side"]
+
+    # A smaller grid's tiles always fit one image, so its pairs keep their boxes.
+    [smaller] = _call(mcp, {"kind": "image", "path": path, "tile": [[1, 0]], "tile_side": side // 2}).structured_content["images"]
+    assert smaller["source_box"] == [side // 2, 0, side // 2, side // 2]
+
+    # A larger grid's tile could outgrow one image now: refused with the grid to count in instead.
+    error = _call(mcp, {"kind": "image", "path": path, "tile": [[0, 0]], "tile_side": side + 1}).structured_content["error"]
+    assert error["code"] == "IMAGE_TILE_INVALID" and f"tile_side {side}" in error["message"]
+
+
+@pytest.mark.parametrize("image_format", ["TIFF", "GIF"])
+def test_a_view_of_one_page_of_a_file_of_several_says_it_is_not_the_whole_file(served, image_format):
+    """A multi-page scan or an animation shows only its first image; calling that exact would hide the rest."""
+    from PIL import Image
+
+    mcp, client = served
+    pages = [Image.new("RGB", (40, 30), colour) for colour in ((200, 30, 30), (30, 200, 30), (30, 30, 200))]
+    out = io.BytesIO()
+    pages[0].save(out, format=image_format, save_all=True, append_images=pages[1:])
+    suffix, content_type = {"TIFF": (".tif", "image/tiff"), "GIF": (".gif", "image/gif")}[image_format]
+    path = _upload(client, f"SCAN_0003{suffix}", out.getvalue(), content_type)
+
+    [shown] = _call(mcp, {"kind": "image", "path": path, "max_side": "original"}).structured_content["images"]
+
+    assert shown["lossy"] is True and "the file holds 3 images; only the first is shown" in shown["lossy_reason"]

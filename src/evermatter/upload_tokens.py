@@ -331,8 +331,10 @@ def _artifact_region(value: object) -> list[float] | None:
 
 
 def _artifact_rotation(value: object) -> int | None:
-    # Clockwise quarter turns after EXIF upright, the values `media.image` takes as `rotate`.
-    return value if type(value) is int and value in (90, 180, 270) else None
+    from .image_view import ROTATIONS
+
+    # Clockwise quarter turns after EXIF upright: the same values `media.image` takes as `rotate`.
+    return value if type(value) is int and value in ROTATIONS else None
 
 
 def _artifact_tile(value: object) -> dict | None:

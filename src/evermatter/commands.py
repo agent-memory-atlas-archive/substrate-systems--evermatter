@@ -922,7 +922,7 @@ def op_bootstrap(
     if topic is not None:
         if (profile, workflow, skill_contract, section) != ("compact", None, None, None):
             raise ValueError("bootstrap: topic stands alone; it takes no profile, workflow, skill_contract or section")
-        from . import client_tool_lists, image_view
+        from . import client_tool_lists
         from . import public_surface as public_surface_module
         from .cli_ops import OpError
 
@@ -932,9 +932,10 @@ def op_bootstrap(
             )
         except OpError as error:
             # A withheld operation is named with its reason, not as a name this server never had.
-            if error.code != "INVALID_OPERATION" or topic != image_view.OPERATION:
+            reason = withheld_operation_reason(topic) if error.code == "INVALID_OPERATION" else None
+            if reason is None:
                 raise
-            answer = {"operation": topic, "contract": {"served": False, "reason": image_view.withheld_reason()}}
+            answer = {"operation": topic, "contract": {"served": False, "reason": reason}}
         return {**answer, "tool_list": client_tool_lists.status(vault_root)}
     if profile not in ("compact", "full", "diagnostics", "session"):
         raise ValueError(
@@ -12082,6 +12083,7 @@ def op_read_media(
     region: list[float] | None = None,
     rotate: Literal[90, 180, 270] | None = None,
     tile: list[list[int]] | None = None,
+    tile_side: int | None = None,
 ) -> fastmcp_types.ToolResult:
     """Show images, sampled video frames or a stored preview inline (MCP only).
 
@@ -12094,9 +12096,10 @@ def op_read_media(
         region: Crop [x, y, w, h] as fractions, for detail.
         rotate: Clockwise turn in degrees.
         tile: [[col, row], ...] of tile_grid, exact.
+        tile_side: tile_grid side px the tiles count in.
     """
-    if media != "image" and (rotate is not None or tile is not None):
-        raise ValueError(f"IMAGE_OPTION_NOT_APPLICABLE: rotate and tile apply to images; omit them for {media}")
+    if media != "image" and (rotate is not None or tile is not None or tile_side is not None):
+        raise ValueError(f"IMAGE_OPTION_NOT_APPLICABLE: rotate, tile and tile_side apply to images; omit them for {media}")
     if media == "preview":
         if path is None or paths is not None:
             raise ValueError("MEDIA_PATH_REQUIRED: a preview read takes one path")
@@ -12117,7 +12120,10 @@ def op_read_media(
                 "IMAGE_VIEW_UNAVAILABLE: images are not shown here yet. Download the original with "
                 f"`evermatter cloud download -- {shown}`{named}, or ask the operator to turn images on."
             )
-        return _show_images(vault_root, path=path, paths=paths, max_side=max_side, region=region, rotate=rotate, tile=tile)
+        return _show_images(
+            vault_root, path=path, paths=paths, max_side=max_side, region=region, rotate=rotate, tile=tile,
+            tile_side=tile_side,
+        )
     if path is None or paths is not None:
         raise ValueError("MEDIA_PATH_REQUIRED: a video read takes one `path`")
     return op_get_video_frames(
@@ -12152,6 +12158,7 @@ def _show_images(
     region: list[float] | None,
     rotate: int | None = None,
     tile: list[list[int]] | None = None,
+    tile_side: int | None = None,
 ) -> fastmcp_types.ToolResult:
     from . import artifact_recovery, image_view
 
@@ -12159,7 +12166,9 @@ def _show_images(
         raise ValueError("MEDIA_PATH_SELECTOR_CONFLICT: use either path or paths, not both")
     selected = [path] if path is not None else list(paths or [])
     try:
-        result = image_view.show(vault_root, selected, max_side=max_side, region=region, rotate=rotate, tile=tile)
+        result = image_view.show(
+            vault_root, selected, max_side=max_side, region=region, rotate=rotate, tile=tile, tile_side=tile_side,
+        )
     except artifact_recovery.RecoveryBusy as error:
         # Parallel calls compete for the bounded original slots; one call with `paths` shows them in turn.
         raise ValueError("ORIGINAL_BUSY: other pictures are being shown; show several in one call with `paths`, or retry shortly") from error
@@ -12187,21 +12196,26 @@ def _show_images(
     }
     if region is not None:
         meta["region"] = list(region)
+    if rotate is not None:
+        meta["rotation_frame"] = image_view.ROTATION_FRAME
     if result.not_shown:
         meta["not_shown"] = result.not_shown
+    if result.grid is not None:
+        # A tile call names its grid even when no tile was shown, so the next call counts in the same one.
+        meta["tile_grid"] = {"side": result.grid.side, "columns": result.grid.columns, "rows": result.grid.rows}
     if result.tiles_not_shown:
         meta["tiles_not_shown"] = [_tile_left_out(item) for item in result.tiles_not_shown]
         meta["next_call"] = image_view.tile_call(
-            shown_path, [item.tile for item in result.tiles_not_shown], image_view.resolve_rotate(rotate),
+            shown_path, [item.tile for item in result.tiles_not_shown], result.grid.side,
+            image_view.resolve_rotate(rotate),
         )
     if result.grid_bound is not None and result.call_bytes is not None and result.grid_bound > result.call_bytes:
         # Tiling a whole original this large takes several calls of the conversation's budget: the file is the
         # delivery for a whole original.
-        meta["whole_original"] = (
-            f"The whole original at full scale may take up to {result.grid_bound} bytes of tiles, more than one "
-            f"call's {result.call_bytes}; for the whole image, open original_link or download the file."
-        )
         link = _original_link(vault_root, shown_path)
+        meta["whole_original"] = image_view.whole_original_warning(
+            shown_path, "the whole original", result.grid_bound, result.call_bytes, link=link is not None,
+        )
         if link is not None:
             meta["original_link"] = link
     return fastmcp_types.ToolResult(
@@ -19170,6 +19184,21 @@ CLOUD_WITHHELD_ACTIONS = MappingProxyType({
     ("read_media", "video"): ("the cell is not running the video-frames engine", _cloud_frames_selected),
     ("read_media", "preview"): ("the cell is not running the previews engine", _cloud_previews_selected),
 })
+
+
+def withheld_operation_reason(topic: str) -> str | None:
+    """Why this connection does not serve the operation `topic` names, or None when it is not a withheld one.
+
+    A topic is `<command without read_>.<action>`, as `media.image` names `read_media`'s `image` action.
+    """
+    from . import cloud_cell
+
+    for (command, action), (reason, lifted) in CLOUD_WITHHELD_ACTIONS.items():
+        if topic == f"{command.removeprefix('read_')}.{action}":
+            if cloud_cell.cloud_mode_enabled() and not lifted():
+                return f"Not served here: {reason}."
+            return f"Not served here: this server's surface does not serve {command}."
+    return None
 
 
 def cloud_surface_exclusions(*, upload_bridge: bool = False) -> tuple[SurfaceExclusion, ...]:

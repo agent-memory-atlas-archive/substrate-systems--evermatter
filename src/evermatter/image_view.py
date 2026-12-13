@@ -120,6 +120,11 @@ _UPRIGHT_ON_LOAD = frozenset({"TIFF"})
 _ROTATIONS = {90: "ROTATE_270", 180: "ROTATE_180", 270: "ROTATE_90"}
 #: The turns `rotate` and a grant's `rotation` accept.
 ROTATIONS = tuple(_ROTATIONS)
+#: What a turned view counts its tiles in; read_instructions and every reply with `rotate` say it.
+ROTATION_FRAME = (
+    "rotate turns only the images shown: tile_grid, tile and source_box count in the upright original before "
+    "the turn, so the same tiles serve any rotate."
+)
 # The decoded modes a PNG view stores unchanged, with their bits per pixel: the modes Pillow's PNG writer takes
 # whole, a closed set that Pillow and the PNG specification fix.
 _PNG_BITS = {"1": 1, "L": 8, "P": 8, "LA": 16, "RGB": 24, "RGBA": 32, "I;16": 16, "I;16B": 16}
@@ -180,6 +185,9 @@ class ViewRequest:
     inline_side: int = 0
     call_bytes: int = 0
     tile_side: int = 0
+    #: The side of the tile_grid a tile call's `[column, row]` pairs count in, as a reply named it; 0 for
+    #: this connection's own grid. Without it a limit change would move every pair to another box.
+    grid_side: int = 0
     #: The monotonic time past which a tile call encodes no further tile; None never stops early.
     stop_at: float | None = None
 
@@ -278,14 +286,6 @@ class ShownImage:
     def data(self) -> bytes:
         return self.part.data
 
-    @property
-    def shown_pixels(self) -> tuple[int, int]:
-        return self.part.pixels
-
-    @property
-    def shrunk_to_fit(self) -> bool:
-        return self.part.shrunk
-
 
 @dataclass(frozen=True, slots=True)
 class Shown:
@@ -299,6 +299,8 @@ class Shown:
     #: A tile call's whole grid at its worst case, and the call's byte limit it is compared with.
     grid_bound: int | None = None
     call_bytes: int | None = None
+    #: A tile call's grid, which names its side even when no tile was shown.
+    grid: Grid | None = None
 
 
 def _wire(size: int) -> int:
@@ -344,37 +346,40 @@ def features() -> dict:
 
     row = image_client_limits.current()
     bounds = limits()
+    values = {
+        "tile_side": bounds.tile_side, "inline_bytes": bounds.inline_bytes,
+        "inline_side": bounds.inline_side, "call_bytes": bounds.call_bytes,
+    }
+    from_row = {"tile_side": row.tile_side, "inline_bytes": row.inline_bytes,
+                "inline_side": row.inline_side, "call_bytes": row.call_bytes}
+    # The row's documentation sources only the values a setting left alone.
+    overridden = [name for name, value in values.items() if value != from_row[name]]
+    client_class: dict = {"name": bounds.client_class, **values}
+    if len(overridden) < len(values):
+        client_class["source"] = {"url": row.source_url, "read": row.source_read}
+        if overridden:
+            client_class["source"]["covers"] = [name for name in values if name not in overridden]
+    if overridden:
+        client_class["set_by_setting"] = overridden
+    client_class["hint"] = "The class is read from the client's name; it sizes images and grants nothing. Settings override it."
     return {
         "served": True,
         "views": {
             "max_side": "a JPEG whose long side is at most this many pixels, never above the original's scale; lossy",
             "original": 'max_side "original": the decoded pixels as an exact PNG when they fit one tile, otherwise a '
             "refusal that lists the tile calls; never shrunk",
-            "tile": "[[column, row], ...] of the tile_grid that every reply names: exact PNG tiles at scale 1. One call "
-            "decodes once, stops at call_bytes and lists the tiles it did not show",
+            "tile": "[[column, row], ...] of the tile_grid that every reply names, with tile_side its side: exact PNG "
+            "tiles at scale 1. One call decodes once, stops at call_bytes and lists the tiles it did not show",
             "region": "[x, y, width, height] as fractions of the upright image",
             "rotate": list(ROTATIONS),
+            "rotation_frame": ROTATION_FRAME,
             "every_view_names": "original_sha256, source_box, rotation, scale, encoder, decoder, lossy and lossy_reason",
         },
-        "client_class": {
-            "name": bounds.client_class, "tile_side": bounds.tile_side, "inline_bytes": bounds.inline_bytes,
-            "inline_side": bounds.inline_side, "call_bytes": bounds.call_bytes,
-            "source": {"url": row.source_url, "read": row.source_read},
-            "hint": "The class is read from the client's name; it sizes images and grants nothing. Settings override it.",
-        },
-        "deliveries": f"The whole original downloads with {_download_call('<path>')}. A tile call whose grid "
-        "exceeds one call's bytes names its original_link.",
+        "client_class": client_class,
+        "deliveries": f"The whole original downloads with {_download_call('<path>')}. Only when the original's tiles "
+        "could, at worst, overflow one call does a tile reply say so in whole_original, with original_link when a "
+        "link can be made.",
     }
-
-
-def withheld_reason() -> str:
-    """Why this connection's surface does not serve `media.image`."""
-    from . import cloud_cell, commands
-
-    reason, lifted = commands.CLOUD_WITHHELD_ACTIONS[("read_media", "image")]
-    if cloud_cell.cloud_mode_enabled() and not lifted():
-        return f"Images are not shown here: {reason}."
-    return "Images are not shown here: this server's surface does not serve read_media."
 
 
 def resolve_side(
@@ -538,6 +543,17 @@ class _Source:
     png_colour: dict
     nclx: bool
     transparency: object
+    #: The images the file holds: pages of a TIFF, frames of a GIF, or a JPEG's gain map beside its picture.
+    frames: int = 1
+
+
+def _frames(opened) -> int:
+    """How many images the file holds; Pillow counts them from headers, without decoding any pixels."""
+    try:
+        count = getattr(opened, "n_frames", 1)
+    except Exception:  # noqa: BLE001 -- a file whose later frames are damaged still shows its first.
+        return 1
+    return count if type(count) is int and count > 1 else 1
 
 
 def _source(opened) -> _Source:
@@ -562,7 +578,13 @@ def _source(opened) -> _Source:
         png_colour={key: info[key] for key in ("gamma", "chromaticity", "srgb") if key in info},  # nosemgrep: ep-word-search -- the info keys Pillow sets for the PNG gAMA, cHRM and sRGB chunks: a closed set.
         nclx=bool(info.get("nclx_profile")),
         transparency=info.get("transparency"),
+        frames=_frames(opened),
     )
+
+
+def _frames_reason(source: _Source) -> str | None:
+    """Why a view of a file that holds several images is not the whole file, or None for one image."""
+    return f"the file holds {source.frames} images; only the first is shown" if source.frames > 1 else None
 
 
 def _png_mode(mode_name: str) -> tuple[str, int]:
@@ -664,9 +686,16 @@ def _tile_side(bits: int, extra: int, inline_bytes: int, cap: int) -> int:
     return low
 
 
+def _sided(original: tuple[int, int], side: int) -> Grid:
+    return Grid(side, math.ceil(original[0] / side), math.ceil(original[1] / side), original)
+
+
 def _grid(original: tuple[int, int], bits: int, extra: int, request: ViewRequest) -> Grid:
     side = _tile_side(bits, extra, request.inline_bytes, request.tile_side or max(original))
-    return Grid(side, math.ceil(original[0] / side), math.ceil(original[1] / side), original)
+    if request.grid_side > side:
+        # A tile of the asked grid could outgrow one image now; a smaller side always fits.
+        raise _GridChanged(_sided(original, side), request.grid_side)
+    return _sided(original, request.grid_side or side)
 
 
 def _tile_bound(grid: Grid, tile: tuple[int, int], bits: int, extra: int) -> int:
@@ -674,13 +703,27 @@ def _tile_bound(grid: Grid, tile: tuple[int, int], bits: int, extra: int) -> int
     return _wire(_png_bound(right - left, bottom - top, bits, extra))
 
 
+def _box_bound(grid: Grid, box: tuple[int, int, int, int], bits: int, extra: int) -> int:
+    """The bound of every tile covering an upright box, summed by the four tile sizes, without walking them.
+
+    Only the grid's last column and row can be narrower, so every covering tile but the last column's and
+    the last row's is a full tile.
+    """
+    left, top, right, bottom = box
+    first_col, last_col = left // grid.side, (right - 1) // grid.side
+    first_row, last_row = top // grid.side, (bottom - 1) // grid.side
+    inner_cols, inner_rows = last_col - first_col, last_row - first_row
+    return (
+        inner_cols * inner_rows * _tile_bound(grid, (first_col, first_row), bits, extra)
+        + inner_rows * _tile_bound(grid, (last_col, first_row), bits, extra)
+        + inner_cols * _tile_bound(grid, (first_col, last_row), bits, extra)
+        + _tile_bound(grid, (last_col, last_row), bits, extra)
+    )
+
+
 def _grid_bound(grid: Grid, bits: int, extra: int) -> int:
-    """Every tile's bound, summed by the four tile sizes a grid has, without walking it."""
-    last_col, last_row = grid.columns - 1, grid.rows - 1
-    full = last_col * last_row * _tile_bound(grid, (0, 0), bits, extra)
-    right = last_row * _tile_bound(grid, (last_col, 0), bits, extra)
-    bottom = last_col * _tile_bound(grid, (0, last_row), bits, extra)
-    return full + right + bottom + _tile_bound(grid, (last_col, last_row), bits, extra)
+    """Every tile's bound."""
+    return _box_bound(grid, (0, 0, *grid.image), bits, extra)
 
 
 def _covering(grid: Grid, box: tuple[int, int, int, int]):
@@ -756,7 +799,7 @@ def _exact_part(
     data = _png(image, options)
     if _wire(len(data)) > inline_bytes:
         raise _TooLarge(smaller_helps=False)
-    reasons = [reason for reason in (depth, converted, colour) if reason]
+    reasons = [reason for reason in (depth, converted, colour, _frames_reason(source)) if reason]
     left, top, right, bottom = box
     return Part(
         data, "png", image.size, (left, top, right - left, bottom - top), 1.0, _png_encoder(),
@@ -903,6 +946,9 @@ def _scaled_part(opened, request: ViewRequest, facts: _Source, box: tuple[int, i
     reasons = [reason for reason in (depth, f"JPEG at quality {_JPEG_QUALITY}") if reason]
     if scale < 1:
         reasons.append("scaled down")
+    frames = _frames_reason(facts)
+    if frames:
+        reasons.append(frames)
     return Part(
         jpeg, "jpeg", image.size, source_box, scale, _jpeg_encoder(), True, "; ".join(reasons),
         shrunk=shrunk or shrank_to_fit,
@@ -974,6 +1020,14 @@ class _TileOutside(Exception):
         self.grid, self.tile = grid, tile
 
 
+class _GridChanged(Exception):
+    """A tile call counted in a grid whose tiles no longer fit one image: `grid` is this connection's now."""
+
+    def __init__(self, grid: Grid, asked: int):
+        super().__init__()
+        self.grid, self.asked = grid, asked
+
+
 def _call_text(command: str, arguments: dict[str, object]) -> str:
     """A call written the way the serving surface spells it, so the refusal names a tool the caller has."""
     from . import capabilities
@@ -995,12 +1049,26 @@ def _download_instead(path: str, *, smaller_helps: bool = False) -> str:
     return f"{path} is too large to show; download the original with {_download_call(path)}"
 
 
-def tile_call(path: str, tiles: Sequence[tuple[int, int]], rotate: int = 0) -> str:
-    """The `read_media` call that shows these tiles, spelled for the serving surface."""
-    arguments: dict[str, object] = {"media": "image", "path": path, "tile": [list(tile) for tile in tiles]}
+def tile_call(path: str, tiles: Sequence[tuple[int, int]], side: int, rotate: int = 0) -> str:
+    """The `read_media` call that shows these tiles of the grid of this side, spelled for the serving surface."""
+    arguments: dict[str, object] = {
+        "media": "image", "path": path, "tile": [list(tile) for tile in tiles], "tile_side": side,
+    }
     if rotate:
         arguments["rotate"] = rotate
     return _call_text("read_media", arguments)
+
+
+def whole_original_warning(path: str, subject: str, bound: int, call_bytes: int, *, link: bool) -> str:
+    """What a tile reply or refusal says when every tile of `subject` may not fit in one call.
+
+    It states the worst case only: tiles that compress well can all come back in one call.
+    """
+    where = "give the person original_link, or download the file" if link else "download the file"
+    return (
+        f"Every tile of {subject} together could take up to {bound} bytes of images at worst, more than one "
+        f"call's {call_bytes}. For the whole image, {where} with {_download_call(path)}."
+    )
 
 
 def _tiles_instead(path: str, grid: Grid, box: tuple[int, int, int, int], bits: int, extra: int, request: ViewRequest) -> ImageViewError:
@@ -1017,18 +1085,24 @@ def _tiles_instead(path: str, grid: Grid, box: tuple[int, int, int, int], bits: 
             held = 0
         calls[-1].append(tile)
         held += bound
-    listed = "; ".join(tile_call(path, tiles, request.rotate) for tiles in calls)
+    listed = "; ".join(tile_call(path, tiles, grid.side, request.rotate) for tiles in calls)
     left, top, right, bottom = box
     more = ""
     if last is not None:
         # Enumerating the rest could walk a huge grid; the last covering tile ends the series.
         end = (((right - 1) // grid.side), ((bottom - 1) // grid.side))
         more = f"; continue row by row from tile {list(last)} through tile {list(end)}"
+    bound = _box_bound(grid, box, bits, extra)
+    if bound > request.call_bytes:
+        # The same warning a tile reply carries: tiling all of it spends several calls of the conversation.
+        subject = path if box == (0, 0, *grid.image) else "this view"
+        rest = f" {whole_original_warning(path, subject, bound, request.call_bytes, link=False)} Or ask for a max_side in pixels"
+    else:
+        rest = f" Or ask for a max_side in pixels, or download the original with {_download_call(path)}"
     return ImageViewError(
         "IMAGE_NEEDS_TILES",
         f"{path} at original scale is {right - left} x {bottom - top} px, larger than one tile of {grid.side} px, "
-        f"and an original-scale view is never shrunk. Show it by tiles, each exact at full scale: {listed}{more}. "
-        f"Or ask for a max_side in pixels, or download the original with {_download_call(path)}",
+        f"and an original-scale view is never shrunk. Show it by tiles, each exact at full scale: {listed}{more}.{rest}",
     )
 
 
@@ -1151,6 +1225,8 @@ def render_failure(error: Exception) -> dict | None:
         }
     if isinstance(error, _TileOutside):
         return {"error": "IMAGE_TILE_INVALID", "grid": error.grid.as_dict(), "tile": list(error.tile)}
+    if isinstance(error, _GridChanged):
+        return {"error": "IMAGE_TILE_INVALID", "grid": error.grid.as_dict(), "asked_side": error.asked}
     from PIL import Image
 
     if isinstance(error, _TooLarge):
@@ -1192,6 +1268,14 @@ def _refusal(path: str, frame: dict, request: ViewRequest) -> ImageViewError:
             left, top, width, height = _ints(frame.get("box"), 4)
             bits, extra = _ints([frame.get("bits"), frame.get("extra")], 2)
             return _tiles_instead(path, _grid_of(frame.get("grid")), (left, top, left + width, top + height), bits, extra, request)
+        if code == "IMAGE_TILE_INVALID" and "asked_side" in frame:
+            grid, (asked,) = _grid_of(frame.get("grid")), _ints([frame.get("asked_side")], 1)
+            return ImageViewError(
+                "IMAGE_TILE_INVALID",
+                f"a tile of {asked} px no longer fits one image of {path} for this connection, so its tile_grid "
+                f"changed to {grid.columns} columns by {grid.rows} rows of {grid.side} px; ask again with "
+                f"tile_side {grid.side} and tiles of that grid",
+            )
         if code == "IMAGE_TILE_INVALID":
             grid, tile = _grid_of(frame.get("grid")), _ints(frame.get("tile"), 2)
             return ImageViewError(
@@ -1439,6 +1523,7 @@ def show(
     region: Sequence[float] | None = None,
     rotate: int | None = None,
     tile: Sequence[Sequence[int]] | None = None,
+    tile_side: int | None = None,
 ) -> Shown:
     """Return each selected image, in order, or raise for the first one that cannot be shown.
 
@@ -1451,6 +1536,11 @@ def show(
     crop = resolve_region(region)
     turn = resolve_rotate(rotate)
     tiles = resolve_tiles(tile)
+    if tile_side is not None:
+        if not tiles:
+            raise ImageViewError("IMAGE_TILE_CONFLICT", "tile_side names the grid of a tile call; give tile, or omit tile_side")
+        if type(tile_side) is not int or tile_side < 1:
+            raise ImageViewError("IMAGE_TILE_INVALID", "give tile_side as the side in pixels that the reply's tile_grid names")
     if tiles:
         if len(selected) != 1:
             raise ImageViewError("IMAGE_TILE_CONFLICT", "a tile call shows tiles of one image; give one path")
@@ -1463,6 +1553,7 @@ def show(
     request = ViewRequest(
         side=side, region=crop, rotate=turn, tiles=tiles, inline_bytes=bounds.inline_bytes,
         inline_side=bounds.inline_side, call_bytes=bounds.call_bytes, tile_side=bounds.tile_side,
+        grid_side=tile_side or 0,
     )
     from . import artifact_recovery, cloud_cell
 
@@ -1507,5 +1598,6 @@ def show(
         if tiles:
             return Shown(
                 shown, [], rendered.skipped_reason, rendered.skipped, rendered.grid_bound, request.call_bytes,
+                rendered.grid,
             )
     return Shown(shown, [])

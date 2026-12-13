@@ -244,7 +244,6 @@ def _write_state(vault_root: Path):
     """Whether the vault is in store mode, and the refusal that a write to it gets."""
     if not mode.store_mode_active(vault_root):
         return False, None
-    from ..cli_ops import OpError
     from ..collection_store import runtime
     from ..collection_store.preview import bound_writer
 
@@ -309,7 +308,6 @@ def unrouted(operation: str, why: str):
     refusal costs the owner one rollback to run that single operation on files, and the message
     names the operation and the reason so the owner can tell a gap from a mistake.
     """
-    from ..cli_ops import OpError
 
     return OpError(
         WRITER_UNROUTED,

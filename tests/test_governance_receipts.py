@@ -15,8 +15,7 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -2988,7 +2987,14 @@ def test_governed_recovery_retains_markers_when_graph_failure_handle_is_returned
 
 def _coerce_legacy_void_index_callbacks(monkeypatch: pytest.MonkeyPatch) -> None:
     """Exercise the production fan-out's legacy void-callback adaptation."""
-    from evermatter import claims, deferred_index, epistemic_graph, graph_sync, lexstore, memory_refs
+    from evermatter import (
+        claims,
+        deferred_index,
+        epistemic_graph,
+        graph_sync,
+        lexstore,
+        memory_refs,
+    )
 
     checkpoint = graph_sync.GraphSyncCheckpoint.create(
         generation=1,

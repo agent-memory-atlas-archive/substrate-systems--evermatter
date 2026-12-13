@@ -245,6 +245,18 @@ def test_registration_is_always_reported_but_never_as_a_warning(
     assert result.as_dict()["registered"] == result.registered
 
 
+def test_a_project_key_registered_on_first_use_is_in_the_receipt(
+    vault: Path, source_schema: schema_module.SourceSchema
+) -> None:
+    """The compact reply drops `registered`, so a key registered on first use must also be in the
+    receipt, or a mistyped project label becomes a category with no sign of it."""
+    result = _capture(
+        vault, source_schema, source_type="article", title="Hedgerow survey notes",
+        url="https://example.com/hedgerow", projects=["hedgerow-survey"],
+    )
+    assert any("hedgerow-survey" in line for line in result.vocabulary_receipt), result.vocabulary_receipt
+
+
 # ---------------------------------------------------------------------------
 # Projection
 # ---------------------------------------------------------------------------

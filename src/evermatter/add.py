@@ -1339,7 +1339,12 @@ def add(
         ) if not count_errors else None,
         adoption=adoption_receipt,
         vocabulary_resolution=domain_binding.as_dict() if domain_binding is not None else None,
-        vocabulary_receipt=[*taxonomy_plan.receipt(), *form_plan.receipt()],
+        vocabulary_receipt=[
+            *taxonomy_plan.receipt(),
+            *form_plan.receipt(),
+            # A project key has no registry version to revert to, so its receipt line is the plain notice.
+            *(f"project-keys: registered {key} on first use" for key in project_plan.introduced_keys),
+        ],
         registered=registered,
         capture_outcome="created" if source_identity is not None else None,
         same_url=same_url,

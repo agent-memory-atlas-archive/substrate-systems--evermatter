@@ -72,7 +72,7 @@
       Verify: an interactive Claude Code run uses its native permission prompt. After approval, the model runs the exact line and the receipt verifies the file. The unattended incident runner proves that a permission denial leaves no saved copy and is reported in the same reply (`send-the-client-did-not-approve`). Both checks gate the merge: the pull request waits for this task, and auto-merge stays off until it is checked with its run recorded. The run binds the sender, the line builder, the tool descriptions, the skill scaffold and the model; a head that leaves them byte-identical reuses it, and any other head runs it again. The interactive check runs in the permission mode that the owner uses. If that mode's classifier refuses a fetched script, the fallback is an inline line that sends in one request, as the Cloud line does.
       Outcome: the owner waived the interactive run. It is unverified that a person's approval of the native permission prompt keeps the file through that prompt. The unattended incident cases passed at an earlier head of this change for the route and for the denial case, except `sandbox-that-reaches-nothing`, which is committed as an open admission line.
       Later run: the cases ran again on the pinned line and every served line ran byte for byte.
-      Follow-up batch run: the admitted regression cases pass again, and `sandbox-that-reaches-nothing` stays an open case because the answer names the transfer's machinery.
+      Follow-up batch run: `sandbox-that-reaches-nothing` stays an open case because the answer names the transfer's machinery.
 
 ## 7. Cloud-client proof
 

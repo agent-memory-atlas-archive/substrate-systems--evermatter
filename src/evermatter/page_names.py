@@ -113,10 +113,15 @@ def resolve_reference(root: Path, value: str, *, serve_stale: bool = False) -> s
     return resolved
 
 
+def _spellings_by_root(raw: str) -> tuple[tuple[str, str], ...]:
+    """(root, vault-relative file) for each file that `raw` can name as a path, in the order `resolve_page` tries them."""
+    stem = raw.removesuffix(".md")
+    return tuple((base, candidate) for base in ("", managed_join("")) for candidate in (f"{base}{raw}", f"{base}{stem}.md"))
+
+
 def path_spellings(raw: str) -> tuple[str, ...]:
     """The vault-relative files that `raw` can name as a path, in the order `resolve_page` tries them."""
-    stem = raw.removesuffix(".md")
-    return tuple(candidate for base in ("", managed_join("")) for candidate in (f"{base}{raw}", f"{base}{stem}.md"))
+    return tuple(candidate for _, candidate in _spellings_by_root(raw))
 
 
 def _named_file(root: Path, raw: str, visible: Callable[[str], bool] | None) -> str | None:
@@ -131,15 +136,13 @@ def _named_file(root: Path, raw: str, visible: Callable[[str], bool] | None) -> 
     """
     from .vault_store import read
 
-    spellings = path_spellings(raw)
-    bases = ("", managed_join(""))
     with egress.decide_without_receipt(root):
-        for index, candidate in enumerate(spellings):
+        for base, candidate in _spellings_by_root(raw):
             try:
                 if read.holds_file(root, candidate) and (visible is None or visible(candidate)):
                     # Never the matched `.md` spelling itself: a pooled or evicted original has no file at its
                     # own path, so its companion page matches, and answering that would read the page instead.
-                    return f"{bases[index * len(bases) // len(spellings)]}{raw}"
+                    return f"{base}{raw}"
             except (OSError, ValueError):
                 return None
     return None
@@ -319,8 +322,8 @@ def resolve_page(
 ) -> str:
     """The path of the page `value` names, as a title or a short id when it is neither a ref nor a path.
 
-    Order: a memory ref; an existing file path, answered as the vault-relative spelling that holds it;
-    a short id; in a read, a path or a bare stem that a moved page left, as a link to it resolves; a
+    Order: a memory ref; an existing file path, answered as the caller's path under the root where it matched,
+    never as the `.md` companion that matched; a short id; in a read, a path or a bare stem that a moved page left, as a link to it resolves; a
     title. A write keeps its value literal, so it never lands on the page that left it. A value that
     names nothing is returned as the path it always was, so today's NOT_FOUND and create-missing
     paths still apply.

@@ -20,7 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import urlsplit
 
 from filelock import FileLock, Timeout
@@ -780,6 +780,35 @@ _CLOUD_RETAINED = "Not saved. The file is still available."
 #: next line says whether the file was saved.
 _CLOUD_ENDED = "This upload has ended, and it may have been saved. If it was not, save the file again."
 
+
+class _GatewayAnswer(NamedTuple):
+    """One of the gateway's own answers, which both Cloud clients print as a sentence of their own."""
+
+    statuses: tuple[int, ...]
+    sentence: str
+    #: The gateway refuses the ticket or the file with it, so it is the gateway's only on the requests that carry
+    #: them: the one-request send and the session open. A session's own routes may give the same status otherwise.
+    carried: bool
+    #: The one-request line follows it with the status read: only a refused ticket may be one that an earlier run
+    #: spent on a save. The sender follows each with the status read, because a part or a commit may come before.
+    status_read: bool
+
+
+#: The one table both Cloud clients render the gateway's own answers from.
+_GATEWAY_ANSWERS = (
+    _GatewayAnswer((401,), _CLOUD_TICKET_REFUSED, carried=True, status_read=True),
+    _GatewayAnswer((413,), _CLOUD_TOO_LARGE, carried=True, status_read=False),
+    _GatewayAnswer((429, 503), _CLOUD_BUSY, carried=False, status_read=False),
+)
+
+
+def _gateway_arms(pattern: Callable[[int, _GatewayAnswer], str], action: Callable[[_GatewayAnswer], str],
+                  separator: str = "") -> str:
+    """The shell case arms for the gateway's own answers: `pattern` matches one status, `action` runs on a match."""
+    return separator.join("|".join(pattern(status, answer) for status in answer.statuses) + f"){action(answer)};;"
+                          for answer in _GATEWAY_ANSWERS)
+
+
 #: Where a personal server serves the sender; deployments already pass `GET /upload/sessions/*`.
 SENDER_PATH = upload_sessions.SESSIONS_PATH + "/sender"
 #: The sender's first line, which tells a reader of the served file what it is. The served line runs a fetched
@@ -866,8 +895,9 @@ def render_sender(*, cloud: bool = False) -> str:
         "STATE_ALREADY_SAVED": _sh(upload_sessions.STATE_ALREADY_SAVED), "STATE_HELD": _sh(upload_sessions.STATE_HELD),
         "STATE_KEPT": _sh(upload_sessions.STATE_KEPT), "CLOUD_SAVED": _sh(_CLOUD_SAVED),
         "CLOUD_ALREADY_SAVED": _sh(_CLOUD_ALREADY_SAVED), "CLOUD_RETAINED": _sh(_CLOUD_RETAINED),
-        "CLOUD_TICKET_REFUSED": _sh(_CLOUD_TICKET_REFUSED), "CLOUD_TOO_LARGE": _sh(_CLOUD_TOO_LARGE),
-        "CLOUD_BUSY": _sh(_CLOUD_BUSY), "CLOUD_ENDED": _sh(_CLOUD_ENDED),
+        "CLOUD_ENDED": _sh(_CLOUD_ENDED),
+        "GATEWAY_ANSWERS": _gateway_arms(lambda status, answer: f"{status}/{'?*' if answer.carried else '*'}",
+                                         lambda answer: f" say {_sh(answer.sentence)} ", "\n    "),
         "ENDED": _ended_test('header {} "$2"', "$1"),
     }
     script = files(__package__).joinpath(_SENDER_FILE).read_text(encoding="utf-8").rstrip("\n")
@@ -945,8 +975,9 @@ def _cloud_line(endpoint: str, path: str, cap: int, credential: str) -> str:
         f"0/201/{upload_sessions.STATE_ALREADY_SAVED})n={_sh(_CLOUD_ALREADY_SAVED)} e=0 k=;;"
         f"0/202/{upload_sessions.STATE_HELD}|0/202/{upload_sessions.STATE_KEPT})n={_sh(_CLOUD_RETAINED)};;"
         f"[67]/*|35/*)n={_sh(_SENT_NETWORK)} k=;;"
-        f"0/401/*)n={_sh(_CLOUD_TICKET_REFUSED)};;0/413/*)n={_sh(_CLOUD_TOO_LARGE)} k=;;"
-        f"0/429/*|0/503/*)n={_sh(_CLOUD_BUSY)} k=;;esac;"
+        + _gateway_arms(lambda status, _: f"0/{status}/*",
+                        lambda answer: f"n={_sh(answer.sentence)}" + ("" if answer.status_read else " k="))
+        + "esac;"
         'echo "$n";[ -z "$k" ]||echo "$j";printf \'diagnostics: %s\\n\' "$b";exit "$e")'
     )
 

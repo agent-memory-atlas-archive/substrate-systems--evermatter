@@ -48,9 +48,6 @@ KEPT=@@STATE_KEPT@@
 C_SAVED=@@CLOUD_SAVED@@
 C_ALREADY=@@CLOUD_ALREADY_SAVED@@
 C_RETAINED=@@CLOUD_RETAINED@@
-C_TICKET=@@CLOUD_TICKET_REFUSED@@
-C_LARGE=@@CLOUD_TOO_LARGE@@
-C_BUSY=@@CLOUD_BUSY@@
 C_ENDED=@@CLOUD_ENDED@@
 
 say() { printf '%s\n' "$1"; }
@@ -64,14 +61,13 @@ outcome() {
   esac
 }
 # Cloud only: the gateway's own answers carry no state of the cell's, so they print the Cloud line's sentences
-# and the status read. A 401 or 413 refuses the ticket or the file only on a request that carries them, which
-# passes a second word.
+# and the status read. The server fills the arms from the table that the inline Cloud line also reads. A status
+# that refuses the ticket or the file is the gateway's only on a request that carries them, which passes a
+# second word.
 gateway() {
   [ -n "$CLOUD" ] || return 1
   case $1/$2 in
-    429/*|503/*) say "$C_BUSY" ;;
-    401/?*) say "$C_TICKET" ;;
-    413/?*) say "$C_LARGE" ;;
+    @@GATEWAY_ANSWERS@@
     *) return 1 ;;
   esac
   say "$READ_STATUS"

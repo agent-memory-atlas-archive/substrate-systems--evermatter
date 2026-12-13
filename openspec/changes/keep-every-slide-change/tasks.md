@@ -23,18 +23,22 @@
 - [x] 3.2 Add the float setting reader and read the three threshold settings through it
 - [x] 3.3 Test that a frame shows the time it names, by exact and by whole-millisecond time, in an indexed file at 29.97 frames per second and in a transport stream that starts late; that pictures keep the sound's clock when sound starts first; that a trimmed clip with reordered frames keeps its first shown frame and reads each later keyframe; and that samples on one keyframe yield one frame
 - [x] 3.4 Read every sampled keyframe through one helper on the file's clock, and name each uniform sample by its decoded time (D8)
+- [x] 3.5 Test and make `_decode_frames_at` report where each read landed; drop a scene whose read missed from `sample_video_scenes`, and a fallback frame without a decoded time, so it gets neither vector nor frame; stamp `frame_clock: file` on every frame written. Ships with the moment read: it needs no gate, and each frame written without the marker is later replaced by re-detection
 
 ## 4. Budget, batches and re-detection (ships when the gate passes)
 
-- [ ] 4.1a Settle how re-detection finds and replaces a frame stored before D8 with a wrong picture or a raw container time, its OCR text and its vector; amend D5, D6 and the `unchanged` scenario before task 4.3
+- [x] 4.1a Settle how re-detection finds and replaces a frame stored before D8 with a wrong picture or a raw container time, its OCR text and its vector; amend D5, D6 and the `unchanged` scenario before task 4.3
+  Outcome: D5 and D6 now say how re-detection finds such a frame (it lacks the `frame_clock: file` marker, which the writer stamps only where the exact read landed) and replaces it (a new frame under an index above the highest stored one, before the old one moves to the trash). `unchanged` requires every frame to match. A rebuild that lands elsewhere stores no vector there and records a verdict that the scan respects. Tasks 3.5, 4.11 and 4.12 build it.
 - [ ] 4.1 Test the budget: the formula, the long presentation, the short video, the default ceiling, the limit and the exact-v4 capacity
 - [ ] 4.2 Add the budget, the frames-per-minute and ceiling settings, and the exact-v4 capacity
 - [ ] 4.3 Test the batches on a real media worker: 120 scenes hold at most one decode batch, commit in 3 holds, and admit a foreground save between holds; a failed later batch keeps the earlier frames; a changed video with 120 stored frames clears in 3 holds; a video with frames and no picture vectors gets vectors at its stored frame times, with no detection and no frame write; after a settings change, `backfill-media` adds frames at the stored vector times, keeps the vectors and removes none; a frame that `drop_reserved` skips causes no removal; exact-v4 commits one batch
 - [ ] 4.4 Test an old frame set without video hashes: `backfill-media`, a startup scan, a job for a touched file and a replacement upload keep it; re-detection trashes only its unmatched, unlinked frames
 - [ ] 4.5 Decode, encode and release frames in batches of 8; commit frames in batches of at most 40 by the add rule; clear a changed video's frames in holds of at most 40; complete a partial set at the stored vector times without detecting again; count a video done only when each picture-vector time has a frame
 - [ ] 4.6 Outside exact-v4, pass no picture samples to `prepare_scene_frames` for a batch or an added subset; compare times as integer milliseconds through `frame_timestamp_ms`
-- [ ] 4.7 Test re-detection: an unchanged set, a gained set with kept names, a linked frame that stays, a failed batch, a busy boundary, an interrupted job, a stopped replacement that it finishes, a video without frames, and the refusals on exact-v4 and with scene frames or picture search off
+- [ ] 4.7 Test re-detection: an unchanged set, a gained set of marked frames with kept names, a linked frame that stays, a failed batch, a busy boundary, an interrupted job, a stopped replacement that it finishes, a video without frames, and the refusals on exact-v4 and with scene frames or picture search off
 - [ ] 4.8 Add the `redetect-scenes` operation, its job and its status report
+- [ ] 4.11 Test and build the rebuild's landing check: no vector for a time that lands elsewhere or raises, one vector per shared time, and the "needs re-detection" verdict keyed by path and hash that the startup scan skips in process and inline mode, `status` reports, and re-detection or new bytes clear
+- [ ] 4.12 Test and build re-detection of unmarked frames: each is replaced under an index above the highest stored index, a linked one stays and is named, and `nearest_frame` and the segment events take the higher index on a shared time
 - [ ] 4.9 Regenerate the MCP schema fixtures, the tool-surface contract, the hosted renders and the ChatGPT pending digest for the new operation; describe it in the scaffold's media skill; `tests/test_mcp_schema_fidelity.py` and `tests/test_scaffold_no_leak.py` pass
 
 ## 5. Verification and delivery
@@ -43,6 +47,6 @@
 - [ ] 5.2 Run the latency proof on a generated vault at the load target where half the pages are frame pages at the limit, before and after
 - [ ] 5.3 Replay the keyed search cases before and after, case by case with an interval
 - [ ] 5.4 Add the face-scan cost per video at the limit to `add-face-search`'s cost estimate, from the measured CPU per video hour
-- [ ] 5.5 Add a user note for the moment read, and one for the budget and re-detection that states the pages per video hour
+- [ ] 5.5 Add a user note for the moment read, and one for the budget and re-detection that states the pages per video hour and that re-detecting a video stored before this change replaces all its frames
 - [ ] 5.6 After the first release and install, the owner follows a video hit's next action in claude.ai
 - [ ] 5.7 After the second release and install, the owner raises the ceiling, re-detects one presentation, reads its status and asks a slide question in claude.ai

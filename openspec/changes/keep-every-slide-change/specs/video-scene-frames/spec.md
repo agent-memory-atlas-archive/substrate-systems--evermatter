@@ -36,14 +36,14 @@ With scene frames enabled, the system SHALL choose a video's CLIP keyframes by a
 
 ### Requirement: Persisted Scene Frames
 
-The system SHALL persist a representative JPEG per detected scene, at a bounded size, in `<video-filename>.frames/` beside the video, named `scene-<NNN>-t<ms>ms.jpg`. Each frame's markdown sidecar SHALL carry `media_type: image`, `evidence_file`, `extracted_by: pending`, `parent_media` and `frame_ts` in seconds. Frames SHALL be ordinary vault files that `get`, `list_directory`, `audit` and `/download` reach. Outside owner re-detection, processing SHALL remove only frames of earlier video bytes.
+The system SHALL persist a representative JPEG per detected scene, at a bounded size, in `<video-filename>.frames/` beside the video, named `scene-<NNN>-t<ms>ms.jpg`. Each frame's markdown sidecar SHALL carry `media_type: image`, `evidence_file`, `extracted_by: pending`, `parent_media`, `frame_ts` in seconds and `frame_clock: file`, which states that the frame holds the picture of the time it names. Frames SHALL be ordinary vault files that `get`, `list_directory`, `audit` and `/download` reach. Outside owner re-detection, processing SHALL remove only frames of earlier video bytes.
 
 #### Scenario: Frames and sidecars are written per scene
 
 - **WHEN** a video is processed with scene frames enabled and N scenes are detected
 - **THEN** N JPEGs and N sidecars exist in the video's `.frames/` directory, each sidecar
   pointing at its JPEG via `evidence_file` and at the video via `parent_media` with its
-  `frame_ts`
+  `frame_ts` and `frame_clock: file`
 
 #### Scenario: Re-processing replaces owned frames
 
@@ -90,6 +90,12 @@ With scene frames enabled, `backfill-media` SHALL regenerate scene frames and sc
 
 - **WHEN** a video's frames name its current bytes, its picture vectors are missing, and the startup scan or `backfill-media` processes it
 - **THEN** the job stores vectors at the stored frame times, detects nothing, writes no frame, and the video then counts as complete
+
+#### Scenario: A rebuild meets a time the video does not show
+
+- **WHEN** a video's picture vectors are missing and one stored frame is named in raw container time past the video's end
+- **THEN** that time gets no vector, the other times get theirs, and the video gets the verdict "needs re-detection" for the hash its page records
+- **AND** `status` reports the verdict, the video's page and job keep their states, and the startup scan does not queue the video again in process or inline mode
 
 #### Scenario: A partial frame set is completed
 
@@ -206,6 +212,11 @@ Each keyframe that the system indexes or stores from a video SHALL name the time
 - **WHEN** a clip's sound starts at 0 and its first picture at 4 seconds
 - **THEN** its first keyframe names 4 seconds, so its pictures and its transcript keep one clock
 
+#### Scenario: A frame is written only where its read landed
+
+- **WHEN** scene detection keeps a scene and the exact read of its frame time lands more than 1 ms away, or raises
+- **THEN** that scene gets neither a picture vector nor a frame, and every frame written carries `frame_clock: file`
+
 #### Scenario: A uniform sample names the frame it got
 
 - **WHEN** the uniform sampler asks for a time between two keyframes
@@ -218,11 +229,11 @@ Each keyframe that the system indexes or stores from a video SHALL name the time
 
 ### Requirement: Owner Re-Detection Of Stored Videos
 
-The media command SHALL offer a `redetect-scenes` operation that queues one job per named video. A job SHALL first remove frames that name earlier video bytes, as a replacement does. It SHALL keep each other frame whose time a detected scene has, add the other detected times, and only then trash each unmatched frame that no page links to. A job whose detected times equal the stored times SHALL write nothing. It SHALL refuse on exact-v4, or when scene frames or picture search are off.
+The media command SHALL offer a `redetect-scenes` operation that queues one job per named video. A job SHALL first remove frames of earlier video bytes. It SHALL keep each frame that holds a detected scene's time and picture, add the other detected scenes, and then trash each unmatched frame that no page links to. A job whose scenes and frames all match SHALL write nothing. It SHALL refuse on exact-v4, or when scene frames or picture search are off.
 
 #### Scenario: A stored presentation gains its slides
 
-- **WHEN** a video holds 40 stored frames, the install's ceiling is now 120, and the owner re-detects it
+- **WHEN** a video holds 40 stored frames that carry `frame_clock: file`, the install's ceiling is now 120, and the owner re-detects it
 - **THEN** the stored frames at detected times keep their names and pages, the other detected times gain frames, and the unmatched frames move to the trash
 - **AND** the job reports the frames kept, added and trashed
 
@@ -233,8 +244,15 @@ The media command SHALL offer a `redetect-scenes` operation that queues one job 
 
 #### Scenario: An unchanged video is left alone
 
-- **WHEN** the owner re-detects a video whose detected frame times equal its stored frame times
+- **WHEN** the owner re-detects a video whose stored frames carry `frame_clock: file` and whose detected frame times equal its stored frame times
 - **THEN** the job reports `unchanged`, and no file, page or vector changes
+
+#### Scenario: A frame stored before the marker is replaced
+
+- **WHEN** a video's stored frames lack `frame_clock: file`, and the owner re-detects it at unchanged settings
+- **THEN** each detected scene gets a new frame under an index above the highest stored index, with its own text and vector
+- **AND** only then each old frame and its page move to the trash, except a frame that a page links to, which the job names
+- **AND** where a linked old frame and its new frame share a time, a video hit attaches the new frame
 
 #### Scenario: A failed commit removes nothing
 

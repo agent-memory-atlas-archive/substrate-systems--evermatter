@@ -1282,16 +1282,36 @@ def test_a_served_create_that_misses_its_publication_deadline_recovers_without_a
     service.stop()  # the handoff publishes; a pending create would refuse it as FLUSH_PENDING
 
 
+@pytest.mark.parametrize("head", ["readable", "unreadable"])
 def test_a_create_that_is_not_routine_answers_committed_when_its_publication_must_retry(
-        service, monkeypatch, quick_retry):
+        service, monkeypatch, quick_retry, head):
     """Defect: a create that is not routine and whose publication must retry raised after its commit, so its
-    caller heard an uncertain outcome for a saved collection and the store thread never set the back-off."""
+    caller heard an uncertain outcome for a saved collection and the store thread never set the back-off.
+    A failed read of the pending intent after that commit must not make the answer uncertain either."""
     root = service.root
     monkeypatch.setattr(capability, "RELEASED", ON)
     with monkeypatch.context() as fault:
         fault.setattr(authority, "routine_create", lambda intent: False)
         fault.setattr(admission, "_publish_current_epoch", lambda *args, **kwargs: replica.PublicationResult(
             "retry_pending", reason="publication interrupted", stopped=True))
+        if head == "unreadable":
+            create_new, pending_create, returned = admission.create_new, authority.pending_create, threading.Event()
+
+            def flagged_create(*args, **kwargs):
+                try:
+                    return create_new(*args, **kwargs)
+                finally:
+                    returned.set()
+
+            def unreadable(reader):
+                # The store thread runs the request, so its next read after the create returns is the request's own.
+                if returned.is_set():
+                    returned.clear()
+                    raise sqlite3.OperationalError("disk I/O error")
+                return pending_create(reader)
+
+            fault.setattr(admission, "create_new", flagged_create)
+            fault.setattr(authority, "pending_create", unreadable)
         created = call(root, "record_memory", action="create", manifest_path=DAILY_PATH, manifest_text=DAILY_TEXT,
                        why="summary", idempotency_key="daily-create", response_detail="full")
         assert operational(created)["status"] == "committed"

@@ -27,7 +27,7 @@ from test_vault_store_migration import (  # noqa: F401
     vault,
 )
 
-from evermatter import commands, epistemic_graph, find_corpus, working_set_index
+from evermatter import commands, epistemic_graph, find_corpus, listing_cache, working_set_index
 from evermatter import vault as vault_module
 from evermatter.kbdir import managed_root
 from evermatter.relayout import inventory
@@ -353,7 +353,11 @@ def test_the_owned_walk_and_the_relayout_inventory_skip_a_junction_and_a_sweep_k
 def test_a_direct_vault_walk_still_yields_the_page_files_after_a_corpus_read(vault):  # noqa: F811
     """A direct caller passes no cache, so a corpus read that filled one must not hide the page files from it."""
     assert migrate_apply(vault) == 0
+    listing_cache.serve(vault)  # as the service's activation does, so the corpus read fills the cache
+    assert listing_cache.settle()
     list(find_corpus.corpus_paths(vault, "kb", lambda **walk: find_corpus.walk_md(managed_root(vault), **walk)))
+    assert listing_cache.settle()
+    assert listing_cache.status(vault, None)["folders_held"] > 0
     listed = {Path(path).relative_to(vault).as_posix() for path in epistemic_graph._disk_vault_entries(vault)}  # noqa: SLF001
     assert {ALPHA, BETA} <= listed
 

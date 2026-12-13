@@ -151,9 +151,20 @@ def walk_kb(vault_root: Path, *, store: bool = False) -> list[str]:
 
 
 class _NoStoredPages:
-    """A store snapshot that holds no page, so that a store-mode read lists only its walk of the disk."""
+    """A store snapshot that holds no page and no `store_meta` row, so that a store-mode read lists only its walk
+    of the disk and a listing cache guard finds no mismatch record."""
 
     revision = 0
+
+    @property
+    def connection(self):
+        return self
+
+    def execute(self, *_arguments):
+        return self
+
+    def fetchone(self):
+        return None
 
     def pages(self, _prefix=""):
         return ()

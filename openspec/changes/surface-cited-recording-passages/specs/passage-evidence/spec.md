@@ -44,8 +44,8 @@ Wherever search may lift a verified transcript, it SHALL check the first three c
 #### Scenario: Chance cannot be calibrated
 
 - **WHEN** a candidate note lists a recording and the vector lane scored no resident matrix for the query, as on the disk-scoring profile or during an index build
-- **THEN** search does not place a cited recording
-- **AND** the explanation names the outcome `cited_not_retrieved`, not `read_failed`
+- **THEN** search places the recording only when the vector lane ranks it within the call's limit
+- **AND** a failed read is not reported, because nothing failed
 
 #### Scenario: The caller chooses the ranking
 

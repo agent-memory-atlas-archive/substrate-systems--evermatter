@@ -149,7 +149,14 @@ def _from_leads(
     chance level for the rows of that lead's own audio and video pages (`Reading.floor`). True when a lead carries
     the passage.
     """
-    from . import epistemic_graph, find, media_engines, note_types, transcript_passages
+    from . import (
+        chance_band,
+        epistemic_graph,
+        find_corpus,
+        media_engines,
+        note_types,
+        transcript_passages,
+    )
 
     type_basis = note_types.Basis(vault_root)
     notes: list[tuple[str, set[str]]] = []
@@ -161,7 +168,7 @@ def _from_leads(
             # The turn slice is another block with its own guard, so none of its items can carry the passage.
             continue
         # The page cache that discovery's other readers use; the leads are projected next, so this read is shared.
-        page = find._CACHE.get(vault_root / path, vault_root)  # noqa: SLF001
+        page = find_corpus.CACHE.get(vault_root / path, vault_root)
         if page is None or not type_basis.selects(page.page_type, note_types.ranks_as_compiled):
             continue
         notes.append((path, transcript_passages.cited_paths(epistemic_graph.source_links(page.frontmatter))))
@@ -178,11 +185,9 @@ def _from_leads(
         rows = {path: scored[path] for path in paths & scored.keys()}
         # Each lead is tested on its own recordings' rows: the fewer rows a best line is picked from, the lower the
         # level that chance reaches (design D2).
-        floor = reading.floor(sum(row[2] for row in rows.values())) if rows else None
-        if floor is None:
-            continue
-        recording = max(rows, key=lambda path: (rows[path][0], path))
-        if rows[recording][0] >= floor:
+        qualifying = chance_band.best_above_chance(rows, reading.floor)
+        if qualifying:
+            recording = qualifying[0]
             choice.recording, choice.chunk, choice.carrier = recording, rows[recording][1], note
             choice.outcome = "attached"
             return True

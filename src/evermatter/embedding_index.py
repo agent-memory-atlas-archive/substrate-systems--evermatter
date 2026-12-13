@@ -427,29 +427,38 @@ class PageScorer:
     def resident(self) -> _EmbCache:
         return self._resident
 
-    def rows(self, path: str) -> np.ndarray | None:
+    def _span(self, path: str) -> tuple[int, int] | None:
+        """The page's rows in the path-sorted matrix, found by bisection; None when it has none it may score."""
         if path in self._skip or (self._cut is not None and not self._cut.keeps(path)):
             return None
         metadata = self._resident.metadata
         low = bisect_left(metadata, path, key=itemgetter(0))
         high = bisect_right(metadata, path, key=itemgetter(0))
-        return self._resident.matrix[low:high] if low < high else None
+        return (low, high) if low < high else None
+
+    def rows(self, path: str) -> np.ndarray | None:
+        span = self._span(path)
+        return None if span is None else self._resident.matrix[span[0]:span[1]]
 
     def best_rows(self, query_vec: np.ndarray, paths: Iterable[str]) -> dict[str, tuple[float, int, int]]:
         """Each scored page's best row: `(score, chunk_idx, rows)`, where `rows` counts the page's scored rows."""
         query = np.asarray(query_vec, dtype=np.float32).reshape(-1)
-        metadata = self._resident.metadata
         best: dict[str, tuple[float, int, int]] = {}
         for path in set(paths):
-            if path in self._skip or (self._cut is not None and not self._cut.keeps(path)):
-                continue
-            low = bisect_left(metadata, path, key=itemgetter(0))
-            high = bisect_right(metadata, path, key=itemgetter(0))
-            if low < high:
-                scores = self._resident.matrix[low:high] @ query
+            if (span := self._span(path)) is not None:
+                scores = self._resident.matrix[span[0]:span[1]] @ query
                 at = int(scores.argmax())
-                best[path] = (float(scores[at]), int(metadata[low + at][1]), high - low)
+                best[path] = (float(scores[at]), int(self._resident.metadata[span[0] + at][1]), span[1] - span[0])
         return best
+
+    def best_refs(
+        self, query_vec: np.ndarray, paths: Iterable[str], proof: ChunkProof,
+    ) -> dict[str, tuple[float, ChunkRef, int]]:
+        """`best_rows` with each best row as a `ChunkRef` under `proof`, the matrix snapshot that scored it."""
+        return {
+            path: (score, ChunkRef(proof, path, chunk), rows)
+            for path, (score, chunk, rows) in self.best_rows(query_vec, paths).items()
+        }
 
     def best_scores(self, query_vec: np.ndarray, paths: Iterable[str]) -> dict[str, float]:
         query = np.asarray(query_vec, dtype=np.float32).reshape(-1)
@@ -3224,11 +3233,9 @@ class EmbeddingIndex:
         if scorer is None or scorer.resident.generation <= 0:
             return None
         resident = scorer.resident
-        proof = ChunkProof(self, (resident.epoch, resident.generation, resident.instance), resident.space)
-        return {
-            path: (score, ChunkRef(proof, path, chunk), rows)
-            for path, (score, chunk, rows) in scorer.best_rows(query_vec, paths).items()
-        }
+        return scorer.best_refs(
+            query_vec, paths, ChunkProof(self, (resident.epoch, resident.generation, resident.instance), resident.space),
+        )
 
 
     def select_passage_chunks(

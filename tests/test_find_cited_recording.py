@@ -336,6 +336,21 @@ def test_a_spent_deadline_skips_the_step_and_names_it_on_the_budget(
     assert "cited_recording" in budget.skipped
 
 
+def test_the_disk_scoring_profile_still_places_a_recording_that_the_vector_lane_ranks_within_the_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Catches a Cloud cell, which scores from disk and so cannot calibrate chance, losing the placement it shipped with."""
+    _growers_vault(tmp_path)
+    _vector_lane(monkeypatch, tmp_path, [NOTE, RECORDING, *DISTRACTORS])
+    monkeypatch.setattr(embeddings.EmbeddingIndex, "chunk_scoring_mode", property(lambda self: "disk"))
+
+    reply = _ask(tmp_path)
+
+    paths = [hit["path"] for hit in reply["hits"]]
+    assert paths[paths.index(NOTE) + 1] == RECORDING, paths
+    assert _outcome(reply) in {"inserted", "already_shown"}
+
+
 def test_a_catalogue_that_cannot_be_read_is_named_as_a_failure_not_as_no_match(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

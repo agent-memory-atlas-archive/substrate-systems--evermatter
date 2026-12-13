@@ -238,8 +238,8 @@ class RankedCandidates:
 class ListedScores:
     """What `CandidateBundle.score_listed` read: the lane's chance floor and each admitted page's best row.
 
-    `floor(choices)` is the level that the best of that many rows reaches by chance on the lane's own scan, or None
-    when that scan has too few rows to calibrate. `best` holds `(score, ChunkRef, rows)` by path.
+    `floor(choices)` is the level that the best of that many rows reaches by chance on the lane's own scan
+    (`chance_band.chance_level`). `best` holds `(score, ChunkRef, rows)` by path.
     """
 
     floor: Callable[[int], float | None]
@@ -288,7 +288,7 @@ class CandidateBundle:
     ranked: Iterable[tuple[str, float]] | None = None
     #: The best row of each given page that the vector lane may rank, by path (`score_listed` in
     #: `collect_candidates`); None when the vector lane did not run.
-    score_listed: Callable[[Collection[str]], ListedScores | None] | None = None
+    score_listed: Callable[[Collection[str]], ListedScores] | None = None
 
     def in_order(self) -> Iterable[tuple[str, float]]:
         return self.fused if self.ranked is None else self.ranked
@@ -530,7 +530,7 @@ def collect_candidates(
 
     vector_ranking: list[str] = []
     #: Scores pages the vector lane may rank, for the cited-recording step; None when the lane did not run.
-    listed_scorer: Callable[[Collection[str]], ListedScores | None] | None = None
+    listed_scorer: Callable[[Collection[str]], ListedScores] | None = None
     chunk_text_by_path: dict[str, str | ChunkRef] = {}
     vector_score_by_path: dict[str, float] = {}
     if os.environ.get("EVERMATTER_DISABLE_EMBEDDINGS"):
@@ -613,9 +613,9 @@ def collect_candidates(
                 elif degraded_out is not None and recall_migration.coverage_unchecked(vault_root):
                     degraded_out.append("embeddings")
                 def search_rows(
-                    allowed: AbstractSet[str], incomplete: list[str], population: list[Any] | None = None,
+                    incomplete: list[str], population: list[Any] | None = None,
                 ) -> list[tuple[str, int, Any, float]]:
-                    """The lane's best rows among `allowed`, under its own masks, floor and sources.
+                    """The lane's best rows among its admitted pages, under its own masks, floor and sources.
 
                     `population` receives each source's scores of the rows it admitted, when its scan has them.
                     """
@@ -625,7 +625,7 @@ def collect_candidates(
                         hits = search(
                             query_vec,
                             k=candidate_k * 3,
-                            allowed_paths=allowed,
+                            allowed_paths=semantic_paths,
                             # A managed service never loads a cold corpus matrix on
                             # a request thread; a one-shot caller has no later
                             # request to serve and keeps the inline load.
@@ -650,39 +650,37 @@ def collect_candidates(
                         rows.extend(hits)
                     return rows
 
-                def score_listed(paths: Collection[str]) -> ListedScores | None:
-                    """Each of `paths` that the lane may rank, with its best row, and the lane's chance floor.
+                def score_listed(paths: Collection[str]) -> ListedScores:
+                    """Each of `paths` that the lane may rank, with its best row, and the lane's chance level.
 
                     The cited-recording step reads a note's listed pages here, so it sees exactly what
                     this lane would admit for the caller (D5): the same allowed set, page cut and matrix.
-                    Rows are scored by bisection, never by a second scan. None when no resident matrix
-                    scan scored the lane's population, so chance is unknown.
+                    Rows are scored by bisection, never by a second scan. The bundle offers this only
+                    after a resident matrix scan scored the lane's population, so chance is known.
                     """
-                    if building is not None or len(population) != 1 or not isinstance(idx, embeddings.EmbeddingIndex):
-                        return None
                     allowed = set(paths) & semantic_paths
                     if shadow is not None:
                         allowed &= set(shadow(sorted(allowed)))
                     best = idx.best_chunks(query_vec, allowed, floor="named_pages") if allowed else {}
-                    if best is None:
-                        return None
-                    from . import chance_band
-
-                    scanned = population[0]
-                    return ListedScores(
-                        lambda choices: chance_band.chance_floor(
-                            scanned, choices=choices, alpha=float(config.working_set_semantic_alpha),
-                            min_population=int(config.working_set_semantic_min_population),
-                        ),
-                        best,
-                    )
+                    return ListedScores(level, best or {})
 
                 with _span(timings, "vector.search"):
                     incomplete: list[str] = []
-                    # The population of one matrix scan; a building sidecar's second source has its own space.
+                    # The population of one matrix scan, kept only for the cited-recording step; a building
+                    # sidecar's second source has its own space, and the disk profile scans no matrix.
                     population: list[Any] = []
-                    chunk_hits = search_rows(semantic_paths, incomplete, population if building is None else None)
-                    listed_scorer = score_listed
+                    chunk_hits = search_rows(
+                        incomplete, population if prefer_source_passages and building is None else None,
+                    )
+                    if len(population) == 1 and isinstance(idx, embeddings.EmbeddingIndex):
+                        from . import chance_band
+
+                        level = chance_band.chance_level(
+                            population[0], alpha=float(config.working_set_semantic_alpha),
+                            min_population=int(config.working_set_semantic_min_population),
+                        )
+                        # Without a calibrated level the step falls back to the lane's own ranking (D2).
+                        listed_scorer = score_listed if level is not None else None
                 # Rows that the store does not vouch for answer nothing: that is no proved miss.
                 unproved = bool(incomplete) and not chunk_hits
                 if unproved and degraded_out is not None:

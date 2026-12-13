@@ -14,7 +14,7 @@ A service caller keeps its own record of notes it wrote in a vault. It must read
 - **Four service operations behind one feature.** `notes.read`, `notes.create`, `notes.supersede` and `notes.set_status` are door operations of four service commands. Each has a closed list of request and reply fields. Each declares the service feature `guarded_notes`, so discovery lists it.
 - **A content hash guard on every change to an existing note.** `notes.supersede` and `notes.set_status` take `expected_hash`. A mismatch refuses with `STALE_EDIT`, the code that a guarded edit already uses. This refusal is also how a caller learns of another writer's write.
 - **Preview, then commit.** `notes.create` and `notes.supersede` take `validate_only`. A preview runs every check of the commit, writes nothing and returns the draft identity. The commit takes that draft identity and the relation-review fields.
-- **Each write reply carries the next hash.** Commit and replay replies carry the written note's `content_hash`, and a supersede also carries the predecessor's.
+- **Each write reply carries the next hash.** Commit and replay replies carry the hash of the draft's own output. A replay also carries the note's current hash when it differs.
 - **Replays return the first result.** A retry with the same idempotency key returns the first result. A create or supersede resent with its committed draft identity returns the note it made, with `already_committed: true`.
 - **One read for the note.** `notes.read` returns the text, `content_hash`, status, supersession links and one page of revision history.
 - **Service writes never queue and keep nothing.** A busy cell refuses the write. The caller retries with the same key.
@@ -41,7 +41,7 @@ Not in this change:
 
 ## Impact
 
-- `commands.py`: four service commands. They call `read_memory_stored`, `op_remember`, `replace.replace` and `op_edit_memory`, check the declared statuses and read the written note's hash.
+- `commands.py`: four service commands. They call `read_memory_stored`, `op_remember`, the typed supersede's predecessor check, `replace.replace` and `op_edit_memory`. They check the declared statuses and compute each reply's hash.
 - `replace.py`: an optional predecessor `expected_hash` on `replace.replace`. `op_replace_memory` and its schema do not change. `note.py`: an exact draft replay returns the note it made.
 - `public_surface.py` and `operation_entries.py`: the `notes` area and its four door operations.
 - `cell_identity.py`: the feature limits and the `upgrade_barrier` field. A package copy of the barrier file, which the barrier test keeps equal to the source.

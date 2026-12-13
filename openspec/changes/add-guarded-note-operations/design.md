@@ -44,8 +44,10 @@ Each operation is one service command with the `service` surface and no aliases,
 |---|---|---|---|
 | `notes.read` | `inspect_memory` | `read_guarded_note` | `read_memory_stored` |
 | `notes.create` | `manage_memory` | `create_guarded_note` | `op_remember` |
-| `notes.supersede` | `manage_memory` | `supersede_guarded_note` | `replace.replace` |
+| `notes.supersede` | `manage_memory` | `supersede_guarded_note` | `_replacement_predecessor_hash`, then `replace.replace` |
 | `notes.set_status` | `manage_memory` | `set_guarded_note_status` | `op_edit_memory`, `patch_frontmatter` on `status` |
+
+`notes.supersede` first runs the typed supersede's predecessor check, `_replacement_predecessor_hash` (`commands.py:5596-5612`). It admits the predecessor as a write target and withholds a page that the caller may not see, before any read. `replace.replace` alone returns a store-mode page before its own write-target admission (`replace.py:353-357`).
 
 The area `notes` matches the typed tools `create_note` and `supersede_note`. This section is the one place that names the operations and their fields; the spec and tasks use these names.
 
@@ -58,8 +60,8 @@ Three field groups recur:
 | Operation | Request fields | Reply fields |
 |---|---|---|
 | `notes.read` | `path`; `history_limit` (1 to 50, default 10); `history_continuation` | `path`, `ref`, `frontmatter`, `text`, `content_hash`, `status`, `status_class`, `supersedes`, `superseded_by`, `revision_history` |
-| `notes.create` | note fields; `summary`, `topics`, `sensitivity`; `validate_only`; draft fields; review fields | Preview: draft fields, `path`, `relation_disposition`, `reviewed_none_required`, `relation_review_hash`, `relation_candidates`, `candidates_truncated`. Commit: `path`, `ref`, `content_hash`, `already_committed`, `warnings` |
-| `notes.supersede` | `path` (the predecessor); `expected_hash`; `reason`; note fields; `validate_only`; draft fields; review fields | Preview: as for `notes.create`. Commit: `path`, `ref`, `content_hash` of the successor; `old_path`, `old_ref`, `old_content_hash` of the predecessor; `already_committed`, `warnings` |
+| `notes.create` | note fields; `summary`, `topics`, `sensitivity`; `validate_only`; draft fields; review fields | Preview: draft fields, `path`, `relation_disposition`, `reviewed_none_required`, `relation_review_hash`, `relation_candidates`, `candidates_truncated`. Commit: `path`, `ref`, `content_hash`, `already_committed`, `warnings`; a replay adds `current_content_hash` |
+| `notes.supersede` | `path` (the predecessor); `expected_hash`; `reason`; note fields; `validate_only`; draft fields; review fields | Preview: as for `notes.create`. Commit: `path`, `ref`, `content_hash` of the successor; `old_path`, `old_ref` of the predecessor; `already_committed`, `warnings`; a replay adds `current_content_hash` |
 | `notes.set_status` | `path`; `expected_hash`; `status`; `why`; review fields | `path`, `ref`, `content_hash`, `status`, `warnings` |
 
 A request field outside its list refuses with the command's existing invalid-argument refusal. In `notes.read`, `supersedes` and `superseded_by` give each linked note's path and ref; a link that does not resolve keeps its path with a null ref.
@@ -113,24 +115,28 @@ The service command checks the target status before it calls the edit leaf. The 
 
 It refuses a status whose lifecycle class is `superseded` (`lifecycle_statuses.py:18`) with `INVALID_NOTE`. Supersession needs links on both notes, which only `notes.supersede` writes. A note that is already superseded refuses with `ALREADY_SUPERSEDED` (`edit.py:706-719`).
 
-A restore moves a retired or draft note back to a live status. It can need a relation review, as a create can. The caller sends the review fields with the transition, and the leaf's rule decides (`set_frontmatter_field.py:260-273`).
+A restore moves a retired or draft note back to a live status. It can need a relation review, as a create can. The caller sends the review fields with the transition, and the leaf's rule decides (`set_frontmatter_field.py:260-273`). A transition has no preview, so it sends `relation_disposition` and `relation_review_reason` without `relation_review_hash`. The leaf accepts that pair in one call (`relation_review.py:265-272`).
 
 ### D7. Check order
 
 A write runs its checks in this order:
 
 1. Fields and the text bound (D12).
-2. View admission. An outside target refuses as an unavailable target (D10).
+2. Target admission: for `notes.supersede`, the predecessor check of D1; under a view, view admission (D10). An outside target refuses as an unavailable target.
 3. Replay: the idempotency key, then the draft identity (D5).
 4. The stale-hash check (D3).
 5. For `notes.set_status`, the equal-status no-op: a status equal to the current one writes nothing and returns the current `content_hash`.
 6. The leaf's own checks and the write.
 
-View admission comes before replay, so a replay never returns a result about a note outside the view. A key replay runs in the dispatcher today, before the leaf (`writer_lease.py:6224-6252`). The view therefore joins the replay identity, or the command checks the target first. Both keep this order.
+Target admission comes before replay, so a replay never returns a result about a note that the caller may not write or see. A key replay runs in the dispatcher today, before the leaf (`writer_lease.py:6224-6252`). The service command therefore runs its target admission before the dispatcher's key replay.
 
 ### D8. Each write reply carries the hash for the next write
 
-Each commit reply and each replay reply carries the written note's `content_hash`. A supersede also carries the predecessor's new `old_content_hash`, because the write adds `superseded_by` to it. The service command reads the hash from the file that the write left, inside the same writer lease. A draft replay reads the note's current file, so its hash names the current version.
+A commit reply and a draft replay reply of `notes.create` or `notes.supersede` carry `content_hash`: the hash of the draft's own output. The service command computes it from the frozen draft bytes (`semantic_writes.py:819-823`). A commit of one draft always writes these bytes, so the hash equals that of the file that the commit wrote.
+
+A replay also carries `current_content_hash` when the note's current hash differs. A caller that binds its next write to `content_hash` meets another writer's edit as `STALE_EDIT`, and never adopts that edit as its own.
+
+A supersede reply carries the successor's hash only. A superseded note refuses every later write with `ALREADY_SUPERSEDED`, so a caller never needs the predecessor's hash. `notes.set_status` returns the hash of the file that its edit wrote, read inside the same writer lease. Its key replay returns the first reply.
 
 A caller binds its next write to the hash in the reply, not to a read-back. Under `owner_memory` in store mode, a just-written note is absent from reads under the view until its derivation runs (`owner-memory-read-view` design D4). During that window, `notes.read` refuses the note as missing, and a write to it can refuse as an unavailable target. The caller retries after the window.
 

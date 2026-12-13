@@ -71,7 +71,7 @@ Each operation SHALL take only its closed list of request fields and SHALL retur
 
 ### Requirement: Each write reply carries the hash for the next write
 
-Each commit reply and each replay reply SHALL carry the written note's `content_hash`. A supersede reply SHALL also carry the predecessor's new hash as `old_content_hash`. A caller SHALL bind its next write to the hash in the reply, not to a read-back. Under a view in store mode, a just-written note SHALL stay absent from reads under the view until its derivation runs.
+A create or supersede reply SHALL carry `content_hash`, the hash of the draft's own output from the frozen draft bytes. A draft replay SHALL also carry `current_content_hash` when the note's current hash differs. A `notes.set_status` reply SHALL carry the hash of the file that its edit wrote. A caller SHALL bind its next write to `content_hash`, not to a read-back. Under a view in store mode, a just-written note SHALL stay absent from view reads until its derivation runs.
 
 #### Scenario: A create and then a status transition
 
@@ -83,6 +83,13 @@ Each commit reply and each replay reply SHALL carry the written note's `content_
 - **WHEN** in store mode a caller creates a note under `owner_memory` and its derivation is still pending
 - **THEN** `notes.read` of that note under `owner_memory` refuses as a missing note
 - **AND** the create reply already carried the note's `content_hash`
+
+#### Scenario: A draft replay after another writer's edit
+
+- **WHEN** a caller's `notes.create` commits, another writer edits the note, and the caller resends the same draft identity
+- **THEN** the reply's `content_hash` is the hash of the draft's own output
+- **AND** the reply carries the edited note's hash as `current_content_hash`
+- **AND** a `notes.set_status` bound to `content_hash` refuses with `STALE_EDIT`
 
 ### Requirement: A preview runs the commit's checks and writes nothing
 
@@ -119,7 +126,7 @@ A commit of `notes.create` or `notes.supersede` SHALL require the draft fields t
 - **WHEN** a preview of `notes.create` reports `reviewed_none_required`
 - **AND** the caller commits with its draft fields and no review fields
 - **THEN** the service refuses with `INVALID_RELATION_REVIEW`
-- **AND** a commit with `relation_disposition` set to `reviewed_none` and a reason creates the note
+- **AND** a commit with `relation_disposition` set to `reviewed_none`, a reason and the preview's `relation_review_hash` creates the note
 
 ### Requirement: A note that needs a vocabulary decision refuses with its preparation
 
@@ -139,13 +146,13 @@ A write sent again with the same idempotency key and the same arguments within t
 
 - **WHEN** a caller's `notes.create` commits and the reply is lost
 - **AND** the caller sends the same draft identity again under a new idempotency key
-- **THEN** the reply carries `already_committed: true`, the note's path, ref and `content_hash`
+- **THEN** the reply carries `already_committed: true`, the note's path and ref, and the draft's `content_hash`
 - **AND** the vault holds one note for that draft
 
 #### Scenario: A supersede replayed after it landed
 
 - **WHEN** a caller's `notes.supersede` commits and the caller resends it with the same draft identity and the old `expected_hash`
-- **THEN** the reply carries `already_committed: true` and the successor's path, ref and `content_hash`
+- **THEN** the reply carries `already_committed: true`, the successor's path and ref, and the draft's `content_hash`
 - **AND** the service does not refuse with `STALE_EDIT` or `ALREADY_SUPERSEDED`
 
 #### Scenario: A status transition replayed with its key
@@ -153,9 +160,19 @@ A write sent again with the same idempotency key and the same arguments within t
 - **WHEN** a caller resends `notes.set_status` with the same key and arguments within the key's retention
 - **THEN** the reply equals the first reply
 
+### Requirement: A supersede admits its predecessor as a write target
+
+`notes.supersede` SHALL run the typed supersede's predecessor check before it reads or writes the predecessor. A predecessor that the caller may not write SHALL refuse with `WRITE_REFUSED`. A predecessor that the caller may not see SHALL refuse as a missing predecessor. This SHALL hold with and without a view.
+
+#### Scenario: A restricted connector without a view
+
+- **WHEN** a connector whose write boundary excludes a page sends `notes.supersede` for that page without a view
+- **THEN** the service refuses with `WRITE_REFUSED`
+- **AND** no successor note exists, and the page does not change
+
 ### Requirement: Writes run their checks in a fixed order
 
-After its field checks, each write SHALL run view admission first, then the idempotency or draft replay, then the stale-hash check. `notes.set_status` SHALL then apply the equal-status no-op. A replay SHALL NOT return a result about a note outside the caller's view.
+After its field checks, each write SHALL run target admission first: the predecessor check for `notes.supersede`, and view admission under a view. The idempotency or draft replay SHALL follow, then the stale-hash check. `notes.set_status` SHALL then apply the equal-status no-op. A replay SHALL NOT return a result about a note that the caller may not write or see.
 
 #### Scenario: A key replay under a view
 

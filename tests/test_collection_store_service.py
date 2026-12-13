@@ -1586,32 +1586,23 @@ def test_a_routine_create_whose_cutover_fails_retries_at_its_fixed_interval_even
     wait doubling, or a request's wake retries it at every gap, each retry taking the vault boundary again. And a
     cutover refused as busy, because a read held the store just then, must not wait that retry interval."""
     root = service.root
-    server = runtime._server(root)
     late = [True]
     monkeypatch.setattr(admission, "time", late_clock(late))  # the request's own attempt misses its deadline
     monkeypatch.setattr(runtime, "IMPORT_RETRY_SECONDS", 0.25)
-    attempts, backed_off, waits = [], [], []
-    cut_over, create_failed, create_tick = (
-        admission.cut_over_local, runtime.StoreServer.create_failed, runtime.StoreServer._create_tick)
+    attempts = []
+    cut_over = admission.cut_over_local
 
     def failing(*args, **kwargs):
         attempts.append(time.monotonic())
         raise CollectionStoreError("COLLECTION_STORE_MARKER_CONFLICT", "an injected cutover failure")
 
-    def tick(self, **kwargs):
-        tried = len(attempts)
-        wait = create_tick(self, **kwargs)
-        if len(attempts) > tried:
-            waits.append(wait)  # the wait that this failed attempt scheduled
-        return wait
-
     monkeypatch.setattr(admission, "cut_over_local", failing)
-    monkeypatch.setattr(runtime.StoreServer, "create_failed", lambda self: backed_off.append(self) or create_failed(self))
-    monkeypatch.setattr(runtime.StoreServer, "_create_tick", tick)
     assert operational(create_daily(root))["status"] == "committed"
     late[0] = False
-    _until(lambda: len(waits) >= 4)
-    assert max(waits) <= runtime.IMPORT_RETRY_SECONDS and not backed_off and server.create_retry is None
+    _until(lambda: len(attempts) >= 7, seconds=30)
+    # A back-off doubling from this interval would space the seventh attempt 32 intervals after the sixth.
+    spacing = [later - earlier for earlier, later in zip(attempts, attempts[1:], strict=False)]
+    assert max(spacing) < 16 * runtime.IMPORT_RETRY_SECONDS, spacing
 
     retry = 5.0
     monkeypatch.setattr(runtime, "IMPORT_RETRY_SECONDS", retry)

@@ -1830,11 +1830,11 @@ def served(root):
         return _serving_manager(Path(root).resolve()) is not None
 
 
-def create_retry(root):
-    """The seconds until this process resumes ``root``'s pending create while it backs off (``create_failed``), else None."""
+def create_retry(root, intent):
+    """The seconds until this process next resumes ``root``'s pending create ``intent`` after a failed attempt, else None."""
     server = _SERVERS.get(Path(root).resolve())
     retry = None if server is None else server.create_retry
-    if retry is None or (seconds := retry - time.monotonic()) <= 0:
+    if retry is None or retry[0] != intent or (seconds := retry[1] - time.monotonic()) <= 0:
         return None
     return seconds
 
@@ -2216,8 +2216,7 @@ class StoreServer:
         self.pending_create = None  # the marker entries a served create left pending, until it finishes
         self._create_held = False  # whether kept staging entries held that create's last resume
         self._create_failures = 0  # that create's resumes that failed since it last made progress
-        self.create_retry = None  # the monotonic time of that create's next resume while it backs off
-        self._create_retry_at = None  # (intent, monotonic time) before which a failed attempt of it is not retried
+        self.create_retry = None  # (intent, monotonic time) before which that create is not attempted after a failure
         self.served_import_owner = None  # the run of a served import's job while it finishes its own imports
         self.served_import_job = None  # the job run that last imported, which owns the finish until it ends
         self._requests = deque()
@@ -3700,6 +3699,8 @@ class StoreServer:
                         self._held_elsewhere_since = None  # a started tick ends any wait; a later hold starts anew
                         with self._maintaining(starved):
                             tick = getattr(self, f"_{starved}_tick")
+                            # Only the create tick's turn here differs from its turn at a gap, and only its own head
+                            # read tells whether this create's attempt could hold the boundary for a whole copy.
                             wait = tick(after_request=True) if starved == "create" else tick()
                             self._ticks[starved] = time.monotonic() + wait
                 elif self._tick_may_start(name, time.monotonic()):
@@ -4322,8 +4323,10 @@ class StoreServer:
         (``admission._routed_store``).
 
         ``after_request`` is a turn right after a request (``_turn_after_request``): it goes on only for a
-        routine create. Every attempt that fails, of any kind, waits out its retry interval, even under
-        requests that move every tick's due time to now (``_retry_create``).
+        routine create. Each attempt that fails sets the create's one retry clock (``create_retry``): the retry
+        interval, or the back-off after a non-routine copy that gave up. The next attempt waits for it, even under
+        requests that move every tick's due time to now. A copy still on its way, a cutover refused as busy and
+        a refusal before any copy that leaves the create pending set no clock.
         """
         from ..governance import principal
         from . import admission, authority, capability, served_import
@@ -4341,10 +4344,10 @@ class StoreServer:
                 return IMPORT_IDLE_SECONDS
             if intent is None:
                 self.pending_create, self._create_held = None, False
-                self._create_failures, self.create_retry, self._create_retry_at = 0, None, None
+                self._create_failures, self.create_retry = 0, None
                 self.runtime.create_failure = None
                 return IMPORT_IDLE_SECONDS
-            if (retry := self._create_retry_at) is not None and retry[0] == intent:
+            if (retry := self.create_retry) is not None and retry[0] == intent:
                 if (wait := retry[1] - time.monotonic()) > 0:
                     return wait
             if after_request and not authority.routine_create(intent):
@@ -4376,8 +4379,6 @@ class StoreServer:
                         self.runtime._resolver()
                     return IMPORT_IDLE_SECONDS
                 return self._cut_over(intent)
-            if self.create_retry is not None and (wait := self.create_retry - time.monotonic()) > 0:
-                return wait
             # Writes already refuse while the create is pending. A longer copy refuses reads for longer during this
             # one attempt, but a copy that a loaded host cannot stage in the request's deadline still finishes.
             seconds = max(admission.PUBLICATION_SECONDS, min(
@@ -4405,30 +4406,30 @@ class StoreServer:
             # vault boundary only briefly, so it keeps the idle retry and the repair takes effect within a second.
             logger.warning("a pending collection create is still %s: %s", result["status"], result.get("reason"))
             return IMPORT_IDLE_SECONDS if result["status"] == "pending" else self._retry_create(intent)
-        wait = self.create_failed()
+        wait = self.create_failed(intent)
         logger.warning("a pending collection create is still %s (%s); the service retries it in %g s, and until "
                        "then reads go on and collection writes refuse as busy", result["status"], result.get("reason"), wait)
         return wait
 
-    def create_failed(self):
+    def create_failed(self, intent):
         """Back off after a non-routine pending create's attempt whose replica copy gave up; returns the seconds
         until its next resume.
 
         Only such an attempt can have held the vault boundary for its whole copy deadline.
         """
         self._create_failures += 1
-        wait = min(IMPORT_RETRY_SECONDS * 2 ** (self._create_failures - 1), CREATE_RETRY_CAP_SECONDS)
-        self.create_retry = time.monotonic() + wait
-        return wait
+        return self._retry_create(intent, min(IMPORT_RETRY_SECONDS * 2 ** (self._create_failures - 1),
+                                              CREATE_RETRY_CAP_SECONDS))
 
-    def _retry_create(self, intent):
-        """Hold ``intent``'s next attempt for the retry interval after one failed; returns that interval.
+    def _retry_create(self, intent, seconds=None):
+        """Hold ``intent``'s next attempt for ``seconds``, by default the retry interval, after one failed; returns them.
 
         A request's wake moves every tick's due time to now (``_run``), so the returned delay alone would let
-        a failing attempt run again at every gap between requests; ``_create_tick`` checks this time first.
+        a failing attempt run again at every gap between requests; ``_create_tick`` checks this clock first.
         """
-        self._create_retry_at = (intent, time.monotonic() + IMPORT_RETRY_SECONDS)
-        return IMPORT_RETRY_SECONDS
+        seconds = IMPORT_RETRY_SECONDS if seconds is None else seconds
+        self.create_retry = (intent, time.monotonic() + seconds)
+        return seconds
 
     def _cut_over(self, intent):
         """Name a routine create's collection in the marker once the installed replica covers it (D4)."""

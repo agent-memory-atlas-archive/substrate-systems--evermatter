@@ -277,7 +277,7 @@ def selected_writer(vault_root, selector, *, prove=None):
             if code == replica.HELD_CODE:
                 raise CollectionStoreError(code, f"this collection's create {wait}")
             if served(vault_root):
-                raise connection.busy(admission.create_waits(create_retry(vault_root)))
+                raise connection.busy(admission.create_waits(create_retry(vault_root, intent)))
         raise ownership.unavailable()
     return writer
 

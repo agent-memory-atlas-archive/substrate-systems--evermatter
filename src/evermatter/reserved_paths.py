@@ -5943,7 +5943,9 @@ def _sqlite_owner_target_scope(
     coordination guard may be released.  No pathname-only fallback exists.
 
     A caller that opens the file read-only and never creates it may hold no coordination (``read_only``) when the
-    owner is external.
+    owner is external. Precondition: no in-service writer of that family replaces the file by swap. The identity
+    check below refuses a replaced leaf, but a family rebuilt by swap would make every read retry; such a family
+    keeps its coordination. ``read_only`` trusts its caller to open the leaf with ``mode=ro``.
     """
 
     # No effect guard: every SQLite owner family is external state, whose names never enter the inventory.

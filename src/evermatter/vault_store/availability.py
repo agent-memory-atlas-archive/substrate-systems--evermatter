@@ -126,8 +126,8 @@ def require_no_governance_catalog(vault_root: Path) -> None:
             f"enrolled governance catalog that store mode cannot admit: start the build that wrote it, or "
             f"keep the pages in files ({ROLLBACK} on a store-mode vault)") from None
     except (governance_store.GovernanceStoreContended, OpError) as error:
-        # The identity guard's timeout counts as a lock here only: the shared reader lets it out as a
-        # retryable OpError, which its tolerant callers must not read as an absent store.
+        # A retryable MUTATION_BUSY from the store's scopes counts as a lock here only, which tolerant
+        # callers must not read as an absent store. The read itself takes no identity domain.
         if isinstance(error, OpError) and error.code != "MUTATION_BUSY":
             raise
         raise connection.CollectionStoreError(

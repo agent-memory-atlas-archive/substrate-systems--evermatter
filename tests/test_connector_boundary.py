@@ -751,15 +751,19 @@ def test_mcp_preview_deadline_reaches_final_connector_policy(configured_boundary
     def slow_release_view(root, principal_):
         # A slow policy read at the final check. A read takes no store lock, so no held lock can stall it.
         if stall.is_set():
+            checkpoint = request_budget.current_checkpoint()
+            assert checkpoint is not None  # the final check runs under the request's deadline
             stalled.set()
-            release.wait(request_budget.current_checkpoint().remaining())
+            release.wait(checkpoint.remaining())
         return release_view(root, principal_)
 
     monkeypatch.setattr(connector_boundary, "release_view", slow_release_view)
     trace = server.CallTraceMiddleware.on_call_tool
+    traced = []
 
     async def hold_before_terminal_recheck(middleware, context, call_next):
         result = await trace(middleware, context, call_next)
+        traced.append(result)
         stall.set()
         return result
 
@@ -776,8 +780,9 @@ def test_mcp_preview_deadline_reaches_final_connector_policy(configured_boundary
                 assert terminal["error"]["code"] == "RECLASSIFICATION_PREVIEW_WARMING", terminal
                 assert "preview_digest" not in terminal and "references" not in terminal
                 assert stalled.is_set() and time.monotonic() - started < 3.5
+                # The digest was there before the final check: it is that check, not the tool, that withheld it.
+                assert "preview_digest" in str(traced[0].structured_content)
             finally:
-                stall.clear()
                 release.set()
             assert (await _call(client, *call))["preview_digest"]
 

@@ -393,7 +393,7 @@ def _parent_binding_for_page(root: Path, path: str, frontmatter: Mapping, *, art
         if type(binding[key]) is not int or binding[key] < 0:
             raise ValueError("container member size is invalid")
     staged_parent = _OVERLAY.get().get(parent_page)
-    parent_text = staged_parent if isinstance(staged_parent, str) else reserved_paths.read_generic_bytes(root, parent_page).data.decode("utf-8")
+    parent_text = staged_parent if isinstance(staged_parent, str) else reserved_paths.read_generic_bytes(root, parent_page, retries=reserved_paths.FLOOR_READ_RETRIES).data.decode("utf-8")
     parent_fm = parse_frontmatter(parent_text, strict=True)[0]
     if parent_fm.get("evidence_file") != parent:
         descriptor = parent_fm.get("governance_companion", {})

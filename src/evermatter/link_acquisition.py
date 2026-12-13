@@ -461,6 +461,13 @@ class Acquirer:
             log.warning("link acquisition job %s failed", job_id, exc_info=True)
             result = {"outcome": UNCLASSIFIED, "reason": "the fetch failed for a reason the service cannot name",
                       "fix": "try again later", "diagnostics": {"cause": "internal"}}
+        if result is not None and record.get("save_asked"):
+            # An earlier run of this job sent the save and stopped before its answer, so the item can be stored and
+            # nothing that this run was refused shows otherwise.
+            if result["outcome"] in (REFUSED, FAILED, UNCLASSIFIED):
+                result = _unconfirmed(last_reason=result["reason"])
+            elif result.get("queued_write") is not None:
+                result["unconfirmed"] = True
         if self._stop.is_set() and result is None:
             return  # the service is stopping: stop() releases the job's lease, and the next start adopts it at once
         record = _read(self.vault_root, job_id) or record
@@ -735,9 +742,9 @@ def read_reply(vault_root: Path, ref: str, principal: Any) -> dict[str, Any]:
     if record["state"] == _OPEN and not running and _lease_stale(vault_root, job_id):
         # A job whose owner stopped rewriting its lease has no runtime to finish it: the honest answer is to save
         # again, and it is final — the record closes, so a later resume never adopts it and a repeat read never
-        # answers a different outcome for a ref the caller already saved again. An owner that went away while it
-        # filed may have stored the item.
-        outcome = _unconfirmed() if record.get("phase") == "filing" else {
+        # answers a different outcome for a ref the caller already saved again. An owner that went away after it
+        # sent the save may have stored the item.
+        outcome = _unconfirmed() if record.get("save_asked") else {
             "outcome": FAILED, "reason": "the save stopped when the app closed", "fix": "save the link again"}
         closed = False
         with _record_mutex(vault_root, job_id):
@@ -755,16 +762,20 @@ def read_reply(vault_root: Path, ref: str, principal: Any) -> dict[str, Any]:
     if record["state"] == _CLOSED and isinstance(queued, Mapping) and queued.get("ref"):
         # The job closed behind a queued write: `read_page` follows it to its final state
         # rather than answering `still_working` forever.
-        settled = _settled_write(vault_root, str(queued["ref"]), principal, result.get("pending") or {})
+        settled = _settled_write(vault_root, str(queued["ref"]), principal, result.get("pending") or {},
+                                 unconfirmed=bool(result.get("unconfirmed")))
         if settled is not None:
             return _reply_for(record, settled, title=record["request"]["title"])
     return _reply_for(record, None, title=record["request"]["title"])
 
 
 def _settled_write(
-    vault_root: Path, write_ref: str, principal: Any, pending: Mapping[str, Any],
+    vault_root: Path, write_ref: str, principal: Any, pending: Mapping[str, Any], *, unconfirmed: bool = False,
 ) -> dict[str, Any] | None:
-    """The job's final result once its queued write settled, or None while the write is still open."""
+    """The job's final result once its queued write settled, or None while the write is still open.
+
+    `unconfirmed` says that an earlier run sent the save too, so a refusal of this write does not settle the item.
+    """
     from . import write_intake, write_intake_access, write_intake_kept
 
     try:
@@ -785,7 +796,8 @@ def _settled_write(
         error = view.get("error") or {}
         # The view states `committed: null` for a failed row whose commit nobody can prove, and leaves the key out of
         # a refusal that wrote nothing. A refusal that carries `committed: true` failed after its commit.
-        if view.get("committed", False) is None or write_intake_access.failure_commit_status(error) is True:
+        if (unconfirmed or view.get("committed", False) is None
+                or write_intake_access.failure_commit_status(error) is True):
             return _unconfirmed(queued_write=write_ref)
         return {"outcome": FAILED,
                 "reason": error.get("message") or error.get("reason") or "the queued save was refused",
@@ -946,7 +958,8 @@ class _Job:
         if self.setting_error is not None:
             return {"outcome": FAILED, "reason": "this service's link-acquisition setting is malformed",
                     "fix": f"fix the setting: {self.setting_error}", "diagnostics": {"setting": self.setting_error}}
-        if self.request.get("earlier_save_unknown"):
+        # A job that already sent its save in an earlier run first looks for what that run stored.
+        if self.request.get("earlier_save_unknown") or self.record.get("save_asked"):
             earlier = self._earlier_save(principal)
             if earlier is not None:
                 return earlier
@@ -964,7 +977,7 @@ class _Job:
     # ----- policy before the fetch
 
     def _earlier_save(self, principal: Any) -> dict[str, Any] | None:
-        """The call could not finish the earlier-save check; the job waits for it once more before it fetches."""
+        """The earlier-save check that the call could not finish, or that a resumed job needs, waited for before a fetch."""
         deadline = time.monotonic() + _JOB_CHECK_WAIT_SECONDS
         holding, link_only, unknown = _earlier_save_check(
             self.vault_root, self.request["canonical"], deadline=deadline, principal=principal)
@@ -1293,7 +1306,7 @@ class _Job:
 
         if not self.acquirer.running(self.record["id"]):
             raise _RecordClosed
-        self._note(phase="filing")  # from here the item can be stored, whatever becomes of this process
+        self._note(save_asked=True)  # from here the item can be stored, whatever becomes of this process
         command = write_intake.command_named("capture_source")
         injected: tuple[Any, ...] = (
             (self.vault_root, schema_module.load_source_schema(self.vault_root)) if command.needs_schema

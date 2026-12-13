@@ -79,6 +79,11 @@ When the service cannot tell whether an item was stored, it SHALL answer `unclas
 - **THEN** the reply is `unclassified`, and `user_summary` says that the save is not confirmed
 - **AND** saving the link again finds a stored copy
 
+#### Scenario: A restart after the save was sent
+- **WHEN** the service stops before the write path answers, and the next start adopts the job
+- **THEN** the job looks for the stored copy before it fetches again
+- **AND** a failure in that run answers that the save is not confirmed
+
 ### Requirement: A saved reply states whether the text exists
 
 `saved` SHALL mean that the original is stored. Every `saved` reply SHALL report `text`. `ready` SHALL mean the Source's text is stored. `pending` SHALL mean an engine will extract it later. `none` SHALL mean no engine will extract it.
@@ -118,7 +123,7 @@ An acquisition ref SHALL be readable only by the principal that made the call, t
 #### Scenario: The owning process is gone
 - **WHEN** an open job's lease is older than a few heartbeats, because its owning process stopped rewriting it
 - **THEN** `read_page` answers `failed` and tells the caller to save the link again
-- **AND** when the process went away while it filed the item, `read_page` answers that the save is not confirmed
+- **AND** when that process had already sent the save, `read_page` answers that the save is not confirmed
 
 #### Scenario: A live lease
 - **WHEN** an open job's lease is fresh

@@ -662,7 +662,7 @@ def test_an_owner_that_finishes_after_a_reader_closed_failed_keeps_that_answer(u
 
 def _stranded_open_record(
         upload_env, monkeypatch, tmp_path, origin, *, lease_age: float, path: str = "/article",
-        phase: str = "fetching") -> str:
+        save_asked: bool = False) -> str:
     """A real job's record flipped back to open with no thread and no owner process — the shape a death mid-fetch leaves."""
     origin.serve(path, ARTICLE)
     save = _save(upload_env, monkeypatch, tmp_path, {"title": "Notes on tides", "url": origin.url(path)})
@@ -670,7 +670,7 @@ def _stranded_open_record(
     vault = upload_env[0]
     job_id = save["ref"].rsplit("/", 1)[-1]
     record = link_acquisition._read(vault, job_id)
-    record["state"], record["phase"] = "open", phase
+    record["state"], record["save_asked"] = "open", save_asked
     record.pop("result", None)
     with link_acquisition._record_mutex(vault, job_id):
         link_acquisition._write(vault, record)
@@ -695,7 +695,7 @@ def test_a_record_whose_lease_is_stale_answers_failed_with_a_next_step(upload_en
 def test_a_record_whose_owner_went_away_while_filing_is_not_called_not_saved(upload_env, origin, monkeypatch, tmp_path):
     """The page is stored here, so "Not saved" would be false; saving again finds it."""
     ref = _stranded_open_record(
-        upload_env, monkeypatch, tmp_path, origin, lease_age=link_acquisition.LEASE_STALE_SECONDS + 60, phase="filing")
+        upload_env, monkeypatch, tmp_path, origin, lease_age=link_acquisition.LEASE_STALE_SECONDS + 60, save_asked=True)
 
     reply = _read(upload_env, monkeypatch, tmp_path, ref)
     again = _save(upload_env, monkeypatch, tmp_path, {"title": "Notes on tides", "url": origin.url("/article")})
@@ -1124,6 +1124,51 @@ def test_a_save_whose_outcome_stays_unknown_is_never_called_not_saved(upload_env
     assert reply["outcome"] == "unclassified"
     assert reply["user_summary"].startswith("Not confirmed: ")
     assert "save the link again" in reply["next_step"]
+
+
+@pytest.mark.parametrize(("stored", "hold_lives", "outcome", "summary"), [
+    (True, False, "already_saved", "Already saved: "),
+    (False, True, "saved", "Saved "),
+    (False, False, "unclassified", "Not confirmed: "),
+])
+def test_a_save_the_service_stopped_in_is_settled_at_the_next_start(
+        upload_env, origin, monkeypatch, tmp_path, stored, hold_lives, outcome, summary):
+    """The site fails at the next start: that says nothing about the save that the earlier run sent."""
+    from evermatter import write_intake
+
+    vault, real = upload_env[0], write_intake.invoke_in_background
+
+    def stopped(*args, **kwargs):
+        if stored:
+            real(*args, **kwargs)
+        link_acquisition.acquirer_for(vault)._stop.set()
+        raise OpError("MUTATION_ACKNOWLEDGEMENT_PENDING", "the store has not answered", "Send it again.",
+                      details={"committed": None})
+
+    monkeypatch.setattr(write_intake, "invoke_in_background", stopped)
+    monkeypatch.setattr(link_acquisition, "WAIT_SECONDS", 0.5)
+    origin.serve("/article", ARTICLE)
+    ref = _save(upload_env, monkeypatch, tmp_path, {"title": "Notes on tides", "url": origin.url("/article")})["ref"]
+    link_acquisition.stop_all(timeout=30)
+    job_id = ref.rsplit("/", 1)[-1]
+    record = link_acquisition._read(vault, job_id)
+    assert record["state"] == "open"
+
+    monkeypatch.setattr(write_intake, "invoke_in_background", real)
+    origin.serve("/article", b"", status=503)
+    if not hold_lives:
+        record["handle"]["expires_at"] = link_acquisition._now()
+        link_acquisition._write(vault, record)
+    acquirer = link_acquisition.start(vault)
+    deadline = time.monotonic() + 30
+    while link_acquisition._read(vault, job_id)["state"] == "open" and time.monotonic() < deadline:
+        time.sleep(0.05)
+    acquirer.stop(timeout=5)
+
+    reply = _read(upload_env, monkeypatch, tmp_path, ref)
+    assert reply["outcome"] == outcome
+    assert reply["user_summary"].startswith(summary)
+    assert len(_pages(vault)) == (0 if outcome == "unclassified" else 1)
 
 
 def test_a_redirect_target_with_a_fragment_is_fetched_without_the_fragment(

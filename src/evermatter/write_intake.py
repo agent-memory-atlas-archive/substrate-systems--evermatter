@@ -4546,7 +4546,9 @@ def _pending_unsettled(vault_root: Path, scopes: tuple[str, ...]) -> dict[str, A
                     kept_where = (f"WHERE intake.scope = ? AND intake.state = '{KEPT}' "
                                   "AND intake.superseded_at IS NULL AND COALESCE(intake.told_at, 0) <= ?")
                     kept_rows += conn.execute(
-                        f"SELECT {columns}, intake.redeem_fill {kept_source}{titles} {kept_where} "
+                        f"SELECT {columns}, intake.redeem_fill, "
+                        f"{write_intake_kept.overrides_not_kept_sql('intake')} AS overrides_not_kept "
+                        f"{kept_source}{titles} {kept_where} "
                         "ORDER BY intake.seq DESC LIMIT ?",
                         (scope, told_before, _UNSETTLED_LIMIT),
                     ).fetchall()
@@ -4586,6 +4588,7 @@ def _pending_unsettled(vault_root: Path, scopes: tuple[str, ...]) -> dict[str, A
             save["redeem"] = redeem_call(save["ref"], row["redeem_fill"])
             if row["redeem_fill"]:
                 save["fill"] = fill_sentence(row["redeem_fill"])
+            save.update(write_intake_kept.overrides_not_kept(row["overrides_not_kept"]))
         elif row["unresolved"]:
             # Every cell gives the same step, picked by the stored mark; no stored arguments are read (decision 7).
             save["committed"] = None
@@ -4803,7 +4806,7 @@ def _kept_columns(conn: sqlite3.Connection, rows: Sequence[sqlite3.Row]) -> dict
     Only a store that holds such a row has them, so a store from the previous release is never
     asked for them.
     """
-    from .write_intake_kept import KEPT_STATES
+    from .write_intake_kept import KEPT_STATES, overrides_not_kept_sql
 
     sequences = [row["seq"] for row in rows if row["state"] in KEPT_STATES]
     if not sequences:
@@ -4811,6 +4814,7 @@ def _kept_columns(conn: sqlite3.Connection, rows: Sequence[sqlite3.Row]) -> dict
     marks = ", ".join("?" for _ in sequences)
     return {kept["seq"]: kept for kept in conn.execute(
         "SELECT seq, attempt_count, superseded_at, redeem_fill, kept_custody, "
+        f"{overrides_not_kept_sql('intake')} AS overrides_not_kept, "
         "argument_digest IS NOT NULL AS holds, arguments IS NOT NULL AS input_kept, "
         "json_extract(outcome, '$.settled_by_resend') AS own_call "
         f"FROM intake WHERE seq IN ({marks})", sequences,
@@ -4874,10 +4878,13 @@ def _view(
         view["superseded"] = kept["superseded_at"] is not None
         if details and row["error"]:
             view["error"] = json.loads(row["error"])
+            # The mark is said once, beside the redeem it concerns.
+            view["error"].pop(write_intake_kept.OVERRIDES_NOT_KEPT, None)
         if kept["holds"] and not (row["unresolved_effect"] or row["error_code"] == write_intake_access.UNKNOWN_EFFECT):
             view["redeem"] = write_intake_kept.redeem_call(view["ref"], kept["redeem_fill"])
             if kept["redeem_fill"]:
                 view["fill"] = write_intake_kept.fill_sentence(kept["redeem_fill"])
+            view.update(write_intake_kept.overrides_not_kept(kept["overrides_not_kept"]))
         # A failed row can still store its call without offering a redeem; the superseded
         # summary reads this, not the redeem's digest.
         view["input_kept"] = bool(kept["input_kept"])
@@ -5616,7 +5623,17 @@ def read(
             summary = "The commit is unconfirmed. The target matched the save when checked."
         if verified_at_transport:
             delivery.reference_found = True
-        return {"user_summary": summary, "queued_write": view}
+        answer: dict[str, Any] = {"user_summary": summary, "queued_write": view}
+        if view["state"] == APPLIED and isinstance(outcome, dict):
+            # Read at this lookup, not stored with the outcome: the page files keep catching up after it.
+            from .mutation_terminal import projection_report, written_paths
+
+            projection, blocker = projection_report(vault_root, written_paths(outcome))
+            if projection is not None:
+                answer["diagnostics"] = {"projection": projection}
+            if blocker is not None:
+                answer["user_summary"] = f"{summary} {blocker}."
+        return answer
     cap = max(1, min(int(limit or _LIST_LIMIT), _LIST_LIMIT))
     details = _stored_details_admitted(vault_root, principal)
     position = 0

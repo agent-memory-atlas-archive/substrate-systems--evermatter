@@ -9160,9 +9160,14 @@ class LeaseManager:
         from .command_surface import outcome_verb_of
         from .governance import scrubber as governance_scrubber
 
+        # The intake stores a queued save's reply, so its replay renders no projection state: the
+        # receipt lookup reads it when it renders (OpenSpec land-every-valid-save, decision 8).
+        projection_root = None if write_intake.intake_replay_running() else receipt_vault_root
+
         def present(terminal: Any) -> Any:
             projected = project_terminal(
-                terminal, response_detail, outcome_verb=outcome_verb_of(command, kwargs)
+                terminal, response_detail, outcome_verb=outcome_verb_of(command, kwargs),
+                vault_root=projection_root,
             )
             return governance_scrubber._trusted_issuance_projection(
                 command.name,
@@ -11737,6 +11742,7 @@ def invoke_command(
         mutation_request_id = mutation_request_id or str(uuid.uuid4())
 
     from .commands import (
+        invocation_dispatches_write,
         invocation_is_audit,
         invocation_is_read_only,
         invocation_writes_outside_writer,
@@ -12148,7 +12154,10 @@ def invoke_command(
                         snapshot_scope.enter_context(vault_store_read.page_snapshot_at_pin(
                             injected[0], detached.path, detached.connection,
                         ))
-                    else:
+                    elif not invocation_dispatches_write(command, kwargs):
+                        # A redeem reads as the save that it dispatches: a pinned revision refuses that save's reads
+                        # on the store thread once anything commits, its own commit included. Every other write
+                        # counted read-only commits nothing in its request, so it keeps the pin and its catch-up.
                         snapshot_scope.enter_context(vault_store_read.request_snapshot(
                             injected[0], catch_up=True, holder=command.name))
                 # Fixed phase labels carry timing only, never caller or vault data.

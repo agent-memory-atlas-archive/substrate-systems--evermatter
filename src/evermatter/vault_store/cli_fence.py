@@ -77,11 +77,6 @@ _GOVERNANCE_SCHEMA_KEPT = (
 )
 
 
-def _pages(remedy: str = _ROLLBACK) -> Declaration:
-    """A command that works on pages outside the service. Without a service tool for its job, the owner rolls back."""
-    return Declaration(VaultAccess.PAGES, remedy)
-
-
 def _retired(remedy: str) -> Declaration:
     """A command whose job the service does on a store-mode vault, so the command never runs there."""
     return Declaration(VaultAccess.RETIRED, remedy)
@@ -176,7 +171,9 @@ ACCESS: dict[str, Declaration] = {
         "Call `manage_memory` with the same operation to apply it.",
     ),
     "collections create": _retired("Call `manage_memory` with operation `records.create` to create the collection."),
-    "collections rollback": _pages(),
+    # No service route turns a store-mode vault's summary collections off; a store route is later work, so it names
+    # the full rollback.
+    "collections rollback": _retired(_ROLLBACK),
     # The service imports a file collection into a store-mode vault's collection store itself.
     "collections migrate": _retired(
         f"Call `inspect_memory` with operation `{IMPORT_OPERATION}` to preview the import. "

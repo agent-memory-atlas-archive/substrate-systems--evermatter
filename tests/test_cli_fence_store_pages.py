@@ -246,6 +246,23 @@ def test_a_command_that_reads_collection_ownership_names_the_lease_environment_t
     assert run(capsys, "import", str(tmp_path / "folder"), "--vault", str(stored))[0] == 0
 
 
+def test_collections_rollback_refuses_a_store_mode_vault_before_it_turns_its_summary_collections_off(
+    stored, capsys
+):
+    """Defect: `collections rollback` reaches the live store of a migrated vault and turns its summary collections off
+    for good. The store lies outside the vault, so a check of the vault's files alone misses that change."""
+    before = tree(stored)
+    meta = store_rows(stored, "SELECT key, value FROM store_meta ORDER BY key")
+
+    status, _, err = run(capsys, "collections", "rollback", "--vault", str(stored))
+
+    assert status != 0
+    assert cli_fence.REFUSED in err
+    assert "evermatter store-mode rollback" in err
+    assert store_rows(stored, "SELECT key, value FROM store_meta ORDER BY key") == meta
+    assert tree(stored) == before
+
+
 def change_legacy_vault(monkeypatch, change):
     """Make the migration suite's ``vault`` fixture apply ``change`` to its legacy vault before it migrates and indexes it."""
     build = migration_suite.legacy_vault

@@ -172,6 +172,25 @@ Each detection setting SHALL be read from its environment variable, then from th
 - **WHEN** a detection setting changes after a video was processed
 - **THEN** that video's frames are unchanged until the owner re-detects it
 
+### Requirement: Keyframes Show The Time They Name
+
+Each keyframe that the system samples from a video SHALL name the time of the frame it decoded. A scene's keyframe SHALL be the frame at that scene's representative time. Uniform samples that decode to one frame SHALL yield one keyframe.
+
+#### Scenario: A slide keeps its own picture
+
+- **WHEN** a 29.97 frames-per-second recording shows a different slide in each keyframe interval and is processed with scene frames enabled
+- **THEN** each stored frame shows the slide on screen at the time the frame names
+
+#### Scenario: A uniform sample names the frame it got
+
+- **WHEN** the uniform sampler asks for a time between two keyframes
+- **THEN** the keyframe names the earlier keyframe's time, whose picture it holds
+
+#### Scenario: A video with one keyframe
+
+- **WHEN** every uniform sample of a video decodes to the same frame
+- **THEN** the video has one keyframe and one picture vector
+
 ### Requirement: Owner Re-Detection Of Stored Videos
 
 The media command SHALL offer a `redetect-scenes` operation that queues one job per named video. A job SHALL first remove frames that name earlier video bytes, as a replacement does. It SHALL keep each other frame whose time a detected scene has, add the other detected times, and only then trash each unmatched frame that no page links to. A job whose detected times equal the stored times SHALL write nothing. It SHALL refuse on exact-v4, or when scene frames or picture search are off.

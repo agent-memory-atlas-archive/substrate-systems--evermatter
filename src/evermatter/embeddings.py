@@ -41,6 +41,7 @@ from . import (
     call_spans,
     embedding_backend,
     index_paths,
+    mode,
     model_cache,
     recall_policy,
     recall_space,
@@ -630,6 +631,14 @@ def _retain_video_candidate(image, max_edge: int | None, hashes: list[int | None
     return image
 
 
+def _keyframe_at(container, stream, seconds: float):
+    """Seek to the keyframe at or before `seconds` and decode it."""
+    # round, not int: a keyframe's own time divided by the time base can fall just under its
+    # whole timestamp, and truncating it seeks to the keyframe before.
+    container.seek(round(seconds / float(stream.time_base)), stream=stream, backward=True)
+    return next(container.decode(stream))
+
+
 def _sample_video_keyframes(
     path: Path | BinaryIO, *, max_edge: int | None = None,
     hashes: list[int | None] | None = None,
@@ -640,6 +649,8 @@ def _sample_video_keyframes(
     clamped to `[MIN_VIDEO_KEYFRAMES, 2×cap]` so a fast-cut video has headroom for the
     pHash dedup to keep distinct scenes. Seeks to each timestamp (O(1) in length);
     falls back to first-N sequential decode when the duration is unknown.
+    A seek lands on the keyframe at or before the sample time, so each frame reports its
+    own time, and samples that share a keyframe yield one frame.
     When requested, keep original hashes beside resized images.
     """
     try:
@@ -665,9 +676,11 @@ def _sample_video_keyframes(
             for k in range(n):
                 t = total_secs * (k + 0.5) / n  # evenly-spaced midpoints
                 try:
-                    container.seek(int(t / float(stream.time_base)), stream=stream, backward=True)
-                    image = next(container.decode(stream)).to_image()
-                    frames.append((t, _retain_video_candidate(image, max_edge, hashes)))
+                    frame = _keyframe_at(container, stream, t)
+                    ts = float(frame.time) if frame.time is not None else t
+                    if frames and ts <= frames[-1][0]:
+                        continue  # the same keyframe as the sample before
+                    frames.append((ts, _retain_video_candidate(frame.to_image(), max_edge, hashes)))
                 except Exception:  # noqa: BLE001 — best-effort sample; skip a bad seek
                     continue
         if not frames:  # unknown duration or all seeks failed → first-N sequential
@@ -712,9 +725,10 @@ def _dedup_keyframes(
 # Boundary thresholds sit deliberately ABOVE the near-dup band: dedup collapses
 # frames within PHASH_DEDUP_DISTANCE (5), a scene boundary needs a hash change
 # > SCENE_HASH_THRESHOLD (10) — a hysteresis gap so jitter never becomes a scene.
-SCENE_HASH_THRESHOLD = 10  # hamming bits (of 64); EVERMATTER_VIDEO_SCENE_THRESHOLD overrides
-SCENE_HIST_THRESHOLD = 0.35  # L1 distance between normalized 32-bin histograms (max 2.0)
-SCENE_MIN_SECS = 4.0  # boundaries closer than this merge; EVERMATTER_VIDEO_SCENE_MIN_SECS overrides
+# Each is a default: the environment, then the config file, override it (`mode.float_setting`).
+SCENE_HASH_THRESHOLD = 10  # `video_scene_threshold`: hamming bits, 1 to 64
+SCENE_HIST_THRESHOLD = 0.35  # `video_scene_hist_threshold`: L1 distance between normalized histograms, 0 to 2
+SCENE_MIN_SECS = 4.0  # `video_scene_min_secs`: boundaries closer than this merge
 
 
 _FALSY_ENV = {"", "0", "false", "no", "off"}
@@ -730,27 +744,16 @@ def scene_frames_enabled() -> bool:
 
 
 def _scene_hash_threshold() -> int:
-    raw = os.environ.get("EVERMATTER_VIDEO_SCENE_THRESHOLD")
-    if raw:
-        try:
-            v = int(raw)
-            if 0 < v <= 64:
-                return v
-        except ValueError:
-            pass
-    return SCENE_HASH_THRESHOLD
+    bits = mode.int_setting("video_scene_threshold", SCENE_HASH_THRESHOLD)
+    return bits if bits <= 64 else SCENE_HASH_THRESHOLD
+
+
+def _scene_hist_threshold() -> float:
+    return mode.float_setting("video_scene_hist_threshold", SCENE_HIST_THRESHOLD, low=0.0, high=2.0)
 
 
 def _scene_min_secs() -> float:
-    raw = os.environ.get("EVERMATTER_VIDEO_SCENE_MIN_SECS")
-    if raw:
-        try:
-            v = float(raw)
-            if v >= 0:
-                return v
-        except ValueError:
-            pass
-    return SCENE_MIN_SECS
+    return mode.float_setting("video_scene_min_secs", SCENE_MIN_SECS, low=0.0)
 
 
 @dataclass(frozen=True)
@@ -793,7 +796,7 @@ def detect_scenes(
     if hash_threshold is None:
         hash_threshold = _scene_hash_threshold()
     if hist_threshold is None:
-        hist_threshold = SCENE_HIST_THRESHOLD
+        hist_threshold = _scene_hist_threshold()
     if min_scene_secs is None:
         min_scene_secs = _scene_min_secs()
     if max_scenes is None:
@@ -914,8 +917,7 @@ def _decode_frames_at(
         stream.thread_type = "AUTO"
         for t in ts_list:
             try:
-                container.seek(int(t / float(stream.time_base)), stream=stream, backward=True)
-                image = next(container.decode(stream)).to_image()
+                image = _keyframe_at(container, stream, t).to_image()
                 images.append(_retain_video_candidate(image, max_edge, hashes))
             except Exception:  # noqa: BLE001 — best-effort; a bad seek skips one frame
                 images.append(None)

@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import sys
 import types
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
 import pytest
 
-from evermatter import embeddings
+from evermatter import embeddings, mode
 from evermatter.embeddings import detect_scenes
 
 FLAT = np.full(32, 1 / 32, dtype=np.float32)  # uniform histogram — no luminance signal
@@ -106,15 +107,35 @@ def test_detect_scenes_uses_env_threshold(monkeypatch: pytest.MonkeyPatch) -> No
     assert len(detect_scenes(series)) == 1  # 20 ≤ 25 → no boundary
 
 
-def test_env_knobs_override_and_fall_back(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("EVERMATTER_VIDEO_SCENE_THRESHOLD", "15")
-    assert embeddings._scene_hash_threshold() == 15
-    monkeypatch.setenv("EVERMATTER_VIDEO_SCENE_THRESHOLD", "chunky")
-    assert embeddings._scene_hash_threshold() == embeddings.SCENE_HASH_THRESHOLD
-    monkeypatch.setenv("EVERMATTER_VIDEO_SCENE_MIN_SECS", "2.5")
-    assert embeddings._scene_min_secs() == 2.5
-    monkeypatch.setenv("EVERMATTER_VIDEO_SCENE_MIN_SECS", "nah")
-    assert embeddings._scene_min_secs() == embeddings.SCENE_MIN_SECS
+@pytest.mark.parametrize(
+    ("setting", "read", "default", "in_file", "in_env", "bad"),
+    [
+        ("video_scene_threshold", embeddings._scene_hash_threshold, 10, 20, "15", ("chunky", "0", "65")),
+        ("video_scene_hist_threshold", embeddings._scene_hist_threshold, 0.35, 0.2, "0.5", ("nah", "-1", "2.5", "nan")),
+        ("video_scene_min_secs", embeddings._scene_min_secs, 4.0, 3, "6", ("nah", "-1", "inf")),
+    ],
+)
+def test_detection_settings_read_environment_then_file_then_default(
+    monkeypatch: pytest.MonkeyPatch, setting, read, default, in_file, in_env, bad
+) -> None:
+    variable = f"EVERMATTER_{setting.upper()}"
+    monkeypatch.delenv(variable, raising=False)
+    assert read() == default
+    monkeypatch.setattr(mode, "read_config", lambda: {setting: in_file})
+    assert read() == in_file
+    monkeypatch.setenv(variable, in_env)
+    assert read() == float(in_env)
+    for value in bad:
+        monkeypatch.setenv(variable, value)
+        assert read() == default, value
+
+
+def test_detect_scenes_uses_the_configured_histogram_threshold(monkeypatch: pytest.MonkeyPatch) -> None:
+    half = (_hist(2) + _hist(20)) / 2  # L1 distance 1.0 from _hist(2)
+    series = [(0.0, 0, _hist(2)), (10.0, 0, half)]
+    assert len(detect_scenes(series)) == 2
+    monkeypatch.setattr(mode, "read_config", lambda: {"video_scene_hist_threshold": 1.5})
+    assert len(detect_scenes(series)) == 1
 
 
 def test_hash_bits_matches_avg_hash_semantics() -> None:
@@ -235,6 +256,58 @@ def test_scene_sampling_falls_back_on_too_few_candidates(
     pairs = embeddings.sample_video_scenes(Path("v.mp4"))
     assert "uniform" in called
     assert len(pairs) == 1
+
+
+def test_frames_show_the_time_they_name(tmp_path: Path) -> None:
+    """At 29.97 fps a keyframe's own time can fall just under its whole timestamp. A seek that
+    truncates it shows the slide before, and a sample names a time whose frame it never decoded."""
+    av = pytest.importorskip("av")
+    pytest.importorskip("PIL")
+    path = tmp_path / "slides.mp4"
+    with av.open(str(path), "w") as container:
+        stream = container.add_stream("mpeg4", rate=Fraction(30000, 1001))
+        stream.width = stream.height = 64
+        stream.pix_fmt = "yuv420p"
+        stream.codec_context.gop_size = 32
+        for i in range(32 * 24):  # 24 slides, each a distinct gray for one keyframe interval
+            shade = np.full((64, 64, 3), 10 * (i // 32), dtype=np.uint8)
+            for packet in stream.encode(av.VideoFrame.from_ndarray(shade, format="rgb24")):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+
+    def shade_of(image) -> int:
+        return int(np.asarray(image.convert("L")).mean())
+
+    with av.open(str(path)) as container:
+        shown = {float(f.time): shade_of(f.to_image()) for f in container.decode(video=0) if f.key_frame}
+    assert len(shown) >= 24
+
+    images = embeddings._decode_frames_at(path, list(shown))
+    assert [shade_of(image) for image in images] == pytest.approx(list(shown.values()), abs=3)
+
+    sampled = embeddings._sample_video_keyframes(path)
+    assert [shown[ts] for ts, _ in sampled] == pytest.approx([shade_of(i) for _, i in sampled], abs=3)
+
+
+def test_samples_that_share_a_keyframe_yield_one_frame(tmp_path: Path) -> None:
+    """The picture index holds one row per video and time, so a repeated time would collide."""
+    av = pytest.importorskip("av")
+    pytest.importorskip("PIL")
+    path = tmp_path / "one_keyframe.mp4"
+    with av.open(str(path), "w") as container:
+        stream = container.add_stream("mpeg4", rate=8)
+        stream.width = stream.height = 64
+        stream.pix_fmt = "yuv420p"
+        stream.codec_context.gop_size = 400
+        for _ in range(160):
+            for packet in stream.encode(av.VideoFrame.from_ndarray(np.zeros((64, 64, 3), np.uint8), format="rgb24")):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+    hashes: list[int | None] = []
+    assert [ts for ts, _ in embeddings._sample_video_keyframes(path, hashes=hashes)] == [0.0]
+    assert len(hashes) == 1
 
 
 def test_real_two_scene_video_end_to_end(tmp_path: Path) -> None:

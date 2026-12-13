@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import threading
 from collections.abc import Callable
@@ -247,6 +248,16 @@ def int_setting(name: str, default: int) -> int:
     except (TypeError, ValueError):
         return default
     return value if value > 0 else default
+
+
+def float_setting(name: str, default: float, *, low: float, high: float = math.inf) -> float:
+    """A finite number from `low` to `high`, read as `int_setting` reads; anything else is `default`."""
+    raw = os.environ.get(f"EVERMATTER_{name.upper()}") or read_config().get(name)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return value if math.isfinite(value) and low <= value <= high else default
 
 
 def resolve_mode() -> str:

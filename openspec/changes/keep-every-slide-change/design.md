@@ -43,7 +43,7 @@ Three facts follow for an exact-v4 vault:
 | Bounded frame batches (D5) | yes | yes; after a failed batch or a stopped replacement, `redetect-scenes` completes the set, because store mode has no `backfill-media` | no: one batch, as today | no effect |
 | Re-detection (D6) | yes | yes | refused: it needs a removal successor | no effect |
 
-**Capabilities.** `video-frames` owns the `read_media` video read, so D1 and D2 change that capability. D3 to D6 change `video-scene-frames`.
+**Capabilities.** `video-frames` owns the `read_media` video read, so D1 and D2 change that capability. D3 to D6 and D8 change `video-scene-frames`.
 
 **Load target:** 20,000 pages and 100,000 visual rows (`add-face-search` design). **Latency bars** (`src/evermatter/request_latency_contract.json`): `governed-hybrid` 200 ms p95 is established. The `governed-stage-clip` and `governed-stage-hydration` rows are diagnostic.
 
@@ -112,7 +112,7 @@ Three facts follow for an exact-v4 vault:
 
 ### Ships when the gate passes
 
-The gate (D7) sets the frame limit that D4 needs. D1 to D3 need no gate, so they ship first.
+The gate (D7) sets the frame limit that D4 needs. D1 to D3 and D8 need no gate, so they ship first.
 
 **D4. The scene budget follows the video's length.**
 - The keyframe cap is today's effective cap: 40 (`MAX_VIDEO_KEYFRAMES`), or `EVERMATTER_MAX_VIDEO_KEYFRAMES` when an install sets it.
@@ -124,7 +124,7 @@ The gate (D7) sets the frame limit that D4 needs. D1 to D3 need no gate, so they
   - If no candidate passes, the limit is 40, and this decision changes nothing.
 - **Why a limit.** Each frame adds a page, an OCR run and a picture-search encode, and a face scan when faces are on. Each video hit's hydration lists the video's frames folder (`nearest_frame`), so it grows with the frames per video. The limit bounds these costs per video.
 - **Exact-v4.** On a vault with a schema v4 governance store, the budget never exceeds `MAX_PROJECTED_CLIP_SAMPLES_PER_VARIANT`. Above it the catalog refuses the video's picture samples.
-- The uniform sampler, its cap and the candidate thinning are unchanged. Up to one hour, the thinning stays at or below the minimum scene length.
+- The uniform sampler's sample times, its cap and the candidate thinning are unchanged. D8 changes the time its frames name. Up to one hour, the thinning stays at or below the minimum scene length.
 
 **D5. Frames commit in bounded batches.**
 - Outside an exact-v4 vault, the worker commits a video's frames in batches of at most 40, today's default keyframe cap. Each batch takes its own hold of the vault boundary. A foreground save then waits behind at most one batch.
@@ -208,6 +208,13 @@ The gate (D7) sets the frame limit that D4 needs. D1 to D3 need no gate, so they
   - `governed-hybrid` passes at the candidate under Scale's latency proof.
 - The ordinary set's frames per minute and the CPU per video hour are reported, not gated. The budget formula already bounds frames per minute, and the user note states the cost.
 
+**D8. A keyframe shows the time it names.** This decision needs no gate, so it ships first with D3.
+- Both samplers seek to the keyframe at or before a time, through one helper (`embeddings._keyframe_at`).
+- **Seek.** The helper rounds the time to a whole timestamp. Truncation fails: a keyframe's own time divided by the time base can fall just under its whole timestamp, and the seek then lands on the keyframe before. Scene mode always asks for a keyframe's own time, so a scene could store the picture of the scene before it.
+- **Uniform sampler.** Each frame names its own decoded time, not the sample time. The decoded picture does not change. Samples that land on one keyframe yield one frame, because the picture index holds one row per video and time.
+- **Stored data.** Nothing is re-processed. A stored vector or frame changes only when its video is processed again.
+- `video_frames.get_frames` reads through the same helper. Its frame times belong to `serve-media-moments`.
+
 **Withdrawn decisions.**
 - **Slide text joined into the video's segment chunks.** Reasons:
   - The joined text depends on each frame page's membership, which the code evaluates at read time (`membership.py`). A policy edit re-indexes nothing, so the stored text fails open.
@@ -243,4 +250,5 @@ No migration. The defaults keep today's detection, budget and hit fields. Commit
 ## Open Questions
 
 - **For the owner: tuning per client.** This design gives one detection setting per install. Is tuning per client wanted beyond that? "Client" can mean a customer, a vault, a source or a collection. Until the owner answers, the design keeps one value per install.
+- **For the build of D6: frames stored before D8.** Such a frame can hold the picture of the keyframe before its time. D6 matches stored frames by time, so it would keep that picture. Decide before task group 4 how re-detection finds and replaces such a frame.
 - These wait for their own changes: default-on, a higher default ceiling, the linear frame commit, re-detection on exact-v4, scene frames in a Cloud cell, and an index join if the baseline shows a miss.

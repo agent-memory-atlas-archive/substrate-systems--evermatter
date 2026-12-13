@@ -294,16 +294,23 @@ def _compose_transforms(first, second):
 def _markdown_capture(
     root: Path, rel: str, held: Callable[[str], bool] | None,
 ) -> tuple[str, str] | None:
-    """Recognize a preserved Markdown original by the adjacent capture's binding, never by name alone."""
-    from .governance import companions
+    """Recognize a preserved Markdown original by the adjacent capture's binding, never by name alone.
+
+    The path that the note binds pairs the two files. The digest that the note recorded is not compared:
+    a governed append or an editor can change an unprotected original, and its bytes then move unchanged.
+    A note whose original is gone moves alone.
+    """
     from .preserve import MARKDOWN_NOTES_SUFFIX
+
+    def present(path: str) -> bool:
+        return held(path) if held is not None else (root / path).is_file()
 
     candidates = originals.companion_paths(rel)
     # Preserve uses -notes.md for Markdown and used .md.md for older Sources.
     if rel.lower().endswith((MARKDOWN_NOTES_SUFFIX, ".md.md")):
         candidates = (rel, *candidates)
     for candidate in candidates:
-        if not (held(candidate) if held is not None else (root / candidate).is_file()):
+        if not present(candidate):
             continue
         try:
             page = reserved_paths.read_generic_bytes(root, candidate).data
@@ -314,19 +321,21 @@ def _markdown_capture(
         except ValueError:
             continue
         except reserved_paths.ReservedPathLeafError as error:
-            raise MoveFileError("SOURCE_CHANGED", "the capture note is unavailable") from error
-        try:
-            data = reserved_paths.read_generic_bytes(root, binding.path).data
-            companions.classify_proposed_sibling(
-                binding.path, artifact_sha256=hashlib.sha256(data).hexdigest(),
-                artifact_size=len(data), companion=page,
-            )
-        except companions.CompanionClassificationError as error:
-            raise MoveFileError("SOURCE_CHANGED", "the original differs from its capture descriptor") from error
-        except reserved_paths.ReservedPathLeafError as error:
-            raise MoveFileError("SOURCE_CHANGED", "the captured Markdown original is unavailable") from error
-        return candidate, binding.path
+            raise _unreadable_half(error, "capture note") from error
+        return (candidate, binding.path) if present(binding.path) else None
     return None
+
+
+def _unreadable_half(error: reserved_paths.ReservedPathLeafError, half: str) -> MoveFileError:
+    """The refusal for a capture half that exists but cannot be read through the vault's file guard."""
+    if error.code in reserved_paths.CHANGE_CODES:
+        return MoveFileError("SOURCE_CHANGED", f"the {half} changed while the move read it; retry the move")
+    # Moving the other half alone would split the capture, so the refusal names the file to repair.
+    return MoveFileError(
+        "MOVE_FAILED",
+        f"the vault refused to read the {half} ({error.code}). Make it one ordinary file, not a link, "
+        "then retry the move",
+    )
 
 
 def _paired_artifact(
@@ -1312,7 +1321,7 @@ def _move_file_local(
             try:
                 original = reserved_paths.read_generic_bytes(vault_root, binary_rel).data
             except reserved_paths.ReservedPathLeafError as error:
-                raise MoveFileError("SOURCE_CHANGED", "the Markdown original is unavailable") from error
+                raise _unreadable_half(error, "Markdown original") from error
             _admit_publication(vault_root, paired_binary[1], original)
         collection_authority.refuse_view_paths(
             vault_root, (old_rel, new_rel, *paired_binary), MoveFileError
@@ -1621,13 +1630,9 @@ def _move_file_local(
     # a withheld page that still links the vacated path resolves through the lineage.
     keep_vacated = undo_lineage and restricted
     # A previous move can leave the Markdown original behind its companion. Its bytes are evidence,
-    # including frontmatter and self-links, so only external referrers may change.
-    recovery = None
+    # including frontmatter and self-links, so only external referrers may change. They move as they
+    # are, also when they no longer match the digest that the companion recorded.
     orphan = pair is None and raw_protection.marked(old_rel) and store_ownership.is_markdown(old_rel)
-    if store_writer is not None and orphan:
-        binding = raw_protection.binding(vault_root, new_rel)
-        if binding is not None and binding[0]["artifact_path"] == new_rel:
-            recovery = binding
     keeps_lineage = not orphan and records_lineage(
         vault_root, old_rel, new_rel, undo=undo_lineage and not keep_vacated
     )
@@ -1659,11 +1664,8 @@ def _move_file_local(
                 code="SOURCE_CHANGED",
                 reason="the source changed before publication; read it again and retry.",
             ) from error
-        if orphan:
-            if recovery is not None and source_guard.expected_content_hash != recovery[0]["artifact_sha256"]:
-                raise MoveFileError("SOURCE_CHANGED", "the original differs from the digest its destination note records")
-            if kind_fields is not None or declared_transform is not None:
-                raise MoveFileError("APPEND_ONLY", "move the original without changing its content")
+        if orphan and (kind_fields is not None or declared_transform is not None):
+            raise MoveFileError("APPEND_ONLY", "move the original without changing its content")
         if kind_fields is not None:
             try:
                 kind_change = kind_move.plan(
@@ -2288,7 +2290,6 @@ def _move_file_local(
                             linked_from=stored_checks[old_rel].bound if stored_checks else None,
                         ),
                         new_rel: Expect(absent=True),
-                        **({recovery[1]: Expect(sha256=recovery[2])} if recovery is not None else {}),
                         **{
                             part: Expect(sha256=digest, linked_from=stored_checks[part].bound if part in stored_checks else None)
                             for part, digest in hashes.items()

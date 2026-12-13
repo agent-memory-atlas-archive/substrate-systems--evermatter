@@ -349,6 +349,28 @@ def test_a_file_that_arrives_after_the_preview_stops_the_merge(vault: Path) -> N
     assert sorted(p.name for p in (evidence / "garden").iterdir()) == ["c.md", "late.txt"]
 
 
+def test_a_split_merges_a_markdown_capture_whose_original_was_appended(vault: Path) -> None:
+    """Defect: an append to the original made the preview block both files, so the split stayed."""
+    from evermatter import path_variants
+    from evermatter.append_to_file import append_to_file
+
+    captured = preserve_module.preserve(
+        vault, scope="garden", category="logs", filename="rain.md", content="# Rain\n"
+    )
+    append_to_file(vault, path=captured.path, content="Second shower.\n")
+    original = (vault / captured.path).read_bytes()
+    for name in ("a", "b", "c"):
+        _page((vault / captured.path).parent.with_name("Logs") / f"{name}.md")
+    preview = path_variants.preview(vault)
+    assert preview["blocked"] == []
+    (unit,) = preview["moves"]
+    assert (unit["from"], unit["original"]["from"]) == (captured.sidecar_path, captured.path)
+    result = path_variants.apply(vault, plan_id=preview["plan_id"], why="merge the logs split")
+    assert result["skipped"] == []
+    assert (vault / unit["original"]["to"]).read_bytes() == original
+    assert (vault / unit["to"]).is_file() and not (vault / captured.path).exists()
+
+
 def test_a_protected_original_arriving_after_preview_stops_the_merge(vault: Path) -> None:
     """A descriptor can precede its original. Adding the missing half changes what the owner saw."""
     import hashlib

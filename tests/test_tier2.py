@@ -371,6 +371,37 @@ def test_move_keeps_the_markdown_capture_beside_its_notes(vault: Path) -> None:
     assert fields["governance_companion"]["artifact_path"] == new
 
 
+def test_move_keeps_an_appended_markdown_original_with_its_notes(vault: Path) -> None:
+    """Defect: an append to the original refused every later move of the pair."""
+    captured = preserve_module.preserve(
+        vault, scope="garden", category="logs", filename="rain.md", content="# Rain\n", today=TODAY
+    )
+    append_module.append_to_file(vault, path=captured.path, content="Second shower.\n", today=TODAY)
+    original = (vault / captured.path).read_bytes()
+    assert original != b"# Rain\n"
+    notes = _read(vault / captured.sidecar_path)
+    new = captured.path.replace("/logs/", "/orchard/")
+    page = captured.sidecar_path.replace("/logs/", "/orchard/")
+    move_module.move_file(vault, old_path=captured.sidecar_path, new_path=page, today=TODAY)
+    assert (vault / new).read_bytes() == original
+    assert not (vault / captured.path).exists() and not (vault / captured.sidecar_path).exists()
+    moved, _, _ = vault_module.parse_frontmatter(_read(vault / page))
+    recorded, _, _ = vault_module.parse_frontmatter(notes)
+    # The move repoints the note and keeps the digest it recorded at capture.
+    assert moved["governance_companion"] == {**recorded["governance_companion"], "artifact_path": new}
+
+
+def test_move_takes_a_markdown_capture_note_alone_when_its_original_is_gone(vault: Path) -> None:
+    captured = preserve_module.preserve(
+        vault, scope="garden", category="logs", filename="rain.md", content="# Rain\n", today=TODAY
+    )
+    (vault / captured.path).unlink()
+    page = captured.sidecar_path.replace("/logs/", "/orchard/")
+    move_module.move_file(vault, old_path=captured.sidecar_path, new_path=page, today=TODAY)
+    assert (vault / page).is_file() and not (vault / captured.sidecar_path).exists()
+    assert not (vault / captured.path.replace("/logs/", "/orchard/")).exists()
+
+
 def _field_log(vault: Path, suffix: str = ".md", *, legacy: bool = False) -> tuple[str, str]:
     import hashlib
 

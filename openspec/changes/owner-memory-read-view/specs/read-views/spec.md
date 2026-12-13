@@ -142,7 +142,7 @@ Under a view, the page search of `search_memory` SHALL build the admitted set be
 
 #### Scenario: A cosine-only search under a view
 
-- **WHEN** a caller searches under `owner_memory` with `mode` `vector`, `graph` false, `rerank` false and `temporal` false
+- **WHEN** a caller searches under `owner_memory` with `mode` `vector`, `graph` false, `rerank` false, `temporal` false, `prefer_compiled` false, `prefer_active` false and `prefer_used` false
 - **THEN** each hit carries `signals.vector_score`
 - **AND** the hits come in the order of that score
 

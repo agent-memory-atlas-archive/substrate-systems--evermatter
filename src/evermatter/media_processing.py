@@ -1754,7 +1754,9 @@ def _other_stages(job: media_jobs.MediaJob) -> tuple[str, ...]:
 
 def wants_frame_vectors(media_type: str) -> bool:
     """Whether a recording of this kind gets visual (frame-vector) indexing: a visual kind, unless the operator turned it off."""
-    from . import embeddings  # numpy loads with it, which a caller that never reads frames need not pay for
+    from . import (
+        embeddings,  # numpy loads with it, which a caller that never reads frames need not pay for
+    )
 
     return media_type in media_types.VISUAL_KINDS and embeddings.clip_enabled()
 

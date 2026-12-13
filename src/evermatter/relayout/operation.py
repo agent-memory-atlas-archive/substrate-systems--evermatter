@@ -24,6 +24,9 @@ def _finish(session, token, writer, pending: journal.Pending) -> dict:
             "RELAYOUT_PUBLICATION_PENDING", "Finish publishing the collection replica with relayout --apply.",
             details={"publication": published.status, "reason": published.reason},
         )
+    with read.snapshot(writer.root) as view:
+        vacated = disk_entries.vacated_folders(writer.root, pending.source, (row.old_path for row in journal.placed_rows(view, pending)))
+    disk_entries.remove_empty_folders(writer.root, vacated, writer.handle.require_write_authority)
     journal.clear(writer.root, pending, writer.handle.require_write_authority)
     return {
         "outcome": f"The vault now uses the {pending.target.value} layout.",
@@ -139,15 +142,17 @@ def remove_replica_route(root: Path) -> dict:
             _, audit = latest
             old = layout.Layout(audit["source"])
             authority = audit.get("collection_authority", {})
-            retained = authority.get("replica_sha256")
-            if audit.get("target") != target or old is target or not isinstance(retained, str):
+            retained, marker = authority.get("replica_sha256"), authority.get("previous_sha256")
+            if audit.get("target") != target or old is target or not isinstance(retained, str) or not isinstance(marker, str):
                 raise OpError("RELAYOUT_REPLICA_UNVERIFIED", "The current store has no verified retained replica.")
             published = replica.relayout_predecessor(view.connection)
         removed = disk_entries.remove_retained_replica(
-            root, old, target, retained=retained, published=published, check=writer.handle.require_write_authority,
+            root, old, target, retained=retained, published=published, marker=marker,
+            check=writer.handle.require_write_authority,
         )
         return {
-            "outcome": "Removed the retained collection replica." if removed else "The retained collection replica is absent.",
+            "outcome": "Removed the retained collection replica and marker." if removed
+            else "The retained collection replica and marker are absent.",
             "status": "removed" if removed else "absent",
         }
 

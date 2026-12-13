@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .. import access, held_fs, kbdir, layout, reserved_paths
 from ..cli_ops import OpError
-from ..collection_store import replica
+from ..collection_store import authority, replica
 from ..governance import policy
 from ..vault_store import projector
 from . import repoint
@@ -283,29 +283,86 @@ def copy_replica(
         held_fs.flush_directory_path(folder).require()
 
 
+def vacated_folders(root: Path, source: kbdir.Layout, old_paths: Iterable[str]) -> tuple[str, ...]:
+    """The folders that held a moved file, with their parents up to the source managed root.
+
+    A move out of `nested` empties the whole wrapper, so every folder below it counts, such as an empty area
+    that init created, and the wrapper itself; dot-named folders other than part folders stay. A move out of `root` counts only the folders its files left:
+    the vault root also holds content that Evermatter does not own.
+    """
+    from .. import extraction_parts
+
+    managed = kbdir.managed_root_rel(layout=source)
+    folders = set()
+    if managed:
+        for folder, directories, _files in os.walk(root / managed):
+            # A dot-named folder belongs to another tool, such as an editor or git; a part folder is the product's own.
+            directories[:] = [
+                name for name in directories
+                if not name.startswith(".") or name.endswith(extraction_parts.FOLDER_SUFFIX)
+            ]
+            folders.add(Path(folder).relative_to(root).as_posix())
+    for path in old_paths:
+        folder = path.rpartition("/")[0]
+        while folder and folder != managed:
+            folders.add(folder)
+            folder = folder.rpartition("/")[0]
+    return tuple(sorted(folders))
+
+
+def remove_empty_folders(root: Path, folders: Iterable[str], check: Callable[[], None]) -> int:
+    """Remove each named folder that is empty, deepest first, as a folder rename leaves none at its old path.
+
+    The removal only tidies: a folder that holds anything, is missing, is a link or refuses its removal stays.
+    """
+    removed = 0
+    with held_fs.acquire(projector.anchor(root)).require() as fs:
+        for folder in sorted(set(folders), key=lambda path: (-path.count("/"), path)):
+            if not folder:
+                continue
+            opened = fs.parent(folder, access="mutate")
+            if not opened.ok:
+                continue
+            with opened.require() as directory:
+                check()
+                removed += fs.unlink_directory(directory).ok
+    return removed
+
+
 def remove_retained_replica(
-    root: Path, source: kbdir.Layout, target: kbdir.Layout, *, retained: str, published: str,
+    root: Path, source: kbdir.Layout, target: kbdir.Layout, *, retained: str, published: str, marker: str,
     check: Callable[[], None],
 ) -> bool:
-    """Remove only the proven legacy copy while the active replica still has its published bytes."""
+    """Remove only the proven legacy replica and marker while the active replica still has its published bytes.
+
+    Older builds read both at the old managed root; once they are gone, the folders that held them go when empty.
+    """
     old, active = _replica_path(root, source), _replica_path(root, target)
+    old_marker = authority.marker_path(root, layout=source).relative_to(root).as_posix()
     with held_fs.acquire(projector.anchor(root)).require() as fs, ExitStack() as stack:
         legacy = _hold(fs, old, directory=False, mutate=True, stack=stack)
-        if legacy is None:
+        kept_marker = _hold(fs, old_marker, directory=False, mutate=True, stack=stack)
+        if legacy is None and kept_marker is None:
             return False
         current = projector.observe(fs, active)
         if current is None or not _matches_replica(fs, active, current, published):
             raise OpError("RELAYOUT_REPLICA_CHANGED", f"Publish the active collection replica at {active} before removing the old copy.")
-        assert isinstance(legacy, held_fs.HeldFile)
-        version = legacy.version()
-        if (legacy.identity.link_count != 1 or projector._stream_sha256(legacy) != retained
-                or projector.witness(fs, old) != version):
-            raise OpError("RELAYOUT_REPLICA_CHANGED", f"The file at {old} differs from the retained collection replica.")
+        held = [(path, item, digest) for path, item, digest in ((old, legacy, retained), (old_marker, kept_marker, marker))
+                if item is not None]
+        versions = {}
+        for path, item, digest in held:
+            assert isinstance(item, held_fs.HeldFile)
+            versions[path] = item.version()
+            if (item.identity.link_count != 1 or projector._stream_sha256(item) != digest
+                    or projector.witness(fs, path) != versions[path]):
+                raise OpError("RELAYOUT_REPLICA_CHANGED", f"The file at {path} differs from the retained copy.")
         check()
         if projector.witness(fs, active) != current.version:
             raise OpError("RELAYOUT_REPLICA_CHANGED", f"Publish the active collection replica at {active} again.")
-        if projector.witness(fs, old) != version:
-            raise OpError("RELAYOUT_REPLICA_CHANGED", f"The file at {old} changed during removal.")
-        fs.unlink(legacy).require()
+        for path, item, _digest in held:
+            if projector.witness(fs, path) != versions[path]:
+                raise OpError("RELAYOUT_REPLICA_CHANGED", f"The file at {path} changed during removal.")
+            fs.unlink(item).require()
         held_fs.flush_directory_path((root / old).parent).require()
+    remove_empty_folders(root, vacated_folders(root, source, (old, old_marker)), check)
     return True

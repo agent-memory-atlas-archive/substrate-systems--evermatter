@@ -559,7 +559,7 @@ def test_a_new_offline_grant_recovers_the_committed_layout(stored, tmp_path, mon
     )
     reverse = plan(stored, layout.Layout.NESTED)
     assert reverse.reverts == pending.operation
-    alpha = ALPHA.removeprefix(f"{KB}/")
+    alpha = ALPHA.removeprefix(f"{KB}/Notes/")  # a page directly in Notes/ moves to the root
     assert reverse.moved[alpha] == ALPHA
     assert {edit.new for edit in reverse.links.edits if edit.page == alpha} == {
         f"{original}|the first tide", f"{original}|the next tide",
@@ -699,7 +699,12 @@ def test_relayout_cli_checks_the_backup_and_verifies_a_completed_move(stored, tm
     assert cli.main(apply) == 0
     moved = json.loads(capsys.readouterr().out)
     assert (moved["status"], moved["layout"]) == ("relayout_complete", "root")
-    assert relayout_record.load(stored).by_new_path["Notes/Alpha.md"] == (ALPHA,)
+    # Only the replica and marker kept for older builds hold the old wrapper: the move leaves no empty folder.
+    assert sorted(path.relative_to(stored).as_posix() for path in (stored / KB).rglob("*")) == sorted([
+        f"{KB}/_Collections", f"{KB}/_Collections/mode.json",
+        replica.replica_path(stored, layout=layout.Layout.NESTED).relative_to(stored).as_posix(),
+    ])
+    assert relayout_record.load(stored).by_new_path["Alpha.md"] == (ALPHA,)
     relative_record = relayout_record.record_rel(stored)
     with pytest.raises(reserved_paths.ReservedPathLeafError, match="RESERVED_PATH"):
         reserved_paths.read_generic_bytes(stored, relative_record)
@@ -751,6 +756,7 @@ def test_relayout_cli_checks_the_backup_and_verifies_a_completed_move(stored, tm
     assert cli.main(removal) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "removed"
     assert not retained.exists()
+    assert not (stored / KB).exists()
     assert active.is_file()
 
     exported = tmp_path / "rollback export"
@@ -759,7 +765,7 @@ def test_relayout_cli_checks_the_backup_and_verifies_a_completed_move(stored, tm
     ]) == 0
     assert not mode.store_mode_active(stored)
     assert layout.resolve(stored) is layout.Layout.ROOT
-    assert relayout_record.load(stored).by_new_path["Notes/Alpha.md"] == (ALPHA,)
+    assert relayout_record.load(stored).by_new_path["Alpha.md"] == (ALPHA,)
 
 
 @pytest.mark.timeout(140)

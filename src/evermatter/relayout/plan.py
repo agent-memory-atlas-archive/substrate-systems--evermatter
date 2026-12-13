@@ -37,6 +37,7 @@ from .. import (
     extraction_parts,
     kbdir,
     layout,
+    note_types,
     obsidian_links,
     pointer_write,
     project_keys,
@@ -121,6 +122,10 @@ class RelayoutPlan:
     registry: layout.Registry
     unmappable: tuple[layout.Unmappable, ...]
     unregistered_folders: tuple[tuple[str, int], ...]
+    #: Generated navigation pages directly in `Notes/` that keep that folder in `root`, such as the nested hub.
+    kept_in_notes: tuple[str, ...]
+    #: Pages directly in `Notes/` that move to the vault root, where `root` has no `Notes/` level.
+    moved_from_notes: tuple[str, ...]
     links: LinkScan
     pointers: PointerPlan
     outside: tuple[OutsideSummary, ...]
@@ -154,6 +159,8 @@ class RelayoutPlan:
             "truncated_names": sum(1 for move in moves if move.truncated),
             "corrected_names": sum(1 for move in moves if move.corrections),
             "unmappable_files": len(self.unmappable),
+            "pages_kept_in_notes": len(self.kept_in_notes),
+            "pages_moved_from_notes_to_the_root": len(self.moved_from_notes),
             "pages_scanned_for_links": links.pages_scanned,
             "links": links.links,
             "links_to_attachments": links.attachment_links,
@@ -481,6 +488,20 @@ def plan(vault_root: Path, target: layout.Layout | str = layout.Layout.ROOT) -> 
             registry=registry,
             unmappable=tuple(sorted((*allocations.unmappable, *path_conflicts), key=lambda item: item.current_path)),
             unregistered_folders=tuple(sorted(unregistered.items())),
+            kept_in_notes=tuple(sorted(
+                placement.current_path
+                for placement in placements
+                if wanted is layout.Layout.ROOT
+                and placement.fixed_because is layout.FixedBecause.NAVIGATION
+                and placement.new_dir.casefold() == note_types.NOTES_FOLDER.casefold()
+            )),
+            moved_from_notes=tuple(sorted(
+                placement.current_path
+                for placement in placements
+                if wanted is layout.Layout.ROOT and not placement.new_dir
+                and posixpath.dirname(kbdir.managed_split(placement.current_path, layout=layout.Layout.NESTED) or "").casefold()
+                == note_types.NOTES_FOLDER.casefold()
+            )),
             links=scan,
             pointers=pointers,
             outside=_outside_summaries(inventory, scan),

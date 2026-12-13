@@ -932,16 +932,24 @@ def place(
         return None
     *folders, filename = below.split("/")
     in_area, unregistered = _area_below_notes(folders, registry)
+    markdown = ownership.is_markdown(filename)
+    # The write gate's own list of generated navigation names; a bare Markdown name matches no folder.
+    navigation = markdown and semantic_contract.compiled_route_exempt(filename)
+    # A page directly in `Notes/` moves to the managed root, as no `Notes/` level exists in `root`. The
+    # nested Notes hub stays: at the root it would take the top index's name, and `root` never refreshes it.
+    loose_in_notes = (
+        len(folders) == 1 and folders[0].casefold() == note_types.NOTES_FOLDER.casefold() and not navigation
+    )
     machinery = vault.in_excluded_scan_dir(current_path)
     collection = in_collection_layer(below)
     new_dir = _placement_directory(
         # A collection's subfolders can have their own manifests and ownership.
-        current_path, folders, registry, registered_note=in_area, exempt=machinery or collection or unregistered is not None,
+        current_path, folders, registry, registered_note=in_area or loose_in_notes,
+        exempt=machinery or collection or unregistered is not None,
     )
     if raw_protection.marked("/".join(folders)):
         # A marked partition carries protection for every file below it, even if a companion is missing.
-        new_dir = "/".join(folders[1:] if in_area else folders)
-    markdown = ownership.is_markdown(filename)
+        new_dir = "/".join(folders[1:] if in_area or loose_in_notes else folders)
     stem, extension = (
         (filename[: -len(".md")], filename[-len(".md") :]) if markdown else (filename, "")
     )
@@ -972,8 +980,7 @@ def place(
         return keep(FixedBecause.FILE_SIDECAR)
     if raw_protection.marked(filename):
         return keep(FixedBecause.RAW_PROTECTED)
-    # The write gate's own list of generated navigation names; a bare Markdown name matches no folder.
-    if semantic_contract.compiled_route_exempt(filename):
+    if navigation:
         return keep(FixedBecause.NAVIGATION)
     if collection:
         return keep(FixedBecause.COLLECTION)

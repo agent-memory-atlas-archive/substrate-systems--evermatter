@@ -33,6 +33,7 @@ def _attention(plan: RelayoutPlan) -> list[str]:
     found: list[tuple[int, str]] = [
         (counts["unmappable_files"], "files that cannot get a new path"),
         (counts["top_level_collisions"], "new top-level names that collide with existing entries"),
+        (counts["pages_kept_in_notes"], "generated navigation pages that keep a Notes folder at the vault root"),
         (len(plan.links.failures), "planned links that failed the self-check"),
         (len(plan.pointers.failures), "pointer edits that failed the self-check"),
         (counts["outside_links_that_break"], f"links from outside {managed} that would break"),
@@ -166,6 +167,15 @@ def render(plan: RelayoutPlan, *, full: bool = False) -> dict[str, object]:
         "unregistered_notes_folders": Sampled(
             [{"folder": name, "files": count} for name, count in plan.unregistered_folders]
         ),
+        "moved_from_notes": {
+            "note": "Files directly in the Notes folder, which move to the vault root with their names.",
+            "pages": Sampled(list(plan.moved_from_notes)),
+        },
+        "kept_in_notes": {
+            "note": "Generated navigation pages that keep a Notes folder at the vault root, such as the nested "
+            "Notes hub. A root vault neither lists nor refreshes them; delete one once you no longer need its text.",
+            "pages": Sampled(list(plan.kept_in_notes)),
+        },
         "outside_content": {
             "entries": Sampled([dataclasses.asdict(entry) for entry in plan.outside]),
             "links_into_managed_folder": Sampled(

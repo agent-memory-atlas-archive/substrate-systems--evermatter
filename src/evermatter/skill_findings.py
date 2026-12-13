@@ -210,7 +210,8 @@ def _long_cores(root: Path, live: list[tuple[str, str]]) -> list[AuditFinding]:
             ),
             proposed_fix=(
                 "Keep the steps every use needs in the page, move each section into its own file in the skill's "
-                "references/ folder, and link each file from the page."
+                "references/ folder, and link each file from the page. The core skill's "
+                "references/skill-authoring.md says how."
             ),
             meta={"class": LONG_CORE, "lines": lines, "limit": limit},
         ))

@@ -1797,16 +1797,19 @@ def _activation_packet(
             # Only an overflowing listing reads the turn: its `turn_items` name the unlisted skills of the domains
             # the profiles selected and the pages the task context reached. A request with no time left for that
             # still serves the listing, without `turn_items`.
-            try:
-                domains_touched: Collection[str] = ()
-                reached_paths: Collection[str] = ()
-                if skills_context.overflows(skills_listing) and not working_set.budget_exhausted("working_set.skills_turn_items"):
-                    domains_touched = () if reading is None else reading.domains()
-                    reached_paths = () if reached is None else reached()
-                packet["skills"] = skills_context.finish(skills_listing, domains=domains_touched, reached=reached_paths)
-            except Exception:  # noqa: BLE001 - optional skills must leave the map, stance and turn context available
-                log.warning("skills unavailable", exc_info=True)
-                packet["skills"] = skills_context._empty("unavailable")  # noqa: SLF001
+            with find_types.timing_span(timings, "working_set.skills_turn_items"):
+                try:
+                    domains_touched: Collection[str] = ()
+                    reached_paths: Collection[str] = ()
+                    if skills_context.overflows(skills_listing) and not working_set.budget_exhausted(
+                        "working_set.skills_turn_items"
+                    ):
+                        domains_touched = () if reading is None else reading.domains()
+                        reached_paths = () if reached is None else reached()
+                    packet["skills"] = skills_context.finish(skills_listing, domains=domains_touched, reached=reached_paths)
+                except Exception:  # noqa: BLE001 - optional skills must leave the map, stance and turn context available
+                    log.warning("skills unavailable", exc_info=True)
+                    packet["skills"] = skills_context._empty("unavailable")  # noqa: SLF001
         packet["abstained"] = False
         packet.pop("abstention", None)
         return packet

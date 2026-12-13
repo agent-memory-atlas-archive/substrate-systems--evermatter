@@ -4,7 +4,7 @@
 
 ## 2. Authoring guide
 
-- [ ] 2.1 Add `_Schema/references/skill-authoring.md` to the scaffold, link it from the owner-skills save steps, refresh the skill contract and the generated packages; `test_scaffold_no_leak` passes.
+- [x] 2.1 Add `_Schema/references/skill-authoring.md` to the scaffold, link it from the owner-skills save steps, refresh the skill contract and the generated packages; `test_scaffold_no_leak` passes.
 - [ ] 2.2 Add one note under `user-notes/`.
 
 ## 3. Close

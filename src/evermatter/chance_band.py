@@ -43,13 +43,28 @@ def semantic_threshold(similarities: Any, *, alpha: float, min_population: int) 
     """
     import numpy as np
 
+    return chance_floor(
+        similarities, choices=int(np.asarray(similarities).size), alpha=alpha, min_population=min_population,
+    )
+
+
+def chance_floor(similarities: Any, *, choices: int, alpha: float, min_population: int) -> float | None:
+    """The similarity that the best of `choices` unrelated rows exceeds with probability `alpha`.
+
+    `similarities` is the population that calibrates chance: its median and MAD, as in `semantic_band`. `choices` is
+    how many rows the caller picks its best from. `semantic_band` picks from the whole population; a step that picks
+    only among the rows of a few pages tests them at a lower level, because fewer rows mean a lower chance maximum.
+    None when the population cannot be calibrated or `choices` is not positive.
+    """
+    import numpy as np
+
     values = np.asarray(similarities, dtype="float64").reshape(-1)
     n = int(values.size)
-    if n < max(1, int(min_population)) or not np.all(np.isfinite(values)):
+    if choices < 1 or n < max(1, int(min_population)) or not np.all(np.isfinite(values)):
         return None
     centre = float(np.median(values))
     spread = 1.4826 * float(np.median(np.abs(values - centre)))
     if spread < _BAND_MIN_SPREAD:
         return None
-    level = statistics.NormalDist().inv_cdf(math.pow(1.0 - float(alpha), 1.0 / n))
+    level = statistics.NormalDist().inv_cdf(math.pow(1.0 - float(alpha), 1.0 / int(choices)))
     return centre + level * spread

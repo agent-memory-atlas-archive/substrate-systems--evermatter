@@ -4260,6 +4260,17 @@ def _resident_vector_paths(
                 ),
                 # The matrix is sorted by path, so the scorer finds each page's rows by bisection, never by a walk.
                 best_of=lambda pages: PageScorer(resident, frozenset()).best_scores(query / norm, pages),
+                best_rows=lambda pages: {
+                    path: (score, ChunkRef(proof, path, chunk), rows)
+                    for path, (score, chunk, rows) in PageScorer(resident, frozenset()).best_rows(query / norm, pages).items()
+                },
+                # Every row the reading scored calibrates chance, as search's lane population does: the catalogue rows
+                # alone leave out the recordings' own kind of row and sit higher. The step serves only a caller with
+                # full source access (D11), which may read every row.
+                floor=lambda choices: chance_band.chance_floor(
+                    scores, choices=choices, alpha=float(config.working_set_semantic_alpha),
+                    min_population=int(config.working_set_semantic_min_population),
+                ),
             )
         # With no threshold, too few admitted rows calibrate one; with no cleared row, the lane lists nothing.
         return sorted(best, key=lambda page: (-best[page], page))[:limit], state

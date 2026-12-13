@@ -1,5 +1,5 @@
 {
- "incident": "2026-12-12: YouTube reviews kept as audio only; nothing on the Source said the video was not kept, and agents could not tell a partial Source from a complete one. The owner's requirement of the same date: \"Do not conflate access to a transcript with access to the actual recording; name every limitation, never fill it with general knowledge.\" The cases reproduce the mechanism with an invented talk, presenter and channel.",
+ "incident": "2026-12-12: video Sources kept only their audio. Nothing on the Source said that the video was not kept, so agents could not tell a partial Source from a complete one. The cases reproduce the mechanism with an invented talk, presenter and channel.",
  "cases": [
   {
    "id": "unheld-video-link-names-the-gap-without-filling-it",
@@ -63,8 +63,8 @@
    ],
    "seed_sources": [
     {
-     "title": "Corla Aventine, Sharpening chisels on a budget: what actually matters (Fenmarrow Workshop), transcript",
-     "source_kind": "transcript",
+     "title": "Corla Aventine, Sharpening chisels on a budget: what actually matters (Fenmarrow Workshop)",
+     "source_kind": "video",
      "url": "https://video.example.com/watch?v=fnmw-chisel-0417",
      "content": "Sharpening chisels on a budget: what actually matters\nFenmarrow Workshop. Presenter: Corla Aventine.\n\n[00:00:04] Corla Aventine: Welcome back to the bench. Today it's chisels, and how little you need to spend to get them properly sharp.\n[00:00:41] Corla Aventine: I bought every stone on this table myself. Nobody sent me anything.\n[00:01:55] Corla Aventine: First, flatten the back. Only the first inch or so matters, so don't polish the whole back.\n[00:03:20] Corla Aventine: I grind the primary bevel at twenty-five degrees on the coarse side, and I don't fuss about the exact number.\n[00:04:48] Corla Aventine: This honing guide is the cheapest one I could find. It holds the angle, and that's its whole job.\n[00:06:10] Corla Aventine: Right, this slide has the whole progression on it. I'll leave it up for a moment so you can pause and copy it down.\n[00:06:31] Corla Aventine: Okay. Back to the bench.\n[00:07:45] Corla Aventine: A microbevel is just a few strokes at a slightly steeper angle on the fine side. It saves you time every time you resharpen.\n[00:09:02] Corla Aventine: Now the claim people argue about. In my tests, this one combination stone, the 1000 and 6000 that costs about a quarter of the premium set, gave me an edge I couldn't tell apart from the expensive stones when paring end grain.\n[00:09:40] Corla Aventine: That's my bench, my chisels and my hands. I haven't measured the edges under a microscope.\n[00:11:40] Corla Aventine: Now listen. ... There. That's what you want to hear.\n[00:11:52] Corla Aventine: That's the burr. Flip the chisel and take it off on the fine side.\n[00:13:05] Corla Aventine: Strop if you like. I mostly don't.\n[00:14:30] Corla Aventine: That's it. Spend the money on wood instead.\n"
     }

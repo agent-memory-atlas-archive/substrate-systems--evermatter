@@ -889,6 +889,7 @@
             "media.replicate",
             "media.attach_speech",
             "media.rename_speakers",
+            "media.redetect_scenes",
             "review.decide_vocabulary",
             "review.redeem_save",
             "review.question",

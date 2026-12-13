@@ -246,7 +246,8 @@ def replacements_for_semantic_transition(
     `removed_paths` leave the after corpus before `writes` overlay it: a page that a transition moves
     beside its own, such as a capture's Markdown original, must not stay a link target at its old path.
     The patch keeps the after corpus's prior-path claims, which the transition's commit leaves, and
-    re-derives only the links that the removed pages reach.
+    re-derives only the links that the removed pages reach. The overlay of `writes` that follows
+    re-derives with the claims from before the commit (D18 kept debt).
     """
 
     root = Path(vault_root)

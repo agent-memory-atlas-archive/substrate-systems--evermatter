@@ -195,7 +195,9 @@ def config_state() -> tuple[dict | None, str | None]:
     An empty object is a new installation. A repeated key or a non-standard constant can hide an
     opt-out, so they make the file unreadable here; unrelated machine settings keep `read_config`.
     """
-    return _load_config(object_pairs_hook=_unique_settings, parse_constant=_invalid_constant, parse_float=_finite_number)
+    return _load_config(
+        strict=True, object_pairs_hook=_unique_settings, parse_constant=_invalid_constant, parse_float=_finite_number
+    )
 
 
 def read_config_if_valid() -> dict | None:
@@ -203,14 +205,25 @@ def read_config_if_valid() -> dict | None:
     return config_state()[0]
 
 
-def _load_config(**options) -> tuple[dict | None, str | None]:
+def _dangling_link(path: Path) -> bool:
+    """Whether a symbolic link with no target hides the missing file: the file's own, or a folder's above it."""
+    for link in (path, *path.parents):
+        if link.exists():
+            # Everything above a path that resolves resolves too; the lenient hot path never walks at all.
+            return False
+        if link.is_symlink():
+            return True
+    return False
+
+
+def _load_config(strict: bool = False, **options) -> tuple[dict | None, str | None]:
     try:
         path = config_path()
         try:
             data = json.loads(path.read_text("utf-8"), **options)
         except FileNotFoundError:
-            # A missing symlink target, of the file or of a folder above it, can hide an explicit opt-out.
-            if any(link.is_symlink() and not link.exists() for link in (path, *path.parents)):
+            # A missing symlink target can hide an explicit opt-out; only the strict reader needs the answer.
+            if strict and _dangling_link(path):
                 return None, "a symbolic link to it, or to a folder above it, has no target"
             return {}, None
     except json.JSONDecodeError as error:

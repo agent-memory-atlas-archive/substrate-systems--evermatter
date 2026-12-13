@@ -738,11 +738,11 @@ def iter_inbound_rewrites(
     # Read on the first append-only page the undo changes, so pages it does not plan never
     # reach the records.
     restore: dict[str, str] | None = None
-    identified = (
-        bool(pages)
-        and old_rel.lower().endswith(".md")
-        and pointer_write.identity_at(vault_root, old_rel) is not None
-    )
+    # A paired original has its own identity, or none, so each target answers for its own links.
+    identified = {
+        path for path in targets
+        if pages and path.lower().endswith(".md") and pointer_write.identity_at(vault_root, path) is not None
+    }
     # The moved page's readers are decided by the frontmatter it will have, not the one it has.
     withholds = {old_rel: _name_withholder(vault_root, old_rel, new_rel, moved_text)} if pages else {}
     if pages and paired and paired[0] in targets:
@@ -776,14 +776,15 @@ def iter_inbound_rewrites(
             yield InboundRewrite(rel, abs_file, in_append_only_tree(rel), 0, text, guard, kept=True)
             continue
         new_text, n_changed = text, 0
-        companion_changed = False
+        relinked: list[str] = []
         for before, after in targets.items():
             if before in withheld:
                 continue
             new_text, changed = _rewrite_wikilinks(new_text, before, after)
-            if before == old_rel and changed:
-                companion_changed = True
+            if changed:
+                relinked.append(before)
             n_changed += changed
+        companion_changed = old_rel in relinked
         append_tree = in_append_only_tree(rel)
         # A generated index inside an append-only tree is not captured
         # content: `add` rewrites `Sources/index.md` on every capture.
@@ -798,7 +799,12 @@ def iter_inbound_rewrites(
         restored = False
         if companion_changed and ambiguous_pair:
             new_text = text
-            refusal = ("AMBIGUOUS_PATH", "the original and its note share a link target. Give them distinct link names first.")
+            # A rename of either file is such a move too and meets the same refusal.
+            refusal = (
+                "AMBIGUOUS_PATH",
+                f"the original and its note have one link name, so a rewritten link in {rel} could name either file. "
+                "Retry with `update_wikilinks=false`, which leaves the links unchanged.",
+            )
         elif append_tree is not None and n_changed:
             record = None
             try:
@@ -833,10 +839,11 @@ def iter_inbound_rewrites(
                 )
             except pointer_write.PointerWriteError as error:
                 reason = error.reason
-                if error.code == "APPEND_ONLY" and not identified:
+                anonymous = next((path for path in relinked if path not in identified), None)
+                if error.code == "APPEND_ONLY" and anonymous is not None:
                     reason = (
                         f"updating inbound wikilinks would rewrite {rel} in append-only "
-                        f"{append_tree}/, and {old_rel} has no identity to prove that a "
+                        f"{append_tree}/, and {anonymous} has no identity to prove that a "
                         "repointed link still names it. Retry with `update_wikilinks=false` to "
                         "preserve exact bytes and run final-corpus semantic evaluation."
                     )

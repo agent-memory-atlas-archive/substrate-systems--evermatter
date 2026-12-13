@@ -467,6 +467,13 @@ def test_move_keeps_links_in_place_when_both_pages_share_a_resolver_key(vault: P
     assert error.value.code == "AMBIGUOUS_PATH"
     assert _read(referrer) == before
     assert (vault / note).exists() and (vault / original).exists()
+    # The refusal's advice must work: renaming either file meets the same refusal.
+    assert "update_wikilinks=false" in error.value.reason
+    move_module.move_file(
+        vault, old_path=note, new_path=note.replace("garden/", "orchard/"), update_wikilinks=False, today=TODAY
+    )
+    assert _read(referrer) == before
+    assert (vault / original.replace("garden/", "orchard/")).read_bytes() == b"# Field log\n"
 
 
 def test_move_refuses_to_leave_an_immutable_note_pointing_at_a_vacated_original(vault: Path) -> None:

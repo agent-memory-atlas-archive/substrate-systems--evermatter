@@ -70,6 +70,20 @@ def frames_dir_for(video_path: Path) -> Path:
     return video_path.with_name(video_path.name + FRAMES_DIR_SUFFIX)
 
 
+def picture_sample_capacity(vault_root: Path) -> int | None:
+    """The most picture samples one video may keep in this vault: the catalog's capacity on exact-v4, else None."""
+    from .governance import schema_v4, store
+
+    try:
+        version = store.authorization_session_schema_version(vault_root)
+    except store.GovernanceStoreUnreadable:
+        # A budget above the capacity makes an exact-v4 catalog refuse the whole video, so an unreadable store keeps within it.
+        version = schema_v4.SCHEMA_USER_VERSION
+    if version == schema_v4.SCHEMA_USER_VERSION:
+        return projected_retrieval.MAX_PROJECTED_CLIP_SAMPLES_PER_VARIANT
+    return None
+
+
 def frame_timestamp_ms(ts: float) -> int:
     """Canonical bounded milliseconds for one binary64 scene timestamp."""
     if type(ts) not in {int, float} or isinstance(ts, bool):

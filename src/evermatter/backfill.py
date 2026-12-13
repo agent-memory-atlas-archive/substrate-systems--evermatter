@@ -574,7 +574,9 @@ def backfill_media(
                 mtime = media_processing.held_path(vault_root, f).stat().st_mtime
                 if media_type == "video" and need_scenes:
                     with media_store.logical_view(vault_root, f) as view:
-                        vectors, pairs = embeddings.embed_video_scenes(view)
+                        vectors, pairs = embeddings.embed_video_scenes(
+                            view, capacity=scene_frames.picture_sample_capacity(vault_root)
+                        )
                     parent_clip_samples = scene_frames.projection_clip_samples(vectors)
                     if not _is_automatic_media_candidate(vault_root, f):
                         _purge_suppressed_clip(clip_store, vault_root, f)
@@ -604,7 +606,9 @@ def backfill_media(
                         index_sync.upsert_after_write(vault_root, [sidecar])
                 elif media_type == "video":
                     with media_store.logical_view(vault_root, f) as view:
-                        vectors = embeddings.embed_video_frames(view)
+                        vectors = embeddings.embed_video_frames(
+                            view, capacity=scene_frames.picture_sample_capacity(vault_root)
+                        )
                     if not _is_automatic_media_candidate(vault_root, f):
                         _purge_suppressed_clip(clip_store, vault_root, f)
                         continue

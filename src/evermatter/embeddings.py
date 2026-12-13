@@ -830,6 +830,24 @@ def _scene_min_secs() -> float:
     return mode.float_setting("video_scene_min_secs", SCENE_MIN_SECS, low=0.0)
 
 
+VIDEO_SCENE_FRAME_LIMIT = 40  # built-in bound on the ceiling; the slide-change gate raises it (keep-every-slide-change 5.1)
+VIDEO_SCENE_FRAMES_PER_MINUTE = 2.0
+
+
+def scene_budget(duration_secs: float | None, *, capacity: int | None = None) -> int:
+    """How many scenes a video of this length keeps: max(keyframe cap, min(ceiling, minutes × frames per minute)).
+
+    The limit bounds only the ceiling, so a keyframe override above it keeps today's budget.
+    `capacity` is the most picture samples one item may hold (exact-v4), and bounds the result.
+    """
+    cap = _max_video_keyframes()
+    ceiling = min(mode.int_setting("video_scene_max_frames", cap), VIDEO_SCENE_FRAME_LIMIT)
+    per_minute = mode.float_setting("video_scene_frames_per_minute", VIDEO_SCENE_FRAMES_PER_MINUTE, low=0.0)
+    minutes = duration_secs / 60.0 if duration_secs and math.isfinite(duration_secs) and duration_secs > 0 else 0.0
+    budget = max(cap, min(ceiling, math.ceil(minutes * per_minute)))
+    return min(budget, capacity) if capacity is not None else budget
+
+
 @dataclass(frozen=True)
 class Scene:
     """One detected scene: `[start_ts, end_ts]` with a representative timestamp.
@@ -923,7 +941,9 @@ SCENE_CANDIDATE_MIN_GAP_SECS = 2.0  # pass-1 thinning: at most one candidate per
 SCENE_CANDIDATE_CAP = 900  # hard bound on pass-1 candidates (all-intra screen captures)
 
 
-def _iter_iframe_metrics(path: Path) -> list[tuple[float, int, np.ndarray]]:
+def _iter_iframe_metrics(
+    path: Path, *, duration_out: list[float] | None = None
+) -> list[tuple[float, int, np.ndarray]]:
     """Pass 1 of scene detection: I-frame-only metrics scan → `[(ts, hash64, hist)]`.
 
     Decodes ONLY keyframes (`skip_frame NONKEY`), reformatted libav-side to 64×64
@@ -931,6 +951,7 @@ def _iter_iframe_metrics(path: Path) -> list[tuple[float, int, np.ndarray]]:
     already concentrates I-frames at hard cuts, so candidate density adapts to the
     content. Thinned to one candidate per `SCENE_CANDIDATE_MIN_GAP_SECS`, with the
     gap widened so a pathological all-intra stream stays under `SCENE_CANDIDATE_CAP`.
+    `duration_out`, when given, receives the video's length in seconds when the container states it.
     """
     try:
         import av
@@ -951,6 +972,8 @@ def _iter_iframe_metrics(path: Path) -> list[tuple[float, int, np.ndarray]]:
         min_gap = SCENE_CANDIDATE_MIN_GAP_SECS
         if total_secs:
             min_gap = max(min_gap, total_secs / SCENE_CANDIDATE_CAP)
+            if duration_out is not None:
+                duration_out.append(total_secs)
         last_ts: float | None = None
         for frame in container.decode(stream):
             ts = _seconds(stream, frame.pts)
@@ -1019,24 +1042,26 @@ def _metrics_from_frames(frames: list[tuple[float, object]]) -> list[tuple[float
     return out
 
 
-def sample_video_scenes(path: Path) -> list[tuple[Scene, object]]:
+def sample_video_scenes(path: Path, *, capacity: int | None = None) -> list[tuple[Scene, object]]:
     """Scene-aware sampling → `[(Scene, full-res PIL representative frame)]`.
 
     Cheap I-frame metrics pass → `detect_scenes` → decode only the winners. Falls
     back to the uniform seek-sampler's frames (metrics computed from the already-
     decoded images — no second decode) when the I-frame pass fails or yields fewer
     than `MIN_VIDEO_KEYFRAMES` candidates (unknown duration, sparse-keyframe encodes).
+    The video's length sets how many scenes it keeps (`scene_budget`, bounded by `capacity`).
     """
     candidates: list[tuple[float, int, np.ndarray]] = []
+    duration: list[float] = []
     try:
-        candidates = _iter_iframe_metrics(path)
+        candidates = _iter_iframe_metrics(path, duration_out=duration)
     except ClipUnavailable:
         raise
     except Exception as e:  # noqa: BLE001 — pass 1 is an optimisation; fall back
         log.warning("I-frame metrics pass failed for %s: %s; falling back", path.name, e)
         candidates = []
     if len(candidates) >= MIN_VIDEO_KEYFRAMES:
-        scenes = detect_scenes(candidates)
+        scenes = detect_scenes(candidates, max_scenes=scene_budget(duration[0] if duration else None, capacity=capacity))
         landed: list[float | None] = []
         images = _decode_frames_at(path, [s.rep_ts for s in scenes], exact=True, landed_out=landed)
         # A frame names the time of its scene, so a read that landed elsewhere would store a neighbour's
@@ -1057,7 +1082,7 @@ def sample_video_scenes(path: Path) -> list[tuple[Scene, object]]:
 
 
 def embed_video_scenes(
-    path: Path,
+    path: Path, *, capacity: int | None = None
 ) -> tuple[list[tuple[float, np.ndarray]], list[tuple[Scene, object]]]:
     """Scene-aware variant of `embed_video_frames`: ONE decode pass yields both the
     per-scene CLIP vectors (at representative timestamps) and the full-res
@@ -1068,7 +1093,7 @@ def embed_video_scenes(
     except ImportError as e:
         raise ClipUnavailable(f"Pillow not installed: {e}") from e
     model = _clip_image_tower()
-    pairs = sample_video_scenes(path)
+    pairs = sample_video_scenes(path, capacity=capacity)
     if not pairs:
         raise ClipUnavailable(f"no decodable video frames in {path.name}")
     with CLIP_GUARD.active(), runtime_resources.model_execution():
@@ -1083,7 +1108,7 @@ def embed_video_scenes(
 
 
 def embed_video_frames(
-    path: Path, *, keyframes_out: list[tuple[float, object]] | None = None
+    path: Path, *, keyframes_out: list[tuple[float, object]] | None = None, capacity: int | None = None
 ) -> list[tuple[float, np.ndarray]]:
     """Encode a video → `[(timestamp_seconds, CLIP vector)]`, one per keyframe.
 
@@ -1097,10 +1122,11 @@ def embed_video_frames(
     detection (`embed_video_scenes`) instead of the uniform sampler.
 
     `keyframes_out`, when given, receives each embedded keyframe as `(timestamp, PIL image)`, so a caller
-    that also reads the frames (the face step) needs no second decode.
+    that also reads the frames (the face step) needs no second decode. `capacity` bounds the scenes kept,
+    as `sample_video_scenes` says.
     """
     if scene_frames_enabled():
-        vectors, pairs = embed_video_scenes(path)
+        vectors, pairs = embed_video_scenes(path, capacity=capacity)
         if keyframes_out is not None:
             keyframes_out.extend((float(scene.rep_ts), image) for scene, image in pairs)
         return vectors

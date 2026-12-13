@@ -2423,7 +2423,9 @@ class MediaWorker:
                 if is_video and scene_frames.scene_frames_enabled():
                     # One decode pass yields both the per-scene vectors AND the full-res
                     # representative images to persist (EVERMATTER_VIDEO_SCENE_FRAMES).
-                    frames, scene_pairs = embeddings.embed_video_scenes(view)
+                    frames, scene_pairs = embeddings.embed_video_scenes(
+                        view, capacity=scene_frames.picture_sample_capacity(self._vault_root)
+                    )
                     parent_clip_samples = scene_frames.projection_clip_samples(frames)
                     if keyframes is not None:
                         keyframes.extend((float(scene.rep_ts), image) for scene, image in scene_pairs)

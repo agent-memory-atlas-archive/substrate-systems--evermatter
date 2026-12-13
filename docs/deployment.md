@@ -1989,7 +1989,12 @@ Tune boundaries with `EVERMATTER_VIDEO_SCENE_THRESHOLD` (hash bits, 1 to 64, def
 `EVERMATTER_VIDEO_SCENE_MIN_SECS` (default 4). Each can instead be a key in the mode
 config file: `video_scene_threshold`, `video_scene_hist_threshold` and
 `video_scene_min_secs`. The environment wins, and a change applies to videos processed
-after it. To upgrade already-indexed videos,
+after it. A long video can keep more scenes than the keyframe cap: its budget is the larger
+of the cap and the smaller of `EVERMATTER_VIDEO_SCENE_MAX_FRAMES` (the ceiling, default the
+cap) and its minutes times `EVERMATTER_VIDEO_SCENE_FRAMES_PER_MINUTE` (default 2). A ceiling
+above the built-in frame limit reads as the limit, and an exact-v4 vault keeps 40. Config
+file keys: `video_scene_max_frames` and `video_scene_frames_per_minute`. Each frame is one
+more page, OCR run and picture-search row. To upgrade already-indexed videos,
 run `evermatter backfill-media` with the flag set — idempotent, and it replaces the
 old uniform CLIP rows with scene-aware ones.
 

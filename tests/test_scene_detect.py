@@ -229,7 +229,7 @@ def test_gate_on_embed_video_frames_returns_scene_vectors(
     monkeypatch.setenv("EVERMATTER_VIDEO_SCENE_FRAMES", "1")
     _fake_pil(monkeypatch)
     series = [(float(t), 0 if t < 30 else _bits(20), FLAT) for t in range(0, 60, 2)]
-    monkeypatch.setattr(embeddings, "_iter_iframe_metrics", lambda p: series)
+    monkeypatch.setattr(embeddings, "_iter_iframe_metrics", lambda p, **_: series)
     monkeypatch.setattr(
         embeddings, "_decode_frames_at", _decode_landing_on_each_time
     )
@@ -243,7 +243,7 @@ def test_scene_sampling_falls_back_when_pass1_fails(monkeypatch: pytest.MonkeyPa
     monkeypatch.setattr(
         embeddings,
         "_iter_iframe_metrics",
-        lambda p: (_ for _ in ()).throw(RuntimeError("codec exploded")),
+        lambda p, **_: (_ for _ in ()).throw(RuntimeError("codec exploded")),
     )
     frames = [(float(t), _FakeImg(_GRAD)) for t in range(0, 40, 8)]
     monkeypatch.setattr(embeddings, "_sample_video_keyframes", lambda p, **_: frames)
@@ -256,7 +256,7 @@ def test_scene_sampling_falls_back_on_too_few_candidates(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        embeddings, "_iter_iframe_metrics", lambda p: [(0.0, 0, FLAT)]
+        embeddings, "_iter_iframe_metrics", lambda p, **_: [(0.0, 0, FLAT)]
     )  # < MIN_VIDEO_KEYFRAMES
     frames = [(float(t), _FakeImg(_GRAD)) for t in range(0, 40, 8)]
     called: dict[str, object] = {}
@@ -462,3 +462,72 @@ def test_a_read_without_a_time_counts_as_a_miss(monkeypatch: pytest.MonkeyPatch)
 
     monkeypatch.setattr(embeddings, "_decode_frames_at", decode)
     assert [scene.rep_ts for scene, _ in embeddings.sample_video_scenes(Path("v.mp4"))] == [44.0]
+
+
+# --- Scene budget (keep-every-slide-change D4) --------------------------------
+
+
+@pytest.fixture
+def budget_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    """Isolate the budget's settings from this machine's config file and environment."""
+    monkeypatch.setattr(mode, "read_config", lambda: {})
+    for name in ("MAX_VIDEO_KEYFRAMES", "VIDEO_SCENE_MAX_FRAMES", "VIDEO_SCENE_FRAMES_PER_MINUTE"):
+        monkeypatch.delenv(f"EVERMATTER_{name}", raising=False)
+
+    def configure(*, limit: int = 120, **env: str) -> None:
+        monkeypatch.setattr(embeddings, "VIDEO_SCENE_FRAME_LIMIT", limit)
+        for name, value in env.items():
+            monkeypatch.setenv(f"EVERMATTER_{name.upper()}", value)
+
+    return configure
+
+
+@pytest.mark.parametrize(
+    ("minutes", "env", "capacity", "budget"),
+    [
+        (60, {"video_scene_max_frames": "120"}, None, 120),  # a long presentation reaches its ceiling
+        (15, {"video_scene_max_frames": "120"}, None, 40),  # a short video keeps the keyframe cap
+        (90, {}, None, 40),  # a default install keeps the keyframe cap
+        (10, {"max_video_keyframes": "300"}, None, 300),  # an override above the limit keeps its budget
+        (600, {"video_scene_max_frames": "500"}, None, 120),  # a ceiling above the limit reads as the limit
+        (600, {"video_scene_max_frames": "120"}, 40, 40),  # exact-v4 keeps the catalog's capacity
+        (None, {"video_scene_max_frames": "120"}, None, 40),  # an unknown length keeps the keyframe cap
+    ],
+)
+def test_the_scene_budget_follows_the_video_length(budget_settings, minutes, env, capacity, budget) -> None:
+    budget_settings(limit=120, **env)
+    duration = minutes * 60.0 if minutes is not None else None
+    assert embeddings.scene_budget(duration, capacity=capacity) == budget
+
+
+def test_a_long_presentation_keeps_a_scene_per_slide(budget_settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    budget_settings(limit=120, video_scene_max_frames="120")
+    # 80 slides of 20 s each in a 60-minute recording; consecutive slides differ in their hash.
+    series = [(20.0 * i, 0 if i % 2 else _bits(20), FLAT) for i in range(80)]
+
+    def metrics(path, *, duration_out=None):
+        if duration_out is not None:
+            duration_out.append(3600.0)
+        return series
+
+    monkeypatch.setattr(embeddings, "_iter_iframe_metrics", metrics)
+    monkeypatch.setattr(embeddings, "_decode_frames_at", _decode_landing_on_each_time)
+    assert len(embeddings.sample_video_scenes(Path("talk.mp4"))) == 80
+    assert len(embeddings.sample_video_scenes(Path("talk.mp4"), capacity=40)) == 40
+
+
+@pytest.mark.parametrize(
+    ("stored", "capacity"),
+    [(4, 40), (3, None), (None, None), ("unreadable", 40)],
+)
+def test_the_picture_sample_capacity_binds_only_exact_v4(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, stored, capacity) -> None:
+    from evermatter import scene_frames
+    from evermatter.governance import store
+
+    def version(vault_root):
+        if stored == "unreadable":
+            raise store.GovernanceStoreUnreadable
+        return stored
+
+    monkeypatch.setattr(store, "authorization_session_schema_version", version)
+    assert scene_frames.picture_sample_capacity(tmp_path) == capacity

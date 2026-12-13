@@ -47,7 +47,7 @@ def test_worker_clip_embeds_video_via_keyframes(vault, monkeypatch: pytest.Monke
         vault, scope="Rental", category="clips", filename="demo.mp4", data=b"\x00\x00video", text="x",
     )
     called = {}
-    monkeypatch.setattr(embeddings, "embed_video_frames", lambda p: called.setdefault("v", _three_frames()))
+    monkeypatch.setattr(embeddings, "embed_video_frames", lambda p, **_: called.setdefault("v", _three_frames()))
     monkeypatch.setattr(embeddings, "embed_image", lambda p: (_ for _ in ()).throw(AssertionError("used embed_image for video")))
     w = media_worker.MediaWorker(vault, execution_mode="inline")
     w._process(media_worker._Job(
@@ -96,11 +96,11 @@ def test_worker_gate_on_writes_frames_and_queues_ocr(
     res = preserve.preserve_bytes(
         vault, scope="Rental", category="clips", filename="demo.mp4", data=b"\x00video", text="x",
     )
-    monkeypatch.setattr(embeddings, "embed_video_scenes", lambda p: _two_scenes())
+    monkeypatch.setattr(embeddings, "embed_video_scenes", lambda p, **_: _two_scenes())
     monkeypatch.setattr(
         embeddings,
         "embed_video_frames",
-        lambda p: (_ for _ in ()).throw(AssertionError("uniform path used with gate on")),
+        lambda p, **_: (_ for _ in ()).throw(AssertionError("uniform path used with gate on")),
     )
     w = media_worker.MediaWorker(vault, execution_mode="inline")
     w._process(media_worker._Job(
@@ -129,11 +129,11 @@ def test_worker_gate_off_never_touches_scene_path(
     res = preserve.preserve_bytes(
         vault, scope="Rental", category="clips", filename="demo.mp4", data=b"\x00video", text="x",
     )
-    monkeypatch.setattr(embeddings, "embed_video_frames", lambda p: _three_frames())
+    monkeypatch.setattr(embeddings, "embed_video_frames", lambda p, **_: _three_frames())
     monkeypatch.setattr(
         embeddings,
         "embed_video_scenes",
-        lambda p: (_ for _ in ()).throw(AssertionError("scene path used with gate off")),
+        lambda p, **_: (_ for _ in ()).throw(AssertionError("scene path used with gate off")),
     )
     w = media_worker.MediaWorker(vault, execution_mode="inline")
     w._process(media_worker._Job(
@@ -152,7 +152,7 @@ def test_worker_frame_write_failure_still_upserts_vectors(
     res = preserve.preserve_bytes(
         vault, scope="Rental", category="clips", filename="demo.mp4", data=b"\x00video", text="x",
     )
-    monkeypatch.setattr(embeddings, "embed_video_scenes", lambda p: _two_scenes())
+    monkeypatch.setattr(embeddings, "embed_video_scenes", lambda p, **_: _two_scenes())
     monkeypatch.setattr(
         media_worker.scene_frames,
         "prepare_scene_frames",
@@ -199,7 +199,7 @@ def test_backfill_clip_indexes_video(vault, monkeypatch: pytest.MonkeyPatch) -> 
     p = vault / "Knowledge Base/Evidence/Old/clips/legacy.mp4"
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_bytes(b"\x00video")
-    monkeypatch.setattr(embeddings, "embed_video_frames", lambda f: _three_frames())
+    monkeypatch.setattr(embeddings, "embed_video_frames", lambda f, **_: _three_frames())
     stats = backfill.backfill_media(vault, do_ocr=False, log_fn=lambda *a: None)
     assert stats.clip_indexed == 1
     rel = "Knowledge Base/Evidence/Old/clips/legacy.mp4"
@@ -235,7 +235,7 @@ def test_backfill_upgrades_legacy_video_to_scene_frames(
     published_samples = []
     real_write_scene_frames = scene_frames.write_scene_frames
 
-    def _fake_scenes(path):
+    def _fake_scenes(path, **_):
         calls["scenes"] += 1
         return _two_scenes()
 
@@ -285,7 +285,7 @@ def test_backfill_gate_off_writes_no_frames(vault, monkeypatch: pytest.MonkeyPat
     p, rel = _legacy_video(vault)
     monkeypatch.setattr(
         embeddings, "embed_video_scenes",
-        lambda f: (_ for _ in ()).throw(AssertionError("scene path used with gate off")),
+        lambda f, **_: (_ for _ in ()).throw(AssertionError("scene path used with gate off")),
     )
     stats = backfill.backfill_media(vault, do_ocr=False, log_fn=lambda *a: None)
     assert stats.scene_frames_written == 0
@@ -304,7 +304,7 @@ def test_worker_gate_on_enqueues_parent_reembed_after_ocr(
     res = preserve.preserve_bytes(
         vault, scope="Rental", category="clips", filename="demo.mp4", data=b"\x00video", text="x",
     )
-    monkeypatch.setattr(embeddings, "embed_video_scenes", lambda p: _two_scenes())
+    monkeypatch.setattr(embeddings, "embed_video_scenes", lambda p, **_: _two_scenes())
     w = media_worker.MediaWorker(vault, execution_mode="inline")
     w._process(media_worker._Job(
         binary_path=vault / res.path, sidecar_path=vault / res.sidecar_path,
@@ -326,7 +326,7 @@ def test_worker_reembed_gate_off_not_enqueued(vault, monkeypatch: pytest.MonkeyP
     res = preserve.preserve_bytes(
         vault, scope="Rental", category="clips", filename="demo.mp4", data=b"\x00video", text="x",
     )
-    monkeypatch.setattr(embeddings, "embed_video_scenes", lambda p: _two_scenes())
+    monkeypatch.setattr(embeddings, "embed_video_scenes", lambda p, **_: _two_scenes())
     w = media_worker.MediaWorker(vault, execution_mode="inline")
     w._process(media_worker._Job(
         binary_path=vault / res.path, sidecar_path=vault / res.sidecar_path,

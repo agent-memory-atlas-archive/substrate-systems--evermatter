@@ -61,7 +61,7 @@ def _claimed_video(stored, store_thread, monkeypatch):
     monkeypatch.setattr(
         embeddings,
         "embed_video_scenes",
-        lambda _path: (
+        lambda _path, **_: (
             [(scene.rep_ts, np.ones(embeddings.CLIP_DIM, dtype=np.float32))],
             [(scene, _FakeImg())],
         ),

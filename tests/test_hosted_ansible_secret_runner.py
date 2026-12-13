@@ -236,7 +236,7 @@ pathlib.Path(os.environ['TEST_MARKER']).write_text(
     json.dumps({'args': sys.argv[1:], 'values': [json.loads(path.read_text()) for path in paths],
                 'local_temp': str(local), 'config': os.environ.get('ANSIBLE_CONFIG'),
                 'inject': os.environ.get('ANSIBLE_INJECT_FACT_VARS'),
-                'skip_tags': os.environ.get('ANSIBLE_SKIP_TAGS')})
+                'tags': [os.environ.get('ANSIBLE_RUN_TAGS'), os.environ.get('ANSIBLE_SKIP_TAGS')]})
 )
 """,
     )
@@ -269,7 +269,8 @@ pathlib.Path(os.environ['TEST_MARKER']).write_text(
             **os.environ,
             "ANSIBLE_PLAYBOOK_BIN": str(fake_ansible),
             "ANSIBLE_INJECT_FACT_VARS": "True",
-            "ANSIBLE_SKIP_TAGS": "always",
+            "ANSIBLE_RUN_TAGS": "always",
+            "ANSIBLE_SKIP_TAGS": "untagged",
             "EVERMATTER_SECRET_TMPFS_DIR": "/dev/shm",
             "SOPS_BIN": str(fake_sops),
             "TEST_DECRYPTED_PATHS": str(decrypted_paths),
@@ -292,8 +293,8 @@ pathlib.Path(os.environ['TEST_MARKER']).write_text(
     assert str(playbook) in invocation["args"]
     # An operator's environment cannot switch fact injection back on.
     assert invocation["inject"] is None
-    # Nor skip the role's guards, which carry the `always` tag.
-    assert invocation["skip_tags"] is None
+    # Nor skip the role's guards, which carry no tag.
+    assert invocation["tags"] == [None, None]
     assert stat.S_IMODE(RUNNER.stat().st_mode) & stat.S_IXUSR
 
 

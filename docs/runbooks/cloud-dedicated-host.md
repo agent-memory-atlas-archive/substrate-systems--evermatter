@@ -354,8 +354,9 @@ Expected result: every node prints `wireguard`, the VXLAN period is on record,
 and the checks of this section pass.
 
 If step 6 returns the server to `wireguard` and then stops at an agent, fix the
-cause that the run names, then run step 6 again for the whole fleet. Until then
-the gate and `remove-agent.yml` refuse, because that agent still runs VXLAN.
+cause that the run names, then run step 6 again for the whole fleet. If it keeps
+failing there, remove that agent: `remove-agent.yml` does not check the backend
+of the agent that it removes, only of the nodes that stay.
 
 If the run cannot return the server to `wireguard`, roll the backend back.
 

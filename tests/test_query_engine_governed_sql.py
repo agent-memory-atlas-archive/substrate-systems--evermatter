@@ -972,6 +972,7 @@ def test_an_unreadable_config_says_so_and_a_settings_write_cannot_erase_its_opt_
     assert sql_config.read_text() == damaged
     found = refused(world, "SELECT 1")
     assert found["code"] == "QUERY_UNAVAILABLE" and "cannot be read" in found["message"]
+    assert "line 1, column" in found["message"], "the refusal must name the cause, not a fixed guess"
     assert "sets" not in found["repair"] and "repairs that file" in found["repair"]
     assert governed_sql.setting()["unreadable"]
 

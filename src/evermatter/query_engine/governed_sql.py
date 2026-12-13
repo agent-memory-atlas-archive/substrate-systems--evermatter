@@ -58,10 +58,9 @@ def _default_enabled() -> bool:
 
 def _state() -> tuple[bool, str | None]:
     """Whether SQL is on, and why the owner's choice cannot be read when it cannot."""
-    config = mode.read_config_if_valid()
+    config, problem = mode.config_state()
     if config is None:
-        return False, ("this machine's Evermatter config file cannot be read: it is not a JSON object with unique "
-                       "keys, or its symlink target is missing")
+        return False, f"this machine's Evermatter config file cannot be read: {problem}"
     section = config.get(_SECTION, {})
     if not isinstance(section, dict):
         return False, f"the {json.dumps(_SECTION)} entry in this machine's Evermatter config file is not an object"

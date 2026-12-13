@@ -165,38 +165,57 @@ def config_path() -> Path:
 
 def read_config() -> dict:
     """Parsed config dict; `{}` when missing or corrupt. Never raises."""
-    return _load_config() or {}
+    return _load_config()[0] or {}
 
 
 def _unique_settings(pairs):
     settings = dict(pairs)
     if len(settings) != len(pairs):
-        raise ValueError("Duplicate configuration key")
+        seen = set()
+        repeated = next(key for key, _ in pairs if key in seen or seen.add(key))
+        raise ValueError(f"it repeats the key {json.dumps(repeated)}")
     return settings
 
 
 def _invalid_constant(value):
-    raise ValueError(f"Invalid JSON constant {value}")
+    raise ValueError(f"it holds the non-standard constant {value}")
+
+
+def config_state() -> tuple[dict | None, str | None]:
+    """The config as the strict reader sees it: its object, or None and the cause, never the file's path.
+
+    An empty object is a new installation. A repeated key or a non-standard constant can hide an
+    opt-out, so they make the file unreadable here; unrelated machine settings keep `read_config`.
+    """
+    return _load_config(object_pairs_hook=_unique_settings, parse_constant=_invalid_constant)
 
 
 def read_config_if_valid() -> dict | None:
     """Return an empty object for a new installation and None for an unreadable configuration."""
-    # A repeated key can hide an opt-out. Keep the existing parser for unrelated machine settings.
-    return _load_config(object_pairs_hook=_unique_settings, parse_constant=_invalid_constant)
+    return config_state()[0]
 
 
-def _load_config(**options) -> dict | None:
+def _load_config(**options) -> tuple[dict | None, str | None]:
     try:
         path = config_path()
         try:
             data = json.loads(path.read_text("utf-8"), **options)
         except FileNotFoundError:
             # A missing symlink target, of the file or of a folder above it, can hide an explicit opt-out.
-            hidden = any(link.is_symlink() and not link.exists() for link in (path, *path.parents))
-            return None if hidden else {}
+            if any(link.is_symlink() and not link.exists() for link in (path, *path.parents)):
+                return None, "a symbolic link to it, or to a folder above it, has no target"
+            return {}, None
+    except json.JSONDecodeError as error:
+        return None, f"it is not valid JSON ({error.msg} at line {error.lineno}, column {error.colno})"
+    except UnicodeDecodeError:
+        return None, "it is not UTF-8 text"
+    except OSError as error:
+        return None, f"it cannot be opened or read ({error.strerror or type(error).__name__})"
+    except ValueError as error:
+        return None, str(error)
     except Exception:  # noqa: BLE001 — callers must still work when the machine config cannot be read
-        return None
-    return data if isinstance(data, dict) else None
+        return None, "it cannot be read"
+    return (data, None) if isinstance(data, dict) else (None, "it is not a JSON object")
 
 
 def int_setting(name: str, default: int) -> int:
@@ -388,11 +407,10 @@ def write_mode(value: str) -> Path:
 class UnreadableConfig(ValueError):
     """A settings write refused because the config it would replace cannot be read; nothing was changed."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, problem: str) -> None:
         # The message reaches remote agents through the settings tool, so it names the file without its path.
-        super().__init__("this machine's Evermatter config file cannot be read: it is not a JSON object with unique "
-                         "keys, or its symlink target is missing. The machine's owner repairs that file, then "
-                         "retries; nothing was changed")
+        super().__init__(f"this machine's Evermatter config file cannot be read: {problem}. The machine's owner "
+                         "repairs that file, then retries; nothing was changed")
         self.path = path
 
 
@@ -406,12 +424,13 @@ def write_config(data: dict) -> Path:
     """
     path = config_path()
     # Callers read leniently, so a damaged file reads as {} and a rewrite would drop an opt-out it holds.
-    if read_config_if_valid() is None:
-        raise UnreadableConfig(path)
+    if (problem := config_state()[1]) is not None:
+        raise UnreadableConfig(path, problem)
     # Replace the link's target, not the link: a regular file in its place would leave the target unread.
     target = path.resolve() if path.is_symlink() else path
     target.parent.mkdir(parents=True, exist_ok=True)
-    durable_write.replace_text(target, json.dumps(data, indent=2))
+    # A number the strict reader accepts, such as 1e400, must not come back as Infinity, which it refuses.
+    durable_write.replace_text(target, json.dumps(data, indent=2, allow_nan=False))
     return path
 
 

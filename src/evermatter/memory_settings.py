@@ -454,8 +454,8 @@ def _unreadable_config(error: Exception) -> OpError:
 
 def _require_readable_config(names) -> None:
     """Refuse before any write, so a refusal that says nothing changed holds for every setting in the call."""
-    if any(name in _ENVELOPE_SETTINGS for name in names) and mode.read_config_if_valid() is None:
-        raise _unreadable_config(mode.UnreadableConfig(mode.config_path()))
+    if any(name in _ENVELOPE_SETTINGS for name in names) and (problem := mode.config_state()[1]) is not None:
+        raise _unreadable_config(mode.UnreadableConfig(mode.config_path(), problem))
 
 
 def _apply_change(vault_root: Path, change: dict[str, Any], context: str | None, why: str | None) -> None:

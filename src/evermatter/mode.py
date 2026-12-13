@@ -245,7 +245,7 @@ def int_setting(name: str, default: int) -> int:
     raw = os.environ.get(f"EVERMATTER_{name.upper()}") or read_config().get(name)
     try:
         value = int(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return value if value > 0 else default
 
@@ -255,7 +255,7 @@ def float_setting(name: str, default: float, *, low: float, high: float = math.i
     raw = os.environ.get(f"EVERMATTER_{name.upper()}") or read_config().get(name)
     try:
         value = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return value if math.isfinite(value) and low <= value <= high else default
 

@@ -184,7 +184,7 @@ Each detection setting SHALL be read from its environment variable, then from th
 
 ### Requirement: Keyframes Show The Time They Name
 
-Each keyframe that the system samples from a video SHALL name the time of the frame it decoded, counted from the start of the video stream. A scene's keyframe SHALL be the frame at that scene's representative time, and a read by a stored frame's time SHALL return that frame's picture. Uniform samples that decode to one frame SHALL yield one keyframe.
+Each keyframe that the system indexes or stores from a video SHALL name the time of the frame it decoded, counted from the start of the file. A scene's keyframe SHALL be the frame at that scene's representative time, and a read by a stored frame's time SHALL return that frame's picture. Uniform samples that decode to one frame SHALL yield one keyframe.
 
 #### Scenario: A slide keeps its own picture
 
@@ -199,7 +199,12 @@ Each keyframe that the system samples from a video SHALL name the time of the fr
 #### Scenario: A recording that starts late
 
 - **WHEN** a transport stream's first video timestamp is far above zero and the recording is processed
-- **THEN** its keyframe times count from its first frame, and each keyframe shows the picture at its time
+- **THEN** its keyframe times count from the start of the file, and each keyframe shows the picture at its time
+
+#### Scenario: Sound starts before the first picture
+
+- **WHEN** a clip's sound starts at 0 and its first picture at 4 seconds
+- **THEN** its first keyframe names 4 seconds, so its pictures and its transcript keep one clock
 
 #### Scenario: A uniform sample names the frame it got
 

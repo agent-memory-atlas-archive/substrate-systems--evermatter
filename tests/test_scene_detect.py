@@ -124,6 +124,8 @@ def test_detection_settings_read_environment_then_file_then_default(
     assert read() == default
     monkeypatch.setattr(mode, "read_config", lambda: {setting: in_file})
     assert read() == in_file
+    monkeypatch.setattr(mode, "read_config", lambda: {setting: float("inf")})  # JSON `Infinity`
+    assert read() == default
     monkeypatch.setenv(variable, in_env)
     assert read() == float(in_env)
     for value in bad:
@@ -294,20 +296,49 @@ def test_frames_show_the_time_they_name(tmp_path: Path, name, codec, options, fi
     with av.open(str(path)) as container:
         stream = container.streams.video[0]
         shown = {
-            embeddings._stream_seconds(stream, frame.pts): shade_of(frame.to_image())
+            embeddings._seconds(stream, frame.pts): shade_of(frame.to_image())
             for frame in container.decode(stream)
             if frame.key_frame
         }
-    assert len(shown) >= 24 and min(shown) == 0.0
+    assert len(shown) >= 24 and min(shown) == pytest.approx(0.0, abs=0.001)
 
     stored = [frame_timestamp_ms(ts) / 1000 for ts in shown]  # a frame file names whole milliseconds
     for times in (list(shown), stored):
         shades = [shade_of(image) for image in embeddings._decode_frames_at(path, times, exact=True)]
         assert shades == pytest.approx(list(shown.values()), abs=3)
 
-    assert [ts for ts, _, _ in embeddings._iter_iframe_metrics(path)][0] == 0.0
+    assert embeddings._iter_iframe_metrics(path)[0][0] == min(shown)
     sampled = embeddings._sample_video_keyframes(path)
     assert [shown[ts] for ts, _ in sampled] == pytest.approx([shade_of(i) for _, i in sampled], abs=3)
+
+
+def test_pictures_keep_the_clock_of_sound_that_starts_first(tmp_path: Path) -> None:
+    """A clip cut without re-encoding starts its sound at the cut and its picture at the next keyframe."""
+    av = pytest.importorskip("av")
+    pytest.importorskip("PIL")
+    path = tmp_path / "late_picture.mkv"
+    with av.open(str(path), "w") as container:
+        video = container.add_stream("mpeg4", rate=10)
+        video.width = video.height = 64
+        video.pix_fmt = "yuv420p"
+        video.gop_size = 20
+        sound = container.add_stream("pcm_s16le", rate=8000, layout="mono")
+        for second in range(12):
+            block = av.AudioFrame.from_ndarray(np.zeros((1, 8000), np.int16), format="s16", layout="mono")
+            block.sample_rate, block.pts, block.time_base = 8000, second * 8000, Fraction(1, 8000)
+            for packet in sound.encode(block):
+                container.mux(packet)
+        for i in range(80):
+            frame = av.VideoFrame.from_ndarray(np.zeros((64, 64, 3), np.uint8), format="rgb24")
+            frame.pts, frame.time_base = 40 + i, Fraction(1, 10)  # the picture starts at 4 s
+            for packet in video.encode(frame):
+                container.mux(packet)
+        for stream in (video, sound):
+            for packet in stream.encode():
+                container.mux(packet)
+    assert [ts for ts, _, _ in embeddings._iter_iframe_metrics(path)] == pytest.approx([4, 6, 8, 10], abs=0.01)
+    sampled = [ts for ts, _ in embeddings._sample_video_keyframes(path)]
+    assert sampled and min(sampled) >= 3.99
 
 
 def test_a_clip_trimmed_without_re_encoding_shows_the_right_frames(tmp_path: Path) -> None:

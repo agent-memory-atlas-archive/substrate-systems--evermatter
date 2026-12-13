@@ -636,13 +636,22 @@ def _retain_video_candidate(image, max_edge: int | None, hashes: list[int | None
 _KEYFRAME_TIME_SLACK_SECS = 0.001
 
 
-def _stream_seconds(stream, pts: int | None) -> float | None:
-    """A timestamp from the start of its video stream, the clock that every sampler names."""
-    return None if pts is None else float((pts - (stream.start_time or 0)) * stream.time_base)
+def _file_start(stream) -> float:
+    """Where the file's own timestamps start, in seconds."""
+    return (stream.container.start_time or 0) / 1_000_000  # libav counts a container in microseconds
+
+
+def _seconds(stream, pts: int | None) -> float | None:
+    """A timestamp from the start of the file, the clock of a player and of the transcript.
+
+    Not from the start of the video stream: a clip cut without re-encoding can carry sound for
+    seconds before its first picture.
+    """
+    return None if pts is None else float(pts * stream.time_base) - _file_start(stream)
 
 
 def _keyframe_at(container, stream, seconds: float, *, exact: bool):
-    """The last keyframe at or before `seconds` on the stream's clock, or a trimmed clip's first shown frame.
+    """The last keyframe at or before `seconds`, or a trimmed clip's first shown frame.
 
     A seek can land on a neighbour of that keyframe: after it in a transport stream, which has no
     index, and before it in a trimmed clip with reordered frames. `exact` is for a keyframe's own
@@ -655,13 +664,14 @@ def _keyframe_at(container, stream, seconds: float, *, exact: bool):
     def seek(back: float) -> None:
         # round, not int: a keyframe's own time divided by the time base can fall just under its
         # whole timestamp, and truncating it seeks to the keyframe before.
-        ticks = round((limit - back) / float(stream.time_base))
-        container.seek((stream.start_time or 0) + ticks, stream=stream, backward=True)
+        # AVI refuses a seek to a time below zero.
+        target = max(_file_start(stream) + limit - back, 0.0)
+        container.seek(round(target / float(stream.time_base)), stream=stream, backward=True)
 
     for back in (0.0, 1.0, 10.0):
         seek(back)
         shown = next(container.decode(stream), None)
-        at = None if shown is None else _stream_seconds(stream, shown.pts)
+        at = None if shown is None else _seconds(stream, shown.pts)
         if shown is None or (at is not None and at > limit):
             continue
         if at is None or at >= seconds - _KEYFRAME_TIME_SLACK_SECS or not (exact or back):
@@ -670,14 +680,14 @@ def _keyframe_at(container, stream, seconds: float, *, exact: bool):
         seek(back)
         wanted = None
         for packet in container.demux(stream):
-            decoded_at = _stream_seconds(stream, packet.dts)
+            decoded_at = _seconds(stream, packet.dts)
             if decoded_at is not None and decoded_at > limit:
                 break  # a frame never shows before it decodes
-            at = _stream_seconds(stream, packet.pts)
+            at = _seconds(stream, packet.pts)
             if packet.is_keyframe and at is not None and at <= limit:
                 wanted = packet
         # A trimmed clip's first keyframe lies before the cut and never shows.
-        if wanted is None or _stream_seconds(stream, wanted.pts) < 0:
+        if wanted is None or _seconds(stream, wanted.pts) < 0:
             return shown
         # Decode onward from it, not it alone: an interlaced frame can span two packets.
         seek(back)
@@ -729,7 +739,7 @@ def _sample_video_keyframes(
                 t = total_secs * (k + 0.5) / n  # evenly-spaced midpoints
                 try:
                     frame = _keyframe_at(container, stream, t, exact=False)
-                    at = _stream_seconds(stream, frame.pts)
+                    at = _seconds(stream, frame.pts)
                     ts = t if at is None else at
                     if frames and ts <= frames[-1][0]:
                         continue  # the same keyframe as the sample before
@@ -740,7 +750,7 @@ def _sample_video_keyframes(
             container.seek(0)
             fallback = max(MIN_VIDEO_KEYFRAMES, min(CLIP_VIDEO_FRAMES, cap))
             for i, frame in enumerate(container.decode(stream)):
-                at = _stream_seconds(stream, frame.pts)
+                at = _seconds(stream, frame.pts)
                 ts = float(i) if at is None else at
                 image = frame.to_image()
                 frames.append((ts, _retain_video_candidate(image, max_edge, hashes)))
@@ -933,7 +943,7 @@ def _iter_iframe_metrics(path: Path) -> list[tuple[float, int, np.ndarray]]:
             min_gap = max(min_gap, total_secs / SCENE_CANDIDATE_CAP)
         last_ts: float | None = None
         for frame in container.decode(stream):
-            ts = _stream_seconds(stream, frame.pts)
+            ts = _seconds(stream, frame.pts)
             if ts is None:
                 continue
             if last_ts is not None and ts - last_ts < min_gap:

@@ -372,6 +372,9 @@ def _bounded_semantic_feedback(
             "actions": relation_items("actions", disposition.actions),
             "omitted_counts": dict(sorted(relation_omitted.items())),
         }
+        if disposition.kind == "qualifying_relation":
+            # A fact that only the weaker connectivity lane accepts is also listed as rejected by the typed lane.
+            relation_value["qualifying_signal"] = disposition.qualifying_signal
 
     value = {
         "mode": _bounded_feedback_text(result.mode, truncation),
@@ -1479,7 +1482,7 @@ def _recovery_feedback(
         {
             "page_identity": item.after.identity,
             "transition_token": item.transition_token,
-            "transition_hash": hashlib.sha256(item.transition_token.encode("utf-8")).hexdigest(),
+            "transition_hash": transition_hash(item.transition_token),
         }
         for item in preflight.evaluations
         if item.after.eligible_compiled
@@ -1759,6 +1762,11 @@ def _decode_existing_transition_token(token: str) -> dict[str, Any]:
     return value
 
 
+def transition_hash(token: str) -> str:
+    """The hash of a transition token: what a reviewed-none decision binds, as `relation_review_hash`."""
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
 def transition_token_stamp(token: str | None) -> str | None:
     """Return the writer instant a transition token pinned, when it carries one.
 
@@ -1955,6 +1963,34 @@ def creation_review_fields(review: str) -> tuple[str, str, str] | None:
     if not (isinstance(fields, list) and len(fields) == 3 and all(isinstance(f, str) and f for f in fields)):
         return None
     return fields[0], fields[1], fields[2]
+
+
+def _require_review_hash(review_hash: str | None, transition_token: str | None, token_hash: str) -> None:
+    """Refuse a reviewed-none commit whose hash does not bind the transition it names.
+
+    A commit that names no validated transition has no validate result to copy a hash from: the
+    server's own transition hash stands in for it.
+    """
+    if review_hash is None:
+        if transition_token is not None:
+            absent = relation_review.missing_review_fields_error(
+                ("relation_review_hash",),
+                validated="transition_token",
+                hash_source="semantic.relation_review_hash in the validate_only result",
+            )
+            raise SemanticWriteError(absent.code, absent.reason, missing=absent.missing)
+    elif review_hash != token_hash:
+        raise SemanticWriteError(
+            "LIFECYCLE_TRANSITION_REVIEW_MISMATCH",
+            "review hash does not match the validated transition",
+        )
+
+
+def _contract_blocked(result: semantic_contract.SemanticContractResult) -> SemanticWriteError:
+    """The refusal of a write whose contract result blocks, the same for its preview and its commit."""
+    return SemanticWriteError(
+        "SEMANTIC_CONTRACT_BLOCKED", _blocking_reason(result), result.blocking_findings
+    )
 
 
 def _review_next_action(profile: bool, weak: Sequence[relation_barrier.WeakEdge]) -> str | None:
@@ -2462,7 +2498,7 @@ def _preflight_existing(
             "LIFECYCLE_TRANSITION_MISMATCH",
             "transition token does not match the exact before and after state",
         )
-    transition_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    token_hash = transition_hash(token)
     provenance_server_at = _new_provenance_time(root) if applicability == "full" else None
     replayed_decision_reference: str | None = None
     if transition_token is not None and applicability == "full" and after.identity_kind == "exomem_id":
@@ -2478,16 +2514,14 @@ def _preflight_existing(
             and prepared.after_path == path
             and prepared.after_source_hash == after.source_hash
             and prepared.after_fingerprint == after.review_fingerprint
-            and prepared.transition_token_hash == transition_hash
+            and prepared.transition_token_hash == token_hash
         ):
             provenance_server_at = prepared.provenance_server_at
             replayed_decision_reference = prepared.decision_reference
     requested_decision: relation_review.LifecycleDecision | None = None
     # A reviewed-none request records a decision only when the page needs one, judged at the
     # contract evaluation below: a page already in force (carried, or reviewed earlier) records
-    # none, so repeating the request writes no new file. A call that names no validated
-    # transition has no validate result to copy a hash from; the server's own `transition_hash`
-    # stands in for it.
+    # none, so repeating the request writes no new file, and asks for no hash.
     review_requested: semantic_contract.RelationReviewState | None = None
     ignored_review_fields: tuple[str, ...] = ()
     if applicability != "full":
@@ -2503,19 +2537,6 @@ def _preflight_existing(
         ).ignored
         relation_disposition = None
     if relation_disposition == "reviewed_none":
-        if not validate_only and relation_review_hash is None:
-            if transition_token is not None:
-                absent = relation_review.missing_review_fields_error(
-                    ("relation_review_hash",),
-                    validated="transition_token",
-                    hash_source="semantic.relation_review_hash in the validate_only result",
-                )
-                raise SemanticWriteError(absent.code, absent.reason, missing=absent.missing)
-        elif not validate_only and relation_review_hash != transition_hash:
-            raise SemanticWriteError(
-                "LIFECYCLE_TRANSITION_REVIEW_MISMATCH",
-                "review hash does not match the validated transition",
-            )
         if (
             after.identity_kind != "exomem_id"
             or after.review_fingerprint is None
@@ -2598,12 +2619,20 @@ def _preflight_existing(
         if requested_decision is not None:
             disposition = result.relation_disposition
             if disposition is not None and not disposition.satisfied:
+                # The hash is checked only for a page that needs the decision, as its preview judged it.
+                if not validate_only:
+                    _require_review_hash(relation_review_hash, transition_token, token_hash)
                 after_review = review_requested
                 result = evaluate_with(after_review)
             elif replayed_decision_reference != requested_decision.reference:
                 # A retry of a transition whose slot already names this decision (pending after
                 # a crash, or committed) keeps it, so the rebuilt slot equals the stored one.
                 requested_decision = None
+    profile = _is_profile(root, before.page_type, after.page_type)
+    if validate_only and result.should_block and _review_next_action(profile, verdict.weak) is not None:
+        # A preview that hands out a `review_token` says its commit can land, so it refuses what that commit
+        # would refuse. A preview without one keeps reporting its findings, for a caller still deciding.
+        raise _contract_blocked(result)
     with mutation_timing_span(timings, "preflight.validity_token"):
         census_token = _capture_validity_stamp(
             root,
@@ -2624,7 +2653,7 @@ def _preflight_existing(
         after,
         grandfathered,
         token,
-        transition_hash,
+        token_hash,
         False,
         result,
         before_corpus,
@@ -2644,7 +2673,7 @@ def _preflight_existing(
         closure_plan,
         origin_inputs,
         provenance_server_at=provenance_server_at,
-        profile=_is_profile(root, before.page_type, after.page_type),
+        profile=profile,
         ignored_review_fields=ignored_review_fields,
         relationship_plan=relationship_plan,
         retire_units=retire_units,
@@ -2772,7 +2801,7 @@ def _commit_existing_locked(
             and prepared.after_fingerprint == preflight.after.review_fingerprint
             and prepared.decision_reference == requested_reference
             and prepared.transition_token_hash
-            == hashlib.sha256(preflight.transition_token.encode("utf-8")).hexdigest()
+            == transition_hash(preflight.transition_token)
             and prepared.auxiliary_hash
             == relation_review.lifecycle_auxiliary_hash(auxiliaries, root)
         )
@@ -3716,11 +3745,7 @@ def _commit_existing(
     status_basis = status_basis or lifecycle_statuses.Basis(vault_root)
     root = Path(vault_root)
     if preflight.contract_result.should_block:
-        raise SemanticWriteError(
-            "SEMANTIC_CONTRACT_BLOCKED",
-            _blocking_reason(preflight.contract_result),
-            preflight.contract_result.blocking_findings,
-        )
+        raise _contract_blocked(preflight.contract_result)
 
     try:
         closure_plan = preflight.source_closure_plan or source_closure.prepare_source_closure(
@@ -5338,7 +5363,7 @@ def preflight_recovery(
             language_registry=language,
         )
         if requested_review is not None:
-            expected_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+            expected_hash = transition_hash(token)
             token_value = _decode_existing_transition_token(token)
             if (
                 applicability != "full"

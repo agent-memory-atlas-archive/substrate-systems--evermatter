@@ -1,10 +1,11 @@
 """The listing cache fills and compares in each server process, and turns itself off where folder times lie
-(OpenSpec drop-store-mode-tree-walks, tasks 1.3, 1.5, 3.1 to 3.4, in the release where no state serves a read).
+(OpenSpec drop-store-mode-tree-walks, tasks 1.5, 3.1 to 3.4, in the release where no read takes the cache).
 
-A test drives the cache as a server process does: `listing_cache.serve` starts its guard, a store-mode corpus
-read or a store sweep fills and compares it, and `listing_cache.settle` waits for the guard's background
-thread. A filesystem whose folder times never move, or that reports another device, is modelled by the
-results that `os.stat` and `os.lstat` return, which are the calls that the walks and the probe key folders by.
+A test drives the cache as a server process does: `listing_cache.serve` starts its guard, a store sweep fills
+and compares it, a store-mode corpus read may start a comparing read in a child process, and
+`listing_cache.settle` waits for the child and the guard's background thread. A filesystem whose folder times
+never move, or that reports another device, is modelled by the results that `os.stat` and `os.lstat` return,
+which are the calls that the walks and the probe key folders by.
 """
 
 from __future__ import annotations
@@ -24,7 +25,6 @@ from pathlib import Path
 import corpus_walk_fixture as fixture
 import pytest
 from corpus_walk_fixture import KB
-from test_corpus_walks import expected, expected_kb_order, expected_page_census
 from test_managed_collections_migration import coordinator_url  # noqa: F401
 from test_vault_store_graph_readers import record_store_reads
 from test_vault_store_importer import StoreThread
@@ -38,13 +38,11 @@ from evermatter import (
     listing_cache,
     mode,
     state_paths,
-    working_set_index,
 )
 from evermatter import layout as layout_module
-from evermatter import vault as vault_module
 from evermatter.governance import artifact_census
 from evermatter.kbdir import managed_root
-from evermatter.vault_store import importer, projector
+from evermatter.vault_store import importer, ownership, projector
 from evermatter.vault_store import mode as store_mode
 from evermatter.vault_store import read as store_read
 
@@ -189,7 +187,7 @@ def test_a_probe_where_folder_times_never_move_turns_the_cache_off_and_off_lists
         shown = serve(stored)
     assert (shown["state"], shown["reason"], shown["probe"]["outcome"]) == ("off", "probe failed", "failed")
 
-    assert listing_cache.corpus_reader(stored) is None
+    assert listing_cache.sweep_comparison(stored) is None
     corpus_read(stored)
     assert cache_status(stored)["folders_held"] == "unknown"
 
@@ -226,8 +224,15 @@ def test_a_vault_whose_state_folder_lies_on_another_volume_stays_unproven_after_
     assert shown["lease"] == "none"
 
 
-def test_the_probe_runs_off_the_serving_thread_and_a_cli_process_takes_no_cache(stored, monkeypatch, capsys):
+def test_the_probe_runs_off_the_serving_thread_leaves_no_folder_and_a_cli_process_takes_no_cache(
+    stored, monkeypatch, capsys
+):
     state = os.fspath(state_paths.vault_state_dir(stored))
+    probes = state_paths.vault_state_dir(stored) / "listing-probe"
+    crashed = probes / "4194301"  # a process that ended mid-probe left its folder and its entry
+    (crashed / "entry").parent.mkdir(parents=True)
+    (crashed / "entry").touch()
+    os.utime(crashed, (time.time() - 3600, time.time() - 3600))
     probing = []
     with monkeypatch.context() as patch:
         report_stats(patch, lambda path, real: (
@@ -238,9 +243,10 @@ def test_the_probe_runs_off_the_serving_thread_and_a_cli_process_takes_no_cache(
     assert probing
     assert threading.current_thread().name not in probing
     assert cache_status(stored)["state"] == "on"
+    assert not probes.exists()
 
     listing_cache.clear()  # a CLI process: it never serves
-    assert listing_cache.corpus_reader(stored) is None
+    assert listing_cache.sweep_comparison(stored) is None
     capsys.readouterr()
     assert cli._store_mode_main(["status", "--vault", str(stored)]) == 0  # noqa: SLF001 - the CLI's own entry
     shown = json.loads(capsys.readouterr().out)["listing_cache"]
@@ -274,7 +280,7 @@ def test_a_sweep_that_finds_names_changed_under_an_unchanged_key_turns_the_cache
     assert shown["state_changed_at"] <= shown["as_of"]
     record = shown["mismatch_record"]
     assert (record["folder"], record["device"]) == (NOTES, os.stat(stored).st_dev)
-    assert listing_cache.corpus_reader(stored) is None
+    assert listing_cache.sweep_comparison(stored) is None
     assert corpus_read(stored) == pages
 
     listing_cache.clear()  # a CLI process shows the vault's record beside its own statement
@@ -312,10 +318,10 @@ def test_a_later_process_honours_the_record_until_a_probe_passes_on_the_vaults_n
     assert (shown["state"], shown["probe"]["outcome"], shown["mismatch_record"]) == ("on", "passed", "none")
 
 
-def test_a_mismatch_that_a_read_finds_in_unproven_turns_the_cache_off_on_the_guard_thread(
+def test_a_mismatch_that_a_sweep_finds_in_unproven_turns_the_cache_off_and_records_it_on_the_guard_thread(
     stored, store_thread, monkeypatch
 ):
-    """A read never writes state on the request thread, and it lists as today."""
+    """No sweep thread writes the cache's state or its record: they go to the guard's background thread."""
     writers = []
     monkeypatch.setattr(projector, "store_thread_runner", lambda _root, **_options: lambda work: (
         writers.append(threading.current_thread().name), store_thread.run(work))[1])
@@ -323,15 +329,51 @@ def test_a_mismatch_that_a_read_finds_in_unproven_turns_the_cache_off_on_the_gua
         no_probe_target(patch, stored)
         assert serve(stored)["state"] == "unproven"
     outwait_racy_window()
-    pages = corpus_read(stored)
+    sweep(stored, store_thread)
     with monkeypatch.context() as patch:
         freeze(patch, stored / NOTES)
         fixture.write(stored / NOTES / ".tide-log", "high water at noon\n")
-        assert corpus_read(stored) == pages
+        sweep(stored, store_thread)
     shown = cache_status(stored)
     assert (shown["state"], shown["reason"]) == ("off", "mismatch")
     assert shown["mismatch_record"]["folder"] == NOTES
     assert writers and threading.current_thread().name not in writers
+
+
+def test_a_mismatch_record_that_the_store_refuses_waits_on_the_guard_and_blocks_on_until_it_is_written(
+    stored, store_thread, monkeypatch
+):
+    """A store busy with a writer refuses the record's write. A record dropped then would let the next probe turn
+    the cache on, on a filesystem that already showed frozen folder times."""
+    monkeypatch.setattr(listing_cache, "_RECORD_RETRY_FIRST_SECONDS", 0.02)
+    monkeypatch.setattr(listing_cache, "_RECORD_RETRY_MAX_SECONDS", 0.2)
+    busy = threading.Event()
+    busy.set()
+
+    def runner(_root, **_options):
+        def run(work):
+            if busy.is_set():
+                raise projector.BoundaryBusy("a writer holds the vault boundary")
+            store_thread.run(work)
+
+        return run
+
+    monkeypatch.setattr(projector, "store_thread_runner", runner)
+    find_a_mismatch(stored, store_thread, monkeypatch)
+    shown = cache_status(stored)
+    assert (shown["state"], shown["reason"], shown["mismatch_record"]) == ("off", "mismatch", "none")
+    assert shown["pending_mismatch_record"]["folder"] == NOTES
+
+    shown = serve(stored)  # the probe runs again, passes, and still finds the record that waits
+    assert (shown["state"], shown["reason"], shown["probe"]["outcome"]) == ("off", "mismatch", "passed")
+
+    busy.clear()
+    deadline = time.monotonic() + 60
+    while cache_status(stored)["pending_mismatch_record"] != "none" and time.monotonic() < deadline:
+        time.sleep(0.05)
+    shown = cache_status(stored)
+    assert shown["pending_mismatch_record"] == "none"
+    assert (shown["mismatch_record"]["folder"], shown["state"]) == (NOTES, "off")
 
 
 def test_a_sweep_settles_what_it_settled_while_it_compares(stored, store_thread):
@@ -356,23 +398,26 @@ def test_a_sweep_settles_what_it_settled_while_it_compares(stored, store_thread)
 # --------------------------------------------------------------------------- the lease and the comparing child
 
 
-def test_only_a_whole_comparison_renews_the_lease_and_each_find_still_lists_every_owned_folder(
+def test_a_corpus_read_neither_fills_nor_compares_and_only_a_whole_comparison_renews_the_lease(
     stored, store_thread, monkeypatch
 ):
-    """No state serves a corpus listing in this release, so a repeated find lists what it listed before. A find
-    never enters the schema folder, which the store owns, so it is no whole comparison; a sweep is one."""
+    """No read takes the cache in this release, so a repeated find lists what it listed before, holds nothing, and
+    a change that froze its folder's times is no mismatch to it. A sweep is a whole comparison."""
     assert serve(stored)["state"] == "on"
     outwait_racy_window()
-    runs, misses = [], []
+    runs = []
     for _ in range(2):
         with record_store_reads(stored, monkeypatch, page_paths=set()) as events:
             pages = corpus_read(stored)
-        runs.append((pages, sorted(events["listings"])))
-        misses.append(cache_status(stored)["misses"])
+        runs.append((pages, sorted(events["listings"]), sorted(events["stats"])))
     assert runs[0] == runs[1]
-    assert misses[1] == 2 * misses[0] > 0
+    with monkeypatch.context() as patch:
+        freeze(patch, stored / NOTES)
+        fixture.write(stored / NOTES / ".tide-log", "high water at noon\n")
+        corpus_read(stored)
     shown = cache_status(stored)
-    assert (shown["hits"], shown["last_whole_comparison"], shown["lease"]) == (0, "unknown", "unknown")
+    assert (shown["state"], shown["folders_held"], shown["corpus_reads"]) == ("on", "unknown", 3)
+    assert (shown["last_whole_comparison"], shown["lease"]) == ("unknown", "unknown")
 
     sweep(stored, store_thread)
     shown = cache_status(stored)
@@ -381,18 +426,23 @@ def test_only_a_whole_comparison_renews_the_lease_and_each_find_still_lists_ever
     assert shown["state"] == "on"
 
 
+def interval(monkeypatch, seconds: float) -> None:
+    """Set the reconcile interval that the comparing child is due by."""
+    policy = mode.watcher_policy()
+    monkeypatch.setattr(mode, "watcher_policy", lambda: dataclasses.replace(policy, reconcile_interval_seconds=seconds))
+
+
 def test_a_comparing_read_runs_in_a_child_once_an_interval_passed_after_a_corpus_read(stored, monkeypatch):
     """With no watcher, the lease follows the vault only through a child's comparing read, and only an `on`
     cache that a read used pays for one: none runs on an idle vault, in `unproven` or in `off`."""
-    policy = mode.watcher_policy()
-    monkeypatch.setattr(mode, "watcher_policy", lambda: dataclasses.replace(policy, reconcile_interval_seconds=0))
+    interval(monkeypatch, 0)
     reports = []
     real = listing_cache.compare_report
     monkeypatch.setattr(listing_cache, "compare_report", lambda guard, report: (
         reports.append(report), real(guard, report))[1])
 
     def children_after_a_read() -> int:
-        corpus_read(stored, below="Notes")  # a read of one folder, which is no whole comparison itself
+        corpus_read(stored, below="Notes")
         assert listing_cache.settle(timeout=180)
         return len(reports)
 
@@ -412,47 +462,102 @@ def test_a_comparing_read_runs_in_a_child_once_an_interval_passed_after_a_corpus
     assert listing_cache.settle() and not reports  # idle: no read, no child
     assert children_after_a_read() == 1
     assert reports[0]["whole"] is True
-    assert cache_status(stored)["last_whole_comparison"]["outcome"] == "no mismatch"
+    shown = cache_status(stored)
+    assert shown["last_whole_comparison"]["outcome"] == "no mismatch"
+    assert shown["last_comparing_child"]["outcome"] == "no mismatch"
+
+
+class _Clock:
+    """The time module as the cache reads it, with its monotonic clock moved by `offset` seconds."""
+
+    offset = 0.0
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+    def monotonic(self) -> float:
+        return time.monotonic() + self.offset
+
+
+def test_at_most_one_comparing_child_runs_per_interval_whatever_its_outcome_and_none_holds_the_guard_thread(
+    stored, monkeypatch
+):
+    """Reads at once must start one child, and a child that failed must not start another on each read: every
+    child is a whole walk of the owned folders in a new interpreter."""
+    interval(monkeypatch, 3600)
+    clock = _Clock()
+    monkeypatch.setattr(listing_cache, "time", clock)
+    clock.offset = -7200  # the cache turned on two intervals ago, and no comparison ran since
+    assert serve(stored)["state"] == "on"
+    clock.offset = 0.0
+    started, release = [], threading.Event()
+    real = listing_cache._child_comparison
+
+    def held_child(guard):
+        started.append(threading.current_thread().name)
+        assert release.wait(60)
+        real(guard)
+
+    monkeypatch.setattr(listing_cache, "_child_comparison", held_child)
+    monkeypatch.setattr(listing_cache, "_CHILD", "raise SystemExit(3)")  # a child that fails
+    readers = [threading.Thread(target=listing_cache.corpus_read_ran, args=(stored,)) for _ in range(8)]
+    for reader in readers:
+        reader.start()
+    for reader in readers:
+        reader.join()
+    guard_ran = threading.Event()
+    listing_cache._background(guard_ran.set)
+    assert guard_ran.wait(30)  # the guard thread is free while the child runs
+    release.set()
+    assert listing_cache.settle(timeout=180)
+    assert started == ["evermatter-listing-child"]
+    assert cache_status(stored)["last_comparing_child"]["outcome"] == "failed"
+
+    for _ in range(5):
+        listing_cache.corpus_read_ran(stored)
+    assert listing_cache.settle()
+    assert len(started) == 1
+    clock.offset = 3600  # one interval after the failed child ended
+    listing_cache.corpus_read_ran(stored)
+    assert listing_cache.settle(timeout=180)
+    assert len(started) == 2
 
 
 # --------------------------------------------------------------------------- the serving rule's keys
 
 
-def test_an_edit_of_the_unmanaged_entries_makes_every_corpus_entry_stale(stored):
+def test_an_edit_of_the_unmanaged_entries_makes_every_corpus_entry_stale(stored, store_thread):
     assert serve(stored)["state"] == "on"
     outwait_racy_window()
-    corpus_read(stored)
+    sweep(stored, store_thread)
     folders = [KB, NOTES]
-    reader = listing_cache.corpus_reader(stored)
-    assert all(reader.fresh(rel, os.lstat(stored / rel)) is not None for rel in folders)
+    assert all(listing_cache.fresh(stored, rel, os.lstat(stored / rel)) is not None for rel in folders)
     bound = kbdir.bound()
     kbdir.bind(dataclasses.replace(bound, unmanaged=("Reference",)))
     try:
-        reader = listing_cache.corpus_reader(stored)
-        assert all(reader.fresh(rel, os.lstat(stored / rel)) is None for rel in folders)
+        assert all(listing_cache.fresh(stored, rel, os.lstat(stored / rel)) is None for rel in folders)
     finally:
         kbdir.bind(bound)
 
 
-def test_a_folder_on_another_device_than_the_probed_one_is_never_fresh(stored, monkeypatch):
+def test_a_folder_on_another_device_than_the_probed_one_is_never_fresh(stored, store_thread, monkeypatch):
     """The probe proved only its own device: a folder elsewhere that gains an entry without moving its times
     must not read as fresh, though its key still matches."""
     assert serve(stored)["state"] == "on"
     outwait_racy_window()
     with monkeypatch.context() as patch:
         on_another_device(patch, stored / NOTES)
-        corpus_read(stored)
+        sweep(stored, store_thread)
         freeze(patch, stored / NOTES)
         fixture.write(stored / NOTES / ".tide-log", "high water at noon\n")
-        reader = listing_cache.corpus_reader(stored)
-        assert reader.fresh(KB, os.lstat(stored / KB)) is not None
-        assert reader.fresh(NOTES, os.lstat(stored / NOTES)) is None
+        assert listing_cache.fresh(stored, KB, os.lstat(stored / KB)) is not None
+        assert listing_cache.fresh(stored, NOTES, os.lstat(stored / NOTES)) is None
 
 
 # --------------------------------------------------------------------------- status
 
 
-def test_status_reads_unknown_until_measured_and_each_process_reports_its_own(stored, monkeypatch):
+def test_status_reads_unknown_until_measured_and_each_process_reports_its_own(stored, store_thread, monkeypatch):
     monkeypatch.setenv(listing_cache.MAX_ENTRIES_SETTING, "3")
     released = threading.Event()
     root = os.fspath(stored)
@@ -465,15 +570,19 @@ def test_status_reads_unknown_until_measured_and_each_process_reports_its_own(st
         released.set()
         assert listing_cache.settle()
     assert shown["state"] == "unproven"
-    for value in ("probe", "last_whole_comparison", "lease", "folders_held", "entries_held", "cap", "hits", "misses"):
+    for value in ("probe", "last_whole_comparison", "last_comparing_child", "lease", "folders_held", "entries_held",
+                  "cap"):
         assert shown[value] == "unknown", value
+    assert (shown["corpus_reads"], shown["pending_mismatch_record"]) == (0, "none")
+    assert "not counted" in shown["hits"] and "not counted" in shown["misses"]
 
     corpus_read(stored)
+    sweep(stored, store_thread)
     shown = cache_status(stored)
     assert shown["probe"]["outcome"] == "passed" and shown["probe"]["at"] <= shown["as_of"]
     assert shown["folders_held"] + shown["entries_held"] <= 3
     assert shown["cap"]["state"] == "cap reached" and shown["cap"]["reached_at"] <= shown["as_of"]
-    assert shown["hits"] == 0 and shown["misses"] > 0
+    assert shown["corpus_reads"] == 1
 
     # A second server process on the same vault: three reads, counted in its own memory.
     child = subprocess.run(
@@ -481,8 +590,8 @@ def test_status_reads_unknown_until_measured_and_each_process_reports_its_own(st
     )
     assert child.returncode == 0, child.stderr
     theirs = json.loads(child.stdout.strip().splitlines()[-1])
-    assert theirs["misses"] == 3 * shown["misses"]
-    assert cache_status(stored)["misses"] == shown["misses"]
+    assert (theirs["corpus_reads"], theirs["folders_held"]) == (3, "unknown")
+    assert cache_status(stored)["corpus_reads"] == 1
 
 
 _OTHER_SERVER = """
@@ -502,7 +611,7 @@ print(json.dumps(listing_cache.status(root, None)))
 """
 
 
-# --------------------------------------------------------------------------- parity and the cap
+# --------------------------------------------------------------------------- no change reads as a mismatch, and the cap
 
 
 @contextlib.contextmanager
@@ -516,49 +625,16 @@ def serving_without_a_store(root: Path, monkeypatch):
         yield listing_cache.status(root, None)
 
 
-def answers(root: Path, monkeypatch) -> dict:
-    """Every read that passes the cache, in store mode with no stored page: each one's answer as data."""
-    def kb_order(**walk):
-        return working_set_index._walk_kb(root, **walk)  # noqa: SLF001 - the KB walk under test
-
-    def rels(paths):
-        return [Path(path).relative_to(root).as_posix() for path in paths]
-
-    with monkeypatch.context() as patch:
-        patch.setattr(find_corpus, "store_serves", lambda _root: True)
-        patch.setattr(store_read, "snapshot", lambda _root: contextlib.nullcontext(fixture._NoStoredPages()))  # noqa: SLF001
-        ordered = rels(find_corpus.corpus_paths(root, "kb", kb_order))
-        vault_wide = set(rels(find_corpus.corpus_paths(root, "kb", lambda **walk: vault_module.walk_vault_md(root, **walk))))
-    paths, sources = fixture.corpus_reads(root, monkeypatch, store=True)
-    found = {
-        "corpus_paths": paths,
-        "corpus_sources": sources,
-        "walk_vault_md": vault_wide,
-        "_walk_kb": ordered,
-        "page census": fixture.page_census(root, monkeypatch, store=True),
-        "identity census": fixture.identity_census(root, monkeypatch, store=True),
-    }
+def owned_walk(root: Path) -> dict:
+    """The store sweep's owned walk with the cache's comparison of each owned folder, without its importer: the
+    parity vault holds no store. The cache's status after it."""
+    comparison = listing_cache.sweep_comparison(root)
+    assert comparison is not None
+    for _owned in ownership.iter_owned(root, include_relations=True, on_listing=comparison.compare):
+        pass
+    comparison.finish()
     assert listing_cache.settle()
-    return found
-
-
-def baseline(layout: str) -> dict:
-    """What each read answered before the cache, as `test_corpus_walks` pins it."""
-    return {
-        "corpus_paths": expected(layout, "m", store=True),
-        "corpus_sources": expected(layout, "m", store=True),
-        "walk_vault_md": expected(layout, "v", store=True),
-        "_walk_kb": expected_kb_order(layout, store=True),
-        "page census": expected_page_census(layout, store=True),
-        "identity census": expected(layout, "i", store=True),
-    }
-
-
-def uncached(root: Path, monkeypatch) -> dict:
-    """The same reads in a process that passes no cache: today's walk of the vault as it is now."""
-    with monkeypatch.context() as patch:
-        patch.setattr(listing_cache, "corpus_reader", lambda _root: None)
-        return answers(root, monkeypatch)
+    return listing_cache.status(root, None)
 
 
 @pytest.fixture(params=fixture.LAYOUTS)
@@ -566,19 +642,7 @@ def parity_vault(request, tmp_path, monkeypatch):
     return request.param, fixture.build(tmp_path / "vault", request.param, monkeypatch)
 
 
-def test_each_read_that_passes_the_cache_answers_as_before_cold_and_warm(parity_vault, monkeypatch):
-    """A comparison that changed what a walk yields, or its order, would change every store-mode read."""
-    layout, root = parity_vault
-    with serving_without_a_store(root, monkeypatch) as shown:
-        assert shown["state"] == "on"
-        outwait_racy_window()
-        assert answers(root, monkeypatch) == baseline(layout)  # cold
-        assert answers(root, monkeypatch) == baseline(layout)  # warm
-        held = listing_cache.status(root, None)
-    assert held["folders_held"] > 0 and held["state"] == "on"
-
-
-def test_each_read_answers_as_today_after_each_change_and_no_change_reads_as_a_mismatch(parity_vault, monkeypatch):
+def test_no_change_of_the_parity_vault_reads_as_a_mismatch_to_a_sweep(parity_vault, monkeypatch):
     """Every change below moves the key of the folder that it changes, or leaves the folder racy; a comparison
     that read one as a mismatch would turn off the cache on every vault."""
     layout, root = parity_vault
@@ -587,9 +651,9 @@ def test_each_read_answers_as_today_after_each_change_and_no_change_reads_as_a_m
 
     def after(change: str) -> None:
         outwait_racy_window()
-        assert answers(root, monkeypatch) == uncached(root, monkeypatch), change
-        shown = listing_cache.status(root, None)
+        shown = owned_walk(root)
         assert (shown["state"], shown["reason"]) == ("on", None), change
+        assert shown["last_whole_comparison"]["outcome"] == "no mismatch", change
 
     # The process's layout binding, which a rebind below moves; put back after the test.
     monkeypatch.setattr(kbdir, "_BOUND", kbdir.bound())
@@ -597,6 +661,8 @@ def test_each_read_answers_as_today_after_each_change_and_no_change_reads_as_a_m
     monkeypatch.setattr(layout_module, "_AREAS", layout_module._AREAS)  # noqa: SLF001
     with serving_without_a_store(root, monkeypatch):
         after("cold")
+        assert listing_cache.status(root, None)["folders_held"] > 0
+        after("warm")
         os.link(root / fixture.managed_rel(layout, "Records/Item.md"), notes / "Deep" / "Item Link.md")
         after("a hard link made in another folder")
         fixture.write(notes / "Fresh" / "Fresh.md", page)
@@ -637,15 +703,14 @@ def _page_text() -> str:
     return "---\ntitle: Fresh\ntype: note\n---\n# Fresh\n\nThe lamp room.\n"
 
 
-def test_at_its_cap_the_cache_admits_no_new_folder_and_the_reads_answer_as_before(parity_vault, monkeypatch):
-    layout, root = parity_vault
+def test_at_its_cap_the_cache_admits_no_new_folder_and_finds_no_mismatch(parity_vault, monkeypatch):
+    _layout, root = parity_vault
     monkeypatch.setenv(listing_cache.MAX_ENTRIES_SETTING, "6")
     with serving_without_a_store(root, monkeypatch):
         outwait_racy_window()
-        assert answers(root, monkeypatch) == baseline(layout)
-        held = listing_cache.status(root, None)
-        assert answers(root, monkeypatch) == baseline(layout)
-        again = listing_cache.status(root, None)
+        held = owned_walk(root)
+        again = owned_walk(root)
     assert held["cap"]["state"] == "cap reached"
     assert 0 < held["folders_held"] and held["folders_held"] + held["entries_held"] <= 6
     assert (again["folders_held"], again["entries_held"]) == (held["folders_held"], held["entries_held"])
+    assert (again["state"], again["last_whole_comparison"]["outcome"]) == ("on", "no mismatch")

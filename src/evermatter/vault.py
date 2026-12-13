@@ -9203,12 +9203,19 @@ def yaml_flow_list(values: Iterable[Any]) -> str:
     return "[" + ", ".join(yaml_scalar(value) for value in values) + "]"
 
 
-def _vault_walk_name(entry, directory: bool) -> bool:
+def is_markdown_name(name: str) -> bool:
+    """Whether a file name has the `.md` suffix in any letter case, as `Path(name).suffix` reads it: a name that is
+    only the suffix has none. A walk asks it of every listed name, so it builds no Path. A file extension is a
+    closed set that the format fixes."""
+    return len(name) > 3 and name[-3:].lower() == ".md"
+
+
+def _vault_walk_name(folder, name: str, directory: bool) -> bool:
     """`walk_vault_md`'s name rule: a folder that no scan skips, or a Markdown file that is no sync conflict copy."""
     if directory:
-        return not in_excluded_scan_dir(entry.rel)
+        return not in_excluded_scan_dir(folder.child_rel(name))
     # Markdown extensions and Obsidian sync-conflict names are scanner protocol.
-    return Path(entry.name).suffix.lower() == ".md" and ".sync-conflict-" not in entry.name
+    return is_markdown_name(name) and ".sync-conflict-" not in name
 
 
 def _vault_walk_kind(_entry, info: os.stat_result) -> str | None:
@@ -9267,32 +9274,31 @@ def walk_vault_md_admits(
     return walk_entry_admits(vault_root, path, listings, _walk_vault_md_entry)
 
 
-def relative_posix(path: Path, anchor: Path) -> str:
+def relative_posix(path: Path | str, anchor: Path) -> str:
     """`path.relative_to(anchor).as_posix()`, cheaply for a path a walk built under `anchor`.
 
     `relative_to` builds every parent of `path` to test containment, which dominates
     a whole-vault walk. A walk's child spells its anchor exactly, so slicing the
-    string gives the same answer; any other path takes `relative_to` itself.
+    string gives the same answer; any other path takes `relative_to` itself. A walk's
+    `skip` hears the path as a string (`find_corpus.walk_tree`).
     """
     text, base = str(path), str(anchor)
     if base and not base.endswith(os.sep) and text.startswith(base + os.sep):
         relative = text[len(base) + 1 :]
         return relative if os.sep == "/" else relative.replace(os.sep, "/")
-    return path.relative_to(anchor).as_posix()
+    return Path(path).relative_to(anchor).as_posix()
 
 
 def walk_vault_md(
-    vault_root: Path, *, skip: Callable[[Path], bool] | None = None,
+    vault_root: Path, *, skip: Callable[[str], bool] | None = None,
     on_unreadable: Callable[[Path], None] | None = None,
-    listings=None,
 ):
     """Yield every .md path under vault_root, skipping config/cruft dirs.
 
     Walks the FULL vault, not just <managed root>/. Used by Tier 2 inbound-
     wikilink scans and move/delete safety checks. ``skip`` is asked about each
-    Markdown-named entry before the walk stats it, and an entry that it takes is
-    dropped unstatted. The optional error callback receives unreadable entries and directories.
-    ``listings`` is the store-mode corpus reader that only the corpus reads pass (``find_corpus.walk_tree``).
+    Markdown-named entry, by its path string, before the walk stats it, and an entry
+    that it takes is dropped unstatted. The optional error callback receives unreadable entries and directories.
     """
 
     from . import foreground_priority
@@ -9308,7 +9314,6 @@ def walk_vault_md(
         checkpoint=foreground_priority.check_cancelled,
         on_list_error=None if on_unreadable is None else unreadable_folder,
         on_stat_error=_unreadable_entry(on_unreadable),
-        listings=listings,
     ):
         yield Path(entry.path)
 

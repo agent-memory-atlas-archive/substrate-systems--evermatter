@@ -37,7 +37,6 @@ from . import (
     freshness,
     kind_move,
     lifecycle_statuses,
-    listing_cache,
     memory_refs,
     memory_schema,
     metrics,
@@ -3206,10 +3205,7 @@ def _config_inputs(root: Path) -> tuple[Path, ...]:
     )
 
 
-def _markdown_name(name: str) -> bool:
-    """Whether a file name has the ``.md`` suffix, in any letter case (``Path.suffix``: a name that is only
-    the suffix has none). A file extension is a closed set that the format fixes."""
-    return len(name) > 3 and name.casefold().endswith(".md")
+_markdown_name = vault.is_markdown_name
 
 
 _FileEntry = tuple[str, str, int, int, int, int, int, int]
@@ -3258,12 +3254,12 @@ def _disk_page_census(root: Path) -> frozenset[_FileEntry] | None:
     kb = vault.kb_root(root)
     owned = _store_census_owns(root)
 
-    def strict_name(entry: find_corpus.WalkEntry, directory: bool) -> bool:
+    def strict_name(folder: find_corpus.WalkFolder, name: str, directory: bool) -> bool:
         # Mirror of _build_identity_census: every canonical entry under KB,
         # alias-free. Closed runtime namespaces are never knowledge inputs.
-        if owned is not None and owned(entry.rel):
+        if owned is not None and owned(folder.child_rel(name)):
             return False
-        if _prune_identity_census_name(entry.name, at_kb_root=entry.top):
+        if _prune_identity_census_name(name, at_kb_root=folder.top):
             return False
         # Filter a file BEFORE the stat -- the half of #528 that fixed
         # `_build_identity_census` but never reached this mirror. The
@@ -3276,7 +3272,7 @@ def _disk_page_census(root: Path) -> frozenset[_FileEntry] | None:
         # every caller to an uncached full build (#561). A folder entry, a
         # link included, is always stat'ed, so an alias meets the kind test
         # whatever its name looks like.
-        return directory or _markdown_name(entry.name)
+        return directory or _markdown_name(name)
 
     def strict_kind(_entry: find_corpus.WalkEntry, info: os.stat_result) -> str | None:
         # Alias refusal applies to EVERY entry that the name rule admits, exactly as
@@ -3289,13 +3285,14 @@ def _disk_page_census(root: Path) -> frozenset[_FileEntry] | None:
             raise _CensusUnsafe
         return "md"
 
-    def loose_name(entry: find_corpus.WalkEntry, directory: bool) -> bool:
+    def loose_name(folder: find_corpus.WalkFolder, name: str, directory: bool) -> bool:
         # Mirror of vault.walk_vault_md: skip dirs and sync-conflict copies.
-        if owned is not None and owned(entry.rel):
+        rel = folder.child_rel(name)
+        if owned is not None and owned(rel):
             return False
         if directory:
-            return not vault.in_excluded_scan_dir(entry.rel)
-        return _markdown_name(entry.name) and ".sync-conflict-" not in entry.name
+            return not vault.in_excluded_scan_dir(rel)
+        return _markdown_name(name) and ".sync-conflict-" not in name
 
     def loose_kind(_entry: find_corpus.WalkEntry, info: os.stat_result) -> str | None:
         # It leaves out every link or reparse point, a folder or a page, as the `lstat` rule of walk_vault_md does.
@@ -3316,9 +3313,6 @@ def _disk_page_census(root: Path) -> frozenset[_FileEntry] | None:
             return
         raise error
 
-    # In a server process a store-mode census lists through the listing cache, as the corpus reads do.
-    listings = None if owned is None else listing_cache.corpus_reader(root)
-
     def walk(anchor: Path, prefix: str, rule: find_corpus.EntryRule, on_stat_error) -> None:
         for entry, info in find_corpus.walk_tree(
             anchor,
@@ -3327,7 +3321,6 @@ def _disk_page_census(root: Path) -> frozenset[_FileEntry] | None:
             checkpoint=request_budget.checkpoint,
             on_list_error=refuse,
             on_stat_error=on_stat_error,
-            listings=listings,
         ):
             entries.add(_file_entry(entry.rel, info))
 
@@ -6293,6 +6286,10 @@ def _strict_page_identity(rel: str, source: str) -> str | None:
     return read_identity(frontmatter).id
 
 
+def _casefolded_name(item: os.DirEntry) -> str:
+    return item.name.casefold()
+
+
 def _build_identity_census(
     root: Path,
     *,
@@ -6318,11 +6315,11 @@ def _build_identity_census(
             "stable-identity census contains a filesystem alias",
         )
 
-    def name(entry: find_corpus.WalkEntry, directory: bool) -> bool:
-        if _prune_identity_census_name(entry.name, at_kb_root=entry.top):
+    def name(folder: find_corpus.WalkFolder, entry_name: str, directory: bool) -> bool:
+        if _prune_identity_census_name(entry_name, at_kb_root=folder.top):
             return False
         # The store holds this path's pages; their files are projections it reads below.
-        if owned is not None and owned(entry.rel):
+        if owned is not None and owned(folder.child_rel(entry_name)):
             return False
         # Filter a file BEFORE the stat. The managed root also holds
         # SQLite's transient sidecars (`.embeddings.sqlite-shm`, `-wal`),
@@ -6332,7 +6329,7 @@ def _build_identity_census(
         # listing and the stat, and the FileNotFoundError escalated into a
         # hard census failure (#528). A folder entry, a link included, is
         # always stat'ed, so an alias meets the kind test whatever its name.
-        return directory or Path(entry.name).suffix.casefold() == ".md"
+        return directory or _markdown_name(entry_name)
 
     def kind(entry: find_corpus.WalkEntry, info: os.stat_result) -> str | None:
         # Alias refusal applies to EVERY entry that the name rule admits, exactly as
@@ -6341,7 +6338,7 @@ def _build_identity_census(
             raise unsafe_entry()
         if stat.S_ISDIR(info.st_mode):
             return "dir"
-        if Path(entry.name).suffix.casefold() != ".md":
+        if not _markdown_name(entry.name):
             return None
         if not stat.S_ISREG(info.st_mode):
             raise activation_manifest.ActivationManifestError(
@@ -6369,19 +6366,16 @@ def _build_identity_census(
             "could not inspect a stable-identity census entry",
         ) from error
 
-    listings = None if owned is None else listing_cache.corpus_reader(root)
-
     def walk(directory: Path) -> None:
         prefix = directory.relative_to(root).as_posix()
         for entry, _info in find_corpus.walk_tree(
             directory,
             find_corpus.EntryRule(name, kind),
             prefix="" if prefix == "." else prefix,
-            sort_key=str.casefold,
+            sort_key=_casefolded_name,
             checkpoint=request_budget.checkpoint,
             on_list_error=unlisted,
             on_stat_error=unstatted,
-            listings=listings,
         ):
             path = Path(entry.path)
             rel = entry.rel

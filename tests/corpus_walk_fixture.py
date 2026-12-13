@@ -125,7 +125,7 @@ def build(vault_root: Path, layout: str, monkeypatch: pytest.MonkeyPatch) -> Pat
     return vault_root
 
 
-def kb_skip(vault_root: Path) -> Callable[[Path], bool]:
+def kb_skip(vault_root: Path) -> Callable[[str], bool]:
     """The store's test of a page path, as `corpus_paths` and `corpus_sources` hand it to a walk."""
     return lambda path: find_corpus._store_owned_path(path, vault_root)  # noqa: SLF001 - the corpus read's own skip test
 

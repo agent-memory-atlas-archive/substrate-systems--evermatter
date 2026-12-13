@@ -29,6 +29,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import logging
+import operator
 import os
 import re
 import sqlite3
@@ -1086,11 +1087,11 @@ def _kb_walk_member(skip_folders: frozenset[str]) -> Callable[[str], bool]:
 def _kb_walk_rule(skip_folders: frozenset[str], reserved_paths) -> find_corpus.EntryRule:
     """`_walk_kb`'s entry rule: its own name rule, with the shared reserved and kind tests of `find_corpus.walk_md`."""
 
-    def name(entry: find_corpus.WalkEntry, directory: bool) -> bool:
+    def name(folder: find_corpus.WalkFolder, entry_name: str, directory: bool) -> bool:
         # The managed root's own entries: in a `root` vault, the ones that sit outside it (`kbdir`'s rule).
-        if _skipped_name(entry.name, skip_folders) or (entry.top and outside_managed_root(entry.name)):
+        if _skipped_name(entry_name, skip_folders) or (folder.top and outside_managed_root(entry_name)):
             return False
-        return directory or find_corpus.walk_name_admits(entry.name, directory=False)
+        return directory or find_corpus.walk_name_admits(entry_name, directory=False)
 
     return find_corpus.EntryRule(name, find_corpus.walk_kind, find_corpus.reserved_test(reserved_paths))
 
@@ -1099,8 +1100,7 @@ def _walk_kb(
     vault_root: Path,
     *,
     skip_folders: frozenset[str] = _SKIP_DIR_NAMES,
-    skip: Callable[[Path], bool] | None = None,
-    listings=None,
+    skip: Callable[[str], bool] | None = None,
 ):
     """Walk the KB tree, skipping dot-directories and `skip_folders` (the
     vault's effective `anchors.skip_folders` convention — case-sensitive,
@@ -1111,9 +1111,8 @@ def _walk_kb(
     copy. It takes each folder's entries by name and walks from a stack, and that order reaches
     its readers: an anchor keeps its first links in walk order.
 
-    `skip` is asked about each Markdown-named entry before the walk tests it, as
-    `find_corpus.walk_md`'s is: the store lists the pages it holds, and their files are left alone.
-    `listings` is the store-mode corpus reader that only `find_corpus.corpus_paths` passes (`walk_tree`)."""
+    `skip` is asked about each Markdown-named entry, by its path string, before the walk tests it, as
+    `find_corpus.walk_md`'s is: the store lists the pages it holds, and their files are left alone."""
     from . import reserved_paths
 
     root = managed_root(Path(vault_root))
@@ -1124,15 +1123,10 @@ def _walk_kb(
         _kb_walk_rule(skip_folders, reserved_paths),
         skip=skip,
         # By name, as `sorted` orders the names.
-        sort_key=_by_name,
+        sort_key=operator.attrgetter("name"),
         stacked=True,
-        listings=listings,
     ):
         yield Path(entry.path)
-
-
-def _by_name(name: str) -> str:
-    return name
 
 
 def _source_signature(path: Path, stored: freshness.FileSignature | None = None) -> str:

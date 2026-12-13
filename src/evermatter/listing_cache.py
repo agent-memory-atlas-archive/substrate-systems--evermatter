@@ -5,23 +5,25 @@ Two kinds of listing share one stamp, one racy rule and one guard (OpenSpec chan
 
 - The full kind keeps every folder's file and folder names below a start folder. The artifact census
   and `artifact_census.vault_listing` read it, in every process, as they always did.
-- The corpus kind keeps, for each owned folder that a store-mode corpus read, a census walk or a store
-  sweep listed in a server process, only the entries that a corpus walk can yield or must refuse, and
-  a digest of every listed name. A later listing of the same folder is compared with it: a folder
+- The corpus kind keeps, for each owned folder that a store sweep listed in a server process, only the
+  entries that a corpus walk can yield or must refuse, and a digest of every listed name. The sweep's next
+  listing of the same folder, or a comparing read in a child process, is compared with it: a folder
   whose names changed while its key stayed shows that this filesystem does not move folder times.
 
 The guard holds each server process's state for a vault: `unproven` until a probe on the vault's own
 device passes, `on` after it, and `off` after a failed probe or any mismatch. A mismatch also writes
 the vault's mismatch record, which every server process honours. This release only fills and
-compares the corpus kind: no state serves a corpus listing. The full kind stops reusing listings in
-`off`.
+compares the corpus kind: no read takes it, and no state serves a corpus listing. A store-mode corpus
+read only notes that it ran (`corpus_read_ran`), which may start the comparing child. The full kind
+stops reusing listings in `off`.
 
 A process becomes a server process for a vault through `serve`, which the service's activation
-calls. Every other process, a CLI command among them, gets no corpus reader and walks as before.
+calls. Every other process, a CLI command among them, notes no read and walks as before.
 """
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import hashlib
 import json
@@ -56,6 +58,9 @@ _CENSUS_LIMIT = 8
 #: The setting that caps one vault's corpus entries: its folders plus their kept entries.
 MAX_ENTRIES_SETTING = "EVERMATTER_LISTING_CACHE_MAX_ENTRIES"
 _DEFAULT_MAX_ENTRIES = 50_000
+#: The highest cap that the setting can ask for, ten times the default: each server process holds up to eight
+#: vaults' maps in memory, so a mistyped setting must not let them grow without bound.
+_MAX_ENTRIES_LIMIT = 500_000
 
 _Stamp = tuple[int, int, int, int]
 
@@ -243,14 +248,20 @@ class _Guard:
     whole_outcome: str | None = None
     #: The lease's end on the monotonic clock: one reconcile interval after a whole comparison found no mismatch.
     lease_until: float | None = None
-    #: When, on the monotonic clock, the cache turned `on` or a whole comparison last ended: a comparing read in a
-    #: child is due one reconcile interval after it.
+    #: When, on the monotonic clock, the cache turned `on` or a whole comparison last ended (`_child_due`).
     compared_at: float | None = None
-    hits: int | None = None
-    misses: int | None = None
-    #: Whether a corpus read ran since the last comparison, so a comparing read in a child is worth its listing.
-    read_since_compare: bool = False
+    #: When, on the monotonic clock, a sweep comparison last started or ended (`_child_due`).
+    swept_at: float | None = None
+    #: The store-mode corpus reads that this process noted (`corpus_read_ran`).
+    corpus_reads: int = 0
     child_running: bool = False
+    #: When, on the monotonic clock, the last comparing child ended, whatever its outcome (`_child_due`).
+    child_ended_at: float | None = None
+    #: The last comparing child's end, as wall-clock seconds, and its outcome, for status.
+    child: dict | None = None
+    #: A mismatch record that this process found and has not written yet (`_flush_record`).
+    pending_record: dict | None = None
+    record_attempts: int = 0
 
 
 _LOCK = threading.Lock()
@@ -277,7 +288,7 @@ def _max_entries() -> int:
         value = int(os.environ.get(MAX_ENTRIES_SETTING, _DEFAULT_MAX_ENTRIES))
     except ValueError:
         return _DEFAULT_MAX_ENTRIES
-    return value if value > 0 else _DEFAULT_MAX_ENTRIES
+    return min(value, _MAX_ENTRIES_LIMIT) if value > 0 else _DEFAULT_MAX_ENTRIES
 
 
 def _entries(key: str) -> _VaultEntries:
@@ -331,58 +342,31 @@ def _mismatched(held: CorpusEntry | None, first: _Stamp, last: _Stamp, digest: b
     )
 
 
-class CorpusRead:
-    """One pass of a corpus read, census walk or sweep over one vault: it fills and compares the corpus kind.
+class SweepComparison:
+    """One store sweep's comparison of its owned listings with the corpus kind, over one vault (design D3).
 
-    The walker asks `owned_folder` before it lists a folder and hands each owned folder's listing to `compare`.
-    `finish` ends the pass; a pass that compared every owned folder that it met, with no mismatch, is a whole
-    comparison and renews the lease. Nothing here writes state on the caller's thread: a state change and the
-    mismatch record go to the guard's background thread.
+    The sweep's owned walk (`ownership.iter_owned`) hands each owned folder's listing to `compare`, which compares
+    it with the held entry and then holds it. `finish` ends the pass; a pass that compared every owned folder that
+    it met, with no mismatch, is a whole comparison and renews the lease. Nothing here writes state on the sweep's
+    thread: a state change and the mismatch record go to the guard's background thread.
     """
 
-    def __init__(self, guard: _Guard, vault_root: Path | str, *, counts: bool) -> None:
+    def __init__(self, guard: _Guard, vault_root: Path | str) -> None:
         from . import kbdir
         from .vault_store import ownership
 
         managed = kbdir.bound()
         self._guard = guard
         self._key = _key(os.fspath(guard.root))
-        self._root = os.fspath(vault_root)
-        self._prefix = os.path.join(self._root, "")
         self._owns = functools.partial(ownership.owns_folder, managed=managed)
         self._is_page = ownership.page_classifier(managed)
         self._ownership = ownership._ownership_key(managed)
         self._top = kbdir.managed_root_key(layout=managed.layout)
         self._cap = _max_entries()
-        self._counts = counts
         self._compared: set[str] = set()
         self._expected: set[str] = set()
         self._broken = False
         self._mismatch: str | None = None
-
-    def owned_folder(self, directory: str) -> str | None:
-        """The vault-relative path of `directory` when the store owns it, else None. No I/O."""
-        if directory == self._root:
-            rel = ""
-        elif directory.startswith(self._prefix):
-            rel = directory[len(self._prefix):].replace(os.sep, "/")
-        else:
-            return None
-        return rel if self._owns(rel) else None
-
-    def fresh(self, rel: str, info: os.stat_result) -> CorpusEntry | None:
-        """The held entry of an owned folder when `info`, its fresh `lstat`, still vouches for it (design D1).
-
-        The key is unchanged, the entry is not racy, it was filled under this read's ownership key, the folder
-        has an inode, and its device is the one that the probe passed on. No read serves it in this release.
-        """
-        with _LOCK:
-            held = _CORPUS.get(self._key, _VaultEntries()).folders.get(rel)
-        if held is None or held.stamp is None or held.ownership != self._ownership:
-            return None
-        if info.st_ino == 0 or info.st_dev != self._guard.probed_device or _stamp_of(info) != held.stamp:
-            return None
-        return held
 
     def compare(
         self, directory: str, rel: str, before: os.stat_result, items: list[os.DirEntry], anchor: bool = False,
@@ -407,7 +391,7 @@ class CorpusRead:
             below = f"{rel}/{name}" if rel else name
             if kind is None:
                 # A page is dropped unstatted by every corpus walk, and a plain non-Markdown file is never yielded.
-                if os.path.splitext(name)[1].casefold() != ".md" or self._is_page(below):
+                if not vault.is_markdown_name(name) or self._is_page(below):
                     continue
                 kind = Kind.MARKDOWN
             elif kind is Kind.FOLDER and self._owns(below):
@@ -428,9 +412,6 @@ class CorpusRead:
             entries.put(rel, entry, self._cap, time.time())
             self._compared.add(rel)
             self._expected.update(owned_below)
-            if self._counts:
-                guard.hits = guard.hits or 0
-                guard.misses = (guard.misses or 0) + 1
         if rel == self._top and guard.probed_device not in (None, last[0]):
             _background(_device_moved, guard, last[0])
         if mismatch:
@@ -439,6 +420,7 @@ class CorpusRead:
 
     def finish(self) -> None:
         """End the pass: a whole comparison with no mismatch renews the lease on the background thread."""
+        _swept(self._guard)
         whole = (
             not self._broken
             and self._mismatch is None
@@ -450,7 +432,7 @@ class CorpusRead:
 
 
 def serve(vault_root: Path) -> None:
-    """Make this process a server process for the vault: its corpus reads fill and compare the corpus kind.
+    """Make this process a server process for the vault: its store sweeps fill and compare the corpus kind.
 
     The probe runs on the guard's background thread, off the request path; reads meanwhile see `unproven`.
     """
@@ -464,38 +446,84 @@ def serve(vault_root: Path) -> None:
     _background(_probe, guard)
 
 
-def corpus_reader(vault_root: Path | str) -> CorpusRead | None:
-    """The corpus reader for one corpus read or census walk, or None to walk as before.
+def corpus_read_ran(vault_root: Path | str) -> None:
+    """Note that a store-mode corpus read or census walk ran in this process (design D3).
 
-    None outside a server process and in `off`, where a read neither fills nor compares. In `on` with no lease,
-    the read also starts a comparing read in a child process, so the lease follows the vault with no watcher.
+    The read takes no listing cache in this release: it neither fills nor compares. In `on`, when no comparison
+    ran within one reconcile interval, it starts a comparing read in a child process, so the lease follows a vault
+    that no watcher sweeps. The read's own cost is a counter and a check under the lock; the child runs on its own
+    thread.
     """
     guard = _guard(vault_root)
-    if guard is None or guard.state is State.OFF:
-        return None
-    guard.read_since_compare = True
-    if guard.state is State.ON and not guard.child_running and _comparison_due(guard):
+    if guard is None:
+        return
+    with _LOCK:
+        guard.corpus_reads += 1
+        # One step under the lock: two reads at once start one child.
+        if guard.state is not State.ON or guard.child_running or not _child_due(guard, time.monotonic()):
+            return
         guard.child_running = True
-        _background(_child_comparison, guard)
-    return CorpusRead(guard, vault_root, counts=True)
+    thread = threading.Thread(target=_child_comparison, args=(guard,), name="evermatter-listing-child", daemon=True)
+    with _LOCK:
+        _CHILDREN.add(thread)
+    thread.start()
 
 
-def sweep_comparison(vault_root: Path | str) -> CorpusRead | None:
+def sweep_comparison(vault_root: Path | str) -> SweepComparison | None:
     """The comparison that a store sweep's owned walk feeds (`ownership.iter_owned`), or None outside a server
     process and in `off`."""
     guard = _guard(vault_root)
     if guard is None or guard.state is State.OFF:
         return None
-    return CorpusRead(guard, vault_root, counts=False)
+    _swept(guard)
+    return SweepComparison(guard, vault_root)
+
+
+def fresh(vault_root: Path | str, rel: str, info: os.stat_result) -> CorpusEntry | None:
+    """The serving rule of design D1: the held entry of an owned folder when `info`, its fresh `lstat`, still
+    vouches for it. No read serves it in this release.
+
+    The key is unchanged, the entry is not racy, it was filled under the current ownership key, the folder has an
+    inode, and its device is the one that the probe passed on.
+    """
+    from . import kbdir
+    from .vault_store import ownership
+
+    guard = _guard(vault_root)
+    if guard is None:
+        return None
+    with _LOCK:
+        held = _CORPUS.get(_key(os.fspath(guard.root)), _VaultEntries()).folders.get(rel)
+    if held is None or held.stamp is None or held.ownership != ownership._ownership_key(kbdir.bound()):
+        return None
+    if info.st_ino == 0 or info.st_dev != guard.probed_device or _stamp_of(info) != held.stamp:
+        return None
+    return held
 
 
 def _lease_holds(guard: _Guard) -> bool:
     return guard.lease_until is not None and time.monotonic() < guard.lease_until
 
 
-def _comparison_due(guard: _Guard) -> bool:
-    """Whether one reconcile interval passed with no whole comparison since the cache turned `on`."""
-    return guard.compared_at is None or time.monotonic() - guard.compared_at >= _interval_seconds()
+def _swept(guard: _Guard) -> None:
+    with _LOCK:
+        guard.swept_at = time.monotonic()
+
+
+def _child_due(guard: _Guard, now: float) -> bool:
+    """Whether a comparing child is due; call with `_LOCK` held.
+
+    It is due when no whole comparison ended, no child ended and no sweep compared within one reconcile interval,
+    so at most one child runs per interval, whatever its outcome.
+    """
+    interval = _interval_seconds()
+    if guard.compared_at is not None and now - guard.compared_at < interval:
+        return False
+    if guard.child_ended_at is not None and now - guard.child_ended_at < interval:
+        return False
+    # A watcher waits one interval after its pass's other work ends, so a sweep counts for two: one interval of
+    # slack keeps a child from starting beside the next sweep.
+    return guard.swept_at is None or now - guard.swept_at >= 2 * interval
 
 
 def _interval_seconds() -> float:
@@ -506,6 +534,8 @@ def _interval_seconds() -> float:
 
 _TASKS: queue.Queue = queue.Queue()
 _WORKER: threading.Thread | None = None
+#: The comparing children's threads that may still run, for `settle`.
+_CHILDREN: set[threading.Thread] = set()
 
 
 def _background(task: Callable[..., None], *args: Any) -> None:
@@ -530,11 +560,19 @@ def _work() -> None:
 
 
 def settle(timeout: float = 30.0) -> bool:
-    """Wait until the guard's background thread has run every task submitted so far, or `timeout` seconds pass.
+    """Wait until every comparing child has ended and the guard's background thread has run every task submitted
+    so far, or `timeout` seconds pass.
 
-    True when it has. For a test, and for a caller that reads the state that a task sets.
+    True when it has. For a test, and for a caller that reads the state that a task sets. A record write that waits
+    for its retry is not a task yet (`_flush_record`).
     """
     deadline = time.monotonic() + timeout
+    with _LOCK:
+        children = list(_CHILDREN)
+    for child in children:
+        child.join(max(0.0, deadline - time.monotonic()))
+        if child.is_alive():
+            return False
     with _TASKS.all_tasks_done:
         while _TASKS.unfinished_tasks:
             remaining = deadline - time.monotonic()
@@ -558,8 +596,8 @@ def _probe(guard: _Guard) -> None:
     """The startup probe (design D3): `on` only when the vault's own device moves a folder's key on a change.
 
     The mismatch record blocks every way to `on`: after a passing probe the cache turns `on` only when no record
-    exists, or when the record names another device and this process removes it unchanged. With no probe target
-    the cache stays `unproven`, or turns `off` when a record exists.
+    exists or waits to be written, or when the stored record names another device and this process removes it
+    unchanged. With no probe target the cache stays `unproven`, or turns `off` when a record exists.
     """
     root = guard.root
     try:
@@ -576,11 +614,18 @@ def _probe(guard: _Guard) -> None:
         guard.probe = {"outcome": "passed" if passed else "failed", "at": at, "device": device}
     if passed is False:
         _set_state(guard, State.OFF, "probe failed")
+    elif guard.pending_record is not None:
+        # A mismatch that this process found and could not record yet blocks `on` as the stored record does.
+        _set_state(guard, State.OFF, "mismatch")
     elif record is not None and (passed is None or record.get("device") == device or not _clear_record(root, found)):
         _set_state(guard, State.OFF, "mismatch record")
     elif passed:
         guard.probed_device = device
         _set_state(guard, State.ON)
+
+
+#: A probe folder this old belongs to a process that ended mid-probe: a probe outwaits a few racy windows.
+_STALE_PROBE_SECONDS = 600
 
 
 def _probe_target(root: Path, device: int) -> Path | None:
@@ -599,6 +644,8 @@ def _probe_target(root: Path, device: int) -> Path | None:
 
 def _probe_passes(target: Path) -> bool:
     try:
+        # A folder of a process that ended mid-probe under this process id holds that probe's entries.
+        shutil.rmtree(target, ignore_errors=True)
         target.mkdir(parents=True, exist_ok=True)
         # Wait until the folder's own times are older than the racy window, so a moved time is the probe's.
         for _ in range(3):
@@ -616,11 +663,27 @@ def _probe_passes(target: Path) -> bool:
         return False
     finally:
         shutil.rmtree(target, ignore_errors=True)
+        _remove_stale_probes(target.parent)
     return (
         _stamp_of(before) != _stamp_of(after)
         and after.st_ino != 0
         and abs(time.time_ns() - after.st_mtime_ns) <= _CENSUS_RACY_NS
     )
+
+
+def _remove_stale_probes(probes: Path) -> None:
+    """Remove the probe folders that processes left when they ended mid-probe, then the probes' folder when no
+    probe runs. Another process's running probe keeps its young folder."""
+    try:
+        with os.scandir(probes) as listing:
+            for item in listing:
+                with contextlib.suppress(OSError):
+                    # A running probe moves its folder's modification time when it makes and removes its entry.
+                    if time.time() - item.stat(follow_symlinks=False).st_mtime > _STALE_PROBE_SECONDS:
+                        shutil.rmtree(item.path, ignore_errors=True)
+        probes.rmdir()
+    except OSError:
+        pass
 
 
 def _device_moved(guard: _Guard, device: int) -> None:
@@ -634,7 +697,43 @@ def _device_moved(guard: _Guard, device: int) -> None:
 
 def _mismatch_found(guard: _Guard, rel: str, device: int) -> None:
     _set_state(guard, State.OFF, "mismatch")
-    _write_record(guard.root, {"device": device, "at": _iso(time.time()), "folder": rel})
+    with _LOCK:
+        if guard.pending_record is None:
+            guard.pending_record = {"device": device, "at": _iso(time.time()), "folder": rel}
+            guard.record_attempts = 0
+    _flush_record(guard)
+
+
+#: The first wait before a mismatch record's write is retried, and the longest one.
+_RECORD_RETRY_FIRST_SECONDS = 1.0
+_RECORD_RETRY_MAX_SECONDS = 300.0
+
+
+def _flush_record(guard: _Guard) -> None:
+    """Write the guard's pending mismatch record; on failure, retry it on the guard thread with back-off until it
+    is written. A store busy with a writer refuses the write (`projector.BoundaryBusy`), and a record that is never
+    written would let the next process turn `on`."""
+    with _LOCK:
+        record = guard.pending_record
+        # A guard that this process no longer holds (`clear`, or evicted) has no process left to protect.
+        current = _GUARDS.get(_key(os.fspath(guard.root))) is guard
+    if record is None or not current:
+        return
+    try:
+        _write_record(guard.root, record)
+    except Exception:  # noqa: BLE001 - every failed write is retried; the record keeps blocking `on` meanwhile
+        with _LOCK:
+            guard.record_attempts += 1
+            delay = min(_RECORD_RETRY_MAX_SECONDS, _RECORD_RETRY_FIRST_SECONDS * 2 ** (guard.record_attempts - 1))
+        log.warning("listing cache: the mismatch record waits %.0f s for its next write", delay, exc_info=True)
+        retry = threading.Timer(delay, _background, (_flush_record, guard))
+        retry.daemon = True
+        retry.start()
+        return
+    with _LOCK:
+        if guard.pending_record is record:
+            guard.pending_record = None
+            guard.record_attempts = 0
 
 
 def _whole_compared(guard: _Guard) -> None:
@@ -646,7 +745,6 @@ def _whole_compared(guard: _Guard) -> None:
     with _LOCK:
         guard.whole_at, guard.whole_outcome = time.time(), "no mismatch"
         guard.compared_at = time.monotonic()
-        guard.read_since_compare = False
         # A whole comparison never turns the cache on: only the probe does. It renews the lease of an `on` cache.
         if guard.state is State.ON:
             guard.lease_until = guard.compared_at + _interval_seconds()
@@ -705,17 +803,13 @@ def _clear_record(root: Path, stored: str | None) -> bool:
     return bool(removed and removed[0])
 
 
-def _cross_process_key() -> dict:
-    """The parts of `ownership._ownership_key()` that a fresh interpreter reproduces: no object identity."""
-    from . import __version__, kbdir
+def _cross_process_key() -> list:
+    """What a child's report must match: the ownership key's parts that a fresh interpreter reproduces, and the
+    release, which fixes the parts that it cannot."""
+    from . import __version__
+    from .vault_store import ownership
 
-    managed = kbdir.bound()
-    return {
-        "layout": managed.layout.value,
-        "unmanaged": sorted(managed.unmanaged),
-        "managed_root": kbdir.managed_root_rel(),
-        "release": __version__,
-    }
+    return [ownership.portable_ownership_key(), __version__]
 
 
 #: The child's whole program: the comparing read lives in `child_report`, which the child prints as JSON.
@@ -723,25 +817,30 @@ _CHILD = "import sys; from evermatter import listing_cache; listing_cache.child_
 
 
 def _child_comparison(guard: _Guard) -> None:
-    """A comparing read in a child process (design D3), so the server process runs no reconcile walk."""
+    """A comparing read in a child process (design D3), so the server process runs no reconcile walk. It runs on
+    its own thread, and hands its report to the guard's background thread."""
+    report = None
     try:
-        if guard.state is not State.ON or not guard.read_since_compare:
-            return
         done = subprocess.run(
             [sys.executable, "-c", _CHILD, os.fspath(guard.root)],
             capture_output=True, text=True, timeout=max(60.0, _interval_seconds()), check=False,
         )
         lines = done.stdout.strip().splitlines()
-        report = json.loads(lines[-1]) if done.returncode == 0 and lines else None
+        if done.returncode == 0 and lines:
+            report = json.loads(lines[-1])
+        else:
+            log.warning("listing cache: the comparing read ended with code %s", done.returncode)
     except (OSError, subprocess.SubprocessError, ValueError):
         log.warning("listing cache: the comparing read failed", exc_info=True)
-        return
     finally:
-        guard.child_running = False
-    if report is None:
-        log.warning("listing cache: the comparing read ended with code %s", done.returncode)
-        return
-    compare_report(guard, report)
+        with _LOCK:
+            guard.child_running = False
+            guard.child_ended_at = time.monotonic()
+            if report is None:
+                guard.child = {"ended_at": time.time(), "outcome": "failed"}
+            _CHILDREN.discard(threading.current_thread())
+    if report is not None:
+        _background(compare_report, guard, report)
 
 
 def compare_report(guard: _Guard, report: dict) -> None:
@@ -750,9 +849,14 @@ def compare_report(guard: _Guard, report: dict) -> None:
     from . import kbdir
     from .vault_store import ownership
 
+    outcome = _compared_report(guard, report, ownership._ownership_key(kbdir.bound()))
+    with _LOCK:
+        guard.child = {"ended_at": time.time(), "outcome": outcome}
+
+
+def _compared_report(guard: _Guard, report: dict, current: tuple) -> str:
     if report.get("ownership") != _cross_process_key():
-        return
-    current = ownership._ownership_key(kbdir.bound())
+        return "another layout or release"
     racy_after = time.time_ns() - _CENSUS_RACY_NS
     key = _key(os.fspath(guard.root))
     for rel, first, last, digest in report["folders"]:
@@ -762,9 +866,11 @@ def compare_report(guard: _Guard, report: dict) -> None:
             continue
         if _mismatched(held, tuple(first), tuple(last), bytes.fromhex(digest), racy_after):
             _mismatch_found(guard, rel, last[0])
-            return
-    if report.get("whole"):
-        _whole_compared(guard)
+            return "mismatch"
+    if not report.get("whole"):
+        return "not whole"
+    _whole_compared(guard)
+    return "no mismatch"
 
 
 def child_report(vault_root: Path) -> dict:
@@ -810,6 +916,8 @@ def _iso(seconds: float) -> str:
 _UNKNOWN = "unknown"
 #: What a process that serves no corpus read says of its own reads.
 _NO_CACHE = "This process's reads take no listing cache. Each server process reports its own cache state."
+#: What a server process says of its hits and misses while no read takes the cache.
+_NOT_COUNTED = "not counted: no read takes the listing cache in this release"
 
 
 def status(vault_root: Path, record: dict | str | None) -> dict:
@@ -834,16 +942,18 @@ def status(vault_root: Path, record: dict | str | None) -> dict:
             lease: dict | str = {"until": _iso(until), "holds": _lease_holds(guard)}
         else:
             lease = _UNKNOWN if whole is None else "none"
-        counts = (guard.hits, guard.misses)
+        child = None if guard.child is None else {"ended_at": _iso(guard.child["ended_at"]), "outcome": guard.child["outcome"]}
+        reads, pending = guard.corpus_reads, guard.pending_record
     return {
         "process": "server",
         "state": guard.state.value,
         "reason": guard.reason,
         "state_changed_at": _iso(guard.changed_at),
-        # This release fills and compares the cache; no state serves a corpus listing.
+        # This release fills and compares the cache from sweeps and comparing children; no read takes it.
         "serves_corpus_reads": False,
         "probe": guard.probe or _UNKNOWN,
         "last_whole_comparison": whole or _UNKNOWN,
+        "last_comparing_child": child or _UNKNOWN,
         "lease": lease,
         "folders_held": _UNKNOWN if held is None else held[0],
         "entries_held": _UNKNOWN if held is None else held[1],
@@ -851,9 +961,11 @@ def status(vault_root: Path, record: dict | str | None) -> dict:
             {"state": "cap reached", "limit": _max_entries(), "reached_at": _iso(cap_at)}
             if cap_at is not None else {"state": "not reached", "limit": _max_entries()}
         ),
-        "hits": _UNKNOWN if counts[0] is None else counts[0],
-        "misses": _UNKNOWN if counts[1] is None else counts[1],
+        "corpus_reads": reads,
+        "hits": _NOT_COUNTED,
+        "misses": _NOT_COUNTED,
         "mismatch_record": shown,
+        "pending_mismatch_record": "none" if pending is None else pending,
         "as_of": _iso(now),
     }
 

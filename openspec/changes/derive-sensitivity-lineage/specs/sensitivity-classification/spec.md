@@ -39,12 +39,17 @@ A row without classes SHALL omit the report. A result SHALL NOT report a restric
 
 ### Requirement: Only the owner removes a class label under a class policy
 
-Under a policy that holds a class scope, only the owner principal SHALL remove an own class from a stored page, a Records row or a collection's class floor. The write boundary SHALL compare the stored own classes with the proposed bytes and SHALL refuse a removal by any other caller, naming the class and the owner. With no class scope in the policy, any writer MAY remove a label.
+Under a policy that holds a class scope, only the unrestricted owner SHALL remove an own class from a stored page, a Records row or a collection's class floor. An owner connector whose deny list withholds a class from it is restricted, and the store SHALL treat it as any other caller. The write boundary SHALL compare the stored own classes with the proposed bytes and SHALL refuse a removal by any other caller, naming the class and the owner. With no class scope in the policy, any writer MAY remove a label.
 
 #### Scenario: A connector cannot declassify a page
 
 - **WHEN** under a class policy a non-owner write drops `health` from a page's `sensitivity` field
 - **THEN** the write is refused, and the error names `health` and says that the owner must remove it
+
+#### Scenario: A fenced owner connector cannot declassify a page
+
+- **WHEN** under a class policy an owner connector whose deny list withholds a class scope drops `health` from a page's `sensitivity` field
+- **THEN** the write is refused with the same code as any other caller's removal
 
 #### Scenario: The owner removes a label
 
@@ -58,13 +63,14 @@ Under a policy that holds a class scope, only the owner principal SHALL remove a
 
 ### Requirement: Only the owner or the owner's exact approval changes the claim rules under a class policy
 
-Under a class policy, the store SHALL admit a relation registry save that alters the claim-rules digest only from the owner, or from a delegate under the owner's exact approval of its bytes, which the save spends. The store SHALL refuse any other caller, including a delegate with a grant, with the label-removal code. With no class scope, the registry's own rules apply.
+Under a class policy, the store SHALL admit a relation registry save that alters the claim-rules digest only from the unrestricted owner, or from a delegate under the owner's exact approval of its bytes, which the save spends. The store SHALL refuse any other caller, including a delegate with a grant and an owner connector whose deny list withholds a class from it, with the label-removal code. With no class scope, the registry's own rules apply.
 
 #### Scenario: A connector cannot change which relations carry a class
 
 - **WHEN** under a class policy a non-owner save of the relation registry changes the claim-rules digest, such as an alias for an inheriting relation, an extension under one, or a field bound to one
 - **THEN** the save is refused with the same code as a label removal, and the claim rules stay unchanged
-- **AND** the owner's save of the same change applies
+- **AND** an owner connector whose deny list withholds a class scope is refused the same way
+- **AND** the unrestricted owner's save of the same change applies
 
 #### Scenario: A vocabulary grant does not cover a claim-rule change
 

@@ -2118,6 +2118,12 @@ def _move_file_local(
                             after_corpus=preflight.after_corpus,
                             writes=tuple(catalog_writes),
                             semantic_states=graph_states,
+                            # The preflight moves only the note; the original leaves its old path too.
+                            removed_paths=(
+                                ()
+                                if original_text is None or paired_binary is None
+                                else (paired_binary[0],)
+                            ),
                         )
 
                     return catalog_publication.prepare_catalog_membership_batch(

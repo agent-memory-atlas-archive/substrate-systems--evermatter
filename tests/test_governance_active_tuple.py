@@ -6821,11 +6821,25 @@ def test_v4_move_refuses_paired_artifact_until_companion_publication_exists(
     assert custody.control.activation_epoch == 1
 
 
+@pytest.mark.parametrize(
+    ("diary_link", "update_wikilinks", "diary_target"),
+    [
+        # Rewritten to the new path, a bare-name link keeps its edge to the moved original.
+        ("rain", True, "Knowledge Base/Evidence/garden/orchard/rain.md"),
+        # A kept link to the original's old path no longer refuses the move. The graph reads no page's
+        # lineage, so it holds no edge for that link, as for any kept link to a moved page.
+        ("Knowledge Base/Evidence/garden/logs/rain", False, None),
+    ],
+)
 def test_v4_move_publishes_a_markdown_original_with_its_note(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    diary_link: str,
+    update_wikilinks: bool,
+    diary_target: str | None,
 ) -> None:
-    """Defect: the catalog had no exact predecessor for a Markdown original, so every capture move refused."""
+    """Defect: the catalog had no exact predecessor for a Markdown original, so every capture move refused;
+    then the graph kept the original's old path, so a link to it refused the move or lost its edge."""
     now = int(time.time())
     monkeypatch.setenv(
         "EVERMATTER_WRITER_LEASE_STATE_DIR", str(tmp_path / "writer-state")
@@ -6845,16 +6859,22 @@ def test_v4_move_publishes_a_markdown_original_with_its_note(
         f"binary_sha256: {hashlib.sha256(original.encode()).hexdigest()}\n"
         f"binary_size: {len(original.encode())}\n---\n\nA rain log.\n"
     )
-    for existing, content in ((old_original, original), (old_note, note), (target_page, target_source)):
+    diary = "Knowledge Base/Notes/diary.md"
+    diary_source = f"---\ntitle: Diary\nstatus: draft\n---\n\nSee [[{diary_link}]].\n"
+    pages = ((old_original, original), (old_note, note), (target_page, target_source), (diary, diary_source))
+    for existing, content in pages:
         target = vault / existing
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
     _write_workspace(vault, _documents(ceiling=6))
     migration = _migrate_with_projection_items(
         vault,
-        items=((old_original, original), (old_note, note), (target_page, target_source)),
+        items=pages,
         ceiling=6,
-        graph_edges=(projected_graph.ProjectionGraphEdge(old_original, target_page, "links_to"),),
+        graph_edges=(
+            projected_graph.ProjectionGraphEdge(old_original, target_page, "links_to"),
+            projected_graph.ProjectionGraphEdge(diary, old_original, "links_to"),
+        ),
         now=now,
     )
     _configure_custody(
@@ -6870,6 +6890,7 @@ def test_v4_move_publishes_a_markdown_original_with_its_note(
             vault,
             old_path=old_original,
             new_path=new_original,
+            update_wikilinks=update_wikilinks,
             today=dt.date(2026, 8, 25),
         )
 
@@ -6915,8 +6936,10 @@ def test_v4_move_publishes_a_markdown_original_with_its_note(
         ),
         expected_rows_digest=graph_root.rows_digest,
     )
-    sources = {edge.source_item_identity for row in graph_rows for edge in row.edges}
-    assert new_original in sources and old_original not in sources
+    edges = {(edge.source_item_identity, edge.target_item_identity) for row in graph_rows for edge in row.edges}
+    assert (new_original, target_page) in edges
+    assert diary_target is None or (diary, diary_target) in edges
+    assert not any(old_original in edge for edge in edges)
 
 
 def test_v4_move_does_not_undo_bytes_after_catalog_outcome_becomes_uncertain(

@@ -239,12 +239,19 @@ def replacements_for_semantic_transition(
     writes: tuple[vault.PlannedWrite, ...],
     semantic_states: Mapping[str, semantic_contract.SemanticPageState] | None = None,
     language_registry: semantic_language_registry.SemanticLanguageRegistry | None = None,
+    removed_paths: tuple[str, ...] = (),
 ) -> tuple[catalog_publication.GraphMeasurementReplacement, ...]:
-    """Build replacements from exact detached before/after semantic corpora."""
+    """Build replacements from exact detached before/after semantic corpora.
+
+    `removed_paths` leave the after corpus before `writes` overlay it: a page that a transition moves
+    beside its own, such as a capture's Markdown original, must not stay a link target at its old path.
+    """
 
     root = Path(vault_root)
     if before_corpus.vault_root != root or after_corpus.vault_root != root:
         raise GraphProducerError("graph producer corpus belongs to another vault")
+    if removed_paths:
+        after_corpus = _without_pages(after_corpus, frozenset(removed_paths))
     if (
         before_corpus.registry.core_version,
         before_corpus.registry.extension_hash,
@@ -261,6 +268,20 @@ def replacements_for_semantic_transition(
         language_registry=language_registry,
     )
     return _replacements_between(before_corpus, target_corpus)
+
+
+def _without_pages(
+    corpus: semantic_contract.SemanticCorpusContext, removed: frozenset[str]
+) -> semantic_contract.SemanticCorpusContext:
+    """The corpus without the pages at `removed`, and without their identity census entries."""
+    return semantic_contract.SemanticCorpusContext.from_states(
+        corpus.vault_root,
+        (state for path, state in corpus.pages.items() if path not in removed),
+        registry=corpus.registry,
+        identity_census=semantic_contract.StableIdentityCensus(
+            tuple(entry for entry in corpus.identity_census.entries if entry.path not in removed)
+        ),
+    )
 
 
 def replacements_for_removed_markdown(
@@ -283,23 +304,7 @@ def replacements_for_removed_markdown(
         or len(set(removed_paths)) != len(removed_paths)
     ):
         raise GraphProducerError("graph producer removals do not bind the source corpus")
-    removed = frozenset(removed_paths)
-    after_corpus = semantic_contract.SemanticCorpusContext.from_states(
-        root,
-        (
-            state
-            for path, state in before_corpus.pages.items()
-            if path not in removed
-        ),
-        registry=before_corpus.registry,
-        identity_census=semantic_contract.StableIdentityCensus(
-            tuple(
-                entry
-                for entry in before_corpus.identity_census.entries
-                if entry.path not in removed
-            )
-        ),
-    )
+    after_corpus = _without_pages(before_corpus, frozenset(removed_paths))
     target_corpus = _planned_overlay(
         root,
         base_corpus=after_corpus,

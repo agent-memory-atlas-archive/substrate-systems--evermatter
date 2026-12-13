@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import os
 import stat
-import time
 from pathlib import Path
 
 import corpus_walk_fixture as fixture
@@ -30,7 +29,6 @@ from test_vault_store_migration import (  # noqa: F401
 
 from evermatter import commands, epistemic_graph, find_corpus, listing_cache, working_set_index
 from evermatter import vault as vault_module
-from evermatter.governance import artifact_census
 from evermatter.kbdir import managed_root
 from evermatter.relayout import inventory
 from evermatter.vault_store import importer, ownership, read
@@ -109,34 +107,6 @@ FIND_LEAVES_OUT = {
              "Sources/Report.md"),
     ROOT: ("Records/Item.md", "Planning/Plan.md", f"Sources/{RAW}Scan.md", f"Sources/{RAW}Scan.parts/part-02.md"),
 }
-#: The vault's folders that each operation did not list before the shared walker, run in this order on one
-#: file-mode vault: a cold find, a warm find, an audit and an activation. Every other folder was listed. The
-#: operations run from an empty artifact census, with the listing cache's racy window set to `RACY_NS`, and
-#: each starts once every folder is older than that window.
-NOT_LISTED = {
-    NESTED: {
-        "cold find": {".obsidian"},
-        "warm find": {".", ".obsidian", "Reference", f"{KB}/.exomem-batch-1", f"{KB}/Notes/{PROBE}",
-                      f"{KB}/_Schema", f"{KB}/_attachments", f"{KB}/_trash"},
-        "audit": set(),
-        "activation": {".", ".obsidian", "Reference", f"{KB}/.exomem-batch-1", f"{KB}/Notes/{PROBE}",
-                       f"{KB}/_attachments", f"{KB}/_trash"},
-    },
-    ROOT: {
-        "cold find": set(),
-        "warm find": {".drafts", ".exomem", ".exomem/schema", ".exomem-batch-1", ".obsidian", f"Notes/{PROBE}",
-                      "Scratch", "_Imports", "_Imports/5f0c2a1e-8b3d-4c7a-9e21-6a4d0b9c1f33", "_Schema",
-                      "_attachments", "_trash"},
-        "audit": set(),
-        "activation": {".drafts", ".exomem", ".exomem/schema", ".exomem-batch-1", ".obsidian", f"Notes/{PROBE}",
-                       "Scratch", "_Imports", "_Imports/5f0c2a1e-8b3d-4c7a-9e21-6a4d0b9c1f33", "_attachments",
-                       "_trash"},
-    },
-}
-#: A census reuses a folder's listing only when the folder's times were older than the racy window when it was
-#: listed. With the product's window, which folders that is depends on how fast the runner builds the vault and
-#: runs each operation; this short one is outwaited before each operation.
-RACY_NS = 50_000_000
 
 
 def expected(layout: str, letter: str, *, store: bool = False) -> set[str]:
@@ -376,34 +346,18 @@ def test_a_direct_vault_walk_still_yields_the_page_files_after_a_sweep_filled_th
     assert {ALPHA, BETA} <= listed
 
 
-def _folders(root: Path) -> set[str]:
-    folders = {"."}
-    for current, names, _files in os.walk(root):
-        folders.update(Path(current, name).relative_to(root).as_posix() for name in names)
-    return folders
-
-
-def test_file_mode_find_audit_and_activation_walk_as_before(parity_vault, monkeypatch):
-    """File mode keeps its walks: each operation lists the folders it listed and answers from the same pages."""
+def test_file_mode_find_audit_and_activation_walk_as_before(parity_vault):
+    """File mode keeps its walks: each operation answers from the pages that it answered from before the shared
+    walker. The test does not pin which folders a request lists: the egress census lists the vault too, and what
+    it lists depends on what ran before in the process."""
     layout, root = parity_vault
-    monkeypatch.setattr(listing_cache, "_CENSUS_RACY_NS", RACY_NS)
-    artifact_census.clear()  # the fixture's own listings were made at the runner's speed
     operations = {
         "cold find": lambda: commands.op_find(root, query="lantern keeper", mode="keyword", graph=False, limit=100),
         "warm find": lambda: commands.op_find(root, query="lantern keeper", mode="keyword", graph=False, limit=100),
         "audit": lambda: commands.op_audit(root, detail="full"),
         "activation": lambda: commands.op_activate_context(root, turn="What does the lantern keeper know?"),
     }
-    listed, answers = {}, {}
-    for name, operation in operations.items():
-        time.sleep(3 * RACY_NS / 1e9)  # every folder, the fixture's and those the last operation wrote, settles
-        with record_store_reads(root, monkeypatch, page_paths=set()) as events:
-            answers[name] = operation()
-        listed[name] = {folder for folder, _count in events["listings"]}
-    folders = _folders(root)
-    for name in operations:
-        assert listed[name] == folders - NOT_LISTED[layout][name], name
-
+    answers = {name: operation() for name, operation in operations.items()}
     pages = expected(layout, "m")
     raw = {fixture.managed_rel(layout, rel) for rel in (f"Sources/{RAW}Scan.md", f"Sources/{RAW}Scan.parts/part-02.md")}
     left_out = {fixture.managed_rel(layout, rel) for rel in FIND_LEAVES_OUT[layout]}

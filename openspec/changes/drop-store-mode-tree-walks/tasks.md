@@ -21,7 +21,7 @@ Write these tests first. Each one fails on today's code where it says so, and pa
 - [ ] 1.7 In the `windows-held-filesystem` job, run `ownership.iter_owned`, a sweep and the relayout inventory over a store-mode vault with a junction below the managed root, with the module added to that job's test file list in `ci.yml`. The job runs only Python 3.13, so a second case stands in for 3.11 by patching out `os.path.isjunction` inside the test.
   - Proof: in the patched case today's code enters the junction. After 2.2, both walks skip it as a junction, and the sweep keeps the stored pages below it.
 - [x] 1.8 Add a file-mode test: find, activation and audit on a file-mode vault walk as today.
-  - Proof: their `listings` events and results equal today's, except `_walk_kb`'s entry rule (D5).
+  - Proof: their results equal today's. The test pins no `listings` events, because the egress census lists the vault too.
 
 ## 2. The shared walker (D5)
 

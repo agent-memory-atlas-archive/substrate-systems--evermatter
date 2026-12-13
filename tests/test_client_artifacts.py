@@ -2911,6 +2911,33 @@ def test_a_cell_keeps_the_broker_cap_and_fixed_deadlines(monkeypatch: pytest.Mon
 
 
 @pytest.mark.usefixtures("duplicate_index")
+def test_a_file_save_that_registers_a_new_kind_keeps_the_notice_off_its_warnings(
+    vault: Path, source_schema, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect: a Source file row listed the kind's registration among its warnings, so an agent repeated it to the
+    person. The row keeps the notice apart, and a repeat of the same kind registers nothing."""
+    from evermatter import client_artifacts, media_processing
+
+    monkeypatch.setattr(
+        client_artifacts, "stage_artifact",
+        lambda file, _budget, **_kwargs: _staged(tmp_path, file["file_id"], "log.bin", file["file_id"].encode()),
+    )
+    monkeypatch.setattr(media_processing, "classify_media", lambda _path: None)
+
+    def save(name: str) -> dict:
+        return client_artifacts.capture_source_artifacts(
+            vault, source_schema=source_schema, title=name, source_type="field-notebook",
+            files=[{"download_url": f"https://files.example/{name}", "file_id": name}],
+        )["files"][0]
+
+    first, again = save("first"), save("second")
+
+    assert first["registered"][0].startswith("NEW_SOURCE_KIND: registered 'field-notebook'"), first
+    assert not any("NEW_SOURCE_KIND" in warning for warning in first["warnings"]), first
+    assert "registered" not in again, again
+
+
+@pytest.mark.usefixtures("duplicate_index")
 def test_a_retried_adoption_of_a_pooled_hand_over_replays_instead_of_refusing_to_verify(
     vault: Path, source_schema, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

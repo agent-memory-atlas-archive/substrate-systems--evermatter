@@ -153,3 +153,37 @@ def test_published_capture_reuses_identical_text_and_names_what_it_did_not_apply
     assert identified["id"] not in (first["id"], other_text["id"])
     assert page.read_bytes() == stored
     assert len(stored_sources() - seeded) == 3
+
+
+@pytest.mark.usefixtures("duplicate_index")
+def test_a_capture_that_registers_a_new_kind_keeps_the_notice_out_of_the_default_reply(upload_env, monkeypatch):
+    """Defect: the registration was a warning, so an agent repeated it to the person with advice to edit a schema file
+    they never asked about. The default reply keeps the receipt; the notice is in the diagnostics of the full one."""
+    vault, who, *_ = upload_env
+    monkeypatch.setattr(server, "load_dotenv", lambda *args, **kwargs: None)
+    mcp = server.build_server(require_auth=False)
+
+    def capture(**arguments):
+        with principal.request_scope(who):
+            result = asyncio.run(mcp.call_tool("capture_source", arguments, run_middleware=False))
+        payload = result.structured_content or json.loads(result.content[0].text)
+        return payload.get("result", payload)
+
+    plain = capture(source_kind="field-notebook", title="Hedgerow log", content="Wrens in the hedge.")
+    full = capture(source_kind="field-log", title="Hedgerow log two", content="Robins in the hedge.",
+                   response_detail="full")
+
+    assert "NEW_" not in json.dumps(plain) and "_Schema/" not in json.dumps(plain)
+    assert plain["vocabulary_receipt"] and "warnings" not in plain
+    assert full["diagnostics"]["source"]["registered"][0].startswith("NEW_SOURCE_KIND: registered 'field-log'")
+
+    # A correction into another new kind answers the same way: the receipt, and no notice for the person to repeat.
+    with principal.request_scope(who):
+        moved = asyncio.run(mcp.call_tool("manage_memory", {
+            "operation": "files.reclassify",
+            "arguments": {"path": plain["cite_as"][0], "source_kind": "field-diary", "reason": "It is a diary."},
+        }))
+    reply = moved.structured_content or json.loads(moved.content[0].text)
+    reply = reply.get("result", reply)
+    assert reply["vocabulary_receipt"] and "NEW_" not in json.dumps(reply), reply
+

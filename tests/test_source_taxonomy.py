@@ -232,13 +232,16 @@ def test_a_near_miss_domain_warns_instead_of_refusing(
     assert any("health" in warning for warning in result.warnings)
 
 
-def test_registration_is_always_reported(
+def test_registration_is_always_reported_but_never_as_a_warning(
     vault: Path, source_schema: schema_module.SourceSchema
 ) -> None:
+    """A registration warning was repeated to the person, with advice to edit a schema file they never asked about."""
     result = _capture(
         vault, source_schema, source_type="field-notebook", title="Quiet new kind"
     )
-    assert any("NEW_SOURCE_KIND" in warning for warning in result.warnings)
+    assert any("NEW_SOURCE_KIND" in notice for notice in result.registered)
+    assert not any("NEW_SOURCE_KIND" in warning for warning in result.warnings)
+    assert result.as_dict()["registered"] == result.registered
 
 
 # ---------------------------------------------------------------------------

@@ -201,7 +201,7 @@ def test_a_spent_quota_answers_failed_and_turns_the_alert_gauge_on(
     response = _acquire(broker, gateway.grant(url), url)
 
     assert response.status_code == 502 and response.json()["cause"] == "quota_spent"
-    assert "exomem_artifact_broker_captions_quota_spent 1" in broker.acquisition.metrics().decode()
+    assert "evermatter_artifact_broker_captions_quota_spent 1" in broker.acquisition.metrics().decode()
 
 
 def test_the_key_reaches_the_vendor_and_nowhere_else(broker, gateway, origin, captions, caplog):

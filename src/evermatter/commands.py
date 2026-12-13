@@ -7694,6 +7694,17 @@ def _abstention_reason(packet: dict) -> str:
     return str(abstention.get("reason") or "")
 
 
+def _in_emitted_scheme(reply: Any) -> Any:
+    """`reply` with every reference in the scheme this release emits, and its own type.
+
+    The catalogue keeps each page's reference in the scheme it was indexed under, and a reader takes either;
+    a reply shows the scheme that `search_memory` emits. A `dict` subclass stays one: the release filter reads
+    the `InferredPacket` marker after the op returns, and `emitted_values` rebuilds a mapping as a plain `dict`.
+    """
+    converted = context_refs.emitted_values(reply)
+    return converted if type(reply) is dict or not isinstance(reply, dict) else type(reply)(converted)
+
+
 def op_activate_context(
     vault_root: Path,
     turn: str = "",
@@ -8010,6 +8021,7 @@ def op_activate_context(
                     from . import recall_summary
 
                     recall_summary.attach(packet, empty_turn=not str(turn or "").strip())
+                    packet = _in_emitted_scheme(packet)
                     if "map" in packet and isinstance(packet.get("budget"), dict):
                         packet["budget"]["serialized_chars"] = context_views_module.serialized_chars(packet)
                     return packet
@@ -9305,9 +9317,9 @@ def read_memory_stored(
                 "INVALID_VIEW_READ_OPTIONS: a derived view cannot be combined with "
                 "unit_ref, frontmatter_only, include_history, links, include_raw, or offset"
             )
-        return _with_registry_lag(vault_root, context_views_module.read_view(
+        return _with_registry_lag(vault_root, _in_emitted_scheme(context_views_module.read_view(
             vault_root, path, continuation=continuation, purpose=purpose
-        ))
+        )))
     # `purpose` is a per-call leaf parameter, not a surface property: layer it
     # onto the bound principal so the release decisions taken inside `op_get`
     # (which has no `purpose` parameter of its own) see the declared purpose.

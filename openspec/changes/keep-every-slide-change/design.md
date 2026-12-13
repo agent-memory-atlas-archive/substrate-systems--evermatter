@@ -209,11 +209,15 @@ The gate (D7) sets the frame limit that D4 needs. D1 to D3 and D8 need no gate, 
 - The ordinary set's frames per minute and the CPU per video hour are reported, not gated. The budget formula already bounds frames per minute, and the user note states the cost.
 
 **D8. A keyframe shows the time it names.** This decision needs no gate, so it ships first with D3.
-- Both samplers seek to the keyframe at or before a time, through one helper (`embeddings._keyframe_at`).
+- Every sampler reads a keyframe through one helper, `embeddings._keyframe_at`. It returns the keyframe at or before a time.
 - **Seek.** The helper rounds the time to a whole timestamp. Truncation fails: a keyframe's own time divided by the time base can fall just under its whole timestamp, and the seek then lands on the keyframe before. Scene mode always asks for a keyframe's own time, so a scene could store the picture of the scene before it.
-- **Uniform sampler.** Each frame names its own decoded time, not the sample time. The decoded picture does not change. Samples that land on one keyframe yield one frame, because the picture index holds one row per video and time.
-- **Stored data.** Nothing is re-processed. A stored vector or frame changes only when its video is processed again.
-- `video_frames.get_frames` reads through the same helper. Its frame times belong to `serve-media-moments`.
+- **Slack.** The helper allows 1 ms, because a stored frame names its time in whole milliseconds. D5 rebuilds lost vectors and completes a partial set from those stored times, so the read by a stored time must return the same picture.
+- **Late landing.** A transport stream has no index, and a seek can land on the keyframe after the time. Only then does the helper seek 1 s and then 10 s earlier and walk forward to the last keyframe at or before the time. If none is found, the read skips the frame, as a failed decode does today.
+- **Clock.** Every sampler counts from the start of the video stream, as the player and `serve-media-moments` do. Until now they used raw container time. For a recording that starts at a later timestamp, D1's window would have fallen outside the video.
+- **Uniform sampler.** Each frame names its own decoded time, not the sample time. Samples that land on one keyframe yield one frame, because the picture index holds one row per video and time.
+- **Default installs change.** With scene frames off, a video processed after this change gets the times of its decoded frames. The picture vectors and find results therefore differ from the earlier ones only where the earlier times or pictures were wrong. The delta modifies the requirement that promised byte-identical rows.
+- **Stored data.** Nothing is re-processed by this change. Until D5 ships, processing a video again replaces its frames and vectors and so repairs them. After D5, only re-detection can, so task 4.1a settles that repair before D5 is built.
+- **Faces.** An owner's "not this person" mark names a face by its frame time, within 1 ms. When a video indexed by the uniform sampler is processed again, its frame times move, and such a mark on that video no longer matches. Face search is off unless an owner turns it on, and its release to users has not happened, so no mark is migrated.
 
 **Withdrawn decisions.**
 - **Slide text joined into the video's segment chunks.** Reasons:
@@ -250,5 +254,5 @@ No migration. The defaults keep today's detection, budget and hit fields. Commit
 ## Open Questions
 
 - **For the owner: tuning per client.** This design gives one detection setting per install. Is tuning per client wanted beyond that? "Client" can mean a customer, a vault, a source or a collection. Until the owner answers, the design keeps one value per install.
-- **For the build of D6: frames stored before D8.** Such a frame can hold the picture of the keyframe before its time. D6 matches stored frames by time, so it would keep that picture. Decide before task group 4 how re-detection finds and replaces such a frame.
+- **Frames stored before D8 (task 4.1a, settled before D5 is built).** Such a frame can hold the picture of a neighbouring keyframe, and its OCR text and picture vector come from that picture. D5 keeps every frame of the current bytes, and D6 matches stored frames by time, so both would keep the wrong picture. D6's `unchanged` answer would then be wrong. The decision covers how re-detection finds such a frame, such as by a comparison of the stored picture with a fresh decode, and how it replaces the picture, the text and the vector.
 - These wait for their own changes: default-on, a higher default ceiling, the linear frame commit, re-detection on exact-v4, scene frames in a Cloud cell, and an index join if the baseline shows a miss.

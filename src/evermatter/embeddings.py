@@ -631,12 +631,40 @@ def _retain_video_candidate(image, max_edge: int | None, hashes: list[int | None
     return image
 
 
+#: A stored frame names its time in whole milliseconds, so a read by that time can ask up to half a
+#: millisecond before the frame itself.
+_KEYFRAME_TIME_SLACK_SECS = 0.001
+
+
+def _stream_seconds(stream, frame) -> float | None:
+    """A frame's time from the start of its video stream, the clock that every sampler names."""
+    if frame.pts is None:
+        return None
+    return float((frame.pts - (stream.start_time or 0)) * stream.time_base)
+
+
 def _keyframe_at(container, stream, seconds: float):
-    """Seek to the keyframe at or before `seconds` and decode it."""
-    # round, not int: a keyframe's own time divided by the time base can fall just under its
-    # whole timestamp, and truncating it seeks to the keyframe before.
-    container.seek(round(seconds / float(stream.time_base)), stream=stream, backward=True)
-    return next(container.decode(stream))
+    """The keyframe at or before `seconds` on the stream's clock."""
+    stream.codec_context.skip_frame = "NONKEY"
+    limit = seconds + _KEYFRAME_TIME_SLACK_SECS
+    # A transport stream has no index, and its seek can land on the keyframe after the time.
+    # Only then does a read start earlier and walk forward.
+    for back in (0.0, 1.0, 10.0):
+        # round, not int: a keyframe's own time divided by the time base can fall just under
+        # its whole timestamp, and truncating it seeks to the keyframe before.
+        ticks = round((limit - back) / float(stream.time_base))
+        container.seek((stream.start_time or 0) + ticks, stream=stream, backward=True)
+        found = None
+        for frame in container.decode(stream):
+            at = _stream_seconds(stream, frame)
+            if at is not None and at > limit:
+                break
+            found = frame
+            if at is None or back == 0.0:
+                break
+        if found is not None:
+            return found
+    raise ValueError(f"no keyframe at or before {seconds:g} s")
 
 
 def _sample_video_keyframes(
@@ -677,7 +705,8 @@ def _sample_video_keyframes(
                 t = total_secs * (k + 0.5) / n  # evenly-spaced midpoints
                 try:
                     frame = _keyframe_at(container, stream, t)
-                    ts = float(frame.time) if frame.time is not None else t
+                    at = _stream_seconds(stream, frame)
+                    ts = t if at is None else at
                     if frames and ts <= frames[-1][0]:
                         continue  # the same keyframe as the sample before
                     frames.append((ts, _retain_video_candidate(frame.to_image(), max_edge, hashes)))
@@ -687,7 +716,8 @@ def _sample_video_keyframes(
             container.seek(0)
             fallback = max(MIN_VIDEO_KEYFRAMES, min(CLIP_VIDEO_FRAMES, cap))
             for i, frame in enumerate(container.decode(stream)):
-                ts = float(frame.time) if frame.time is not None else float(i)
+                at = _stream_seconds(stream, frame)
+                ts = float(i) if at is None else at
                 image = frame.to_image()
                 frames.append((ts, _retain_video_candidate(image, max_edge, hashes)))
                 if len(frames) >= fallback:
@@ -738,7 +768,7 @@ def scene_frames_enabled() -> bool:
     """EVERMATTER_VIDEO_SCENE_FRAMES gates scene detection + persisted scene frames.
 
     Default OFF: video keyframe selection stays the uniform sampler and no frame
-    files are written — byte-identical to the pre-feature behavior.
+    files are written.
     """
     return os.environ.get("EVERMATTER_VIDEO_SCENE_FRAMES", "").strip().lower() not in _FALSY_ENV
 
@@ -879,9 +909,9 @@ def _iter_iframe_metrics(path: Path) -> list[tuple[float, int, np.ndarray]]:
             min_gap = max(min_gap, total_secs / SCENE_CANDIDATE_CAP)
         last_ts: float | None = None
         for frame in container.decode(stream):
-            if frame.time is None:
+            ts = _stream_seconds(stream, frame)
+            if ts is None:
                 continue
-            ts = float(frame.time)
             if last_ts is not None and ts - last_ts < min_gap:
                 continue
             gray = frame.reformat(width=64, height=64, format="gray8").to_ndarray()
@@ -898,7 +928,7 @@ def _decode_frames_at(
 ) -> list[object]:
     """Pass 2 of scene detection: seek+decode ONE full-res frame per timestamp.
 
-    Same O(1) seek pattern as `_sample_video_keyframes`. Returns one entry per
+    Reads through `_keyframe_at`, as `_sample_video_keyframes` does. Returns one entry per
     requested timestamp; a failed seek/decode yields None at that position.
     When requested, keep original hashes beside resized images.
     """
@@ -1003,8 +1033,7 @@ def embed_video_frames(
     missing or no frame decodes.
 
     With `EVERMATTER_VIDEO_SCENE_FRAMES` set, keyframes are chosen by visual-change scene
-    detection (`embed_video_scenes`) instead of the uniform sampler; unset keeps this
-    path byte-identical to the pre-feature behavior.
+    detection (`embed_video_scenes`) instead of the uniform sampler.
 
     `keyframes_out`, when given, receives each embedded keyframe as `(timestamp, PIL image)`, so a caller
     that also reads the frames (the face step) needs no second decode.

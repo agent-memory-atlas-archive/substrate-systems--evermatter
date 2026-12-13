@@ -21,18 +21,18 @@
 
 - [x] 3.1 Test the three threshold settings: environment over file over default, and a bad or out-of-range value
 - [x] 3.2 Add the float setting reader and read the three threshold settings through it
-- [x] 3.3 Test that a frame shows the time it names at 29.97 frames per second, in scene mode and in the uniform sampler, and that samples on one keyframe yield one frame
-- [x] 3.4 Seek through one helper that rounds to a whole timestamp, and name each uniform sample by its decoded time (D8)
+- [x] 3.3 Test that a frame shows the time it names, by exact and by whole-millisecond time, in an indexed file at 29.97 frames per second and in a transport stream that starts late; and that samples on one keyframe yield one frame
+- [x] 3.4 Read every sampled keyframe through one helper on the stream's clock, and name each uniform sample by its decoded time (D8)
 
 ## 4. Budget, batches and re-detection (ships when the gate passes)
 
+- [ ] 4.1a Settle how re-detection finds and replaces a frame stored before D8 with a wrong picture, its OCR text and its vector; amend D5, D6 and the `unchanged` scenario before task 4.3
 - [ ] 4.1 Test the budget: the formula, the long presentation, the short video, the default ceiling, the limit and the exact-v4 capacity
 - [ ] 4.2 Add the budget, the frames-per-minute and ceiling settings, and the exact-v4 capacity
 - [ ] 4.3 Test the batches on a real media worker: 120 scenes hold at most one decode batch, commit in 3 holds, and admit a foreground save between holds; a failed later batch keeps the earlier frames; a changed video with 120 stored frames clears in 3 holds; a video with frames and no picture vectors gets vectors at its stored frame times, with no detection and no frame write; after a settings change, `backfill-media` adds frames at the stored vector times, keeps the vectors and removes none; a frame that `drop_reserved` skips causes no removal; exact-v4 commits one batch
 - [ ] 4.4 Test an old frame set without video hashes: `backfill-media`, a startup scan, a job for a touched file and a replacement upload keep it; re-detection trashes only its unmatched, unlinked frames
 - [ ] 4.5 Decode, encode and release frames in batches of 8; commit frames in batches of at most 40 by the add rule; clear a changed video's frames in holds of at most 40; complete a partial set at the stored vector times without detecting again; count a video done only when each picture-vector time has a frame
 - [ ] 4.6 Outside exact-v4, pass no picture samples to `prepare_scene_frames` for a batch or an added subset; compare times as integer milliseconds through `frame_timestamp_ms`
-- [ ] 4.6a Settle how re-detection replaces a frame stored before D8 whose picture is the keyframe before its time, and amend D6
 - [ ] 4.7 Test re-detection: an unchanged set, a gained set with kept names, a linked frame that stays, a failed batch, a busy boundary, an interrupted job, a stopped replacement that it finishes, a video without frames, and the refusals on exact-v4 and with scene frames or picture search off
 - [ ] 4.8 Add the `redetect-scenes` operation, its job and its status report
 - [ ] 4.9 Regenerate the MCP schema fixtures, the tool-surface contract, the hosted renders and the ChatGPT pending digest for the new operation; describe it in the scaffold's media skill; `tests/test_mcp_schema_fidelity.py` and `tests/test_scaffold_no_leak.py` pass

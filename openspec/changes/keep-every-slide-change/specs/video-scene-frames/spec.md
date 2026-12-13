@@ -96,6 +96,16 @@ With scene frames enabled, `backfill-media` SHALL regenerate scene frames and sc
 - **WHEN** a video's frame commit stopped after its first batch, a detection setting then changed, and `backfill-media` runs with scene frames enabled
 - **THEN** the frames from the first batch stay with their names and pages, each other stored picture-vector time gains a frame, the vectors stay as stored, and a second run makes no changes
 
+### Requirement: Default-Off and Byte-Identical When Unset
+
+Scene detection and frame persistence SHALL change no behavior unless `EVERMATTER_VIDEO_SCENE_FRAMES` is set. With the flag unset, video CLIP indexing SHALL use the uniform sampler, whose keyframes name the time of the frame they decoded. No files SHALL be written, and no `find` hit SHALL carry a scene frame.
+
+#### Scenario: Flag unset leaves the video path unchanged
+
+- **WHEN** a video is processed with `EVERMATTER_VIDEO_SCENE_FRAMES` unset
+- **THEN** the uniform sampler selects the keyframes, its ClipIndex rows hold their decoded times, and no
+  `.frames/` directory is created
+
 ## ADDED Requirements
 
 ### Requirement: Scene Budget Follows Video Length
@@ -174,12 +184,22 @@ Each detection setting SHALL be read from its environment variable, then from th
 
 ### Requirement: Keyframes Show The Time They Name
 
-Each keyframe that the system samples from a video SHALL name the time of the frame it decoded. A scene's keyframe SHALL be the frame at that scene's representative time. Uniform samples that decode to one frame SHALL yield one keyframe.
+Each keyframe that the system samples from a video SHALL name the time of the frame it decoded, counted from the start of the video stream. A scene's keyframe SHALL be the frame at that scene's representative time, and a read by a stored frame's time SHALL return that frame's picture. Uniform samples that decode to one frame SHALL yield one keyframe.
 
 #### Scenario: A slide keeps its own picture
 
 - **WHEN** a 29.97 frames-per-second recording shows a different slide in each keyframe interval and is processed with scene frames enabled
 - **THEN** each stored frame shows the slide on screen at the time the frame names
+
+#### Scenario: A stored time reads the same picture
+
+- **WHEN** a stored frame's time, in whole milliseconds, is used to decode its video again
+- **THEN** the decoded picture is that frame's own, not the keyframe before it
+
+#### Scenario: A recording that starts late
+
+- **WHEN** a transport stream's first video timestamp is far above zero and the recording is processed
+- **THEN** its keyframe times count from its first frame, and each keyframe shows the picture at its time
 
 #### Scenario: A uniform sample names the frame it got
 

@@ -12,6 +12,7 @@ import pytest
 
 from evermatter import embeddings, mode
 from evermatter.embeddings import detect_scenes
+from evermatter.scene_frames import frame_timestamp_ms
 
 FLAT = np.full(32, 1 / 32, dtype=np.float32)  # uniform histogram — no luminance signal
 
@@ -258,20 +259,31 @@ def test_scene_sampling_falls_back_on_too_few_candidates(
     assert len(pairs) == 1
 
 
-def test_frames_show_the_time_they_name(tmp_path: Path) -> None:
-    """At 29.97 fps a keyframe's own time can fall just under its whole timestamp. A seek that
-    truncates it shows the slide before, and a sample names a time whose frame it never decoded."""
+@pytest.mark.parametrize(
+    ("name", "codec", "options", "first_frame"),
+    [
+        # 29.97 fps: a keyframe's time can fall just under its whole timestamp, so a truncated
+        # seek shows the slide before.
+        ("slides.mp4", "mpeg4", {}, 0),
+        # No index, B-frames and a late start: the seek lands on the slide after.
+        ("slides.m2ts", "libx264", {"sc_threshold": "0"}, 30_000),
+    ],
+)
+def test_frames_show_the_time_they_name(tmp_path: Path, name, codec, options, first_frame) -> None:
     av = pytest.importorskip("av")
     pytest.importorskip("PIL")
-    path = tmp_path / "slides.mp4"
-    with av.open(str(path), "w") as container:
-        stream = container.add_stream("mpeg4", rate=Fraction(30000, 1001))
+    path, rate = tmp_path / name, Fraction(30000, 1001)
+    with av.open(str(path), "w", format="mpegts" if name.endswith("m2ts") else None) as container:
+        stream = container.add_stream(codec, rate=rate)
         stream.width = stream.height = 64
         stream.pix_fmt = "yuv420p"
-        stream.codec_context.gop_size = 32
+        stream.gop_size = 32
+        stream.options = options
         for i in range(32 * 24):  # 24 slides, each a distinct gray for one keyframe interval
             shade = np.full((64, 64, 3), 10 * (i // 32), dtype=np.uint8)
-            for packet in stream.encode(av.VideoFrame.from_ndarray(shade, format="rgb24")):
+            frame = av.VideoFrame.from_ndarray(shade, format="rgb24")
+            frame.pts, frame.time_base = first_frame + i, 1 / rate
+            for packet in stream.encode(frame):
                 container.mux(packet)
         for packet in stream.encode():
             container.mux(packet)
@@ -280,12 +292,20 @@ def test_frames_show_the_time_they_name(tmp_path: Path) -> None:
         return int(np.asarray(image.convert("L")).mean())
 
     with av.open(str(path)) as container:
-        shown = {float(f.time): shade_of(f.to_image()) for f in container.decode(video=0) if f.key_frame}
-    assert len(shown) >= 24
+        stream = container.streams.video[0]
+        shown = {
+            embeddings._stream_seconds(stream, frame): shade_of(frame.to_image())
+            for frame in container.decode(stream)
+            if frame.key_frame
+        }
+    assert len(shown) >= 24 and min(shown) == 0.0
 
-    images = embeddings._decode_frames_at(path, list(shown))
-    assert [shade_of(image) for image in images] == pytest.approx(list(shown.values()), abs=3)
+    stored = [frame_timestamp_ms(ts) / 1000 for ts in shown]  # a frame file names whole milliseconds
+    for times in (list(shown), stored):
+        shades = [shade_of(image) for image in embeddings._decode_frames_at(path, times)]
+        assert shades == pytest.approx(list(shown.values()), abs=3)
 
+    assert [ts for ts, _, _ in embeddings._iter_iframe_metrics(path)][0] == 0.0
     sampled = embeddings._sample_video_keyframes(path)
     assert [shown[ts] for ts, _ in sampled] == pytest.approx([shade_of(i) for _, i in sampled], abs=3)
 

@@ -421,6 +421,27 @@ def test_a_note_that_cites_a_row_holds_the_class_of_the_source_the_row_binds(ser
 VISITS = "5c3f8e7a-2b1d-4e6f-9a8b-7c6d5e4f3a2b"
 
 
+def released_visits(served, writer, clinic_page, declaration, clinic_link, walk_link, encoding="json-v1"):  # noqa: F811
+    """What the external caller's Records query releases of two rows whose `about` link names the clinic page or
+    the walk."""
+    text = manifest_text().replace(CID, VISITS).replace("title: Work", "title: Visits").replace(
+        "    count: {type: integer}\n", f"    count: {{type: integer}}\n    about: {declaration}\n")
+    restrict_external(served, HEALTH)
+    commit(writer, {CLINIC: clinic_page, OPEN: WALK})
+    with request_scope(OWNER):
+        writer.create_collection("Knowledge Base/Records/Visits/_collection.md", text, why="track visits",
+                                 scaffold=False)
+        if encoding != "json-v1":
+            assert writer.migrate_typed_encoding(VISITS, encoding=encoding) == "ready"
+        writer.append_record(VISITS, item={"title": "Knee check", "about": clinic_link}, item_key=FOLLOW_UP,
+                             why="capture")
+        writer.append_record(VISITS, item={"title": "Harbour check", "about": walk_link}, item_key=OTHER,
+                             why="capture")
+    settle_rows(served, writer)
+    with request_scope(EXTERNAL):
+        return json.dumps(record_memory(served, "query", collection=VISITS))
+
+
 @pytest.mark.parametrize(("shape", "encoding"), [
     ("link", "json-v1"), ("array", "json-v1"), ("array", "typed-v2"),
 ])
@@ -432,23 +453,22 @@ def test_a_row_whose_link_field_names_a_labelled_page_by_title_holds_its_class(
     declaration = f"{{type: array, items: {field}}}" if shape == "array" else field
     clinic_link = ["[[Clinic Visit]]"] if shape == "array" else "[[Clinic Visit]]"
     walk_link = ["[[Harbour Walk]]"] if shape == "array" else "[[Harbour Walk]]"
-    text = manifest_text().replace(CID, VISITS).replace("title: Work", "title: Visits").replace(
-        "    count: {type: integer}\n", f"    count: {{type: integer}}\n    about: {declaration}\n")
-    restrict_external(served, HEALTH)
-    commit(writer, {CLINIC: clinic("sensitivity: [Health]\n"), OPEN: WALK})
-    with request_scope(OWNER):
-        writer.create_collection("Knowledge Base/Records/Visits/_collection.md", text, why="track visits",
-                                 scaffold=False)
-        if encoding != "json-v1":
-            assert writer.migrate_typed_encoding(VISITS, encoding=encoding) == "ready"
-        writer.append_record(VISITS, item={"title": "Knee check", "about": clinic_link}, item_key=FOLLOW_UP,
-                             why="capture")
-        writer.append_record(VISITS, item={"title": "Harbour check", "about": walk_link}, item_key=OTHER,
-                             why="capture")
-    settle_rows(served, writer)
+    released = released_visits(served, writer, clinic("sensitivity: [Health]\n"), declaration, clinic_link,
+                               walk_link, encoding)
 
-    with request_scope(EXTERNAL):
-        released = json.dumps(record_memory(served, "query", collection=VISITS))
+    assert "Knee check" not in released
+    assert "Harbour check" in released
+
+
+def test_a_row_whose_link_field_names_a_unit_of_a_labelled_page_holds_its_class(served, writer):  # noqa: F811
+    """Defect: a link value that names a unit of a labelled page through the page's ref names nothing, so the row
+    escapes the class that the page holds."""
+    identity = memory_refs.new_id()
+    unit = f"{memory_refs.memory_ref(identity)}#unit-{'ab' * 32}"
+    released = released_visits(
+        served, writer, clinic(f"sensitivity: [Health]\nexomem_id: {identity}\n"),
+        "{type: link, relation: cites}", unit, "[[Harbour Walk]]",
+    )
 
     assert "Knee check" not in released
     assert "Harbour check" in released

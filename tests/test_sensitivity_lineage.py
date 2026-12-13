@@ -110,18 +110,33 @@ def test_a_note_that_cites_a_labelled_page_is_withheld_with_it(stored, writer, c
     reads_as_fresh(stored)
 
 
-def test_a_memory_ref_claim_reaches_the_page_that_holds_the_identity(stored, writer):  # noqa: F811
-    """Defect: a citation written as a memory ref, the form a save records, is not resolved to its page."""
+#: A unit's citation names its page's ref and the unit's fingerprint, the form the skill tells agents to cite.
+UNIT = "#unit-" + "ab" * 32
+
+
+@pytest.mark.parametrize(("form", "cites"), [
+    ("sources", lambda ref: (f'sources: ["{ref}"]\n', "A note.\n")),
+    ("sources by unit", lambda ref: (f'sources: ["{ref}{UNIT}"]\n', "A note.\n")),
+    ("sources by anchor", lambda ref: (f'sources: ["{ref}#^visit"]\n', "A note.\n")),
+    ("evidence by unit", lambda ref: (f'evidence: ["{ref}{UNIT}"]\n', "A note.\n")),
+    ("supersedes by anchor", lambda ref: (f'supersedes: ["{ref}#^visit"]\n', "A note.\n")),
+    ("body relation by unit", lambda ref: ("", f"## Relations\n\n- cites [[{ref}{UNIT}]]\n")),
+])
+def test_a_memory_ref_claim_reaches_the_page_that_holds_the_identity(stored, writer, form, cites):  # noqa: F811
+    """Defect: a citation written as a memory ref, the form a save records, is not resolved to its page; a ref that
+    names a unit or an anchor of the page names nothing, so the citing note escapes the page's class."""
     restrict_external(stored, HEALTH)
     identity = memory_refs.new_id()
     labelled, _ = memory_refs.add_id_to_markdown(LABELLED.decode(), identity)
     commit(writer, {CLINIC: labelled.encode()})
-    commit(writer, {SUMMARY: note(
-        f'title: Visit Summary\ntype: note\nsources: ["{memory_refs.memory_ref(identity)}"]\n',
-    )})
+    frontmatter, body = cites(memory_refs.memory_ref(identity))
+    commit(writer, {
+        SUMMARY: note(f"title: Visit Summary\ntype: note\n{frontmatter}", body),
+        OPEN: note("title: Harbour Walk\ntype: note\n"),
+    })
 
-    assert classes(stored, SUMMARY) == ("health",)
-    assert withheld_from_external(stored, [SUMMARY]) == {SUMMARY}
+    assert classes(stored, SUMMARY) == ("health",), form
+    assert withheld_from_external(stored, [SUMMARY, OPEN]) == {SUMMARY}
 
 
 def test_a_class_travels_every_hop_and_both_ways_along_a_symmetric_relation(stored, writer):  # noqa: F811
@@ -864,28 +879,90 @@ def test_a_delete_builds_no_filtering_read_overlay_in_its_transaction(stored, wr
 def test_only_the_owner_changes_which_relations_carry_a_class(served):  # noqa: F811
     """Defect: a writer other than the owner lifts the class from every note that cites a labelled page, by saving a
     relation registry in which the citing relation no longer carries it."""
-    from evermatter import relation_registry
     from evermatter.governance.principal import RequestPrincipal
-    from evermatter.vocabulary import registry as vocabulary_registry
 
     restrict_external(served, HEALTH)
-    proposal = relation_registry.saved_document(served)
-    proposal.setdefault("extensions", {})["science.quotes"] = {
-        "parent": "cites", "description": "Quotes a result", "aliases": ["quotes_result"],
-    }
-    expected = vocabulary_registry.load(relation_registry.SPEC, served).content_hash
+    save = quotes_inherit(served)
     before = sensitivity_lineage.claim_rules(served).digest()
 
     with request_scope(RequestPrincipal(audience_id="assistant", surface="mcp")), pytest.raises(
         sensitivity_classes.SensitivityError,
     ) as refused:
-        relation_registry.save_registry(served, proposal, expected_hash=expected, why="quotes inherit")
+        save()
     assert refused.value.code == sensitivity_classes.REMOVAL_CODE
     assert sensitivity_lineage.claim_rules(served).digest() == before
 
     with request_scope(OWNER):
-        relation_registry.save_registry(served, proposal, expected_hash=expected, why="quotes inherit")
+        save()
     assert sensitivity_lineage.claim_rules(served).inherits("quotes_result")
+
+
+def quotes_inherit(root):
+    """A relation registry save that adds an extension under `cites`, so its alias carries a class."""
+    from evermatter import relation_registry
+    from evermatter.vocabulary import registry as vocabulary_registry
+
+    proposal = relation_registry.saved_document(root)
+    proposal.setdefault("extensions", {})["science.quotes"] = {
+        "parent": "cites", "description": "Quotes a result", "aliases": ["quotes_result"],
+    }
+    expected = vocabulary_registry.load(relation_registry.SPEC, root).content_hash
+    return lambda: relation_registry.save_registry(root, proposal, expected_hash=expected, why="quotes inherit")
+
+
+def test_an_owner_connector_fenced_from_a_class_cannot_remove_it(served, writer, tmp_path, monkeypatch):  # noqa: F811
+    """Defect: an owner connector whose deny list fences the health scope removes a class label, and so releases
+    items that its own deny list withholds from it. A claim-rule change asks the same question (`owner_must_make`)."""
+    from granted_writer import grant_writer
+
+    from evermatter.governance.principal import OWNER_AUDIENCE
+
+    restrict_external(served, HEALTH)
+    inbox = "Knowledge Base/Notes/Inbox"
+    (served / inbox).mkdir(parents=True, exist_ok=True)
+    fenced = grant_writer(served, tmp_path, monkeypatch, writable_paths=["Notes/**", "_Schema/**"],
+                          capture_paths=[inbox], protected=[SCOPE_ID],
+                          assign_public_vocabulary=True)(OWNER_AUDIENCE)
+    assert egress.caller_restricted(served, principal=fenced), "the fence must restrict the owner connector"
+    def remove():
+        sensitivity_classes.require_owner_removal(served, ["health"], [], item=CLINIC)
+
+    with request_scope(fenced), pytest.raises(sensitivity_classes.SensitivityError) as refused:
+        remove()
+    assert refused.value.code == sensitivity_classes.REMOVAL_CODE
+
+    with request_scope(OWNER):
+        remove()
+
+
+def test_a_registry_pass_that_gives_a_note_a_class_moves_the_release_identity(served, writer):  # noqa: F811
+    """Defect: a registry pass gives an unchanged note a class and leaves the pages stamp, so a kept release verdict
+    that allowed the note keeps matching the restricted caller's identity."""
+    restrict_external(served, HEALTH)
+    commit(writer, {
+        CLINIC: LABELLED,
+        SUMMARY: note("title: Visit Summary\ntype: note\n", "## Relations\n\n- quotes_result [[Clinic Visit]]\n"),
+    })
+    settle_lineage(served, writer)
+    assert classes(served, SUMMARY) == ()
+
+    def identity():
+        with request_scope(EXTERNAL), policy.request_policy_snapshot(), read.request_snapshot(served):
+            return sensitivity_lineage.pages_stamp(served)
+
+    before = identity()
+    from evermatter.vault_store import projector
+
+    with request_scope(OWNER):
+        quotes_inherit(served)()
+    # The registry pass waits until the projector has put the saved registry on disk; then it derives every page.
+    projector.Projector(served, run=lambda step: step(writer)).run_pass()
+    while rederive.settle(served, writer) == rederive.ADVANCED:
+        pass
+    settle_lineage(served, writer)
+
+    assert classes(served, SUMMARY) == ("health",)
+    assert identity() != before
 
 
 def test_replacing_a_deleted_page_before_indexing_cannot_erase_the_retired_class(stored, writer, monkeypatch):  # noqa: F811

@@ -279,15 +279,21 @@ def ref_key(value: object) -> str | None:
 
 
 def claim_keys(value: object) -> frozenset[str]:
-    """The lookup keys of one claimed target, as an author wrote it: a ref, a path or a title."""
-    from .. import epistemic_graph
+    """The lookup keys of one claimed target, as an author wrote it: a ref, a path or a title.
+
+    A ref names its page before any fragment, by the rule that admits a `sources` value
+    (`vault.split_wikilink_target`), so a citation of a unit or an anchor names the page that holds it.
+    """
+    from .. import epistemic_graph, vault
 
     text = str(value or "").strip()
     if not text:
         return frozenset()
-    key = ref_key(text)
-    if key is not None:
-        return frozenset((key,))
+    page, _anchor = vault.split_wikilink_target(text)
+    # The whole text counts as well: a row key may hold a `#`, and a ref that spells such a key names that row.
+    keys = {key for key in (ref_key(page), ref_key(text)) if key is not None}
+    if keys:
+        return frozenset(keys)
     return frozenset(epistemic_graph.dependency_lookup_keys(text))
 
 
@@ -457,13 +463,11 @@ def own_classes(frontmatter: Mapping[str, Any] | None, held: frozenset[str]) -> 
 
 @dataclass(slots=True)
 class _Batch:
-    """What one transaction changed: the items whose classes moved, and whether a stamp must move."""
+    """What one transaction changed: the items whose classes moved, each of which moves a stamp."""
 
     tx: sqlite3.Connection
     #: Items whose effective classes changed in this transaction.
     changed: set[int] = field(default_factory=set)
-    #: Items that this transaction derived from their own content; a class change of another item moves a stamp.
-    derived: set[int] = field(default_factory=set)
 
 
 def _item(tx: sqlite3.Connection, key: str) -> int:
@@ -502,29 +506,53 @@ def _spread(batch: _Batch, cls: str, seeds: set[int]) -> None:
     batch.changed.update(citer for (citer,) in gained)
 
 
-def _take(batch: _Batch, item: int, classes: Iterable[str]) -> None:
-    """Give `item` each of `classes` that it lacks, as a cited class, and pass those on to its citers."""
-    tx = batch.tx
-    missing = set(classes) - _classes(tx, item)
-    if missing:
-        tx.executemany(
-            f"INSERT OR IGNORE INTO sensitivity_support(item_id, class, basis) VALUES (?, ?, '{CITED}')",
-            [(item, cls) for cls in missing],
-        )
-        batch.changed.add(item)
-        _grow(batch, item, missing)
+def _take(batch: _Batch, items: Iterable[int], classes: Iterable[str]) -> None:
+    """Give each of `items` each of `classes` that it lacks, as a cited class, and pass those on to its citers.
 
-
-def _cite(batch: _Batch, citer: int, target: int, stater: int, key: str) -> None:
-    """Add the edge `citer` -> `target` and give the citer, and its citers, the target's classes."""
-    tx = batch.tx
-    if citer == target:
+    One statement finds what the items lack and one walk per class passes it on, so the statements grow with the
+    classes and never with the items.
+    """
+    wanted = sorted(set(classes))
+    if not wanted:
         return
-    tx.execute(
-        "INSERT OR IGNORE INTO sensitivity_edges(citer, target, stater, lookup_key) VALUES (?, ?, ?, ?)",
-        (citer, target, stater, key),
-    )
-    _take(batch, citer, _classes(tx, target))
+    _give(batch, batch.tx.execute(
+        "SELECT i.value, c.value FROM json_each(?1) i, json_each(?2) c WHERE NOT EXISTS "
+        "(SELECT 1 FROM sensitivity_support s WHERE s.item_id = i.value AND s.class = c.value)",
+        (json.dumps(sorted(set(items))), json.dumps(wanted)),
+    ))
+
+
+#: Edges as `(citer, target, stater, lookup_key)` rows, from a JSON array of such arrays.
+_EDGES = ("SELECT j.value->>0 AS citer, j.value->>1 AS target, j.value->>2 AS stater, j.value->>3 AS lookup_key "
+          "FROM json_each(?) j")
+
+
+def _cite(batch: _Batch, edges: Iterable[tuple[int, int, int, str]]) -> None:
+    """Add each edge `(citer, target, stater, lookup_key)` and give each citer, and its citers, its target's classes.
+
+    One insert adds the edges and one walk per class passes the classes on, so the statements grow with the classes
+    of the targets and never with the edges. An item never cites itself, so its edge to itself is dropped.
+    """
+    tx = batch.tx
+    found = sorted({edge for edge in edges if edge[0] != edge[1]})
+    if not found:
+        return
+    wanted = json.dumps(found)
+    tx.execute(f"INSERT OR IGNORE INTO sensitivity_edges(citer, target, stater, lookup_key) {_EDGES}", (wanted,))
+    _give(batch, tx.execute(
+        f"SELECT DISTINCT e.citer, s.class FROM ({_EDGES}) e JOIN sensitivity_support s ON s.item_id = e.target "
+        "WHERE NOT EXISTS (SELECT 1 FROM sensitivity_support h WHERE h.item_id = e.citer AND h.class = s.class)",
+        (wanted,),
+    ))
+
+
+def _give(batch: _Batch, lacking: Iterable[tuple[int, str]]) -> None:
+    """Give each item the class it lacks, as a cited class, in one walk per class (`_spread`)."""
+    by_class: dict[str, set[int]] = {}
+    for item, cls in lacking:
+        by_class.setdefault(cls, set()).add(item)
+    for cls in sorted(by_class):
+        _spread(batch, cls, by_class[cls])
 
 
 def _retired_seeds(conn: sqlite3.Connection, *, removals: bool = True) -> set[int] | None:
@@ -657,17 +685,16 @@ def _set_names(batch: _Batch, item: int, names: set[str]) -> None:
         return
     tx.executemany("INSERT INTO sensitivity_names(lookup_key, item_id) VALUES (?, ?)", [(key, item) for key in new])
     # A removed item's reverse claim on the name names this item too, so it takes the classes retired with that claim.
-    _take(batch, item, _retired_classes(tx, new, claims=True))
+    _take(batch, (item,), _retired_classes(tx, new, claims=True))
     # Claims that other items stated before this item took the name now resolve to it as well.
-    for stater, key, reverse in tx.execute(
-        "SELECT stater, lookup_key, reverse FROM sensitivity_claims WHERE lookup_key IN "
-        "(SELECT value FROM json_each(?))",
-        (json.dumps(new),),
-    ).fetchall():
-        if reverse:
-            _cite(batch, item, stater, stater, key)
-        else:
-            _cite(batch, stater, item, stater, key)
+    _cite(batch, [
+        (item, stater, stater, key) if reverse else (stater, item, stater, key)
+        for stater, key, reverse in tx.execute(
+            "SELECT stater, lookup_key, reverse FROM sensitivity_claims WHERE lookup_key IN "
+            "(SELECT value FROM json_each(?))",
+            (json.dumps(new),),
+        ).fetchall()
+    ])
 
 
 def _set_claims(batch: _Batch, item: int, claims: Claims) -> None:
@@ -692,16 +719,15 @@ def _set_claims(batch: _Batch, item: int, claims: Claims) -> None:
         "INSERT INTO sensitivity_claims(stater, lookup_key, reverse, target) VALUES (?, ?, ?, ?)",
         [(item, key, reverse, claims[key, reverse]) for key, reverse in added],
     )
-    for key, reverse, other in tx.execute(
-        "SELECT n.lookup_key, json_extract(j.value, '$[1]'), n.item_id FROM json_each(?) j "
-        "CROSS JOIN sensitivity_names n ON n.lookup_key = json_extract(j.value, '$[0]')",
-        (json.dumps(sorted(added)),),
-    ):
-        if reverse:
-            _cite(batch, other, item, item, key)
-        else:
-            _cite(batch, item, other, item, key)
-    _take(batch, item, _retired_classes(tx, [key for key, reverse in added if not reverse]))
+    _cite(batch, [
+        (other, item, item, key) if reverse else (item, other, item, key)
+        for key, reverse, other in tx.execute(
+            "SELECT n.lookup_key, json_extract(j.value, '$[1]'), n.item_id FROM json_each(?) j "
+            "CROSS JOIN sensitivity_names n ON n.lookup_key = json_extract(j.value, '$[0]')",
+            (json.dumps(sorted(added)),),
+        ).fetchall()
+    ])
+    _take(batch, (item,), _retired_classes(tx, [key for key, reverse in added if not reverse]))
 
 
 def _retire(
@@ -1195,7 +1221,6 @@ def _remove(batch: _Batch, key: str) -> None:
         tx.execute(f"DELETE FROM {table} WHERE {column} = ?", (item,))  # noqa: S608 - closed table names
     tx.execute("DELETE FROM sensitivity_items WHERE item_id = ?", (item,))
     batch.changed.discard(item)
-    batch.derived.discard(item)
 
 
 def _rekey(tx: sqlite3.Connection, old: str, new: str) -> bool:
@@ -1206,7 +1231,7 @@ def _rekey(tx: sqlite3.Connection, old: str, new: str) -> bool:
 
 
 def _finish(batch: _Batch, *, row_collections: Iterable[str] = ()) -> None:
-    """Raise the generation of each changed item, queue its scope-set row, and move a stamp where no byte moved."""
+    """Raise the generation of each changed item, queue its scope-set row, and move the stamp that names it."""
     tx = batch.tx
     if batch.changed:
         changed = json.dumps(sorted(batch.changed))
@@ -1222,11 +1247,12 @@ def _finish(batch: _Batch, *, row_collections: Iterable[str] = ()) -> None:
                 "JOIN store_pages p ON p.path = i.key WHERE i.item_id IN (SELECT value FROM json_each(?))",
                 (changed,),
             )
-    others = batch.changed - batch.derived
+    # Every item whose classes moved moves its stamp, one that this batch derived too: a registry pass or a dependent
+    # refresh derives a page again with the same bytes and other classes, and only the stamp tells a kept verdict.
     keys = [key for (key,) in tx.execute(
         "SELECT key FROM sensitivity_items WHERE item_id IN (SELECT value FROM json_each(?))",
-        (json.dumps(sorted(others)),),
-    )] if others else []
+        (json.dumps(sorted(batch.changed)),),
+    )] if batch.changed else []
     # History readers can keep a withheld version while its lineage is owed, even when no class will change.
     stamps = {ROWS_STAMP + cid for cid in row_collections}
     row_keys = [key.removeprefix(ROW_KEY).removeprefix(HISTORY_KEY) for key in keys
@@ -1324,7 +1350,6 @@ def _moved_from(tx: sqlite3.Connection, path: str, gone: list[str]) -> str | Non
 def _derive_page(batch: _Batch, rules: ClaimRules, held: frozenset[str], path: str, body: bytes) -> None:
     tx = batch.tx
     item = _item(tx, path)
-    batch.derived.add(item)
     frontmatter, title = _page_input(path, body)
     identity = tx.execute("SELECT exomem_id FROM identities WHERE path = ?", (path,)).fetchone()
     priors = [row[0] for row in tx.execute("SELECT prior_path FROM prior_paths WHERE path = ?", (path,))]
@@ -1430,11 +1455,6 @@ def _row_own(governance_json: str | None, held: frozenset[str]) -> tuple[str, ..
                        if sensitivity_classes.FIELD in data else {}, held)
 
 
-def _shared_row_view(manifest: str, source: str, layout: str, view_mode: str) -> str | None:
-    # A summary or log can show all rows. Its path alone names the collection.
-    return manifest if view_mode == "summary" else source if layout == "markdown-log" else None
-
-
 class _Collections:
     """Each collection's link fields that carry an inheriting relation, and the page that shows every row, read once."""
 
@@ -1463,6 +1483,8 @@ class _Collections:
 
     def prefetch(self, ids: Iterable[str]) -> None:
         """Read each distinct current manifest once, even when every pending row belongs to a different collection."""
+        from ..collection_store import governance
+
         wanted = sorted(set(ids) - self._held.keys())
         if not wanted:
             return
@@ -1476,7 +1498,8 @@ class _Collections:
             fields = None if text is None else self._fields(text, schema_json)
             if edition is not None:
                 self._editions[cid, edition] = fields
-            shared = _shared_row_view(manifest, source, layout, view) if edition is not None else None
+            # A summary or log can show all rows. Its path alone names the collection.
+            shared = governance.shared_row_path((manifest, source, layout, view)) if edition is not None else None
             self._held[cid] = fields or (), shared
 
     def of(self, cid: str) -> tuple[tuple[LinkDeclaration, ...], str | None]:
@@ -1563,10 +1586,11 @@ def _version_claims(
 
 def _row_names(cid: str, item_key: str, view_path: str | None, title: str | None, shared: str | None) -> set[str]:
     """A row answers to its canonical refs and to the names of its own view page."""
-    names = set()
-    # Both native row profiles spell a row by collection and key; a collection is of one profile, so one name is dead.
-    for profile in ("record", "plan"):
-        names.add(f"{REF_KEY}{profile}:{cid}/{item_key}")
+    from .. import structured_collections as collections
+
+    # Both native row refs spell a row by collection and key; a collection is of one profile, so one name is dead.
+    refs = (collections.record_ref(cid, item_key), collections.plan_ref(cid, item_key))
+    names = {key for key in map(ref_key, refs) if key is not None}
     if view_path and view_path != shared:
         names |= page_names(view_path, title, None, ())
     return names
@@ -1628,7 +1652,6 @@ def _derive_row(batch: _Batch, known: _Collections, held: frozenset[str], row_id
     tx = batch.tx
     fields, shared = known.of(cid)
     item = _item(tx, row_key(row_id))
-    batch.derived.add(item)
     stamp = tx.execute("SELECT content FROM sensitivity_items WHERE item_id = ?", (item,)).fetchone()[0]
     previous, _, previous_manifest = (stamp or "").partition(":")
     # What the stored lineage held before this version, and what each version between held, may leave the row.
@@ -1678,7 +1701,6 @@ def _derive_row(batch: _Batch, known: _Collections, held: frozenset[str], row_id
     lost_claims = {claim: target for claim, target in earlier_claims.items() if claim not in claims}
     if lost_own or lost_claims:
         companion = _item(tx, history_key(row_id))
-        batch.derived.add(companion)
         kept_own = {row[0] for row in tx.execute(
             f"SELECT class FROM sensitivity_support WHERE item_id = ? AND basis = '{OWN}'", (companion,))}
         kept_claims: Claims = {(row[0], row[1]): row[2] for row in tx.execute(
@@ -2414,10 +2436,15 @@ def assess_retired(root: Path, assessed: Mapping[str, object]) -> None:
                     f"UPDATE {REMOVALS} SET unresolved = unresolved + ? WHERE removal_id = ?",
                     (1 if unknown in assigned else -1, removal),
                 )
-            dropped = prior - set(assigned)
-            for item in _takers(tx, key, reverse):
-                _take(batch, item, assigned)
-                _recheck_later(tx, [(item, cls) for cls in dropped & _classes(tx, item)])
+            takers = _takers(tx, key, reverse)
+            _take(batch, takers, assigned)
+            # Each taker that still holds a class the assessment dropped is checked again for it.
+            tx.execute(
+                f"INSERT OR IGNORE INTO sensitivity_work(kind, item_id, class) SELECT DISTINCT '{RECHECK}', s.item_id, "
+                "s.class FROM sensitivity_support s WHERE s.item_id IN (SELECT value FROM json_each(?1)) "
+                "AND s.class IN (SELECT value FROM json_each(?2))",
+                (json.dumps(takers), json.dumps(sorted(prior - set(assigned)))),
+            )
         _finish(batch)
 
 

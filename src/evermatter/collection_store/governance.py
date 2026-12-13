@@ -782,9 +782,18 @@ def _row_subject(cid: str, contract, row, *, history: bool = False) -> Canonical
 
 def _row_policy_path(contract, view_path: str) -> str:
     """The path that places a row in policy: its manifest's for a summary, its log's, or its own view's."""
+    shared = shared_row_path(contract)
+    return view_path if shared is None else shared
+
+
+def shared_row_path(contract) -> str | None:
+    """The one page that shows, and places in policy, every row of a summary or a log: its manifest's for a summary,
+    its log's for a log. None for an items-mode collection, whose rows each have a view of their own.
+
+    `contract` starts with the collection's manifest path, source path, layout and view mode."""
     path, source_path, _layout, view_mode = contract[:4]
     if _items_folder(contract) is not None:
-        return view_path
+        return None
     return path if view_mode == "summary" else source_path
 
 

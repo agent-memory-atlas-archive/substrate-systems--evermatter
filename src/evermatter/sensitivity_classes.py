@@ -244,21 +244,26 @@ def stored_report(
 
 def owner_must_make(vault_root: Path) -> bool:
     """Whether a change that can lift a class is the owner's alone here: the policy holds a class scope, and the
-    current caller is not the owner principal (question 2)."""
-    from .governance import policy, raw_protection
-    from .governance.principal import effective_principal
+    current caller is not the unrestricted owner (question 2).
 
-    return bool(policy.load(Path(vault_root)).class_scope_ids) and not raw_protection.is_owner(effective_principal())
+    An owner connector whose deny list withholds a class is restricted (`egress.caller_restricted`): a removal or a
+    claim-rule change could release items that its deny list withholds from it. An assessment of a retired name
+    asks the same question (`sensitivity_lineage.assess_retired`)."""
+    from .governance import egress, policy
+
+    return bool(policy.load(Path(vault_root)).class_scope_ids) and egress.caller_restricted(Path(vault_root))
 
 
 def require_owner_removal(
     vault_root: Path, before: Iterable[object], after: Iterable[object], *, item: str,
 ) -> None:
-    """Refuse a write that removes a class label, under a class policy, by any caller but the owner (question 2).
+    """Refuse a write that removes a class label, under a class policy, by any caller but the unrestricted owner
+    (question 2).
 
     `before` holds the classes that the stored item names itself and `after` those that the write proposes. A
-    removal lifts a restriction from the item and its citers, so only the owner principal may make it; any
-    caller may still add a label. With no class scope in the policy, any writer may remove one.
+    removal lifts a restriction from the item and its citers, so only the unrestricted owner may make it
+    (`owner_must_make`); any caller may still add a label. With no class scope in the policy, any writer may remove
+    one.
     """
     removed = sorted(
         {registry.token(key) for key in before if isinstance(key, str)}

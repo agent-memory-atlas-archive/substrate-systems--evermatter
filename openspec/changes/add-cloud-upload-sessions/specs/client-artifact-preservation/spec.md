@@ -71,6 +71,12 @@ On a Cloud upload cell that serves sessions, a save's `upload` reply SHALL serve
 - **WHEN** the gateway answers 429 or 503 to the sender's send
 - **THEN** the line prints "Evermatter Cloud is unavailable. Try again later." and gives the `status` read
 
+#### Scenario: A cell refuses the open
+
+- **WHEN** the gateway relays a cell's refusal of the sender's open with a status that HTTP does not define as "try later", such as 403
+- **THEN** the line says the upload could not start and prints the refusal's JSON in diagnostics, without saying to run the line again
+- **AND** the reply's run instruction tells the agent to use the reason in that JSON's `outcome`
+
 #### Scenario: A fetch spends nothing
 
 - **WHEN** the gateway relays `GET /upload/sessions/sender` for an unspent ticket
@@ -88,17 +94,24 @@ On a Cloud upload cell that serves sessions, a save's `upload` reply SHALL serve
 
 ### Requirement: Only the gateway's terminal refusal ends a kept Cloud upload
 
-A Cloud client SHALL discard its kept files only when the gateway's own `Exomem-Upload-Refusal` names `UPLOAD_SESSION_AUTHORITY_ENDED` or `UPLOAD_SESSION_GONE`, which the gateway SHALL NOT relay from a cell. It SHALL then open no session and give the `status` read. On any other refusal it SHALL keep the files, give the `status` read and say to run the line again (design D9).
+A Cloud client SHALL discard its kept files and open no session only when the gateway's own `Exomem-Upload-Refusal` names `UPLOAD_SESSION_AUTHORITY_ENDED` on a 401, or `UPLOAD_SESSION_GONE` on a 404 or 410. The gateway SHALL NOT relay that header from a cell. On any other answer the client SHALL keep its files and send no create (design D9).
 
 #### Scenario: A bare 401 or 404 from the gateway
 
 - **WHEN** a Cloud rerun's check of its kept session gets 401 or 404 without the header
-- **THEN** the client keeps both kept files, sends no create, gives the `status` read and says to run the line again
+- **THEN** the client keeps both kept files, sends no create and says to run the line again
+- **AND** the sender also gives the `status` read
 
 #### Scenario: A session the cell no longer has
 
 - **WHEN** a Cloud rerun's check gets 404 with `Exomem-Upload-Refusal: UPLOAD_SESSION_GONE`
-- **THEN** the client discards the kept files, sends no create, gives the `status` read and says to save again if the file was not saved
+- **THEN** the client discards the kept files and sends no create
+- **AND** the sender gives the `status` read and says to save again if the file was not saved, and the three-step open line says to ask for a new handoff if the file was not saved
+
+#### Scenario: A refusal that a rerun cannot change
+
+- **WHEN** the Cloud three-step open line's check of its kept session gets a status that HTTP does not define as "try later", such as 403
+- **THEN** the line keeps its kept files, sends no create, and names a new handoff run from another directory
 
 #### Scenario: A cell without session routes
 

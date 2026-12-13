@@ -37,6 +37,7 @@ from yt_dlp.extractor import gen_extractor_classes
 from yt_dlp.utils import DownloadCancelled, clean_html
 
 from . import (
+    agent_refusal,
     cli_sign_in,
     client_artifacts,
     client_config,
@@ -83,7 +84,7 @@ _FIXES = {
     "PLAYLIST_REFUSED": "the link is a playlist or collection; give the link of one post",
     "NO_MEDIA": "the post holds no media this command can download",
     "NO_SINGLE_FILE_FORMAT": "the post offers no single-file format, and this command cannot merge separate video and audio",
-    "TOO_LARGE": "the file is over the service's upload limit; raise EVERMATTER_UPLOAD_SESSION_MAX_BYTES on the service, or skip this post",
+    "TOO_LARGE": "the file is over the service's upload limit; give a smaller file, or on your own server raise EVERMATTER_UPLOAD_SESSION_MAX_BYTES",
     "DOWNLOAD_TOO_SLOW": "the download stayed under 256 KiB/s; run the command again to resume it",
     "DOWNLOAD_FAILED": "the download failed; run the command again to resume it",
     "UPLOAD_FAILED": "the file did not reach the service; run the command again to resume the upload",
@@ -680,12 +681,11 @@ async def _upload(
     )
     for attempt in ((saved["descriptor"],) if fresh_enough else ()) + (None,):
         if attempt is None:
-            descriptor = await _call(
+            descriptor = await _upload_ticket(
                 client,
-                "upload_files",
+                "the file",
                 {
                     "lane": "source",
-                    "hold": True,
                     "expected_sha256": meta["sha256"],
                     "size_bytes": meta["size"],
                     # A file under the one-shot limit takes no resumable session, and its ticket needs the name.
@@ -955,6 +955,29 @@ def _discussion_name(tie: _FileTie) -> str:
     return f"{stem or 'post'}-discussion.json"
 
 
+class _UploadRefused(LinkSaveError):
+    """The service issued no upload ticket. `code` is the command's, `service_code` and `reason` are the service's own."""
+
+    def __init__(self, what: str, refusal: object) -> None:
+        detail = refusal if isinstance(refusal, dict) else {"message": refusal}
+        self.service_code = detail.get("code")
+        # The service ends a refused write with the fate of that write; the caller says what became of the whole save.
+        reason = str(detail.get("message") or "").strip().removesuffix(agent_refusal.NOTHING_SAVED).strip()
+        self.reason = reason[:300].rstrip(".") or "it gave no reason"
+        # `retry` names a wait only when the same call can succeed later, as for a busy store or a full quota.
+        wait = detail["retry"].get("after_s") if isinstance(detail.get("retry"), dict) else None
+        again = f"; run the command again in {wait} seconds" if wait else ""
+        super().__init__("SAVE_REFUSED", f"the service refused the upload of {what}: {self.reason}{again}")
+
+
+async def _upload_ticket(client, what: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    """Ask for one held upload. A refusal comes back as a reply body, so it is read here and never kept as a ticket."""
+    descriptor = await _call(client, "upload_files", {"hold": True, **arguments})
+    if descriptor.get("error") is not None:
+        raise _UploadRefused(what, descriptor["error"])
+    return descriptor
+
+
 class _DiscussionTooLarge(Exception):
     """The service keeps no file as large as the reduced comments. A rerun cannot change that, so the save goes on without them."""
 
@@ -984,20 +1007,18 @@ async def _file_discussion(
     digest = await asyncio.to_thread(_digest, path)
     # The file is read under the cache folder; a file larger than one request gets a ticket that sends it in parts.
     size = path.stat().st_size
-    descriptor = await _call(
-        client, "upload_files",
-        {"lane": "evidence", "hold": True, "expected_sha256": digest, "size_bytes": size, "filename": name},
-    )
-    refusal = descriptor.get("error")
-    if isinstance(refusal, dict) and refusal.get("code") == "TOO_LARGE":
-        # The file is over the largest one the service keeps: a rerun cannot change that, so the save goes on without
-        # the comments. Nothing is cached, so a rerun after the limit or the comment maximum changes reduces afresh.
-        # The service's own message names its limit, which differs between a personal server and Cloud.
+    try:
+        descriptor = await _upload_ticket(
+            client, "the comments",
+            {"lane": "evidence", "expected_sha256": digest, "size_bytes": size, "filename": name},
+        )
+    except _UploadRefused as refused:
+        if refused.service_code != "TOO_LARGE":
+            raise
+        # The file is over the largest one the service keeps, so a rerun with the same limits cannot change that and
+        # the save goes on without the comments. Nothing is cached: a rerun after a limit changes reduces them afresh.
         path.unlink(missing_ok=True)
-        raise _DiscussionTooLarge(f"the service refused their file. {str(refusal.get('message'))[:300]}")
-    if refusal is not None:
-        detail = refusal.get("message") if isinstance(refusal, dict) else refusal
-        raise LinkSaveError("SAVE_REFUSED", f"the service refused the upload of the comments: {str(detail)[:400]}")
+        raise _DiscussionTooLarge(f"the service refused their file. {refused.reason}") from None
     held = await _attach(descriptor, directory, path, directory, name, upload_transport)
     if held is None:
         raise LinkSaveError("UPLOAD_FAILED")

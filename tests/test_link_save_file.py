@@ -660,7 +660,49 @@ def test_comments_over_the_largest_file_the_service_keeps_are_not_kept_and_the_m
     first = out.splitlines()[0]
     assert first.startswith("Saved: clip.mp4 is kept with its link;") and "The comments were not kept:" in first
     assert "the service refused their file. This file is" in first and "EVERMATTER_UPLOAD_SESSION_MAX_BYTES" in first
+    assert "Nothing was saved" not in first and ".." not in first
     assert _evidence_pages(vault) == [] and "discussion" not in _front(vault, out)
+
+
+class _RefusesMediaTicket(_Calls):
+    """A service that answers the media's ticket request with a refusal body, as a full quota or a busy store does."""
+
+    def __init__(self, client, error) -> None:
+        super().__init__(client)
+        self.error = error
+
+    async def call_tool(self, name, arguments, **options):
+        if self.error is not None and name == "upload_files" and arguments["lane"] == "source":
+            self.calls.append((name, arguments))
+            return SimpleNamespace(structured_content={"error": self.error}, is_error=False, content=[])
+        return await super().call_tool(name, arguments, **options)
+
+
+@pytest.mark.parametrize(
+    ("error", "said"),
+    [
+        (
+            {"code": "HELD_UPLOAD_QUOTA", "message": "Another upload is still held. Nothing was saved.", "retry": {"after_s": 30}},
+            "Another upload is still held; run the command again in 30 seconds",
+        ),
+        ({"code": "REFUSED"}, "it gave no reason"),
+    ],
+)
+def test_a_refused_media_upload_names_the_services_reason_and_the_next_run_saves(service, capsys, tmp_path, error, said):
+    # Failure caught: a refusal kept as an upload ticket and reported as a failed transfer, which hides the one thing to fix.
+    index(service[0])
+    device = _device(tmp_path, info=_info())
+    client = _RefusesMediaTicket(service[1], error)
+
+    code, out, err = _save(service, capsys, LINK, *device, client=client)
+
+    assert code != 0 and said in out + err and "None" not in out + err
+    assert "SAVE_REFUSED" in out + err and "UPLOAD_FAILED" not in out + err
+    assert client.names.count("upload_files") == 1 and "save_source" not in client.names
+
+    client.error = None
+    code, out, err = _save(service, capsys, LINK, *device, client=client)
+    assert code == 0 and out.startswith("Saved:"), err
 
 
 def test_the_comments_are_read_back_from_the_discussion_file_with_the_record_path_the_guidance_names(

@@ -2,7 +2,7 @@
 
 ## Context
 
-See proposal.md for the outcome. This change builds on `add-link-capture`, which is archived (63dc73d27e). Its code is on `main`: the command (`src/exomem/link_save.py`), the link record (`src/exomem/link_record.py`), the pack (`src/exomem/link_providers.py`), the pre-check and the held resumable upload.
+See proposal.md for the outcome. This change builds on `add-link-capture`, which is archived (63dc73d27e). Its code is on `main`: the command (`src/evermatter/link_save.py`), the link record (`src/evermatter/link_record.py`), the pack (`src/evermatter/link_providers.py`), the pre-check and the held resumable upload.
 
 Names used here:
 
@@ -20,7 +20,7 @@ The command files the discussion file as Evidence. It then calls `save_source` w
 
 Why not a second file in the same `save_source` call:
 
-- Each file of a call becomes its own Source page (`src/exomem/client_artifacts.py:2086`, `:2089`).
+- Each file of a call becomes its own Source page (`src/evermatter/client_artifacts.py:2086`, `:2089`).
 - Every page takes the call's `source_fields` (`:2178`): the kind, the address, the link record and raw protection. The discussion would be a second Source with the same address and the same description. `sources.by_url` would list both pages.
 - Nothing links the two pages.
 
@@ -28,9 +28,9 @@ Why Evidence: a JSON file in the Evidence tree gets a dataset card. A person or 
 
 How a reader reaches the comments: through the dataset card and `dataset.query`. Recall does not search them. Value search indexes only a dataset of at most 64 KiB (the same spec, the small-dataset requirement), and a discussion of 500 comments is larger. The output and the skill text say so (decision 11).
 
-Why a pointer field: it is machine-readable. The registry already has this shape. `transcripts` is a pointer that `carries: page-link` (`src/exomem/vocabulary/packs/core/page-fields.yaml:80`), so disclosure removes the link for a reader who may not see the target.
+Why a pointer field: it is machine-readable. The registry already has this shape. `transcripts` is a pointer that `carries: page-link` (`src/evermatter/vocabulary/packs/core/page-fields.yaml:80`), so disclosure removes the link for a reader who may not see the target.
 
-Why `save_source` writes the pointer, not a later write: a Source is append-only. A pointer field with no registry `writer` changes on such a page only through a curation `edit` step whose plan the person confirms (`src/exomem/set_frontmatter_field.py:146-156`, `:417-465`; `page-fields.yaml:3-6`). `evermatter save` cannot take that step. So the pointer is written with the Source, or not at all. `op_capture_source` already takes `link` and `transcriptions` as options (`src/exomem/commands.py:10116`), so `discussion` follows an existing pattern.
+Why `save_source` writes the pointer, not a later write: a Source is append-only. A pointer field with no registry `writer` changes on such a page only through a curation `edit` step whose plan the person confirms (`src/evermatter/set_frontmatter_field.py:146-156`, `:417-465`; `page-fields.yaml:3-6`). `evermatter save` cannot take that step. So the pointer is written with the Source, or not at all. `op_capture_source` already takes `link` and `transcriptions` as options (`src/evermatter/commands.py:10116`), so `discussion` follows an existing pattern.
 
 The discussion page names the post by its canonical page URL in its description. The Source does not exist yet when the Evidence is filed, so the URL is the stable key. It is the key that `sources.by_url` reads.
 
@@ -47,7 +47,7 @@ The command runs these steps in order:
 
 Step 3 comes before both, and the command checks the media file against the service's size limit before step 4. A media file over the limit, or a copy that is already kept, then leaves no discussion page that no Source points to. The discussion goes before the media file because a session may hold no more bytes than its largest single hold (`held_uploads.hold`): the small comments file cannot be held beside a media file. An upload that fails after step 4 leaves the page, and a rerun of the same command reuses it.
 
-When a Source already keeps the same bytes, `save_source` answers `already_stored` and writes nothing new (`src/exomem/client_artifacts.py:1419-1432`). The earlier Source cannot take a `discussion` pointer (decision 1). So the command files no discussion for it. Step 2 asks the question before step 4, so the answer is known before any Evidence is written.
+When a Source already keeps the same bytes, `save_source` answers `already_stored` and writes nothing new (`src/evermatter/client_artifacts.py:1419-1432`). The earlier Source cannot take a `discussion` pointer (decision 1). So the command files no discussion for it. Step 2 asks the question before step 4, so the answer is known before any Evidence is written.
 
 The service matches bytes only for a capture that is not raw-protected (`client_artifacts.py:1391-1400`). A raw-protected capture always stores its own copy, so it files its own discussion.
 
@@ -137,9 +137,9 @@ The comment `text` is stored as one JSON string. It may hold a link or an instru
 
 ### 8. Where the limit lives, and the discussion's place
 
-The service holds three settings: the largest number of comments kept, and the Evidence scope and category of a discussion. The owner sets them with `EVERMATTER_LINK_DISCUSSION_MAX_COMMENTS`, `EVERMATTER_LINK_DISCUSSION_SCOPE` and `EVERMATTER_LINK_DISCUSSION_CATEGORY`. The defaults are 500, `links` and `discussions`. One function reads all three, falls back to the default for a missing or malformed value, and logs a warning. A scope or category is valid when `preserve.destination_segment_refusal` accepts it. `upload_sessions.max_bytes_from_env` is the pattern (`src/exomem/upload_sessions.py:165`).
+The service holds three settings: the largest number of comments kept, and the Evidence scope and category of a discussion. The owner sets them with `EVERMATTER_LINK_DISCUSSION_MAX_COMMENTS`, `EVERMATTER_LINK_DISCUSSION_SCOPE` and `EVERMATTER_LINK_DISCUSSION_CATEGORY`. The defaults are 500, `links` and `discussions`. One function reads all three, falls back to the default for a missing or malformed value, and logs a warning. A scope or category is valid when `preserve.destination_segment_refusal` accepts it. `upload_sessions.max_bytes_from_env` is the pattern (`src/evermatter/upload_sessions.py:165`).
 
-`sources.by_url` reports the three next to `max_upload_bytes` (`src/exomem/sources_by_url.py`). The command already calls it before anything else, so it needs no second call. The command options `--discussion-scope` and `--discussion-category` override the reported scope and category for one save.
+`sources.by_url` reports the three next to `max_upload_bytes` (`src/evermatter/sources_by_url.py`). The command already calls it before anything else, so it needs no second call. The command options `--discussion-scope` and `--discussion-category` override the reported scope and category for one save.
 
 Scope and category are folder names for people who search by them. They are settings and options, not constants of the code. No code branches on either.
 
@@ -169,13 +169,13 @@ The first line states what was filed, from the file the person gave, with the co
 
 ### 12. The MCP route and the tool text
 
-An agent can reach the same result over MCP: `upload_files`, an attach, `save_source` with `options.link`, and `options.discussion` once this change lands. The tool text of `save_source` lists the options (`src/exomem/public_tools.py:834`) and names neither `link` nor `discussion`. Task 1.3 adds `link`, so the route for a link record is no longer hidden. The text does not name `discussion`: its value is a page that only `evermatter save` builds, and naming it would invite an agent to build that file by hand. The service still validates the option. The command remains the one obvious operation for an agent with a shell.
+An agent can reach the same result over MCP: `upload_files`, an attach, `save_source` with `options.link`, and `options.discussion` once this change lands. The tool text of `save_source` lists the options (`src/evermatter/public_tools.py:834`) and names neither `link` nor `discussion`. Task 1.3 adds `link`, so the route for a link record is no longer hidden. The text does not name `discussion`: its value is a page that only `evermatter save` builds, and naming it would invite an agent to build that file by hand. The service still validates the option. The command remains the one obvious operation for an agent with a shell.
 
 ## Reuse check
 
 The closest options are the multi-call MCP sequence that exists today and `add-link-capture`'s own download path. This change reuses the second for the record, the pre-check and the upload, and the first as its wire form. The gap is a command that takes a file instead of a download, a reducer for comments and one pointer. The added upkeep is the allow-list of comment keys, which follows yt-dlp's field names.
 
-A service-side tool for this case is out of scope. A client with no shell has the upload page that `src/exomem/_scaffold/_Schema/references/tools.md:77-81` describes. That page files bytes and no link record or discussion, and this change leaves it as it is.
+A service-side tool for this case is out of scope. A client with no shell has the upload page that `src/evermatter/_scaffold/_Schema/references/tools.md:77-81` describes. That page files bytes and no link record or discussion, and this change leaves it as it is.
 
 ## Bounds and load
 

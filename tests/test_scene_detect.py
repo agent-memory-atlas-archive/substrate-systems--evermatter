@@ -267,8 +267,9 @@ def test_scene_sampling_falls_back_on_too_few_candidates(
         # 29.97 fps: a keyframe's time can fall just under its whole timestamp, so a truncated
         # seek shows the slide before.
         ("slides.mp4", "mpeg4", {}, 0),
-        # No index, B-frames and a late start: the seek lands on the slide after.
-        ("slides.m2ts", "libx264", {"sc_threshold": "0"}, 30_000),
+        # No index, B-frames and a late start: the seek lands on the slide after, and the file's
+        # start rounds up to a microsecond past its first frame.
+        ("slides.m2ts", "libx264", {"sc_threshold": "0"}, 30_001),
     ],
 )
 def test_frames_show_the_time_they_name(tmp_path: Path, name, codec, options, first_frame) -> None:

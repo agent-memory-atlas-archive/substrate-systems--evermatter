@@ -642,12 +642,16 @@ def _file_start(stream) -> float:
 
 
 def _seconds(stream, pts: int | None) -> float | None:
-    """A timestamp from the start of the file, the clock of a player and of the transcript.
+    """A timestamp from the start of the file, as a player counts.
 
     Not from the start of the video stream: a clip cut without re-encoding can carry sound for
     seconds before its first picture.
     """
-    return None if pts is None else float(pts * stream.time_base) - _file_start(stream)
+    if pts is None:
+        return None
+    # libav rounds the file's start to a microsecond, so the first frame can come out just below
+    # zero, and a stored frame refuses a negative time.
+    return round(float(pts * stream.time_base) - _file_start(stream), 5)
 
 
 def _keyframe_at(container, stream, seconds: float, *, exact: bool):
@@ -664,8 +668,9 @@ def _keyframe_at(container, stream, seconds: float, *, exact: bool):
     def seek(back: float) -> None:
         # round, not int: a keyframe's own time divided by the time base can fall just under its
         # whole timestamp, and truncating it seeks to the keyframe before.
-        # AVI refuses a seek to a time below zero.
-        target = max(_file_start(stream) + limit - back, 0.0)
+        # AVI refuses a seek to a time below zero, unless the file itself starts there.
+        start = _file_start(stream)
+        target = max(start + limit - back, min(start, 0.0))
         container.seek(round(target / float(stream.time_base)), stream=stream, backward=True)
 
     for back in (0.0, 1.0, 10.0):

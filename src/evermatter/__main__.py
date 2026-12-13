@@ -4401,6 +4401,16 @@ def _install_hook_main(argv: list[str]) -> int:
 # --------------------------------------------------------------------------- #
 # Simple product actions (friendly CLI aliases over canonical registry commands)
 # --------------------------------------------------------------------------- #
+def _bind_alias_vault(argv: list[str]) -> list[str]:
+    """Pass the alias's --vault to the registry command through its environment."""
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--vault", default=None)
+    chosen, rest = parser.parse_known_args(argv)
+    if chosen.vault:
+        os.environ["EVERMATTER_VAULT_PATH"] = str(Path(chosen.vault).expanduser())
+    return rest
+
+
 def _faces_main(argv: list[str]) -> int:
     """`evermatter faces on|off|status|set|name|delete ...`: `on` here; the rest through the registry command `manage_faces`."""
     # nosemgrep: ep-word-set -- the help flags this CLI's parsers register.
@@ -4415,15 +4425,35 @@ def _faces_main(argv: list[str]) -> int:
     head, rest = argv[0], argv[1:]
     if head == "on":
         return _faces_on_main(rest)
-    # Every faces command takes `--vault` as `on` does; the registry commands read the vault from the environment.
-    vault_parser = argparse.ArgumentParser(add_help=False)
-    vault_parser.add_argument("--vault", default=None)
-    chosen, rest = vault_parser.parse_known_args(rest)
-    if chosen.vault:
-        os.environ["EVERMATTER_VAULT_PATH"] = str(Path(chosen.vault).expanduser())
+    rest = _bind_alias_vault(rest)
     if head == "off":
         return _core_op_main(["manage_faces", "--action", "set", "--state", "off", *rest])
     return _core_op_main(["manage_faces", "--action", head, *rest])
+
+
+def _pack_main(argv: list[str]) -> int:
+    """`evermatter pack list|preview|install|upgrade|disable|enable|export ...`: an alias over the registry command `manage_packs`."""
+    # nosemgrep: ep-word-set -- the help flags this CLI's parsers register.
+    if not argv or argv[0] in {"-h", "--help"}:
+        print(
+            "usage: evermatter pack {list,preview,install,upgrade,disable,enable,export} [SOURCE|PACK] ...\n\n"
+            "Domain packs. `preview` shows what installing or upgrading SOURCE would do, with the plan_id that\n"
+            "confirms it; `install` and `upgrade` take --plan-id. SOURCE is a pack folder or zip on this machine,\n"
+            "or the vault path of a stored zip. `disable` and `enable` take the installed pack's id. `export` takes\n"
+            "the new pack's id, --selection as JSON, and --to for where to write the zip. The other options are\n"
+            "those of `evermatter manage_packs --help`."
+        )
+        return 0 if argv else 2
+    action, rest = argv[0], _bind_alias_vault(argv[1:])
+    # The one word after the action names what it works on, so a person never writes JSON for it.
+    if rest and not rest[0].startswith("-"):
+        target, rest = rest[0], rest[1:]
+        if action in {"preview", "install", "upgrade"}:  # nosemgrep: ep-word-set, ep-word-membership -- the command schema fixes which pack actions take a source.
+            local = Path(target).expanduser()
+            rest = ["--source", json.dumps({"path": str(local.resolve())} if local.exists() else {"zip": target}), *rest]
+        else:
+            rest = ["--pack", target, *rest]
+    return _core_op_main(["manage_packs", "--action", action, *rest])
 
 
 def _faces_on_main(argv: list[str]) -> int:
@@ -5679,20 +5709,21 @@ def _print_human(result, *, op: str | None = None) -> None:
 def _print_review_human(result: dict) -> None:
     items = result.get("items") or []
     states = result.get("state_summary") or {}
-    all_total = result.get("all_total", result.get("total", len(items)))
+    total = result.get("total", len(items))
+    all_total = result.get("all_total", total)
+    shown = result.get("shown", len(items))
     print("Epistemic Inbox")
-    print(
-        "  "
-        f"{result.get('shown', len(items))} shown, {result.get('total', len(items))} in view, "
-        f"{all_total} total"
-    )
+    if total is None:
+        print(f"  {shown} shown, total unknown")
+    else:
+        print(f"  {shown} shown, {total} in view, {all_total} total")
     hidden = []
     for name in ("snoozed", "dismissed", "competing"):
         if states.get(name):
             hidden.append(f"{states[name]} {name}")
     if hidden:
         print(f"  Hidden: {', '.join(hidden)}")
-    if not items:
+    if not items and total is not None:
         print("\nNothing needs attention in this view.")
         return
 
@@ -6217,6 +6248,7 @@ _COMMANDS: dict[str, Callable[[list[str]], int]] = {
     # `evermatter activate_context` keeps working.
     "activate": _activate_main,
     "faces": _faces_main,
+    "pack": _pack_main,
 }
 
 # The table entries that never configured the one-shot CLI log file: the cloud client, the cell jobs and the

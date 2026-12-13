@@ -581,7 +581,7 @@ def parent_binding_for_path(root: Path, path: str, *, content: bytes | None = No
                 return None
         try:
             started_ns = time.time_ns()
-            read = reserved_paths.read_generic_bytes(root, page_path)
+            read = reserved_paths.read_generic_bytes(root, page_path, retries=reserved_paths.FLOOR_READ_RETRIES)
             raw = read.data
             remembered_read = (read, started_ns) if memoable else None
         except (reserved_paths.ReservedPathLeafError, RuntimeError) as error:
@@ -629,7 +629,10 @@ def parent_binding_for_path(root: Path, path: str, *, content: bytes | None = No
         if source_path is None or extraction_parts.part_number(Path(page_path)) is None:
             raise ValueError("container extraction part has an invalid source")
         page_path = source_path.as_posix()
-        fm = parse_frontmatter(reserved_paths.read_generic_bytes(root, page_path).data.decode("utf-8"), strict=True)[0]
+        fm = parse_frontmatter(
+            reserved_paths.read_generic_bytes(root, page_path, retries=reserved_paths.FLOOR_READ_RETRIES).data.decode("utf-8"),
+            strict=True,
+        )[0]
     return _parent_binding_for_page(root, page_path, fm, artifact_copy=artifact_copy)
 
 

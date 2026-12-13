@@ -385,6 +385,17 @@ def write_mode(value: str) -> Path:
     return write_config(data)
 
 
+class UnreadableConfig(ValueError):
+    """A settings write refused because the config it would replace cannot be read; nothing was changed."""
+
+    def __init__(self, path: Path) -> None:
+        # The message reaches remote agents through the settings tool, so it names the file without its path.
+        super().__init__("this machine's Evermatter config file cannot be read: it is not a JSON object with unique "
+                         "keys, or its symlink target is missing. The machine's owner repairs that file, then "
+                         "retries; nothing was changed")
+        self.path = path
+
+
 def write_config(data: dict) -> Path:
     """Replace the whole config file with `data`: synced, then renamed into place.
 
@@ -396,8 +407,7 @@ def write_config(data: dict) -> Path:
     path = config_path()
     # Callers read leniently, so a damaged file reads as {} and a rewrite would drop an opt-out it holds.
     if read_config_if_valid() is None:
-        raise ValueError(f"{path} cannot be read: it is not a JSON object with unique keys, or its symlink target "
-                         "is missing. Repair that file, then retry; nothing was changed")
+        raise UnreadableConfig(path)
     # Replace the link's target, not the link: a regular file in its place would leave the target unread.
     target = path.resolve() if path.is_symlink() else path
     target.parent.mkdir(parents=True, exist_ok=True)

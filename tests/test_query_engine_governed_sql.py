@@ -1754,3 +1754,16 @@ def test_a_foreign_derived_file_reads_as_absent_at_release_as_at_attach(derived)
         positions = derived_rows.release_positions(conn, None, "main", [cid])
         conn.execute("BEGIN")
         assert derived_rows.positions_current(conn, path, positions)
+
+
+def test_the_settings_tool_refuses_an_unreadable_config_with_its_own_code_and_no_path(world, sql_config):
+    """Defect: the settings tool cut the config refusal at its first colon, so an agent got an argument error that
+    named the owner's absolute config path, or on Windows only its drive letter."""
+    from evermatter import memory_settings
+
+    sql_config.write_text('{"collections": {"sql_queries": false},}')
+    with pytest.raises(OpError) as error, request_scope(owner_principal()):
+        memory_settings.op_memory_settings(world.root, change={"link_suggestions": "off"})
+    found = error.value.as_public_dict()
+    assert found["code"] == "SETTINGS_CONFIG_UNREADABLE" and str(sql_config) not in json.dumps(found)
+    assert "repairs" in found["message"]

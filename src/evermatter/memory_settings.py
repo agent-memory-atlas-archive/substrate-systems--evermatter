@@ -14,7 +14,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
-from . import time_zone_setting
+from . import mode, time_zone_setting
 from .cli_ops import OpError
 
 #: The closed set of involvement levels and the one plain sentence each means.
@@ -446,6 +446,12 @@ def _why_text(why: object) -> str:
     return f"intentional: {text}"
 
 
+def _unreadable_config(error: Exception) -> OpError:
+    """The settings file holds every machine setting, so a damaged one is refused, not replaced."""
+    return OpError("SETTINGS_CONFIG_UNREADABLE", str(error), "The machine's owner repairs the config file, then "
+                   "retries the change.", details={"status": "refused", "committed": False})
+
+
 def _apply_change(vault_root: Path, change: dict[str, Any], context: str | None, why: str | None) -> None:
     """Validate every name, family and value first; only then write anything."""
     from . import envelope, prominence, prominence_preferences, review_state
@@ -514,6 +520,8 @@ def _apply_change(vault_root: Path, change: dict[str, Any], context: str | None,
             klass, _meanings = _ENVELOPE_SETTINGS[name]
             try:
                 envelope.set_disposition(klass, value)
+            except mode.UnreadableConfig as error:
+                raise _unreadable_config(error) from error
             except ValueError as error:
                 raise OpError(
                     "INVALID_SETTINGS_ARGUMENTS",
@@ -568,6 +576,8 @@ def _apply_reset(vault_root: Path, reset: list[Any], context: str | None, why: s
             klass, _meanings = _ENVELOPE_SETTINGS[name]
             try:
                 envelope.reset_disposition(klass)
+            except mode.UnreadableConfig as error:
+                raise _unreadable_config(error) from error
             except ValueError as error:
                 raise OpError(
                     "INVALID_SETTINGS_ARGUMENTS",

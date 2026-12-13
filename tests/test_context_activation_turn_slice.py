@@ -140,7 +140,12 @@ def test_kept_postings_give_a_restricted_caller_the_full_rankings_slice_on_every
 #: the first `READ_FIRST` task leads. Each is a falsification target with its reason, as the audit's `RED_TODAY` is;
 #: when the product changes an outcome, this test flips and the entry is updated.
 READ_FIRST = 3
-GOLD_NOT_READ_FIRST: dict[str, str] = {}
+GOLD_NOT_READ_FIRST: dict[str, str] = {
+    # The same three the audit records red (`RED_TODAY`), for the reasons it gives there.
+    "C1": "a page the turn names beside the resolved collection shares no word or link with it (recall breadth)",
+    "C2": "stays red by ruling R3: the page resolves only partially, and a shared tag is not corroboration",
+    "C3": "stays red by ruling R4: the turn relies on workspace context that a cold run lacks",
+}
 
 
 def _read_first(packet: dict) -> list[str]:

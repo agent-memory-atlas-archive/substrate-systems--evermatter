@@ -42,12 +42,14 @@ Each operation is one service command with the `service` surface and no aliases,
 
 | Operation | Door | Command | Code it calls |
 |---|---|---|---|
-| `notes.read` | `inspect_memory` | `read_guarded_note` | `read_memory_stored` |
+| `notes.read` | `inspect_memory` | `read_guarded_note` | `op_get`, then `compiled_history.read` |
 | `notes.create` | `manage_memory` | `create_guarded_note` | `op_remember` |
 | `notes.supersede` | `manage_memory` | `supersede_guarded_note` | `_replacement_predecessor_hash`, then `replace.replace` |
 | `notes.set_status` | `manage_memory` | `set_guarded_note_status` | `op_edit_memory`, `patch_frontmatter` on `status` |
 
 `notes.supersede` first runs the typed supersede's predecessor check, `_replacement_predecessor_hash` (`commands.py:5596-5612`). It admits the predecessor as a write target and withholds a page that the caller may not see, before any read. `replace.replace` alone returns a store-mode page before its own write-target admission (`replace.py:353-357`).
+
+`notes.read` calls `op_get` for the page and `compiled_history.read` for one history page, not `read_memory_stored`. The egress coverage check reads the `op_*` calls in a command's source, so the command declares the route `get`, as `read_memory` does. It is a direct read by path, so a restricted caller's refusal takes the restricted direct-read refusal floor of `read_memory` (`get-payload-shape`). A page that the release gate serves below the whole page carries no hash to bind a write to, so the read refuses it as a missing page.
 
 The area `notes` matches the typed tools `create_note` and `supersede_note`. This section is the one place that names the operations and their fields; the spec and tasks use these names.
 
@@ -64,7 +66,9 @@ Three field groups recur:
 | `notes.supersede` | `path` (the predecessor); `expected_hash`; `reason`; note fields; `validate_only`; draft fields; review fields | Preview: as for `notes.create`. Commit: `path`, `ref`, `content_hash` of the successor; `old_path`, `old_ref` of the predecessor; `already_committed`, `warnings`; a replay adds `current_content_hash` |
 | `notes.set_status` | `path`; `expected_hash`; `status`; `why`; review fields | `path`, `ref`, `content_hash`, `status`, `warnings` |
 
-A request field outside its list refuses with the command's existing invalid-argument refusal. In `notes.read`, `supersedes` and `superseded_by` give each linked note's path and ref; a link that does not resolve keeps its path with a null ref.
+A request field outside its list refuses with the command's existing invalid-argument refusal. In `notes.read`, `supersedes` and `superseded_by` give each linked note's path and ref; a link that does not resolve keeps its path with a null ref. `revision_history` is absent when the note has no stable ref. The egress filter returns a history only under a ref that binds to the page's current bytes, as for `read_memory`.
+
+Each write reply is exactly its fields in the table, on MCP, REST and CLI. The three write commands declare `Command.leaf_reply`: the reply is the leaf's own fields, and the command publishes no `response_detail`. The writer keeps its derived-graph and advice state in the stored terminal and does not add it to the reply.
 
 Rejected: declaring the feature on `remember`, `edit_memory` and `replace_memory`. Their arguments change for agents, so the service contract would change with them. The read-view change also refuses a view on the typed note writes.
 
@@ -90,9 +94,9 @@ Rejected: a new code such as `STALE_CONTENT_HASH`. It would give one condition a
 
 A commit requires the draft fields of its preview. A commit without all three refuses with `INVALID_DRAFT_TOKEN` before the leaf runs. The leaves already bind a draft token to its destination and predecessor (`relation_review.py:3995-4015`). A required identity gives every commit an exact replay (D5).
 
-A governed note with no qualifying relation needs a reviewed-none decision. The caller sends the review fields with the commit, as the preview's `reviewed_none_required` and `relation_review_hash` say. The leaf's rule decides, and its refusal is `INVALID_RELATION_REVIEW` (`relation_review.py:265-272`).
+A governed note with no qualifying relation needs a reviewed-none decision. The caller sends the review fields with the commit, as the preview's `reviewed_none_required` and `relation_review_hash` say. The leaf's rule decides (`relation_review.py:265-272`). The semantic contract refuses a missing or stale decision as `SEMANTIC_CONTRACT_BLOCKED`. When those are its only findings, the service command answers `INVALID_RELATION_REVIEW`, which tells the caller to send the review fields.
 
-Neither operation takes `vocabulary_decision` or `suggestions`. A service caller does not change the owner's vocabulary. When the leaf returns a `VocabularyPreparation`, the service command refuses with `VOCABULARY_DECISION_REQUIRED`. The refusal carries the preparation in its details, so the owner can decide through an agent and the caller can retry.
+Neither operation takes `vocabulary_decision` or `suggestions`. A service caller does not change the owner's vocabulary. When the leaf returns a `VocabularyPreparation`, the service command refuses with `VOCABULARY_DECISION_REQUIRED`. The refusal carries the preparation in its `diagnostics`, so the owner can decide through an agent and the caller can retry. The agent refusal reply keeps a producer's own `diagnostics`.
 
 Rejected: an optional draft identity. A commit without one has no replay after the key expires, so a lost reply can make a second note.
 
@@ -128,11 +132,13 @@ A write runs its checks in this order:
 5. For `notes.set_status`, the equal-status no-op: a status equal to the current one writes nothing and returns the current `content_hash`.
 6. The leaf's own checks and the write.
 
-Target admission comes before replay, so a replay never returns a result about a note that the caller may not write or see. A key replay runs in the dispatcher today, before the leaf (`writer_lease.py:6224-6252`). The service command therefore runs its target admission before the dispatcher's key replay. The route declares `bypass_generic_replay` (`writer_lease.py:6239`), and the command replays the key itself after admission.
+Target admission comes before replay, so a replay never returns a result about a note that the caller may not write or see. A key replay runs in the dispatcher, before the leaf (`writer_lease.py:6224-6252`). A command can therefore declare `Command.admit_before_replay`, a hook that the dispatcher runs before its key replay. The hook admits the call's target and refuses by raising; it writes nothing. `notes.supersede` and `notes.set_status` declare it. The dispatcher's own key replay then runs unchanged.
 
 ### D8. Each write reply carries the hash for the next write
 
-A commit reply and a draft replay reply of `notes.create` or `notes.supersede` carry `content_hash`: the hash of the draft's own output. A commit of one draft always writes the same bytes (`semantic_writes.py:819-823`), so the hash equals that of the file that the commit wrote. The commit records that hash in the draft's receipt. A replay reads it from the receipt and does not render the draft again: preparation refuses a committed draft (`relation_review.py:4045`), and the written bytes also depend on the receipt's `provenance_server_at`.
+A commit reply and a draft replay reply of `notes.create` or `notes.supersede` carry `content_hash`: the hash of the draft's own output. A commit of one draft always writes the same bytes (`semantic_writes.py:819-823`), so the hash equals that of the file that the commit wrote. The receipt schema is closed, so the commit records no hash in the receipt.
+
+A resend of a committed draft proves the hash from the receipt instead. The relation review refuses the resend with `DRAFT_ALREADY_COMMITTED` or `DRAFT_ID_IN_USE`. When the draft's receipt carries this draft's token hash, operation, destination, predecessor and content fingerprint, the review adds the hash of the draft source to that refusal. The fingerprint covers the whole draft source, so that hash is the hash of the bytes the commit wrote, whatever the page holds now. `relation_review.committed_output` reads it through the writer's cause chain, and the service command returns it. A refusal that no receipt proves carries no hash, and the resend refuses as before.
 
 A replay also carries `current_content_hash` when the note's current hash differs. A caller that binds its next write to `content_hash` meets another writer's edit as `STALE_EDIT`, and never adopts that edit as its own.
 

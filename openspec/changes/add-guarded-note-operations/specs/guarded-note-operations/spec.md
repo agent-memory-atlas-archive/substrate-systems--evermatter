@@ -31,6 +31,16 @@ Each operation SHALL take only its closed list of request fields and SHALL retur
 - **WHEN** an agent lists the schema of the typed supersede tool
 - **THEN** the schema has no `expected_hash` field
 
+### Requirement: A write reply holds only its fields on every door
+
+A write reply SHALL hold exactly its closed reply fields on MCP, REST and CLI. It SHALL NOT carry the writer's derived-graph or advice state.
+
+#### Scenario: A write reply on each door
+
+- **WHEN** a caller commits `notes.create` and then `notes.set_status` through MCP, REST or CLI
+- **THEN** the create reply holds exactly `path`, `ref`, `content_hash`, `already_committed` and `warnings`
+- **AND** the status reply holds exactly `path`, `ref`, `content_hash`, `status` and `warnings`
+
 ### Requirement: The guarded read returns the state of one note
 
 `notes.read` SHALL take a `path`. It SHALL return the note's path, ref, frontmatter, body text, `content_hash`, status and lifecycle class, and its `supersedes` and `superseded_by` links. It SHALL return one page of revision history, at most 50 entries, with a continuation for the next page.
@@ -46,6 +56,22 @@ Each operation SHALL take only its closed list of request fields and SHALL retur
 - **WHEN** a note has more retained revisions than `history_limit`
 - **THEN** the reply holds `history_limit` entries and a continuation
 - **AND** a read with that continuation returns the next entries
+
+### Requirement: The guarded read binds and pads as `read_memory` does
+
+`notes.read` SHALL omit the revision history when the note has no stable ref, as `read_memory` does. It is a direct read by path: a restricted caller's refusal SHALL complete no sooner than the restricted direct-read refusal floor of `read_memory`.
+
+#### Scenario: A note without a stable ref
+
+- **WHEN** a caller reads a note that has no stable ref
+- **THEN** the reply carries the note's other read fields
+- **AND** it carries no `revision_history`
+
+#### Scenario: A restricted caller reads a withheld note
+
+- **WHEN** a restricted caller sends `notes.read` for a note that the release gate withholds, and for a path that does not exist
+- **THEN** the two refusals are the same `NOT_FOUND` refusal
+- **AND** both complete no sooner than the restricted refusal floor
 
 ### Requirement: Guarded writes refuse a stale content hash
 
@@ -130,7 +156,7 @@ A commit of `notes.create` or `notes.supersede` SHALL require the draft fields t
 
 ### Requirement: A note that needs a vocabulary decision refuses with its preparation
 
-When the leaf returns a vocabulary preparation, `notes.create` and `notes.supersede` SHALL refuse with `VOCABULARY_DECISION_REQUIRED`. The refusal SHALL carry the preparation in its details. The service SHALL write nothing.
+When the leaf returns a vocabulary preparation, `notes.create` and `notes.supersede` SHALL refuse with `VOCABULARY_DECISION_REQUIRED`. The refusal SHALL carry the preparation in its `diagnostics`. The service SHALL write nothing.
 
 #### Scenario: A create that needs a new term
 

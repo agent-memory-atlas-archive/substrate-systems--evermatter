@@ -41,8 +41,10 @@ Not in this change:
 
 ## Impact
 
-- `commands.py`: four service commands. They call `read_memory_stored`, `op_remember`, the typed supersede's predecessor check, `replace.replace` and `op_edit_memory`. They check the declared statuses and compute each reply's hash.
-- `replace.py`: an optional predecessor `expected_hash` on `replace.replace`. `op_replace_memory` and its schema do not change. `note.py`: an exact draft replay returns the note it made.
+- `guarded_notes.py`, registered in `commands.py`: four service commands. They call `op_get` with `compiled_history.read`, `op_remember`, the typed supersede's predecessor check, `replace.replace` and `op_edit_memory`. They check the declared statuses, compute each reply's hash and answer an exact draft replay with the note that the draft made.
+- `command_surface.py` and `writer_lease.py`: a command can admit its target before the dispatcher's key replay (`Command.admit_before_replay`), and can reply with exactly its leaf's fields (`Command.leaf_reply`).
+- `relation_review.py`: a resend of a committed draft carries the hash of the bytes that the draft wrote, proved from its receipt.
+- `replace.py`: an optional predecessor `expected_hash` on `replace.replace`. `op_replace_memory` and its schema do not change.
 - `public_surface.py` and `operation_entries.py`: the `notes` area and its four door operations.
 - `cell_identity.py`: the feature limits and the `upgrade_barrier` field. A package copy of the barrier file, which the barrier test keeps equal to the source.
 - `CONTRIBUTING.md`: the barrier section names the package copy.

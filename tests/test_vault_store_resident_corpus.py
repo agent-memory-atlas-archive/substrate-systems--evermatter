@@ -907,16 +907,17 @@ def test_a_folder_replaced_by_a_junction_reaches_the_writers_resolver(warm, monk
     listing.stat_result = types.SimpleNamespace(st_file_attributes=0)
     listing.scandir = lambda directory: (ListedWithAttributes(entry, junctions) for entry in os.scandir(directory))
     monkeypatch.setattr(semantic_contract, "os", listing)
-    lstat = Path.lstat
+    path_lstat, os_lstat = Path.lstat, os.lstat
 
-    def walk_lstat(self, *args, **kwargs):
-        info = lstat(self, *args, **kwargs)
-        if str(self) not in junctions:
+    def marked(path, info):
+        if os.fspath(path) not in junctions:
             return info
         fields = {name: getattr(info, name) for name in dir(info) if name.startswith("st_")}
         return types.SimpleNamespace(**{**fields, "st_file_attributes": stat.FILE_ATTRIBUTE_REPARSE_POINT})
 
-    monkeypatch.setattr(Path, "lstat", walk_lstat)
+    # The shared corpus walker takes `os.lstat`; other readers take `Path.lstat`, which no longer calls it.
+    monkeypatch.setattr(Path, "lstat", lambda self, *args, **kwargs: marked(self, path_lstat(self, *args, **kwargs)))
+    monkeypatch.setattr(os, "lstat", lambda path, *args, **kwargs: marked(path, os_lstat(path, *args, **kwargs)))
     resolver_follows_the_disk_across(warm, lambda: junctions.add(str(folder)))
     assert "Reference/Folder/Manual" not in vault_module.WikilinkResolver(warm).full_paths, "the walk left the junction out"
 

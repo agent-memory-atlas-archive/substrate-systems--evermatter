@@ -8010,6 +8010,9 @@ def op_activate_context(
                     from . import recall_summary
 
                     recall_summary.attach(packet, empty_turn=not str(turn or "").strip())
+                    # The catalogue keeps each page's reference in the scheme it was indexed under, and a reader
+                    # takes either; the reply shows the scheme this release emits, as `search_memory` does.
+                    packet = context_refs.emitted_values(packet)
                     if "map" in packet and isinstance(packet.get("budget"), dict):
                         packet["budget"]["serialized_chars"] = context_views_module.serialized_chars(packet)
                     return packet

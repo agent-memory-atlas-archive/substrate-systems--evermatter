@@ -72,6 +72,26 @@ def test_the_slice_lists_what_the_turn_reached(vault: Path) -> None:
     assert packet["budget"]["used_chars"] <= packet["budget"]["limit_chars"]
 
 
+def test_a_catalogue_that_indexed_its_refs_in_the_old_scheme_is_served_in_the_current_one(
+    vault: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A recall reply names every page in the scheme this release emits, whatever scheme the catalogue was indexed under."""
+    import dataclasses
+
+    _structured(vault)
+    indexed = context_views._row
+    monkeypatch.setattr(
+        context_views, "_row",
+        lambda entry, topics, activity: dataclasses.replace(
+            indexed(entry, topics, activity), ref="exomem://memory/00000000-0000-4000-8000-000000000001"
+        ),
+    )
+    packet = _activate(vault, turn=SLED_TURN)
+    served = [item["ref"] for block in ("map", "turn_slice") for item in packet[block]["items"]]
+    assert served and all(ref.startswith("evermatter://memory/") for ref in served), served
+    assert "exomem://" not in json.dumps(packet)
+
+
 def test_an_irrelevant_turn_gets_an_empty_slice_and_the_same_map(vault: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The turn changes the slice alone: not the map, its generation or the continuity token."""
     _structured(vault)

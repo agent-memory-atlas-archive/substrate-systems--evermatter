@@ -612,6 +612,29 @@ jobs:
           or test_caller_supplied_completed_text_backfills_missing_provenance_in_place
           or test_bounded_reconcile_skips_converged_prefix_and_advances_later_work"
           --session-timeout=600
+      # The Windows reading of the stat floor that OpenSpec change drop-store-mode-tree-walks gates its listing
+      # cache on (task 1.1b). It measures and never gates. The change's second pull request removes both steps.
+      - name: Owned-folder walk share and stat floor (measurement)
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        timeout-minutes: 3
+        env:
+          EVERMATTER_DISABLE_EMBEDDINGS: "1"
+          EVERMATTER_DISABLE_MEDIA_EXTRACTION: "1"
+          EVERMATTER_DISABLE_CLIP: "1"
+          EVERMATTER_DISABLE_WARMUP: "1"
+          PYTHONDONTWRITEBYTECODE: "1"
+        shell: pwsh
+        # The numbers are the owner's evidence, so they go to a short-lived artifact, not to the log.
+        run: uv run --frozen --python 3.13 python scripts/measure_owned_walk_share.py --notes 2000 --repeats 9 > "$env:RUNNER_TEMP\owned-walk-share-windows.json"
+      - name: Upload the walk share measurement
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: owned-walk-share-windows
+          retention-days: 7
+          path: ${{ runner.temp }}/owned-walk-share-windows.json
+          if-no-files-found: warn
 
   tui:
     needs: scope

@@ -1820,10 +1820,11 @@ def test_a_correction_that_registers_new_vocabulary_says_so(
         today=TODAY,
     )
 
-    # The registration is a diagnostic, not a warning: a warning is repeated to the person, who has nothing to
-    # act on, so it travels in `registered` and the vocabulary receipt.
+    # The registration is a diagnostic, not a warning: a warning is repeated to the person, who
+    # has nothing to act on, so it travels in `registered` and the vocabulary receipt.
     assert any(
-        notice.startswith("NEW_SOURCE_KIND: registered 'field-notebook'") for notice in result.registered
+        notice.startswith("NEW_SOURCE_KIND: registered 'field-notebook'")
+        for notice in result.registered
     ), result.registered
     assert not any("NEW_SOURCE_KIND" in warning for warning in result.warnings), result.warnings
     assert result.as_dict()["registered"] == list(result.registered)

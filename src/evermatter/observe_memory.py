@@ -2259,9 +2259,10 @@ def _require_edit_request(
 
 
 def _store_edges_for_insert(vault_root: Path | None, op: str) -> bool | None:
-    """The vault's store mode for an insert, the one operation whose mode refusal precedes its argument refusals.
+    """The vault's store mode for an insert, whose mode refusal precedes its argument refusals.
 
-    None for any other operation, with no vault, or when the mode cannot be read: the commit then decides.
+    None for any other operation, with no vault, or when the mode cannot be read:
+    the commit then decides.
     """
     if op != "insert" or vault_root is None:
         return None
@@ -2276,8 +2277,8 @@ def argument_refusal(
 ) -> ObserveMemoryError | OpError | None:
     """Return the shared request refusal, with core compact guidance when the caller has no page.
 
-    Given the vault, an insert in a file-mode vault hears the mode refusal first, as the commit gives it.
-    Every other check reads the call alone.
+    Given the vault, an insert in a file-mode vault hears the mode refusal first,
+    as the commit gives it. Every other check reads the call alone.
     """
     op = str(arguments.get("operation") or "").strip().lower()
     try:
@@ -2286,7 +2287,8 @@ def argument_refusal(
             _require_relocation_request(op, arguments)
             return None
         complete = _require_edit_request(
-            op, store_edges=_store_edges_for_insert(vault_root, op), validate_only=bool(arguments.get("validate_only")),
+            op, store_edges=_store_edges_for_insert(vault_root, op),
+            validate_only=bool(arguments.get("validate_only")),
             unit=arguments.get("unit"), unit_ref=arguments.get("unit_ref"),
             span=arguments.get("span"),
             expected_hash=arguments.get("expected_hash"),

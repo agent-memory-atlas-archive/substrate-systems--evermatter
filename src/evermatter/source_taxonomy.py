@@ -1415,8 +1415,8 @@ _LABEL_FIELDS = frozenset(
 def registration_notice(introduction: TaxonomyIntroduction) -> str:
     """The notice of one key a write registered on first use, shared by a capture and a reclassify.
 
-    It is an operator's diagnostic, never a warning: the write succeeded and registering the key asks nothing of
-    the person, so `registered` carries it apart from `warnings`.
+    It is an operator's diagnostic, never a warning: the write succeeded and registering the key
+    asks nothing of the person, so `registered` carries it apart from `warnings`.
     """
     return (
         f"NEW_{introduction.axis.upper()}: registered {introduction.key!r} "

@@ -203,7 +203,7 @@ class ReclassifyResult:
     warnings: tuple[str, ...] = field(default_factory=tuple)
     # One line per source kind or domain this correction registered on first use.
     vocabulary_receipt: tuple[str, ...] = field(default_factory=tuple)
-    #: What the correction registered, in operator wording; a diagnostic that is no warning (see `AddResult`).
+    #: What the correction registered, as a diagnostic and no warning (see `AddResult`).
     registered: tuple[str, ...] = field(default_factory=tuple)
     #: The pointer fields this correction set or restored.
     repointed: tuple[str, ...] = field(default_factory=tuple)
@@ -607,7 +607,9 @@ def _introduction_notices(plan: source_taxonomy.TaxonomyPlan) -> tuple[str, ...]
     since the caller is naming a value it just decided on. It is a registration receipt, not a
     warning, so it travels in `registered`.
     """
-    return tuple(source_taxonomy.registration_notice(introduction) for introduction in plan.introductions)
+    return tuple(
+        source_taxonomy.registration_notice(introduction) for introduction in plan.introductions
+    )
 
 
 def propose(

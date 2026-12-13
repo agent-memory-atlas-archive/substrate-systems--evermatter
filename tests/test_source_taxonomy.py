@@ -235,7 +235,8 @@ def test_a_near_miss_domain_warns_instead_of_refusing(
 def test_registration_is_always_reported_but_never_as_a_warning(
     vault: Path, source_schema: schema_module.SourceSchema
 ) -> None:
-    """A registration warning was repeated to the person, with advice to edit a schema file they never asked about."""
+    """A registration warning was repeated to the person, with advice to edit a schema file
+    they never asked about."""
     result = _capture(
         vault, source_schema, source_type="field-notebook", title="Quiet new kind"
     )

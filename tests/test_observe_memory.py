@@ -1755,13 +1755,14 @@ def test_an_insert_with_an_invalid_canonical_argument_is_refused_at_the_call_as_
 def test_an_insert_in_a_file_mode_vault_hears_the_mode_refusal_before_an_invalid_argument(
     tmp_path: Path,
 ) -> None:
-    """Defect: the call checked an insert's arguments first, so a person who fixed a bad tag then heard that a
-    file-mode vault takes no insert. The commit refuses the mode first; an add has no such refusal."""
+    """Defect: the call checked an insert's arguments first, so a person who fixed a bad tag then
+    heard that a file-mode vault takes no insert. The commit refuses the mode first."""
     insert = {"operation": "insert", "unit": "first-rule", "category": "rule", "content": "A rule",
               "tags": ["bad tag!"]}
 
     mode_first = observe_memory.argument_refusal(insert, vault_root=tmp_path)
-    add = observe_memory.argument_refusal({**insert, "operation": "add", "unit": None}, vault_root=tmp_path)
+    add = observe_memory.argument_refusal(
+        {**insert, "operation": "add", "unit": None}, vault_root=tmp_path)
 
     assert mode_first is not None and mode_first.code == "UNIT_STORE_MODE_REQUIRED"
     assert add is not None and add.code == "INVALID_SEMANTIC_TAG"

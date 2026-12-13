@@ -262,8 +262,8 @@ _COMPAT_NEXT_ACTION = {'ambiguous': 'These candidates need a choice. Call `recal
                 "answering; a skill's result says how to follow it.",
  'slice_empty': 'Map and slice cover compiled material only. Use `search_memory` for captured '
                 'Sources; an empty slice is not proof of absence.',
- 'slice_read': "Use `read_page` on the turn slice's leads first: they are the pages this message "
-               'names. Open a task-context lead only for what they leave out.',
+ 'slice_read': "Use `read_page` on the turn slice's leads first: the pages this message names, or "
+               'the candidates it may mean. Open a task-context lead only for what they leave out.',
  'task_read': 'Use `read_page` to open a read ref from the task context before relying on it. Read '
               'its scope and exclusions before applying it within existing authority.',
  'task_refresh': 'Recall ran out of time before it finished its context. Call `recall_context` '

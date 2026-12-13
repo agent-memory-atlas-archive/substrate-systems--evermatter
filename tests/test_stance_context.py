@@ -102,7 +102,8 @@ def test_stance_whole_lines_and_withheld_prose_do_not_count(stance_vault):
         ({"map": {}, "stance": {"items": [{"review_due": "2026-01-01"}]}, "turn_slice": {"state": "empty"}}, "review_due"),
         ({"map": {}, "turn_slice": {"state": "empty"}}, "slice_empty"),
         ({"abstention": {"reason": "unresolved"}, "related": [{"path": "example.md"}]}, "related"),
-        ({"map": {}, "turn_slice": {"state": "ready", "items": [{"match": "ambiguous"}]}}, None),
+        # Slice candidates, ambiguous ones included, are read before broader leads; no anchor pick is implied.
+        ({"map": {}, "turn_slice": {"state": "ready", "items": [{"match": "ambiguous"}]}}, "slice_read"),
     ],
 )
 def test_moves_follow_protocol_states(packet, state):

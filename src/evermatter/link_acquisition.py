@@ -94,6 +94,10 @@ class _Stop(Exception):
         self.outcome, self.reason, self.fix, self.retry_after_ms = outcome, reason, fix, retry_after_ms
 
 
+class _SaveUnconfirmed(Exception):
+    """No answer of the write path said whether the save was stored."""
+
+
 class _NeedsLargeLane(Exception):
     """The response is too big for the small lane; the job fetches again once it holds the large lane."""
 
@@ -453,6 +457,12 @@ class Acquirer:
         token = self.token(job_id)
         try:
             result = _Job(self, record).run()
+        except _SaveUnconfirmed:
+            log.warning("link acquisition job %s could not confirm its save", job_id, exc_info=True)
+            result = {"outcome": UNCLASSIFIED, "unconfirmed": True,
+                      "reason": "the service could not tell whether this was stored",
+                      "fix": "save the link again shortly; if this save was stored, that call finds it",
+                      "diagnostics": {"cause": "save_unconfirmed"}}
         except Exception:  # noqa: BLE001 - a fault in one job must not stop the others, and the caller still gets an outcome
             log.warning("link acquisition job %s failed", job_id, exc_info=True)
             result = {"outcome": UNCLASSIFIED, "reason": "the fetch failed for a reason the service cannot name",
@@ -830,7 +840,7 @@ def _summary(outcome: str, result: Mapping[str, Any], title: str) -> str:
                         f"{_sentence(pending.get('reason'))}")
             return f"The fetch of {title} finished and its save is queued behind another write."
         return f"Still fetching {title}; the fetch continues on its own."
-    return f"Not saved: {_sentence(result.get('reason'))}"
+    return f"{'Not confirmed' if result.get('unconfirmed') else 'Not saved'}: {_sentence(result.get('reason'))}"
 
 
 def _sentence(reason: object) -> str:
@@ -1285,27 +1295,32 @@ class _Job:
             else (self.vault_root,))
         descriptor = write_intake.restore_surface(self.record.get("surface"), command.name)
         # The reply filter withholds a page that background work rewrites while it looks, and a reply can be lost after
-        # its commit, so a save that landed can name no Source. The same identity replays the stored result: asking
-        # again never saves twice, and nothing a repeat answers takes back that the save landed.
-        landed = False
+        # or during its commit, so one answer can name no Source or leave the outcome open. The same identity replays
+        # the stored result: asking again never saves twice. A repeat's refusal speaks for that repeat only, so it
+        # takes back neither a landed save nor an open outcome.
+        landed, unknown = False, None
         for attempt in range(_CAPTURE_REPLIES):
             if attempt:
                 time.sleep(_CAPTURE_REPLY_WAIT_SECONDS)
             try:
                 with writer_lease.as_background_work():
-                    filed = _filed(self.vault_root, write_intake.invoke_in_background(
+                    reply = write_intake.invoke_in_background(
                         principal, descriptor, command, *injected, idempotency_key=f"link-acquire:{self.record['id']}",
                         idempotency_principal_scope=principal.audience_id, mutation_request_id=str(uuid.uuid4()),
-                        **arguments))
-            except Exception as error:
-                if landed:
-                    break
-                if write_intake_kept.commit_answer(error) is not True:
+                        **arguments)
+            except Exception as error:  # noqa: BLE001 - what the fault proves about the save decides, not its type
+                answer = write_intake_kept.commit_answer(error)
+                if answer is False and not landed and unknown is None:
                     raise
-                filed = {"source": None}
+                landed = landed or answer is True
+                unknown = error if answer is None else unknown
+                continue
+            filed = _filed(self.vault_root, reply)
             if filed.get("source") is not None or (filed.get("queued_write") is not None and not landed):
                 return filed
             landed = True
+        if not landed:
+            raise _SaveUnconfirmed from unknown
         return {"source": None}
 
 

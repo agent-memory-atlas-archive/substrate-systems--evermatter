@@ -36,6 +36,7 @@ from test_agent_upload_handoff import (  # noqa: F401 - upload_env is a fixture
 
 from evermatter import acquisition_policy as policy
 from evermatter import client_artifacts, link_acquisition
+from evermatter.cli_ops import OpError
 
 # The page-text extractor is an optional extra (`media-cpu`): cases that assert `text: ready`
 # skip on a lean install, and `test_a_page_on_an_install_without_the_page_text_extractor`
@@ -1058,7 +1059,8 @@ def test_the_longest_host_suffix_wins_the_override(upload_env, origin, monkeypat
     (["no row"] * 3, False),
     (["nothing"], True),
     (["reply lost"], True),
-    (["no row", "refused"], False),
+    (["no row", "refused", "refused"], False),
+    (["unknown"], True),
 ])
 def test_a_save_that_landed_is_never_reported_as_failed_when_its_reply_names_no_page(
         upload_env, origin, monkeypatch, tmp_path, answers, named):
@@ -1074,6 +1076,9 @@ def test_a_save_that_landed_is_never_reported_as_failed_when_its_reply_names_no_
             raise writer_lease._PostCommitOutcomeUncertain()
         if form == "refused":
             raise sqlite3.OperationalError("database is locked")
+        if form == "unknown":
+            raise OpError("MUTATION_ACKNOWLEDGEMENT_PENDING", "the store has not answered", "Send it again.",
+                          details={"committed": None})
         if form == "nothing":
             return None
         return reply if form is None else {**{k: v for k, v in reply.items() if k != "path"}, "files": []}
@@ -1085,6 +1090,25 @@ def test_a_save_that_landed_is_never_reported_as_failed_when_its_reply_names_no_
 
     assert reply["outcome"] == "saved" and ("source" in reply) is named
     assert len(_pages(upload_env[0])) == 1  # asking again for the reply saved nothing twice
+
+
+def test_a_save_whose_outcome_stays_unknown_is_never_called_not_saved(upload_env, origin, monkeypatch, tmp_path):
+    """A busy refusal of a repeat proves nothing about the first attempt, which can still commit."""
+    from evermatter import write_intake
+
+    answers = iter([None, False, False])
+
+    def unanswered(*_args, **_kwargs):
+        raise OpError("MUTATION_BUSY", "the store is busy", "Send it again.", details={"committed": next(answers)})
+
+    monkeypatch.setattr(write_intake, "invoke_in_background", unanswered)
+    origin.serve("/article", ARTICLE)
+
+    reply = _save(upload_env, monkeypatch, tmp_path, {"title": "Notes on tides", "url": origin.url("/article")})
+
+    assert reply["outcome"] == "unclassified"
+    assert reply["user_summary"].startswith("Not confirmed: ")
+    assert "save the link again" in reply["next_step"]
 
 
 def test_a_redirect_target_with_a_fragment_is_fetched_without_the_fragment(

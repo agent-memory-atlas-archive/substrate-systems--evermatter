@@ -1395,8 +1395,8 @@ def _routed_store(session, stack):
                         # No retry finishes it before the owner deletes the kept entries.
                         creating = pending(replica.HELD_CODE,
                                            f"a collection create cannot finish while replica {held}")
-                    elif (waiting := create_retry(session.root)) is not None:
-                        # Only a create that is not routine backs off between its resumes (`create_failed`).
+                    elif (waiting := create_retry(session.root, intent)) is not None:
+                        # Its last attempt failed, so the store thread holds the next one for these seconds.
                         creating = pending(takeover.BUSY, create_waits(waiting))
                     else:
                         # The serving store thread resumes it, so the same request succeeds later.

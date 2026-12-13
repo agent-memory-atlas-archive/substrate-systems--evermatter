@@ -82,7 +82,7 @@ Write each step's test first where the step changes logic that branches.
 
 ## 6. Record the deferred work
 
-- [x] 6.1 Open a follow-up for the release, stop and export flushes: copy outside the boundary first, then hold the boundary only to swap when the head has not moved. Attach the stop flush's measurement from 5.1 as private evidence.
+- [ ] 6.1 Open a follow-up for the release, stop and export flushes: copy outside the boundary first, then hold the boundary only to swap when the head has not moved. Attach the stop flush's measurement from 5.1 as private evidence.
       Verify: the follow-up exists and names this change.
       Opened as #4093.
 - [x] 6.2 Open a follow-up to route the served import's finish through the coverage check and cutover of this change. Include its own crash analysis for the late held files.

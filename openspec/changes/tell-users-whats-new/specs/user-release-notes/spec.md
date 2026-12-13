@@ -1,3 +1,7 @@
+## Purpose
+
+Define how a user-visible change gets a short, titled note in plain language, how a release collects its notes, and how the cell image carries them.
+
 ## ADDED Requirements
 
 ### Requirement: A user-visible change carries one plain note and a short title

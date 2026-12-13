@@ -193,6 +193,19 @@ def _frame_page_fields(text: str | None) -> tuple[str | None, bool]:
     return (parent if isinstance(parent, str) and parent else None), fields.get("frame_clock") == FRAME_CLOCK
 
 
+def frame_page_parent(text: str | None) -> str | None:
+    """The video that a scene-frame page belongs to (its `parent_media`), or None for any other page."""
+    from .vault import parse_frontmatter
+
+    if text is None:
+        return None
+    try:
+        parent = parse_frontmatter(text)[0].get("parent_media")
+    except Exception:  # noqa: BLE001 - an unreadable page names no parent
+        return None
+    return parent.strip() if isinstance(parent, str) and parent.strip() else None
+
+
 def stored_frames(vault_root: Path, video_path: Path) -> list[StoredFrame]:
     """Every scene frame the video has, by its JPEG or its page, in time order (higher index last on a tie).
 

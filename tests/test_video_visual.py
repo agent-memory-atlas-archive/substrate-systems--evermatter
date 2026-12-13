@@ -178,20 +178,28 @@ def test_startup_scan_skips_frame_children(vault, monkeypatch: pytest.MonkeyPatc
     normal.with_name("photo.jpg.md").write_text(
         "---\ntype: source\nmedia_type: image\nevidence_file: x\n---\n", encoding="utf-8"
     )
-    # A scene-frame child (sidecar carries parent_media) → must be skipped.
+    # Scene-frame children (sidecar carries parent_media) → must be skipped. A governance
+    # companion puts the field far down the frontmatter on a stored frame page.
     frames_dir = kb / "demo.mp4.frames"
     frames_dir.mkdir()
-    child = frames_dir / "scene-000-t5000ms.jpg"
-    child.write_bytes(b"\xff\xd8x")
-    child.with_name(child.name + ".md").write_text(
-        "---\ntype: source\nmedia_type: image\nparent_media: Knowledge Base/Evidence/Test/clips/demo.mp4\n---\n",
-        encoding="utf-8",
-    )
+    companion = "governance_companion:\n" + "".join(f"  field_{i}: {'x' * 60}\n" for i in range(20))
+    children = [frames_dir / f"scene-00{i}-t{i}000ms.jpg" for i in range(2)]
+    for child in children:
+        child.write_bytes(b"\xff\xd8x")
+        child.with_name(child.name + ".md").write_text(
+            f"---\ntype: source\nmedia_type: image\n{companion}parent_media: Knowledge Base/Evidence/Test/clips/demo.mp4\n---\n",
+            encoding="utf-8",
+        )
+    # An earlier scan indexed one child as a picture of its own: the scan drops that row.
+    idx = embeddings.ClipIndex(vault)
+    indexed_child = children[1].relative_to(vault).as_posix()
+    idx.upsert(indexed_child, np.eye(1, embeddings.CLIP_DIM, 0, dtype=np.float32)[0], 0.0)
     w = media_worker.MediaWorker(vault, execution_mode="inline")
     n = w._scan_unindexed_images()
     assert n == 1
     job = w._q.get_nowait()
     assert job.binary_path == normal
+    assert not embeddings.ClipIndex(vault).has(indexed_child)
 
 
 def test_backfill_clip_indexes_video(vault, monkeypatch: pytest.MonkeyPatch) -> None:

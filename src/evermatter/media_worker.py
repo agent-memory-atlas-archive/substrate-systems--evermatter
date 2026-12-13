@@ -114,7 +114,6 @@ _PRESENTATION = "background_media_pending_presentation"
 _MEDIA_TYPE_RE = re.compile(r"(?m)^media_type:\s*(\S+)\s*$")
 _EVIDENCE_FILE_RE = re.compile(r"(?m)^evidence_file:\s*(.+?)\s*$")
 _PENDING_MARKER = "extracted_by: pending"
-_PARENT_MEDIA_MARKER = "\nparent_media:"
 _MAX_IDENTITY_HASH_BYTES = 8 * 1024 * 1024
 
 
@@ -4008,10 +4007,10 @@ class MediaWorker:
                 if existing is None or not existing.do_ocr:
                     self.enqueue(binary_path=binary, sidecar_path=sidecar, media_type=media_type)
                     n += 1
-                if _PARENT_MEDIA_MARKER in head:
-                    pm = re.search(r"(?m)^parent_media:\s*(.+?)\s*$", head)
-                    if pm:
-                        pending_parents[pm.group(1).strip()] = True
+                # A governance companion can push `parent_media` far past the head, so read the whole frontmatter.
+                parent = scene_frames.frame_page_parent(text)
+                if parent:
+                    pending_parents[parent] = True
         # Deduped parent re-embeds AFTER the pending frame children above, so
         # semantic segmentation re-runs once their OCR completes (gate on only).
         if pending_parents and semantic_segments.semantic_segments_enabled():
@@ -4066,6 +4065,7 @@ class MediaWorker:
                 requested = set(store.requested_redetections())
             except sqlite3.Error:
                 log.warning("media worker: the scene re-detection state could not be read", exc_info=True)
+        frame_rows: list[str] = []
         for f in chain(iter_kb_files(kb), unplaced):
             mt = extract.media_type_for(f)
             if mt not in media_types.VISUAL_KINDS:
@@ -4084,15 +4084,19 @@ class MediaWorker:
             # Video keys on per-keyframe rows so a legacy single-vector video
             # (frame_ts NULL) is re-queued for per-keyframe indexing; image = any row.
             indexed = self._clip_index.has_frames(rel) if mt == "video" else self._clip_index.has(rel)
+            # Scene-frame children (sidecar carries `parent_media`) never get their own
+            # ClipIndex rows: the parent video's per-scene vectors own visual search. A
+            # governance companion can push the field past any fixed head, so parse the frontmatter.
+            if mt != "video":
+                try:
+                    parent = scene_frames.frame_page_parent(sidecar.read_text(encoding="utf-8"))
+                except OSError:
+                    continue
+                if parent:
+                    if indexed:
+                        frame_rows.append(rel)  # an earlier scan indexed it as a picture of its own
+                    continue
             if indexed and rel not in requested:
-                continue
-            # Scene-frame children (sidecar carries `parent_media:`) never get their own
-            # ClipIndex rows — the parent video's per-scene vectors own visual search.
-            try:
-                head = sidecar.read_text(encoding="utf-8")[:800]
-            except OSError:
-                continue
-            if _PARENT_MEDIA_MARKER in head:
                 continue
             if rel in verdicts and rel not in requested and verdicts[rel] == (_page_binary_sha256(self._vault_root, sidecar) or ""):
                 # A rebuild met a stored time the video does not show: only re-detection or new bytes change it (D5).
@@ -4105,6 +4109,9 @@ class MediaWorker:
                 do_clip=True,
             )
             n += 1
+        if frame_rows:
+            dropped = self._clip_index.purge_paths_if_present(frame_rows)
+            log.info("media worker: dropped %d scene frame(s) indexed as pictures of their own", dropped)
         if n:
             log.info("media worker: CLIP-queued %d un-indexed image(s)/video(s)", n)
         return n

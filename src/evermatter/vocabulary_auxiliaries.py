@@ -30,6 +30,12 @@ _ROLES = frozenset(  # nosemgrep: ep-word-set -- The sealed vocabulary writer ma
 PRIMARY_BOUND_ROLES = frozenset(  # nosemgrep: ep-word-set -- Two of the sealed manifest's own code-owned roles.
     {"lifecycle-review", "compiled-history"}
 )
+# A registry save's history snapshot and log entry record the save moment, so a retry never reproduces their bytes.
+# `vocabulary_effects` binds them by role alone, so an exact approval binds the rendered registry document.
+REGISTRY_HISTORY = "registry-history"
+REGISTRY_SAVE_AUDIT_ROLES = frozenset(  # nosemgrep: ep-word-set -- Two of the sealed manifest's own code-owned roles.
+    {REGISTRY_HISTORY, "operation-log"}
+)
 _SEAL = object()
 
 

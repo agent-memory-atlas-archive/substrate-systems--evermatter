@@ -6,7 +6,6 @@ import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -487,17 +486,10 @@ def test_a_delegate_with_the_owners_exact_approval_changes_the_claim_rules_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Defect: in a v2 vault the owner holds no writing session, so refusing every delegate claim-rule change left
-    nobody able to make one, even with the owner's exact approval of the bytes."""
-    from evermatter import registry_history
-
+    nobody able to make one, even with the owner's exact approval of the bytes. The retry runs at a later moment, so
+    its history snapshot and log entry differ from the refused attempt's; the approval must still match."""
     delegate = _class_policy_delegate(tmp_path, monkeypatch)
     activated = delegate.activated
-    # Known gap, not this test's subject: registry history and log bytes carry the commit moment, so an approved
-    # retry renders new bytes and its operation no longer matches the approval. One moment for both attempts.
-    moment = registry_history.dt.datetime.now(registry_history.dt.UTC)
-    monkeypatch.setattr(registry_history, "dt", SimpleNamespace(
-        UTC=registry_history.dt.UTC, datetime=SimpleNamespace(now=lambda _zone=None: moment),
-    ))
     quotes = delegate.save("science.quotes", "cites", "quotes_result")
     request_id = delegate.refused(quotes, "quotes-v1").__cause__.details["vocabulary_request_id"]
     with request_scope(activated.principal):

@@ -1909,7 +1909,9 @@ async def claim_upload(
         except SourceOriginBusy:
             raise
         except ValueError:
-            if not session:
+            # Another login's proof gets the refusal that `/upload` gives it, which says nothing of this upload: the
+            # parts rule and the size below are the owner's to hear, and false for another login.
+            if not session or (cloud_cell.is_cloud_issuer_family(who.issuer_family) and not cloud_origin.matches(who)):
                 raise
             limit = record["max_bytes"]
             raise upload_sessions.SessionError(

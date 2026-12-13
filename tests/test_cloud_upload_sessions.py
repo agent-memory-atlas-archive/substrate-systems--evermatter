@@ -638,6 +638,34 @@ def test_another_login_cannot_reach_a_session_with_its_real_id_and_secret(sessio
     assert owner.status_code == 200 and owner.headers["upload-offset"] == "0", owner.headers
 
 
+def test_another_login_opening_a_save_bound_ticket_gets_the_refusal_the_send_route_gives(session_cell, tmp_path):
+    """Catches an open that tells another login the owner's parts rule and size limit, a reason false for that login,
+    instead of the refusal that `/upload` gives a ticket issued to another login."""
+    key, app, _ = session_cell
+    file = tmp_path / "board-pack.bin"
+    file.write_bytes(DATA)
+    reply = _run(app, lambda client: _tool(
+        client, "save_source", {"title": "Board pack", "source_kind": "session", "upload": {"path": str(file)}},
+        _mcp(key)))
+    envelope = re.search(r"T='([^']+)'", reply["send"]["shell"])[1]
+    ticket = upload_handoff.TOKEN_PREFIX + cloud_origin.envelope_nonce(envelope)
+    request = _open_request(envelope, filename=file.name)
+    tus = {name: request[name] for name in ("Tus-Resumable", "Upload-Length", "Upload-Metadata")}
+
+    async def scenario(client):
+        opened = await client.post(upload_sessions.SESSIONS_PATH, headers={**_upload_origin(key, LOGIN_B, ticket), **tus})
+        sent = await client.post("/upload", headers=_upload_origin(key, LOGIN_B, ticket),
+                                 files={"file": (file.name, DATA)})
+        owner = await client.post(upload_sessions.SESSIONS_PATH, headers={**_upload_origin(key, LOGIN_A, ticket), **tus})
+        return opened, sent, owner
+
+    opened, sent, owner = _run(app, scenario)
+    assert opened.status_code == sent.status_code == 401 and opened.json() == sent.json(), (opened.text, sent.text)
+    assert opened.json()["code"] == "UPLOAD_HANDOFF_UNAVAILABLE" and file.name not in opened.text, opened.text
+    # Neither refusal spent the owner's ticket.
+    assert owner.status_code == 201, owner.text
+
+
 class _GatewayListener(BaseHTTPRequestHandler):
     """A loopback listener in front of the gateway double, so curl reaches it as an agent's shell reaches a gateway."""
 

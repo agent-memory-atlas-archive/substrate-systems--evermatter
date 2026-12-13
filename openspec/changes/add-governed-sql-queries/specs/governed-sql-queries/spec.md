@@ -266,6 +266,16 @@ After the agent and hard time bound checks pass, SQL SHALL default to on only fo
 - **WHEN** the configuration is invalid, unreadable or a symbolic link with no target
 - **THEN** SQL stays off and the JSON grammar still works
 
+#### Scenario: A settings write meets unreadable settings
+
+- **WHEN** the configuration is unreadable and the owner or an agent changes any machine setting
+- **THEN** the write is refused before any setting in the call changes, the file keeps its bytes and SQL stays off
+
+#### Scenario: The refusal names the cause
+
+- **WHEN** an agent sends a statement or a settings change while the configuration is unreadable
+- **THEN** the refusal says that the configuration file cannot be read and that the owner repairs it, without the file's path
+
 #### Scenario: Turned off
 
 - **WHEN** the owner turns `collections.sql_queries` off and an agent sends a statement

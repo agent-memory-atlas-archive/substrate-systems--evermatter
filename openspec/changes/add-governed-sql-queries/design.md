@@ -261,6 +261,15 @@ The machine's owner can disable SQL with `collections.sql_queries`. When SQL is 
 
 After the installed checks pass, personal Linux installs enable SQL by default when SQLite enforces strict names and the worker enforces both resource limits. Cloud and Hosted keep SQL off unless the operator sets `collections.sql_queries` to true. A missing file uses the default. An unreadable or damaged file might contain an explicit opt-out, so it leaves SQL off. The JSON grammar remains available.
 
+One strict reading of the config file decides whether it is readable, for SQL and for every settings writer alike. The file is unreadable when it is not a JSON object, repeats a key, holds a non-standard constant, or sits behind a symbolic link (of the file or of a folder above it) whose target is missing. A missing file with no such link is a new install, not an unreadable one.
+
+- SQL reads an unreadable file as off. The setting reports it as unreadable, with the cause, instead of as the owner's "off", and the refusal asks the owner to repair the file, not to set a value the file may already hold.
+- A settings writer replaces the whole file, so it refuses to write over an unreadable one, and nothing is written. It writes through a symbolic link to its target, so the owner's file stays the one read.
+- A call that changes several settings checks the file while it validates the call, before any write, so a refusal that says nothing changed holds for every setting in the call.
+- Text that reaches an agent names the file without its path, because remote agents receive it, under its own code (`SETTINGS_CONFIG_UNREADABLE` in the settings tool). The owner's terminal commands print the path.
+
+A wrong refusal costs the owner their settings writes until they repair a file that is already damaged. Writing over it instead would silently drop an opt-out and turn SQL on.
+
 The sandbox stays SQLite whatever engine holds the store, because it holds copies, so agent SQL keeps one dialect. A Postgres dialect would be a later change with its own governed relations, for example security-barrier views under a role that may only SELECT.
 
 ## Capability map

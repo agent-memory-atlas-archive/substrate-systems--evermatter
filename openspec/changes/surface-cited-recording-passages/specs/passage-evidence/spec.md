@@ -54,7 +54,7 @@ Wherever search may lift a verified transcript, it SHALL check the first three c
 
 ### Requirement: Placing a cited recording stays bounded
 
-Search SHALL place at most one cited recording in a call. A note in the last returned position SHALL NOT trigger a placement. The step SHALL add no encoding, matrix scan, lane candidate or index. It SHALL score only the rows of the listed audio and video pages, with the query vector that the lane already encoded, under the lane's own admission. It SHALL build a hit for at most one recording for each note.
+Search SHALL place at most one cited recording per call, never after a note in the last returned position. The step SHALL add no encoding, matrix scan, lane candidate or index, and SHALL score only the listed audio and video pages' rows under the lane's admission. It SHALL build at most one recording per note, or, where chance cannot be measured, only listed recordings within the limit.
 
 #### Scenario: A note lists many recordings
 

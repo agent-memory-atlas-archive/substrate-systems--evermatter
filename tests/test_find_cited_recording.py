@@ -349,6 +349,10 @@ def test_the_disk_scoring_profile_still_places_a_recording_that_the_vector_lane_
     paths = [hit["path"] for hit in reply["hits"]]
     assert paths[paths.index(NOTE) + 1] == RECORDING, paths
     assert _outcome(reply) in {"inserted", "already_shown"}
+    # The shipped rule chose by rank, so the explanation reports a rank and no similarity.
+    stages = [step for step in reply["hits"][paths.index(RECORDING)]["ranking_explanation"]["ordering_path"]
+              if step.get("stage") == "cited_recording"]
+    assert all("similarity" not in step for step in stages), stages
 
 
 def test_a_matrix_without_durable_row_proofs_keeps_the_shipped_placement(

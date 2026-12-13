@@ -651,15 +651,28 @@ def collect_candidates(
                         rows.extend(hits)
                     return rows
 
+                levels: list[Callable[[int], float | None] | None] = []
+
                 def score_listed(paths: Collection[str]) -> ListedScores | None:
                     """Each of `paths` that the lane may rank, with its best row, and the lane's chance level.
 
                     The cited-recording step reads a note's listed pages here, so it sees exactly what
                     this lane would admit for the caller (D5): the same allowed set, page cut and matrix.
                     Rows are scored by bisection, never by a second scan. The bundle offers this only
-                    after a resident matrix scan scored the lane's population, so chance is known; None when
-                    that matrix holds no durable row proofs, so no row can be cited.
+                    after a resident matrix scan scored the lane's population, so chance can be measured; None when
+                    that matrix holds no durable row proofs or its scores cannot calibrate chance; the step then
+                    keeps the lane's own ranking (D2). The level is computed on the first call only.
                     """
+                    if not levels:
+                        from . import chance_band
+
+                        levels.append(chance_band.chance_level(
+                            population[0], alpha=float(config.working_set_semantic_alpha),
+                            min_population=int(config.working_set_semantic_min_population),
+                        ))
+                    level = levels[0]
+                    if level is None:
+                        return None
                     allowed = set(paths) & semantic_paths
                     if shadow is not None:
                         allowed &= set(shadow(sorted(allowed)))
@@ -675,14 +688,7 @@ def collect_candidates(
                         incomplete, population if prefer_source_passages and building is None else None,
                     )
                     if len(population) == 1 and isinstance(idx, embeddings.EmbeddingIndex):
-                        from . import chance_band
-
-                        level = chance_band.chance_level(
-                            population[0], alpha=float(config.working_set_semantic_alpha),
-                            min_population=int(config.working_set_semantic_min_population),
-                        )
-                        # Without a calibrated level the step falls back to the lane's own ranking (D2).
-                        listed_scorer = score_listed if level is not None else None
+                        listed_scorer = score_listed
                 # Rows that the store does not vouch for answer nothing: that is no proved miss.
                 unproved = bool(incomplete) and not chunk_hits
                 if unproved and degraded_out is not None:

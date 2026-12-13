@@ -75,12 +75,12 @@ When the step may run, `final_ordering.cited_recording.outcome` in the retrieval
 
 - `inserted`: a recording moved or entered the reply after its note, and that hit's ordering path names the step.
 - `already_shown`: a qualifying recording already ranks above its note or directly after it, so the order stays.
-
-A recording qualifies under D2's rule for the profile: its best line beats chance where chance can be measured, and otherwise the vector lane ranks it within the call's `limit`. The outcomes are the same on both.
 - `cited_not_retrieved`: a candidate note lists pages, and none of them is a timed recording that qualifies and that search could show.
 - `none_listed`: no candidate note lists a page in a source field. This depends only on the notes' own fields.
 - `skipped_deadline`: the request deadline passed before the step's first read.
 - `read_failed`: reading the listed pages' stored rows, or scoring the listed recordings' rows, raised an error, for example while the catalogue warms, and the shipped rank rule (D2), which needs neither, finds no qualifying recording either. When that rule finds one, the outcome is its own. The `python` lexical backend has no catalogue, so the step takes the shipped rank rule there without a failed read. Two other cases are not `read_failed`. A lane that scored no resident matrix, or whose matrix holds no durable row proofs, leaves chance unknown, and the step takes the shipped rank rule (D2), with the same outcomes. A qualifying recording whose indexed segment cannot be read is not built; search reports incomplete retrieval, and the outcome is `cited_not_retrieved`.
+
+A recording qualifies under D2's rule for the profile: its best line beats chance where chance can be measured, and otherwise the vector lane ranks it within the call's `limit`. The outcomes are the same on both. A placed recording's ordering path reports its `similarity` under the first rule and its `vector_rank` under the second.
 
 The retrieval explanation exists only for a call with `explain`. Ordinary calls do not build it (`RetrievalTrace`), so the outcome is a diagnostic and never reaches an agent's ordinary reply.
 

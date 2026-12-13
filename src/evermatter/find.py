@@ -8052,6 +8052,8 @@ def _find_semantic(
     cited_recording_failed = False
     #: The recording chosen for each note, with its best row's score against the query.
     cited_scores: dict[str, float] = {}
+    # Recordings that the shipped rank rule chose: their score is the lane's order, not a similarity.
+    cited_by_rank: set[str] = set()
     # Collect and rank with the original limit. Only an entirely proved page
     # prefix can join units before hydration; rerank passages retain their path.
     if (
@@ -8205,6 +8207,7 @@ def _find_semantic(
                 # finish() keeps only built speech pages; the lane's order stands for a score.
                 for rank, rel_path in enumerate(ranked):
                     cited_scores[rel_path] = -float(rank)
+                    cited_by_rank.add(rel_path)
             for note in notes if listed_scores is not None else ():
                 # Each note is tested on its own recordings' rows: the fewer rows a best line is picked
                 # from, the lower the level that chance reaches (D2).
@@ -8623,7 +8626,12 @@ def _find_semantic(
             if placement is not None:
                 note, recording = placement
                 retrieval_trace.evidence_by_id[recording]["ordering_path"].append(
-                    {"stage": _CITED_RECORDING_STAGE, "after": note, "similarity": round(cited_scores[recording], 6)},
+                    {"stage": _CITED_RECORDING_STAGE, "after": note}
+                    | (
+                        {"vector_rank": int(-cited_scores[recording]) + 1}
+                        if recording in cited_by_rank
+                        else {"similarity": round(cited_scores[recording], 6)}
+                    ),
                 )
         return final_hits
 

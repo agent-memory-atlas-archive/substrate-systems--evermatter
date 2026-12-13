@@ -5,6 +5,38 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.241.0](https://github.com/substrate-systems/evermatter/compare/v0.240.0...v0.241.0) (2026-12-13)
+
+
+### ⚠ BREAKING CHANGES
+
+* **lease:** one machine owns each vault; refuse a writer lease across machines ([#4031](https://github.com/substrate-systems/evermatter/issues/4031))
+
+### Features
+
+* **cloud:** start an identity rewrite from the serving cell ([#4049](https://github.com/substrate-systems/evermatter/issues/4049)) ([aeb2bd8](https://github.com/substrate-systems/evermatter/commit/aeb2bd8fea04301793e75b8579a20c289e110c53))
+* **lease:** one machine owns each vault; refuse a writer lease across machines ([#4031](https://github.com/substrate-systems/evermatter/issues/4031)) ([2d481aa](https://github.com/substrate-systems/evermatter/commit/2d481aa6ed4aa069ebd6574461f27cb05dc02e5d))
+* **lexical:** time a ranked lexical query in six stages and measure them under contention ([#4044](https://github.com/substrate-systems/evermatter/issues/4044)) ([4080bde](https://github.com/substrate-systems/evermatter/commit/4080bde0202de22c83d26e51e3e6d31c2b35ddb8))
+* **records:** enable governed SQL on supported personal Linux installs ([#4062](https://github.com/substrate-systems/evermatter/issues/4062)) ([5cdb1f4](https://github.com/substrate-systems/evermatter/commit/5cdb1f4a229f7790d17ae469e3339205b49ef1a2))
+* **skills:** ask for listed skills on every turn, and replay a chat client that sees only the server ([#4068](https://github.com/substrate-systems/evermatter/issues/4068)) ([18a0491](https://github.com/substrate-systems/evermatter/commit/18a04912cee19c5d56e87f59cdf3d18985f05daf))
+* **skills:** assistants check what is held and name what they could not reach ([#4069](https://github.com/substrate-systems/evermatter/issues/4069)) ([5bf4aad](https://github.com/substrate-systems/evermatter/commit/5bf4aadd30d928b694ce682ca02116833c13a47f))
+* **skills:** recall before drafting a message in the user's name ([#3772](https://github.com/substrate-systems/evermatter/issues/3772)) ([3f3ee61](https://github.com/substrate-systems/evermatter/commit/3f3ee61452f3c301d07c407915817e5b34342144))
+* **upload:** keep a file from the agent's disk in one step ([#3948](https://github.com/substrate-systems/evermatter/issues/3948)) ([19ae5b3](https://github.com/substrate-systems/evermatter/commit/19ae5b377c1aca0201ef5ec843c46a3d70dbfc39))
+
+
+### Bug Fixes
+
+* **fixity:** drop a kept-copy entry whose copy is gone, and report an offer ready once its copy is in place ([#3789](https://github.com/substrate-systems/evermatter/issues/3789)) ([2755328](https://github.com/substrate-systems/evermatter/commit/2755328a028c8a46602fd79c0b64a5ec09a83263))
+* **hooks:** recover saved involvement after a slow context request ([#4055](https://github.com/substrate-systems/evermatter/issues/4055)) ([0766b19](https://github.com/substrate-systems/evermatter/commit/0766b194ae47bd5b41a1151e6a52e0b02789485d))
+* **images:** show a region of a large original at the original resolution ([#4066](https://github.com/substrate-systems/evermatter/issues/4066)) ([c897172](https://github.com/substrate-systems/evermatter/commit/c89717290fc46e3929bc8bb1eec19883d2587fe4))
+* **link-acquisition:** answer the person while a slow link still downloads ([#4071](https://github.com/substrate-systems/evermatter/issues/4071)) ([ece1b7a](https://github.com/substrate-systems/evermatter/commit/ece1b7a9ce23a293b6d43a2559461cb577b696a0))
+* **link-acquisition:** never call a saved link a failed save ([#4073](https://github.com/substrate-systems/evermatter/issues/4073)) ([6ccb0dd](https://github.com/substrate-systems/evermatter/commit/6ccb0dd26ff753a463566e063a54a4167526c173))
+* **records:** keep a large store vault answering within its allowance ([#4043](https://github.com/substrate-systems/evermatter/issues/4043)) ([cea4b67](https://github.com/substrate-systems/evermatter/commit/cea4b6774404bc1bb712cf0d51ec42145675ffde))
+* **saves:** keep and name what a refused or part-way save left out ([#4077](https://github.com/substrate-systems/evermatter/issues/4077)) ([b22ee28](https://github.com/substrate-systems/evermatter/commit/b22ee283b66c193d7405be384849e1fb4b2e6ccb))
+* **saves:** land every valid save, or refuse it at the call with the exact fix ([#4052](https://github.com/substrate-systems/evermatter/issues/4052)) ([61b1acf](https://github.com/substrate-systems/evermatter/commit/61b1acf13121e35265e7500547381922e6975093))
+* **store:** recognise Evermatter's own projection, commit redeemed saves beside other writes, and list unreachable collections ([#4029](https://github.com/substrate-systems/evermatter/issues/4029)) ([3a9b224](https://github.com/substrate-systems/evermatter/commit/3a9b224b4ecaa87b38c757a352681bce92f3368b))
+* **tests:** stop the link tests failing at random on a busy runner ([#4072](https://github.com/substrate-systems/evermatter/issues/4072)) ([b3e8ac8](https://github.com/substrate-systems/evermatter/commit/b3e8ac818a5178ae0c733ebf07cb8ca9d8e33c97))
+
 ## [0.240.0](https://github.com/substrate-systems/evermatter/compare/v0.239.0...v0.240.0) (2026-12-12)
 
 

@@ -38,7 +38,7 @@ def page(vault: Path) -> Path:
 
 
 def test_a_floor_read_outlasts_a_rewrite_that_replaces_the_name_twice(vault, page, monkeypatch) -> None:
-    """Defect: a rewrite of a just-saved page made the floor's read fail, so the save's reply lost the page."""
+    """Defect: a rewrite of a just-saved page made the floor's read fail, so the reply lost the page."""
     _replace_after_open(monkeypatch, page, swaps=2)
 
     read = reserved_paths.read_generic_bytes(vault, PAGE, retries=reserved_paths.FLOOR_READ_RETRIES)
@@ -47,7 +47,7 @@ def test_a_floor_read_outlasts_a_rewrite_that_replaces_the_name_twice(vault, pag
 
 
 def test_a_floor_read_that_keeps_losing_the_race_still_refuses(vault, page, monkeypatch) -> None:
-    """The bound holds: a read that loses every attempt refuses, so the floor denies as for a withheld page."""
+    """The bound holds: a read that loses every attempt refuses, so the floor denies as for a withheld one."""
     _replace_after_open(monkeypatch, page, swaps=3)
 
     with pytest.raises(reserved_paths.ReservedPathLeafError) as lost:
@@ -67,7 +67,7 @@ def test_a_plain_read_asks_for_no_retry(vault, page, monkeypatch) -> None:
 
 
 def test_a_page_with_a_second_name_is_never_read_again_as_a_race(vault, page, monkeypatch) -> None:
-    """A second hard link may be a private name, so it stays a refusal however many reads are allowed."""
+    """A second hard link may be a private name: it stays a refusal however many reads are allowed."""
     os.link(page, page.with_name("second-name.bin"))
 
     with pytest.raises(reserved_paths.ReservedPathLeafError) as refused:

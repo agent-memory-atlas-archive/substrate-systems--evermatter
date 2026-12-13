@@ -2122,8 +2122,6 @@ def read_generic_bytes(
             # Only a replaced name is worth another look; the last attempt's refusal stands, as the floors deny it.
             if error.code != "IDENTITY_CHANGED" or attempt >= retries:
                 raise
-            from . import request_budget
-
             request_budget.checkpoint()
     raise AssertionError("unreachable: the last attempt returns or raises")
 

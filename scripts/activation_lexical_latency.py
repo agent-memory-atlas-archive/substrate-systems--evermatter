@@ -614,13 +614,25 @@ def _start_coordinator(base: Path, stack: contextlib.ExitStack) -> str:
     return f"http://127.0.0.1:{listener.getsockname()[1]}"
 
 
+_FENCED_AT_STOP: list[str] = []
+
+
 def _stop_writer() -> None:
     """Close this process's writer-lease manager, as an owner stops the service before an offline apply."""
     from evermatter import writer_lease
+    from evermatter.cli_ops import OpError
 
     manager = writer_lease._MANAGERS.pop(writer_lease.LeaseConfig.from_env(), None)
-    if manager is not None:
+    if manager is None:
+        return
+    try:
         manager.close()
+    except OpError as error:
+        # A loaded host can starve the short lease's renewal; a lapsed lease has nothing left to
+        # release. Report it rather than discard the child's finished measurement.
+        if error.code != "WRITER_FENCED":
+            raise
+        _FENCED_AT_STOP.append(error.message)
 
 
 @contextlib.contextmanager
@@ -1076,7 +1088,8 @@ def run(
             child_held = report.pop("held_outside")
             held = None if held is None or child_held is None else held + child_held
             builds.append({"pair": pair + 1, "shape": shape, "setup_seconds": report.pop("setup_seconds"),
-                           "rss_peak_mib": report.pop("rss_peak_mib")})
+                           "rss_peak_mib": report.pop("rss_peak_mib"),
+                           "writer_fenced_at_stop": report.pop("writer_fenced_at_stop")})
             for name, result in report.pop("conditions").items():
                 row = records[name][-1]
                 row[shape] = result["metrics"]
@@ -1177,6 +1190,7 @@ def _measure_arm(
         "outside_reads_scope": audit.SCOPE,
         "held_outside": audit.report_held(),
         "held_outside_scope": audit.HELD_SCOPE,
+        "writer_fenced_at_stop": list(_FENCED_AT_STOP),
     }
 
 

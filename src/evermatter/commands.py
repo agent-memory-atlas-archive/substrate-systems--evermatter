@@ -19189,12 +19189,13 @@ CLOUD_WITHHELD_ACTIONS = MappingProxyType({
 def withheld_operation_reason(topic: str) -> str | None:
     """Why this connection does not serve the operation `topic` names, or None when it is not a withheld one.
 
-    A topic is `<command without read_>.<action>`, as `media.image` names `read_media`'s `image` action.
+    A topic is `<area>.<action>`, with the area the door gives the command: `media.image` names `read_media`'s
+    `image` action.
     """
-    from . import cloud_cell
+    from . import cloud_cell, public_surface
 
     for (command, action), (reason, lifted) in CLOUD_WITHHELD_ACTIONS.items():
-        if topic == f"{command.removeprefix('read_')}.{action}":
+        if topic == f"{public_surface.command_area(command)}.{action}":
             if cloud_cell.cloud_mode_enabled() and not lifted():
                 return f"Not served here: {reason}."
             return f"Not served here: this server's surface does not serve {command}."

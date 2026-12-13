@@ -75,6 +75,11 @@ _AREAS: dict[str, str] = {  # nosemgrep: ep-word-dict -- the closed area names o
     "inspect_capture_erasure_policy": "sources",
     "reserve_source_capture": "sources", "settle_source_capture": "sources", "erase_captured_source": "sources",
 }
+def command_area(command: str) -> str | None:
+    """The area that prefixes `command`'s door operations, or None for a command with no door operations."""
+    return _AREAS.get(command)
+
+
 #: Renderings that sit in another area than their command's.
 _RENDERING_AREAS: dict[str, str] = {  # nosemgrep: ep-word-dict -- the closed rendering names whose area differs.
     "grant_session_access": "access", "change_session_access": "access",

@@ -9,7 +9,9 @@
 
 # Before the removal changes anything, every node that stays runs the role's
 # backend and certificate cap refusals, which the firewall converge in the last
-# play would otherwise reach only after the agent is stopped and deleted.
+# play would otherwise reach only after the agent is stopped and deleted. The
+# preflight runs them too: a tag on a dynamic include reaches the included
+# tasks only through `apply`.
 - name: Check the flannel backend and certificate cap on every remaining node
   hosts: hosted_nodes
   become: true
@@ -18,9 +20,12 @@
 
   tasks:
     - name: Check what the flannel backend needs on every remaining node
+      tags: [preflight]
       ansible.builtin.include_role:
         name: k3s
         tasks_from: flannel_backend.yml
+        apply:
+          tags: [preflight]
       when: inventory_hostname != k3s_remove_node | default('')
 
 - name: Guard, preflight, cordon and drain the agent

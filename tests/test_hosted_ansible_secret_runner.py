@@ -120,6 +120,15 @@ def test_ansible_secret_runner_refuses_two_different_tmpfs_directories(tmp_path:
         ("--extra-vars=k3s_server_token=must-not-reach-argv",),
         ("-e", "k3s_server_token=must-not-reach-argv"),
         ("-ek3s_server_token=must-not-reach-argv",),
+        # -e bundled behind another short option, which overrides the guard flags too.
+        ("-ve", "k3s_flannel_backend_change=must-not-reach-argv"),
+        ("-Cvek3s_etcd_restore=must-not-reach-argv",),
+        # argparse takes the shortest unambiguous prefix.
+        ("--ex", "k3s_server_token=must-not-reach-argv"),
+        ("--limit", "-ek3s_server_token=must-not-reach-argv"),
+        ("--limit", "exomem-alpha", "-ve", "k3s_server_token=must-not-reach-argv"),
+        # A second playbook would run with the decrypted secrets.
+        ("must-not-reach-argv.yml",),
     ],
     ids=[
         "extra",
@@ -132,6 +141,12 @@ def test_ansible_secret_runner_refuses_two_different_tmpfs_directories(tmp_path:
         "extra-vars-equals",
         "short-separate",
         "short-attached",
+        "short-bundled",
+        "short-bundled-attached",
+        "shorter-prefix",
+        "limit-value",
+        "after-limit",
+        "second-playbook",
     ],
 )
 def test_ansible_secret_runner_rejects_extra_vars_passthrough(
@@ -234,6 +249,8 @@ pathlib.Path(os.environ['TEST_MARKER']).write_text(
             *(["--playbook", str(playbook), "--config", str(config)] if shared_playbook else []),
             "--",
             "--check",
+            "--limit",
+            "!exomem-agent-01",
         ],
         capture_output=True,
         text=True,
@@ -254,7 +271,7 @@ pathlib.Path(os.environ['TEST_MARKER']).write_text(
     assert result.stdout == ""
     invocation = json.loads(marker.read_text(encoding="utf-8"))
     assert invocation["values"] == [{"k3s_server_token": sentinel}]
-    assert "--check" in invocation["args"]
+    assert invocation["args"][-3:] == ["--check", "--limit", "!exomem-agent-01"]
     for path in decrypted_paths.read_text(encoding="utf-8").splitlines():
         assert not Path(path).exists()
     assert not Path(invocation["local_temp"]).exists()

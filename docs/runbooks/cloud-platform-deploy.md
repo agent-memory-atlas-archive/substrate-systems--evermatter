@@ -126,7 +126,8 @@ carrying the managed comment, never NetBird's or any other.
 
 Confirm a fresh managed SSH connection over NetBird and console access for each
 host first. Then, with `base_admin_ssh_cidrs: []` in the private group
-variables, converge SSH access alone, one host at a time:
+variables, converge SSH access alone from a [checked checkout](#check-the-checkout),
+one host at a time:
 
 ```bash
 cd infra/ansible
@@ -144,11 +145,13 @@ deletion. The role deliberately leaves uncommented and hand-written rules
 alone, so these are the operator's to remove. Confirm port 22 is unreachable
 from outside NetBird and a fresh managed connection still works.
 
-## Converge the fleet
+## Check the checkout
 
-Run the gate only from current `main`. A checkout from before the flannel
-backend and certificate cap guards carries no guard, and a run from it can
-rewrite every node's firewall.
+Run `site.yml`, the gate and `remove-agent.yml` only from a clean checkout of
+current `main`. Ansible reads the playbook and the role from the checkout,
+uncommitted edits included. A checkout from before the flannel backend and
+certificate cap guards carries no guard, and a run from it can rewrite every
+node's firewall.
 
 ```bash
 git fetch origin && test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" && test -z "$(git status --porcelain)" && echo on-main
@@ -157,6 +160,20 @@ git fetch origin && test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)
 Expected result: `on-main`. If it prints nothing, stop, and update or replace
 the checkout first. Git ignores the maintained group variables, so they do not
 appear in the status.
+
+Three procedures run from another commit on purpose, so this check does not
+cover their later runs:
+
+- The flannel backend switch and its rollback run from their merge commit
+  ([Select the merged commit](cloud-dedicated-host.md#select-the-merged-commit)).
+- An etcd restore that selects an older server token runs from its restore branch
+  ([Restore etcd from an older snapshot](cloud-node-loss.md#restore-etcd-from-an-older-snapshot)).
+- The rotation of the server token runs from its selection branch
+  ([Rotate the server token and etcd upload key](cloud-dedicated-host.md#rotate-the-server-token-and-etcd-upload-key)).
+
+## Converge the fleet
+
+Run the gate only from a [checked checkout](#check-the-checkout).
 
 ```bash
 infra/scripts/validate.sh
@@ -279,7 +296,7 @@ commit the new file. The Pod then needs the new file on its node first, as below
 The deploy identity changes container images only, so the switch is an operator Helm upgrade. A node that
 joins later gets the file from the full `k3s` role run.
 
-1. Run the role's `cellctl_seccomp` tag over every node, with the inventory from "Converge the fleet". Do not pass `--limit`.
+1. From a [checked checkout](#check-the-checkout), run the role's `cellctl_seccomp` tag over every node, with the inventory from "Converge the fleet". Do not pass `--limit`.
 
    ```bash
    (cd infra/ansible && ansible-playbook --inventory inventory.yml site.yml --tags cellctl_seccomp)

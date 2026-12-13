@@ -2,7 +2,7 @@
 # 10,000 pages link to) read by an owner and by restricted callers, judged against the
 # `store-load-*` bars in src/evermatter/request_latency_contract.json.
 #
-# Dispatch it by hand, at most once a week. It has no schedule and no pull_request trigger: one
+# Dispatch it by hand, at most once a week; `drills: records` leaves the store-mode drill out. It has no schedule and no pull_request trigger: one
 # run holds a hosted runner for hours, and hosted runners are a shared, finite pool. It gates no pull request
 # and no release. A dispatch on a branch runs the drill twice on the same runner, once on the branch and once on
 # the merge base with main, with this branch's drill module in both, and judges every cell against main, bar or no bar:
@@ -48,6 +48,13 @@ on:
           main, and a dispatch on main then runs no "before".
         type: string
         default: ""
+      drills:
+        description: >-
+          Which drills run. `records` runs only the Records contention drill and the served save drill, and leaves
+          out the store-mode drill, which holds a runner for hours.
+        type: choice
+        options: [all, records]
+        default: all
 
 permissions:
   contents: read
@@ -91,6 +98,7 @@ jobs:
   store-load-drill:
     name: store-mode load drill
     needs: repeats
+    if: inputs.drills != 'records'
     runs-on: ubuntu-24.04
     # Hosted runners end a job at 360 minutes, so each of the two drill runs gets 170 and the rest
     # covers setup, the base worktree, judging and uploads.

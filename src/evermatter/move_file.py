@@ -2604,11 +2604,19 @@ def _move_file_local(
     if paired_binary is not None and originals.is_note_path(paired_binary[0]):
         # A captured Markdown original is a page of the index too: its row follows it to its new path.
         try:
-            index_sync.upsert_after_write(vault_root, [vault_root / paired_binary[1]])
-            index_sync.delete_after_remove(vault_root, [paired_binary[0]])
+            reports = (
+                index_sync.upsert_after_write(vault_root, [vault_root / paired_binary[1]]),
+                index_sync.delete_after_remove(vault_root, [paired_binary[0]]),
+            )
         except Exception:  # noqa: BLE001 — move remains authoritative; reconcile repairs the index
             log.exception("index update failed for the original moved with %s", new_rel)
             reconcile_parts = True
+        else:
+            # An update that degraded without raising still asks for the reconcile that repairs it.
+            reconcile_parts = reconcile_parts or any(
+                isinstance(report, index_sync.IndexSyncReport) and report.reconcile_required
+                for report in reports
+            )
     try:
         raw_delete_report = index_sync.delete_after_remove(vault_root, [old_rel])
     except Exception:  # noqa: BLE001 — move remains authoritative

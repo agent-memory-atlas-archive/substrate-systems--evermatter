@@ -1067,6 +1067,14 @@ _RECOVERY_HEADERS = {
 }
 
 
+def repr_digest(sha256_hex: str) -> str:
+    """The `Repr-Digest` field value (RFC 9530) for a representation whose SHA-256 is this hex digest.
+
+    The digest covers the whole representation, so a ranged answer sends the same value as the full one.
+    """
+    return f"sha-256=:{base64.b64encode(bytes.fromhex(sha256_hex)).decode('ascii')}:"
+
+
 def _hydration_too_large(error: BaseException | None) -> JSONResponse | None:
     """The final refusal for an original larger than the whole hydration capacity (D3, M4).
 
@@ -1191,7 +1199,7 @@ class _OriginalDownloadResponse(Response):
                 raise artifact_recovery.RecoveryUnavailable
             async with artifact_recovery.staged(
                 self.vault_root, descriptor["path"], who, expected=descriptor
-            ) as (held, _, proofs):
+            ) as (held, staged_descriptor, proofs):
                 response = _HeldFileResponse(held, filename=descriptor["file_name"],
                     media_type=descriptor["mime_type"], headers=_RECOVERY_HEADERS)
                 # Only a verified original receives an attachment disposition.
@@ -1215,6 +1223,8 @@ class _OriginalDownloadResponse(Response):
                         for key, value in _RECOVERY_HEADERS.items():
                             headers[key.encode()] = value.encode()
                         headers[b"content-disposition"] = response.headers["content-disposition"].encode("latin-1")
+                        # The digest of the bytes `require_current` just proved are the recorded original.
+                        headers[b"repr-digest"] = repr_digest(staged_descriptor["sha256"]).encode("ascii")
                         message = {**message, "headers": list(headers.items())}
                         started = True
                     await send(message)
@@ -2017,6 +2027,7 @@ class _CloudOriginalDownloadResponse(Response):
                     identity = {
                         **_RECOVERY_HEADERS,
                         "x-exomem-sha256": descriptor["sha256"],
+                        "repr-digest": repr_digest(descriptor["sha256"]),
                         "x-exomem-size": str(descriptor["size"]),
                         "content-disposition": "attachment; filename*=utf-8''" + quote(descriptor["file_name"], safe=""),
                     }

@@ -687,10 +687,16 @@ def _import_examples() -> list[dict[str, Any]]:
     ]
 
 
+def _image_features() -> dict[str, Any]:
+    from .image_view import features
+
+    return features()
+
+
 #: Worked examples that read_instructions adds to an operation whose argument is a whole plan.
 _EXAMPLES = {"curation.propose": _curation_examples, "records.import": _import_examples}
 #: A contract that read_instructions adds to an operation whose arguments live in a nested request.
-_CONTRACTS = {"records.import": _import_contract}
+_CONTRACTS = {"records.import": _import_contract, "media.image": _image_features}
 
 
 def help_for(topic: str | None, commands: Sequence[Any]) -> dict[str, Any]:

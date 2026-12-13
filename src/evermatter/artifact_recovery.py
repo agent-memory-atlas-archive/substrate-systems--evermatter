@@ -430,12 +430,20 @@ async def staged(root: Path, selected: str, who, **kwargs):
 
 
 def claim(root: Path, capability: str, *, delivery: str):
+    """The descriptor, issuer and expiry of a whole-file grant; every route that calls this serves whole files.
+
+    A grant that names a region, rotation or tile asks for a derivative, which no route here serves: it is
+    refused before any byte is read, as an unknown grant is.
+    """
     result = upload_tokens.artifact_claim(
         capability, signing_root(), deployment=deployment(root), delivery=delivery
     )
     if result is None:
         raise RecoveryUnavailable
-    return result
+    *claim, derivative = result
+    if derivative:
+        raise RecoveryUnavailable
+    return tuple(claim)
 
 
 def native_principal(root: Path, uri: str, caller):

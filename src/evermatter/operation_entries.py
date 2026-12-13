@@ -964,7 +964,7 @@ _REMAINING = {
     )),
     "read_media": ("media", (
         _row("video", "read_media", ("path", "max_frames", "start_sec", "end_sec", "max_side"), ("path",)),
-        _row("image", "read_media", ("path", "paths", "max_side", "region")),
+        _row("image", "read_media", ("path", "paths", "max_side", "region", "rotate", "tile")),  # nosemgrep: ep-word-set -- closed tool-schema field names of this operation.
         _row("preview", "read_media", ("path",), ("path",)),
     )),
     "process_media": ("operation", (

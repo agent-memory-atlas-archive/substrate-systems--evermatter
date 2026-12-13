@@ -845,7 +845,6 @@ def render_sender(*, cloud: bool = False) -> str:
     from importlib.resources import files
 
     one, most = ticket_limit(), upload_sessions.max_bytes_from_env()
-    refusal, renamed = wire_headers.spellings(SESSION_REFUSAL_HEADER)
     fills = {
         "CLOUD": "1" if cloud else "''", "UPLOAD_FOLDER": _sh(UPLOAD_FOLDER), "KEPT_SENDER": _sh(KEPT_SENDER),
         "ONE_REQUEST_BYTES": str(one), "SESSION_BYTES": str(most),
@@ -863,14 +862,13 @@ def render_sender(*, cloud: bool = False) -> str:
         "SENT_RUNNING": _sh(_SENT_RUNNING), "READ_STATUS": _sh(_READ_STATUS),
         "RECEIPT_HEADER": _sh(RECEIPT_HEADER),
         "OUTCOME_HEADER": _sh(OUTCOME_HEADER),
-        "RETRY_OPEN": _sh(_RETRY_OPEN),
+        "RETRY_OPEN": _sh(_RETRY_OPEN), "RETRY_STATUSES": _RETRY_STATUSES,
         "STATE_ALREADY_SAVED": _sh(upload_sessions.STATE_ALREADY_SAVED), "STATE_HELD": _sh(upload_sessions.STATE_HELD),
         "STATE_KEPT": _sh(upload_sessions.STATE_KEPT), "CLOUD_SAVED": _sh(_CLOUD_SAVED),
         "CLOUD_ALREADY_SAVED": _sh(_CLOUD_ALREADY_SAVED), "CLOUD_RETAINED": _sh(_CLOUD_RETAINED),
         "CLOUD_TICKET_REFUSED": _sh(_CLOUD_TICKET_REFUSED), "CLOUD_TOO_LARGE": _sh(_CLOUD_TOO_LARGE),
         "CLOUD_BUSY": _sh(_CLOUD_BUSY), "CLOUD_ENDED": _sh(_CLOUD_ENDED),
-        "REFUSAL_HEADER": _sh(refusal), "REFUSAL_HEADER_RENAMED": _sh(renamed),
-        "AUTHORITY_ENDED": _sh(SESSION_AUTHORITY_ENDED), "SESSION_GONE": _sh(upload_sessions.SESSION_GONE),
+        "ENDED": _ended_test('header {} "$2"', "$1"),
     }
     script = files(__package__).joinpath(_SENDER_FILE).read_text(encoding="utf-8").rstrip("\n")
     for name, value in fills.items():
@@ -967,9 +965,13 @@ _RUN = ("Run `shell` exactly as given in sh or bash, allowing it a long timeout.
         "output, and the file's hash and size. If the first line says the upload was not sent and diagnostics "
         "`reason` says this upload is used, call the same save once more for a new upload and run its line. If "
         "that line is refused too, tell the person the file was not sent.")
-_RUN_SENDER = _RUN + " If the line is cut, run it again; it resumes."
-_RUN_CLOUD = (_RUN + " The JSON in diagnostics may have a more specific refusal reason in its `outcome`; "
-              "use that reason if the save remains refused. If the line is cut, run it once more. It sends the "
+#: The Cloud gateway relays a cell's refusal reason only in the JSON body, which a Cloud line prints in diagnostics.
+_REASON_IN_DIAGNOSTICS = (" The JSON in diagnostics may have a more specific refusal reason in its `outcome`; "
+                          "use that reason if the save remains refused.")
+_RESUMES = " If the line is cut, run it again; it resumes."
+_RUN_SENDER = _RUN + _RESUMES
+_RUN_CLOUD_SENDER = _RUN + _REASON_IN_DIAGNOSTICS + _RESUMES
+_RUN_CLOUD = (_RUN + _REASON_IN_DIAGNOSTICS + " If the line is cut, run it once more. It sends the "
               "whole file again, and an upload already saved is refused, so it is never saved twice.")
 
 
@@ -983,11 +985,16 @@ def _bound_reply(
     inline one-request line, because it has no sender route and no session to send parts to.
     """
     inline = cloud and not cloud_origin.upload_sessions_enabled()
-    line = (_cloud_line(endpoint, path, cap, credential) if inline
-            else _sender_line(endpoint, path, credential, cloud=cloud))
+    if inline:
+        line, run = _cloud_line(endpoint, path, cap, credential), _RUN_CLOUD
+    else:
+        line = _sender_line(endpoint, path, credential, cloud=cloud)
+        run = _RUN_CLOUD_SENDER if cloud else _RUN_SENDER
+        # The sender sends a file above one request's cap in parts, up to a session's cap.
+        cap = max(cap, upload_sessions.max_bytes_from_env())
     return {
         "outcome": outcome_sentence("The file is not kept yet."),
-        "send": {"run": _RUN_CLOUD if inline else _RUN_SENDER, "shell": line},
+        "send": {"run": run, "shell": line},
         "diagnostics": {
             "status": status, "lane": lane, "upload_url": endpoint, "ttl_seconds": ttl, "max_bytes": cap,
             "filename": filename, "hold": True, "committed": False,
@@ -1093,10 +1100,31 @@ ALL_SENT = "That upload already has all its bytes: run the check line."
 #: 404 or 410 a session that the cell marked gone (add-cloud-upload-sessions D9). The gateway never relays a cell's.
 SESSION_REFUSAL_HEADER = "Exomem-Upload-Refusal"
 SESSION_AUTHORITY_ENDED = "UPLOAD_SESSION_AUTHORITY_ENDED"
-#: What a Cloud open line says when that refusal ends its kept upload. A Cloud upload in parts keeps no status, so
-#: the line names the check and the remedy itself.
-SESSION_ENDED = ("The upload open here has ended, so this line opens no new one. It may have been kept: check "
-                 "before you send the file again, and if it was not, ask upload_files for a new handoff.")
+#: Each status with the one code of that refusal that ends a kept Cloud upload there. The sender and the three-step
+#: open line both test it through `_ended_test`.
+_TERMINAL_REFUSALS = {401: SESSION_AUTHORITY_ENDED, 404: upload_sessions.SESSION_GONE, 410: upload_sessions.SESSION_GONE}
+#: The statuses after which a rerun can get another answer: those that HTTP defines as "try later" (RFC 9110,
+#: RFC 6585), and the 409 of a session that is busy or committing. Any other refusal repeats on every rerun.
+_RETRY_STATUSES = "408|409|423|425|429|5??"
+#: What a Cloud open line says when that refusal ends its kept upload. The line has just deleted the files that its
+#: send and check lines read, and a Cloud upload in parts keeps no status, so it names the remedy itself.
+SESSION_ENDED = ("The upload open here has ended, so this line opens no new one, and its send and check lines no "
+                 "longer work. The file may have been saved: look for it in Evermatter, and if it is not there, ask "
+                 "upload_files for a new handoff.")
+
+
+def _ended_test(read: str, status: str) -> str:
+    """Shell that succeeds only when the gateway's own refusal ends a kept Cloud upload (design D9).
+
+    `read` formats a command that prints one response header, given its lowercase name. The status and its code
+    go together, and a conflicting pair of spellings ends nothing: a bare 401, 404 or 410 may be the gateway's for
+    the moment.
+    """
+    legacy, renamed = (name.lower() for name in wire_headers.spellings(SESSION_REFUSAL_HEADER))
+    pairs = "|".join(f"{code}/{name}" for code, name in _TERMINAL_REFUSALS.items())
+    return (f"a=$({read.format(legacy)}); b=$({read.format(renamed)}); "
+            '[ -z "$a" ] || [ -z "$b" ] || [ "$a" = "$b" ] || a=-; '
+            f'case "{status}/${{a:-$b}}" in {pairs}) true;; *) false;; esac')
 
 
 def _session_steps(
@@ -1156,17 +1184,11 @@ def _session_steps(
     closed = "401|404|410) ;; "
     if cloud:
         # A gateway that cannot reach the session might still answer 401, 404 or 410: retry rather than name a new
-        # handoff. Only its own refusal, with the code that goes with its status, proves that a kept Cloud secret
-        # cannot work again; a conflicting pair of spellings proves nothing. Its ticket was spent at the open,
-        # so the line then drops the kept files and opens nothing.
-        legacy, renamed = (name.lower() for name in wire_headers.spellings(SESSION_REFUSAL_HEADER))
-        gone = upload_sessions.SESSION_GONE
-        closed = (
-            f'401|404|410) a=$(printf %s "$r" | h {legacy}); b=$(printf %s "$r" | h {renamed}); '
-            '[ -z "$a" ] || [ -z "$b" ] || [ "$a" = "$b" ] || a=-; '
-            f'case "$c/${{a:-$b}}" in 401/{SESSION_AUTHORITY_ENDED}|404/{gone}|410/{gone}) '
-            f'rm -f "$f" "$f.h"; echo {shlex.quote(SESSION_ENDED)} >&2; exit 1;; esac; {keep_open};; '
-        )
+        # handoff. Only its own refusal proves that a kept Cloud secret cannot work again. Its ticket was spent at
+        # the open, so the line then drops the kept files and opens nothing.
+        ended = _ended_test('printf %s "$r" | h {}', "$c")
+        closed = (f'401|404|410) if {ended}; then rm -f "$f" "$f.h"; echo {shlex.quote(SESSION_ENDED)} >&2; exit 1; '
+                  f"fi; {keep_open};; ")
     fill = "Replace <token> with this reply's `token`" + (" and <file> with the file's path" if filename is None else "")
     if lane in upload_tokens.UPLOAD_LANES:
         # The lanes that `evermatter attach` sends; it refuses an import ticket.
@@ -1203,7 +1225,7 @@ def _session_steps(
                    'o=$(printf %s "$r" | h upload-offset); n=$(printf %s "$r" | h upload-length); '
                    f'case "$c" in 2??) if [ -n "$o" ] && [ "$o" = "$n" ]; then echo {shlex.quote(ALL_SENT)}; '
                    f"else echo {shlex.quote(ALREADY_OPEN)}; fi; exit 0;; {closed}"
-                   f"408|409|423|425|429|5??) {keep_open};; "
+                   f"{_RETRY_STATUSES}) {keep_open};; "
                    "*) echo \"The server refuses the upload open here (HTTP $c), and running this line again gets "
                    "the same answer: ask upload_files for a new handoff and run its lines from another directory.\" "
                    ">&2; exit 1;; esac; fi; "

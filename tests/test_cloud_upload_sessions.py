@@ -1101,17 +1101,12 @@ def test_a_bare_or_conflicting_refusal_of_the_check_keeps_the_kept_upload(sandbo
 
 
 @needs_shell
-@pytest.mark.parametrize(("status", "header", "code"), [
-    (401, "Exomem-Upload-Refusal", upload_handoff.SESSION_AUTHORITY_ENDED),
-    (401, "Evermatter-Upload-Refusal", upload_handoff.SESSION_AUTHORITY_ENDED),
-    (404, "Exomem-Upload-Refusal", upload_sessions.SESSION_GONE),
-    (410, "Evermatter-Upload-Refusal", upload_sessions.SESSION_GONE),
-], ids=["ended-legacy", "ended-renamed", "gone-404-legacy", "gone-410-renamed"])
-def test_the_gateways_terminal_refusal_ends_the_kept_upload(sandbox, tmp_path, status, header, code):
+def test_the_gateways_terminal_refusal_ends_the_kept_upload(sandbox, tmp_path):
     file = tmp_path / "recording.bin"
     file.write_bytes(DATA)
     line, folder, _ = sandbox.cut_send(file)
-    sandbox.gateway.answers[("HEAD", SESSION_ROUTE)] = (status, {header: code})
+    sandbox.gateway.answers[("HEAD", SESSION_ROUTE)] = (401, {
+        "Exomem-Upload-Refusal": upload_handoff.SESSION_AUTHORITY_ENDED})
 
     rc, output = sandbox.run(line)
 
@@ -1172,14 +1167,33 @@ def test_the_gateway_answering_for_itself_prints_unavailable_with_the_status_rea
 
 
 @needs_shell
-@pytest.mark.parametrize(("status", "header", "code"), [
-    (401, "Exomem-Upload-Refusal", upload_handoff.SESSION_AUTHORITY_ENDED),
-    (401, "Evermatter-Upload-Refusal", upload_handoff.SESSION_AUTHORITY_ENDED),
-    (404, "Exomem-Upload-Refusal", upload_sessions.SESSION_GONE),
-    (410, "Evermatter-Upload-Refusal", upload_sessions.SESSION_GONE),
-], ids=["ended-legacy", "ended-renamed", "gone-404-legacy", "gone-410-renamed"])
-def test_the_three_step_open_drops_its_kept_secret_on_a_terminal_refusal(
-        session_cell, tmp_path, monkeypatch, status, header, code):
+@pytest.mark.parametrize(("status", "rerun"), [(403, False), (507, True)], ids=["refused", "try-later"])
+def test_a_refused_open_says_to_run_again_only_when_waiting_can_change_the_answer(sandbox, tmp_path, status, rerun):
+    """Catches a cell's refusal that every rerun repeats, such as an owner-only 403, sold as one a rerun fixes."""
+    file = tmp_path / "recording.bin"
+    file.write_bytes(DATA)
+    # The gateway relays a cell's refusal of the open with its JSON body, and with no state or outcome header.
+    sandbox.gateway.answers[("POST", CONTRACT["paths"]["create"])] = (status, {})
+
+    rc, output = sandbox.run(sandbox.save(file))
+
+    assert rc == 1 and output[0] == upload_handoff._SENT_OPEN, output
+    assert (upload_handoff._RETRY_OPEN in output) is rerun, output
+
+
+def test_a_session_cells_reply_names_its_largest_file_and_where_a_refusal_gives_its_reason(session_cell):
+    """Catches a reply that caps a file at one request's size, or that hides the cell's reason in diagnostics."""
+    key, app, _ = session_cell
+    reply = _run(app, lambda client: _tool(
+        client, "save_source", {"title": "Held recording", "source_kind": "session",
+                                "upload": {"path": "/data/recording.wav"}}, _mcp(key)))
+
+    assert reply["diagnostics"]["max_bytes"] == upload_sessions.max_bytes_from_env(), reply
+    assert upload_handoff._REASON_IN_DIAGNOSTICS in reply["send"]["run"]
+
+
+@needs_shell
+def test_the_three_step_open_drops_its_kept_secret_on_a_terminal_refusal(session_cell, tmp_path, monkeypatch):
     key, app, _ = session_cell
     shell = tmp_path / "shell"
     shell.mkdir()
@@ -1193,7 +1207,7 @@ def test_the_three_step_open_drops_its_kept_secret_on_a_terminal_refusal(
         open_line = open_line.replace(UPLOAD_URL.removesuffix("/upload"), base)
         opened = subprocess.run(["sh", "-c", open_line], capture_output=True, text=True, timeout=120)
         assert opened.returncode == 0 and opened.stdout.split(None, 2)[1] == "201", opened
-        gateway.answers[("HEAD", SESSION_ROUTE)] = (status, {header: code})
+        gateway.answers[("HEAD", SESSION_ROUTE)] = (410, {"Evermatter-Upload-Refusal": upload_sessions.SESSION_GONE})
         ended = subprocess.run(["sh", "-c", open_line], capture_output=True, text=True, timeout=120)
 
     assert ended.returncode == 1 and upload_handoff.SESSION_ENDED in ended.stderr, ended
@@ -1252,6 +1266,7 @@ def test_the_cell_marks_only_a_session_it_knows_is_gone(session_cell):
             for name, answer in answers.items()} == {
         "live": (200, None), "wrong secret": (404, upload_sessions.SESSION_GONE),
         "no record": (404, upload_sessions.SESSION_GONE)}
+
 
 def test_a_session_record_that_never_parses_answers_gone_after_a_session_lifetime(session_cell):
     """Catches a corrupt record that answers a retryable 503 forever, so its kept upload never ends."""

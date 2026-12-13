@@ -52,10 +52,6 @@ C_TICKET=@@CLOUD_TICKET_REFUSED@@
 C_LARGE=@@CLOUD_TOO_LARGE@@
 C_BUSY=@@CLOUD_BUSY@@
 C_ENDED=@@CLOUD_ENDED@@
-REFUSAL=@@REFUSAL_HEADER@@
-REFUSAL_RENAMED=@@REFUSAL_HEADER_RENAMED@@
-AUTHORITY_ENDED=@@AUTHORITY_ENDED@@
-GONE=@@SESSION_GONE@@
 
 say() { printf '%s\n' "$1"; }
 # The save's verdict sentence: a personal server sends its own; on Cloud the state names the Cloud line's.
@@ -80,15 +76,9 @@ gateway() {
   esac
   say "$READ_STATUS"
 }
-# Cloud only: whether the gateway's own refusal ends this upload. Its status and code go together, and a
-# conflicting pair of spellings ends nothing: a bare 401 or 404 may be the gateway's for the moment.
-ended() {
-  a=$(header "$REFUSAL" "$2")
-  b=$(header "$REFUSAL_RENAMED" "$2")
-  [ -z "$a" ] || [ -z "$b" ] || [ "$a" = "$b" ] || return 1
-  case $1/${a:-$b} in "401/$AUTHORITY_ENDED"|"404/$GONE"|"410/$GONE") return 0 ;; esac
-  return 1
-}
+# Cloud only: whether the gateway's own refusal ends this upload, given its status and its headers' file. The
+# server fills the test from the table that the three-step open line also reads.
+ended() { @@ENDED@@; }
 diag() { printf 'diagnostics: %s\n' "$(head -c 4000 "$1" 2>/dev/null)"; }
 finish_saved() {
   rc=0
@@ -229,7 +219,9 @@ else
   case $c in
     201) ;;
     401) say "${m:-$SENT_SPENT}"; say "$READ_STATUS"; diag "$D/c"; clean_upload; exit 1 ;;
-    *) say "${m:-$SENT_OPEN}"; [ -n "$m" ] || say "$REOPEN"; diag "$D/c"; clean_upload; exit 1 ;;
+    # A rerun gets another answer only after a status that says to try later; any other refusal repeats.
+    *) say "${m:-$SENT_OPEN}"; [ -n "$m" ] || case $c in @@RETRY_STATUSES@@) say "$REOPEN" ;; esac
+       diag "$D/c"; clean_upload; exit 1 ;;
   esac
   loc=$(header location "$D/o")
   case $loc in /*) loc=$B$loc ;; esac

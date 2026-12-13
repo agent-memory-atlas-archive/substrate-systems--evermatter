@@ -387,32 +387,27 @@ def _sidecar_path(artifact: Path, *, protected: bool) -> Path:
 
 
 def _taken_companion_reason(
-    vault_root: Path, folder: Path, filename: str, companion: Path, artifact_hash: str, protected: bool,
+    vault_root: Path, folder: Path, filename: str, companion: Path, protected: bool,
 ) -> str:
     """Why a capture cannot take its companion's path, and the one change that lets it land.
 
     Two different files can reach one Evidence folder under one name, such as a download and a camera original
-    of a phone. The refusal for the second names a free filename, so that the caller corrects it once. A
-    companion that already records these exact bytes needs no second save.
+    of a phone. The refusal names the free filename that the capture's own collision rule (`add.artifact_pair`)
+    picks, so the caller corrects it once. It never says the bytes are saved: the companion that blocks the
+    path says nothing of whether its file is still there.
     """
+    from .add import AddError, artifact_pair
+
     shown = companion.relative_to(vault_root).as_posix()
-    try:
-        recorded = parse_frontmatter(companion.read_text(encoding="utf-8"))[0].get("binary_sha256")
-    except (OSError, UnicodeDecodeError, FrontmatterError):
-        recorded = None
-    if recorded == artifact_hash:
-        return f"{shown!r} already holds these exact bytes. They are saved; send nothing again."
     name = Path(filename)
-    for number in range(2, 1000):
-        candidate = f"{name.stem} ({number}){name.suffix}"
-        taken = folder / candidate
-        if (not taken.exists() and not _sidecar_path(taken, protected=protected).exists()
-                and originals.pooled(vault_root, taken) is None):
-            return (
-                f"{shown!r} already exists for other bytes, and Evidence capture cannot adopt or overwrite a "
-                f"companion. Send these bytes again with filename={candidate!r}."
-            )
-    return f"{shown!r} already exists for other bytes. Send these bytes again with a new filename."
+    try:
+        free, _page = artifact_pair(folder, name.stem, name.suffix, vault_root=vault_root, protected=protected)
+    except AddError:
+        return f"{shown!r} already exists. Send these bytes again with a new filename."
+    return (
+        f"{shown!r} already exists, and Evidence capture cannot adopt or overwrite a companion. "
+        f"Send these bytes again with filename={free.name!r}."
+    )
 
 
 def _refuse_reserved_capture(vault_root: Path, paths: tuple[Path, ...]) -> None:
@@ -957,7 +952,7 @@ def preserve(
             return _raise(
                 "COMPANION_EXISTS",
                 ["filename"],
-                _taken_companion_reason(vault_root, folder, filename_safe, sidecar_path, artifact_hash, raw_protection),
+                _taken_companion_reason(vault_root, folder, filename_safe, sidecar_path, raw_protection),
             )
         else:
             if text_clean:

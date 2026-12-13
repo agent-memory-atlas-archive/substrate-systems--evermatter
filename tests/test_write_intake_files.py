@@ -598,3 +598,27 @@ def test_a_source_capture_that_loses_its_store_after_the_first_file_keeps_the_re
     assert [(vault / file["stored_path"]).read_bytes() for file in saved["files"]] == [
         _PHOTO + bytes([1]), _PHOTO + bytes([2])]
     assert [(vault / file["stored_path"]).read_bytes() for file in saved["saved_before"]] == [_PHOTO + bytes([0])]
+
+
+@pytest.mark.usefixtures("ready_intake")
+def test_sending_an_expired_hold_that_a_queued_save_keeps_names_that_save(
+    vault: Path, managers, monkeypatch
+) -> None:
+    """Defect: the refusal of a held upload whose file a queued save keeps said only that no hold could be
+    redeemed, so the agent sent the file again instead of reading the save that held it."""
+    _writer, holder = managers
+    with _local_session("session-a"):
+        handle = _held_photo(vault)["file"]
+        ref = _kept_evidence_save(vault, holder, monkeypatch, handle)
+        later = time.time() + held_uploads.HOLD_TTL_SECONDS + 1
+        monkeypatch.setattr(held_uploads, "_now", lambda: later)
+        (kept,) = _evidence(vault, handle)["files"]
+        # Once the save lands, nothing keeps the file, and the refusal is the plain one again.
+        _send(_command("triage_memory"), vault, {"ref": ref, "action": "redeem-save"}, principal=_OWNER)
+        # A different call, so the first answer is not replayed for it.
+        (landed,) = _send(_command("preserve_artifacts"), vault, {
+            "scope": "Clinic", "category": "Letters", "files": [handle]}, principal=_OWNER)["files"]
+
+    assert kept["code"] == "HELD_UPLOAD_KEPT", kept
+    assert ref in kept["reason"] and "read_page" in kept["reason"]
+    assert landed["code"] == "HELD_UPLOAD_UNAVAILABLE", landed

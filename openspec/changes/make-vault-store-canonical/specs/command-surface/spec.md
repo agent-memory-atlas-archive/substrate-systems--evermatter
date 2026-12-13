@@ -19,6 +19,16 @@ A move of a captured Markdown original SHALL keep the original's bytes. The note
 - **THEN** the note's new entry names the note's vacated path and, as `original_path`, the original's vacated path
 - **AND** the link resolves to the note
 
+### Requirement: A moved Markdown original's destination is checked as a page's
+
+A move of a captured Markdown original SHALL check the original's destination as it checks the note's: a taken path, a reserved path and a path that another live page claims as a prior path each refuse the move. A path that the note or the original itself claims SHALL count as the move's own.
+
+#### Scenario: A moved Markdown original refuses a path another page claims
+
+- **WHEN** another page moved from a path and the links to that path were kept
+- **AND** a move of a captured Markdown original names that path as the original's destination
+- **THEN** the move refuses with `DEST_EXISTS`, and the original keeps its path and bytes
+
 ### Requirement: A moved page appends one lineage entry
 
 Each move of a Markdown page that has a frontmatter block SHALL append one entry naming the old path to the page's `moved_from` list, oldest first, in the same commit as the move. A page without a frontmatter block SHALL move without lineage, and so SHALL a captured Markdown original, whose note records the move. Prior paths SHALL come only from the entries' paths, their `original_path` values and the relayout record.

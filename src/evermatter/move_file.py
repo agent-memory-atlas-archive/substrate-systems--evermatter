@@ -975,13 +975,13 @@ def _materialize_originals(vault_root: Path, originals_context: ExitStack, rel: 
 
 
 def _refuse_reserved_destination(
-    vault_root: Path, old_rel: str, new_rel: str, *, validate_only: bool
+    vault_root: Path, own: tuple[str, ...], new_rel: str, *, validate_only: bool
 ) -> None:
-    """Refuse a destination that another live page's lineage claims; the page's own lineage is free."""
+    """Refuse a destination that another live page's lineage claims; the moving pages' own lineage is free."""
     from . import prior_claims
 
     try:
-        prior_claims.require_unreserved(vault_root, new_rel, own=old_rel, newest=not validate_only)
+        prior_claims.require_unreserved(vault_root, new_rel, own=own, newest=not validate_only)
     except prior_claims.ReservedPathError as error:
         code = "DEST_EXISTS" if error.code == "FILE_EXISTS" else error.code
         raise MoveFileError(code=code, reason=error.reason) from None
@@ -1420,10 +1420,13 @@ def _move_file_local(
                 )
             content_transform = _compose_transforms(content_transform, _repoint_parts(new_rel))
 
+    # A Markdown original is a page: its destination passes every check that the note's passes, and
+    # a path that either half of the capture claims is the move's own.
+    page_moves = ((old_rel, new_rel), *((paired_binary,) if paired_binary is not None and originals.is_note_path(paired_binary[0]) else ()))
     if store_writer is not None:
         store_targets.refuse_kind_change("move_file", old_rel, new_rel)
         # The store decides a page's destination: a file left there by a queued delete is no page.
-        if reserved_paths.classify_logical(new_rel).blocked:
+        if any(reserved_paths.classify_logical(end).blocked for _start, end in page_moves):
             raise MoveFileError(
                 "RESERVED_PATH", "destination is reserved for its owning subsystem"
             )
@@ -1442,9 +1445,13 @@ def _move_file_local(
             if (collision := store_read.case_refusal(vault_root, destination, vacated)) is not None:
                 raise MoveFileError(code=collision.code, reason=collision.message)
     else:
-        _refuse_taken_destination(vault_root, new_rel, old_rel)
+        for start, end in page_moves:
+            _refuse_taken_destination(vault_root, end, start)
     if not recovering_from_trash:
-        _refuse_reserved_destination(vault_root, old_rel, new_rel, validate_only=validate_only)
+        for _start, end in page_moves:
+            _refuse_reserved_destination(
+                vault_root, tuple(start for start, _end in page_moves), end, validate_only=validate_only
+            )
 
     if (held := source_custody.erase_refusal_at(vault_root, old_rel)) is not None:
         raise MoveFileError(*held)

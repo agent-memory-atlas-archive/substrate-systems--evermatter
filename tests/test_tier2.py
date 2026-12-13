@@ -424,6 +424,38 @@ def test_a_kept_link_to_a_moved_markdown_original_resolves_to_its_capture(vault:
     assert physical.path == captured.path
 
 
+def test_a_moved_markdown_original_refuses_a_path_another_page_claims(vault: Path) -> None:
+    """Defect: the original took a path another page had moved from, so the rewritten links opened that page."""
+    claimed = "Knowledge Base/Evidence/garden/logs/rain.md"
+    (vault / claimed).parent.mkdir(parents=True)
+    (vault / claimed).write_text("---\ntitle: Rain\n---\n# Rain\n")
+    move_module.move_file(
+        vault, old_path=claimed, new_path=claimed.replace("/logs/", "/barn/"), update_wikilinks=False, today=TODAY
+    )
+    captured = preserve_module.preserve(
+        vault, scope="garden", category="orchard", filename="rain.md", content="# Field rain\n", today=TODAY
+    )
+    with pytest.raises(move_module.MoveFileError) as refused:
+        move_module.move_file(vault, old_path=captured.path, new_path=claimed, today=TODAY)
+    assert refused.value.code == "DEST_EXISTS" and "reserved" in refused.value.reason
+    assert (vault / captured.path).read_bytes() == b"# Field rain\n"
+
+
+def test_an_original_that_recorded_its_own_move_may_move_back(vault: Path) -> None:
+    """Defect risk: an original moved before pairs kept lineage claims its old path, which its own move takes."""
+    captured = preserve_module.preserve(
+        vault,
+        scope="garden",
+        category="orchard",
+        filename="rain.md",
+        content="---\nmoved_from:\n- path: Knowledge Base/Evidence/garden/logs/rain.md\n---\n# Rain\n",
+        today=TODAY,
+    )
+    old = captured.path.replace("/orchard/", "/logs/")
+    move_module.move_file(vault, old_path=captured.path, new_path=old, today=TODAY)
+    assert (vault / old).is_file() and not (vault / captured.path).exists()
+
+
 def test_a_protected_original_moved_back_takes_its_kept_links_again(vault: Path) -> None:
     """Defect: a protected note kept claiming its original's path after a move back, so the link opened the note."""
     original, _note = _field_log(vault)

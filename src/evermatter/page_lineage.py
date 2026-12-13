@@ -89,7 +89,8 @@ def prior_paths(front: Mapping[str, Any], current: str) -> tuple[str, ...]:
     """Each path the page's lineage names except its current one, oldest first, once each.
 
     An entry names the path the page left and, for a capture's note, the path its Markdown
-    original left in the same move (`original_paths`). An entry equal to the page's current path
+    original left in the same move (`original_paths`); a page that binds no original claims no
+    original's path. An entry equal to the page's current path
     claims nothing: an in-place correction records one, and a page that moved back stands at it again.
     """
     current = _clean(current) or ""
@@ -97,7 +98,7 @@ def prior_paths(front: Mapping[str, Any], current: str) -> tuple[str, ...]:
     seen: dict[str, None] = {}
     for entry in entries(front):
         original = _original_path(entry)
-        for path in (entry_path(entry), None if original == held else original):
+        for path in (entry_path(entry), None if held is None or original == held else original):
             if path is not None and path != current:
                 seen.setdefault(path, None)
     return tuple(seen)
@@ -110,6 +111,8 @@ def original_paths(front: Mapping[str, Any]) -> tuple[str, ...]:
     moved back stands at it again, and its links resolve to it.
     """
     held = bound_original(front)
+    if held is None:
+        return ()
     found = (_original_path(entry) for entry in entries(front))
     return tuple(dict.fromkeys(path for path in found if path is not None and path != held))
 

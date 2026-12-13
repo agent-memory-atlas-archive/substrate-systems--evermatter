@@ -72,20 +72,25 @@ done
 
 # An allowlist of what the runbooks pass. Do not refuse extra vars by name:
 # Ansible also takes them bundled (`-ve`) and abbreviated (`--ex`).
+# The pattern must name a host: Ansible reads a file for `@FILE`, and runs on
+# every host for a blank pattern.
 index=0
 while ((index < ${#ansible_args[@]})); do
-  accepted=0
+  pattern=""
+  consumed=1
   case "${ansible_args[index]}" in
-    --check | --limit=?*) accepted=1 ;;
+    --check) pattern=all ;;
+    --limit=*) pattern="${ansible_args[index]#--limit=}" ;;
     --limit)
-      if [[ "${ansible_args[index + 1]:-}" == [!-]* ]]; then accepted=2; fi
+      pattern="${ansible_args[index + 1]:-}"
+      consumed=2
       ;;
   esac
-  if ((accepted == 0)); then
-    echo "Ansible passthrough must not include extra vars: only --check and --limit PATTERN are accepted" >&2
+  if [[ ! "${pattern}" =~ ^!?[[:alnum:]][[:alnum:]_.,:\&!*-]*$ ]]; then
+    echo "Ansible passthrough accepts only --check and --limit PATTERN, where PATTERN names hosts" >&2
     exit 2
   fi
-  index=$((index + accepted))
+  index=$((index + consumed))
 done
 
 if [[ -z "${inventory}" || ! -f "${inventory}" || ! -f "${playbook}" || ! -f "${ansible_config}" || ${#encrypted_vars[@]} -eq 0 ]]; then
@@ -128,8 +133,8 @@ trap cleanup EXIT HUP INT TERM
 # inventory variables.
 export ANSIBLE_CONFIG="${ansible_config}"
 # An environment variable would outrank the file, so drop the one that could
-# switch fact injection back on.
-unset ANSIBLE_INJECT_FACT_VARS
+# switch fact injection back on, and the two that could skip the role's guards.
+unset ANSIBLE_INJECT_FACT_VARS ANSIBLE_RUN_TAGS ANSIBLE_SKIP_TAGS
 
 # Ansible writes controller-side temp files (copy content, module payloads
 # with their arguments) that carry these secrets; keep them on the same tmpfs.

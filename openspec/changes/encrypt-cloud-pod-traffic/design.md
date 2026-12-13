@@ -24,7 +24,7 @@ Facts this design rests on, from primary sources for the pinned K3s v1.35:
 
 **Goals**
 - All pod traffic between nodes is encrypted and authenticated, whatever the underlying link.
-- A node converged from a checkout at or after the switch commit cannot fall back to VXLAN or join without WireGuard. A run from a checkout at or after the MTU rollout commit stops before it changes the backend, unless it passes the window flag. An older checkout carries no guard and can rewrite every node's firewall, so the runbooks run only from current `main` or a selected merge commit. Two guards in the role's `tasks/flannel_backend.yml`, which every checkout from the MTU rollout commit on carries, enforce this. One refuses to change the backend that a node runs unless the switch or rollback window passes its flag. The other refuses to drop a certificate cap that the server runs.
+- A node converged from a checkout at or after the switch commit cannot fall back to VXLAN or join without WireGuard. A run from a checkout at or after the MTU rollout commit stops before it changes the backend, unless it passes the window flag. An older checkout carries no guard and can rewrite every node's firewall, so the runbooks run only from current `main` or from a commit that a procedure selects on purpose. Two guards in the role's `tasks/flannel_backend.yml`, which every checkout from the MTU rollout commit on carries, enforce this. One refuses to change the backend that a node runs unless the switch or rollback window passes its flag. The other refuses to drop a certificate cap that the server runs.
 - The switch and its rollback are rehearsed before production, and production switches once, in a planned window.
 
 **Non-Goals**

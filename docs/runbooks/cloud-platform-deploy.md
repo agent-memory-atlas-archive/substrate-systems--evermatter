@@ -199,7 +199,9 @@ that added this paragraph stops before it changes anything in two cases: its
 flannel backend differs from the one a node runs, or its certificate cap is
 empty while the server runs one. An older checkout has no such guard. To fix
 a stopped run, run the gate from current `main`, with the maintained group
-variables copied in.
+variables copied in. If it still stops because the server runs `vxlan`, an
+earlier run reverted the server: follow the recovery in
+[Check an agent's join after the switch](cloud-dedicated-host.md#check-an-agents-join-after-the-switch).
 
 ```bash
 set -euo pipefail

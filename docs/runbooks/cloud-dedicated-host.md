@@ -339,7 +339,7 @@ carries no guard, reverted it. Converge the whole fleet again, with the agent
 in place:
 
 1. Freeze deployments with [Freeze and thaw deployments](#freeze-and-thaw-deployments). Run its steps 11 to 14, as before a rollback, in place of its step 10: a held cell must not keep pod traffic in clear.
-2. Record when that run changed the server to VXLAN, which is when it wrote flannel's configuration: `ssh exomem-admin@<server> 'sudo stat -c %y /etc/rancher/k3s/flannel-net-conf.json'`.
+2. Record when that run changed the server to VXLAN. Print when the server's two files were last written: `ssh exomem-admin@<server> 'sudo stat -c "%y %n" /etc/rancher/k3s/flannel-net-conf.json /etc/rancher/k3s/config.yaml'`. If one run wrote both, their times are close and give the start. If they differ, the exact start is unknown: record both and use the earlier, so the period is an upper bound.
 3. In the checkout that you run the gate from, move to current `main` with the command of step 13 of [Switch the flannel backend](#switch-the-flannel-backend).
 4. There, run [Check the checkout](cloud-platform-deploy.md#check-the-checkout).
 5. There, generate the inventory and select the variables as step 3 of [Select the merged commit](#select-the-merged-commit) does.
@@ -352,6 +352,10 @@ in place:
 
 Expected result: every node prints `wireguard`, the VXLAN period is on record,
 and the checks of this section pass.
+
+If step 6 returns the server to `wireguard` and then stops at an agent, fix the
+cause that the run names, then run step 6 again for the whole fleet. Until then
+the gate and `remove-agent.yml` refuse, because that agent still runs VXLAN.
 
 If the run cannot return the server to `wireguard`, roll the backend back.
 
@@ -1299,14 +1303,15 @@ cells as for a lost node first ([cloud-node-loss.md](cloud-node-loss.md)).
 
    Then check that the other nodes have room for them. Run the removal
    playbook's preflight alone, from a [checked checkout](cloud-platform-deploy.md#check-the-checkout).
-   It changes nothing, and it refuses as step 5
-   would, with the room each node has beyond the snapshot reserve:
+   It moves and stops nothing, though it can load the WireGuard module on a
+   node. It refuses as step 5 would, with the room each node has beyond the
+   snapshot reserve:
 
    ```bash
    cd infra/ansible && ansible-playbook --inventory inventory.yml remove-agent.yml -e k3s_remove_node=exomem-agent-dx1 --tags preflight
    ```
 
-   Expect the run to pass and to print `moving cells fit the remaining nodes' local pools`. If it refuses, add a node or free room first.
+   Expect the run to pass and to print `moving cells fit the remaining nodes' local pools`. If it refuses because the cells do not fit, add a node or free room first. For any other refusal, fix what it names, then run it again.
 4. Move each listed cell, the largest first and one at a time, through [Move a cell to a new claim](#move-a-cell-to-a-new-claim). Accept each one (its step 5) before you move the next. If a cell cannot be accepted, roll it back ([Roll a moved cell back](#roll-a-moved-cell-back)), which uncordons the host, then stop the removal and do step 6.
 5. From a [checked checkout](cloud-platform-deploy.md#check-the-checkout), run the removal playbook, as in [cloud-node-pool.md](cloud-node-pool.md#remove-a-node):
 

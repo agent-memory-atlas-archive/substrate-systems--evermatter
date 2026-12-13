@@ -628,8 +628,9 @@ def _stop_writer() -> None:
     try:
         manager.close()
     except OpError as error:
-        # A loaded host can starve the short lease's renewal; a lapsed lease has nothing left to
-        # release. Report it rather than discard the child's finished measurement.
+        # Before the harness started the renewer, the lease lapsed during read-only turns; a
+        # lapsed lease has nothing left to release. Report it rather than discard the child's
+        # finished measurement.
         if error.code != "WRITER_FENCED":
             raise
         _FENCED_AT_STOP.append(error.message)

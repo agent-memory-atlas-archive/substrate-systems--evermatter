@@ -2,7 +2,7 @@
 
 The serving process runs request threads, the collection store thread and whole-vault background passes in one CPython interpreter. They share one GIL. Slow requests under load fall into three classes.
 
-1. **Python that holds the GIL.** Whole-vault background passes, such as the store corpus warm-up (`find.schedule_store_corpus_warm`) and the freshness reconcile (`file_watcher`, thread `kb-freshness-reconcile`), run as Python loops. Warm and maintenance threads share the process too, and D3's inventory names each one. In a busy window, background threads together can take more of the process's CPU than the request threads do. Some of them have no yield point, so `foreground_priority` cannot make them give way. Some reads run per-entry Python work over a whole collection. Activation's lexical stage runs admission over its candidates (`_request_admitted_paths`) and rebuilds admitted-page statistics when the admitted set or the catalogue changes. Spike 1's attribution found that stage's time outside the stages that a native call would replace (D2, Result).
+1. **Python that holds the GIL.** Whole-vault background passes, such as the store corpus warm-up (`find.schedule_store_corpus_warm`) and the freshness reconcile (`file_watcher`, thread `kb-freshness-reconcile`), run as Python loops. Warm and maintenance threads share the process too, and D3's inventory names each one. Nothing caps the background threads' share of the process's CPU, so together they can take more of it than the request threads do. Some of them have no yield point, so `foreground_priority` cannot make them give way. Some reads run per-entry Python work over a whole collection. Activation's lexical stage runs admission over its candidates (`_request_admitted_paths`) and rebuilds admitted-page statistics when the admitted set or the catalogue changes. In the busy-thread conditions that D2's bar uses, spike 1's attribution found that stage's time outside the stages that a native call would replace (D2, Result).
 2. **C code that releases the GIL and then waits to get it back.** A request thread releases the GIL around each short SQLite, numpy or file call. Beside a thread in class 1 it waits up to the switch interval to get the GIL back, once per call. `foreground_priority` and `runtime_resources` document this mechanism, and the service already shortens the switch interval (`EVERMATTER_GIL_SWITCH_INTERVAL_MS`). A stage that makes thousands of short calls pays the wait thousands of times. One long native call that keeps the GIL released, such as the encoder's forward pass, pays it once.
 3. **Disk waits.** The store thread waits on WAL writes, commit syncs and checkpoints. Upload and request threads wait on page reads and appends, and memory pressure turns cached reads into disk reads. A change of language does not move this class. "Where store-mode disk waits come from" traces its sources.
 
@@ -21,7 +21,7 @@ The store thread is one thread among many in the serving process. Moving the sto
 **Non-Goals**
 - No rewrite of model-facing work: embeddings, reranking, OCR, ASR and media stay in Python.
 - No port of governance or admission. `_request_admitted_paths` stays in Python.
-- No fix of admission's per-request work. That Python fix is separate work (D2, Result).
+- No Python fix of spike 1's targets beyond group 3 (D2, Result). Spike 1 stops. Its targets are Python-side: admission's per-request work, and the FTS5 match beside busy threads on an unspaced-script corpus. Group 3 (background work gives way to requests) is the lever for the match under contention. The admission fix lies outside this change. It has no issue or change yet, and its diagnosis left one design choice open.
 - No change to the vocabulary registries, derivation parsing, or the MCP and HTTP surface.
 - No change to the store schema, its migrations or the tokenizer.
 - No store spike, store process, store command or store engine. `move-store-writer-out-of-process` carries them (D6).
@@ -46,6 +46,8 @@ Alternatives considered:
 - **PyO3 module that reads through Python's connections.** Rejected: every SQLite call goes back through the GIL.
 
 ### D2. Spike 1 attributes the lexical stage's time, then builds natively only what holds it
+
+Spike 1 stopped at task 1.3, and no candidate ships. The rules below describe the spike as run, and the Result at the end of this decision states the outcome.
 
 **Attribution first.** The harness `scripts/activation_lexical_latency.py` calls `working_set_runtime.lexical_evidence` with no query context on a file-mode vault. That path ranks on the catalogue through the FTS5 rung and never builds admitted statistics. A store-mode vault ranks on admission instead: `request_admission` turns catalogue ranking off when a policy, a collection-store route, a bound writer or a tombstone exists. So the spike first does three things:
 1. It adds sub-spans inside `lexical.query` for admission, catalogue rows, the FTS5 match, statistics, postings and scoring.
@@ -102,12 +104,13 @@ The spike builds the native postings store first as an in-memory index: term to 
 
 **Stop rule.** Group 2 does not start when attribution stops the spike, when the numpy arm ships, or when the native stage fails any criterion. Before archive, remove the native-only requirements from the `context-activation` delta. If the numpy arm ships, keep the shared ranking, index and fallback requirements as task 1.8 specifies. Otherwise remove the candidate requirements. Every requirement of the `software-release` delta leaves too: the companion wheels, the optional extra, the images' companion and the SQLite-link build check. When criterion 1's native ratio is above 0.7, other in-process native stages stop too. Spike 1's verdict does not gate `move-store-writer-out-of-process` (D6).
 
-**Result.** Task 1.3's stop rule fired: the attribution found the stage's time outside the stages that a native call would replace. The owner's private evidence names the sub-spans.
+**Result.** Task 1.3's stop rule fired: in the busy-thread conditions that D2's bar uses, the attribution found the stage's time outside the stages that a native call would replace. Beside uploads, each catalogue change makes the stage recount its kept postings. That recount is a Python cache cost. The owner's private evidence names the sub-spans.
 
-Both candidates exist on the diagnostic branch, and both matched the Python admitted ranking bit for bit. Neither ran task 1.5's comparison, so neither met the criteria. The outcome:
+Spike 1 stops. Its targets are Python-side: admission's per-request work, and the FTS5 match beside busy threads on an unspaced-script corpus. Group 3 (background work gives way to requests) is the lever for the match under contention. The admission fix lies outside this change. It has no issue or change yet, and its diagnosis left one design choice open.
+
+Both candidates exist only on the diagnostic branch, and task 1.4 records their parity check. Neither ran task 1.5's comparison, so neither met the criteria. The outcome:
 - Neither candidate ships, and no native lexical stage ships.
 - Group 2 does not start. Task 1.7 applied the stop rule, so this change keeps no `context-activation` or `software-release` delta.
-- The target is a Python fix of admission's per-request work, outside this change.
 - Nobody measured criterion 1's native ratio, so the stop rule does not stop other in-process native stages.
 - Group 3, the Python interim, continues.
 
@@ -161,13 +164,13 @@ Alternatives considered:
 
 A free-threaded interpreter would remove the GIL waits of classes 1 and 2 without Rust. The service's model stack does not support it yet. Several dependencies publish no free-threaded build, and two turn the GIL back on when imported. CPython turns the GIL back on when it imports an extension that does not declare support, and `sys._is_gil_enabled()` reports it. The package list is in "Free-threaded CPython path" below.
 
-The check that reopens this decision: the service profile installs on a free-threaded interpreter, imports every module, and reports the GIL off. Task 3.7 runs that check now. `move-store-writer-out-of-process` runs it again before it builds a Rust store (D6). A free-threaded interpreter does not load abi3 wheels, so a companion distribution (D5) would then need free-threaded builds too.
+The check that reopens this decision: the service profile installs on a free-threaded interpreter, imports every module, and reports the GIL off. Task 3.7 runs that check now. `move-store-writer-out-of-process` runs it again before it builds a Rust store (D6). For an in-process extension module only, a free-threaded interpreter does not load abi3 wheels, so such a module in D5's companion would then need free-threaded builds too.
 
 ### D5. Native code would ship in an optional companion distribution
 
-No native stage ships from this change (D2, Result), so it builds no companion distribution. This decision records the shape for the first native code that ships, such as a store binary from `move-store-writer-out-of-process`.
+No native stage ships from this change (D2, Result), so it builds no companion distribution. This decision records what any native artefact shares, such as a store binary that `move-store-writer-out-of-process` builds if its Arm C wins. Only the abi3 line is specific to an in-process extension module.
 
-Native code ships in a companion distribution, built with maturin. The main distribution names it as an extra, `evermatter[native]`. Its wheels cover manylinux and musllinux on x86_64 and aarch64, win_amd64 and macOS arm64. The PyO3 `abi3-py311` feature gives one wheel per platform for every supported Python. The main distribution's wheel stays pure on every platform, and its sdist needs no Rust toolchain.
+Native code ships in a companion distribution, built with maturin. The main distribution names it as an extra, `evermatter[native]`. Its wheels cover manylinux and musllinux on x86_64 and aarch64, win_amd64 and macOS arm64. For an in-process extension module only, the PyO3 `abi3-py311` feature gives one wheel per platform for every supported Python. The main distribution's wheel stays pure on every platform, and its sdist needs no Rust toolchain.
 
 PEP 508 markers cannot tell glibc from musl, so the main distribution never requires the companion through markers. The managed install adds the extra only when the platform's tags match a published companion wheel. It refuses to build the companion from source. A runtime probe reports a missing companion, and the Python path serves. Where no companion wheel exists for the platform, status says so instead. Platforms without a companion wheel keep the pure install: Linux armv7, Windows arm64, macOS x86_64, and glibc older than the manylinux baseline.
 
@@ -234,12 +237,11 @@ These pinned runtime dependencies block a free-threaded service on Linux x86_64 
 
 The other compiled dependencies checked keep the GIL off, including `numpy`, `scipy`, `onnxruntime`, `pydantic-core`, `cryptography` and `pillow`. `torch` declares GIL-free support in its source. Nobody has checked `triton` or the CUDA bindings. `protobuf`, `watchdog`, `pypdfium2`, `sqlite-vec` and the `nvidia-*` libraries install from pure or ABI-independent wheels. `PYTHON_GIL=0` forces the GIL off, but `lxml` and `ctranslate2` then run without the thread safety that they did not declare. None of this proves that the service's own code is safe without the GIL.
 
-Once these packages ship, two parts keep their case for Rust:
-- **CPU cost in hot loops.** Free threading runs Python loops in parallel, but it does not make one call faster. The lexical statistics and Okapi scoring over the caller's admitted pages keep their per-call cost. Spike 1's unloaded p50 criterion measures that gain.
-- **A store process of its own.** It keeps the store's crashes out of the serving process and keeps one SQLite library per process, whatever the language.
+Once these packages ship, only a store process of its own keeps a case for Rust. It keeps the store's crashes out of the serving process and keeps one SQLite library per process, whatever the language.
 
-Two parts lose their case:
-- **The GIL wait.** Free threading removes classes 1 and 2. A released C call no longer waits behind a busy Python thread, and background passes use more than one core. D1's GIL reason and spike 1's contention gate then address a problem that free threading also fixes.
+The other parts have no case for Rust:
+- **CPU cost in hot loops.** Free threading runs Python loops in parallel, but it does not make one call faster. Spike 1 found the served stage's time outside statistics and scoring (D2, Result), so a faster scorer would not move it.
+- **The GIL wait.** Free threading removes classes 1 and 2. A released C call no longer waits behind a busy Python thread, and background passes use more than one core. D1's GIL reason then addresses a problem that free threading also fixes.
 - **Disk waits.** A Rust writer uses the same journal with the same syncs (class 3).
 
 ## Risks / Trade-offs

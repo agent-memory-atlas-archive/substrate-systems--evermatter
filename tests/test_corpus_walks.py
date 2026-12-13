@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 import stat
+import time
 from pathlib import Path
 
 import corpus_walk_fixture as fixture
@@ -29,6 +30,7 @@ from test_vault_store_migration import (  # noqa: F401
 
 from evermatter import commands, epistemic_graph, find_corpus, listing_cache, working_set_index
 from evermatter import vault as vault_module
+from evermatter.governance import artifact_census
 from evermatter.kbdir import managed_root
 from evermatter.relayout import inventory
 from evermatter.vault_store import importer, ownership, read
@@ -108,7 +110,9 @@ FIND_LEAVES_OUT = {
     ROOT: ("Records/Item.md", "Planning/Plan.md", f"Sources/{RAW}Scan.md", f"Sources/{RAW}Scan.parts/part-02.md"),
 }
 #: The vault's folders that each operation did not list before the shared walker, run in this order on one
-#: file-mode vault: a cold find, a warm find, an audit and an activation. Every other folder was listed.
+#: file-mode vault: a cold find, a warm find, an audit and an activation. Every other folder was listed. The
+#: operations run from an empty artifact census, with the listing cache's racy window set to `RACY_NS`, and
+#: each starts once every folder is older than that window.
 NOT_LISTED = {
     NESTED: {
         "cold find": {".obsidian"},
@@ -129,6 +133,10 @@ NOT_LISTED = {
                        "_trash"},
     },
 }
+#: A census reuses a folder's listing only when the folder's times were older than the racy window when it was
+#: listed. With the product's window, which folders that is depends on how fast the runner builds the vault and
+#: runs each operation; this short one is outwaited before each operation.
+RACY_NS = 50_000_000
 
 
 def expected(layout: str, letter: str, *, store: bool = False) -> set[str]:
@@ -378,6 +386,8 @@ def _folders(root: Path) -> set[str]:
 def test_file_mode_find_audit_and_activation_walk_as_before(parity_vault, monkeypatch):
     """File mode keeps its walks: each operation lists the folders it listed and answers from the same pages."""
     layout, root = parity_vault
+    monkeypatch.setattr(listing_cache, "_CENSUS_RACY_NS", RACY_NS)
+    artifact_census.clear()  # the fixture's own listings were made at the runner's speed
     operations = {
         "cold find": lambda: commands.op_find(root, query="lantern keeper", mode="keyword", graph=False, limit=100),
         "warm find": lambda: commands.op_find(root, query="lantern keeper", mode="keyword", graph=False, limit=100),
@@ -386,6 +396,7 @@ def test_file_mode_find_audit_and_activation_walk_as_before(parity_vault, monkey
     }
     listed, answers = {}, {}
     for name, operation in operations.items():
+        time.sleep(3 * RACY_NS / 1e9)  # every folder, the fixture's and those the last operation wrote, settles
         with record_store_reads(root, monkeypatch, page_paths=set()) as events:
             answers[name] = operation()
         listed[name] = {folder for folder, _count in events["listings"]}

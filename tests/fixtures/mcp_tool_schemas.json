@@ -1092,7 +1092,7 @@
     }
   },
   "query_records": {
-    "description": "Find a stored title across Records, query one collection, or list collections with no arguments. Check here before saying what the person owns or bought.",
+    "description": "Find a stored title across Records, query one collection, or list collections with no arguments. Check here before saying what the person owns or bought. Each row says when it last changed, and date_passed names a date that passed since.",
     "inputSchema": {
       "properties": {
         "collection": {

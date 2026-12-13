@@ -11,8 +11,8 @@
 
 - [x] 2.1 Exercise strong and weak reach, string-only and dateless collections, withheld or link keys under hashed and ordered schemes, store-held reads, withheld rows and fields, hook rendering, slot contention, and busy, deadline and spent-budget states.
 - [x] 2.2 Add the statement-count test.
-- [ ] 2.4 Measure the block and recall latency before and after against the load targets.
-- [ ] 2.3 On a real subscription model, check that the agent states the served status and queries a header-only collection before answering.
+- 2.4 (the before-and-after measurement) moved to `serve-current-records-at-decision-time` task 4.6, which owns it now.
+- 2.3 (the real-model check) moved to `serve-current-records-at-decision-time` task 4.4, which owns it now.
 
 ## 3. Delivery
 

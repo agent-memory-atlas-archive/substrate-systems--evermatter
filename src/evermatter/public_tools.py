@@ -1570,7 +1570,7 @@ TOOLS: dict[str, WireTool] = {t.name: t for t in (  # nosemgrep: ep-word-dict --
           [Route("transfer_artifact", when={"operation": "cancel"}, inverse={"response_detail": "detail"})],
           claims=(("transfer_artifact", "cancel"),)),
     _tool("query_records", "Query records",
-          "Find a stored title across Records, query one collection, or list collections with no arguments. Check here before saying what the person owns or bought.",
+          "Find a stored title across Records, query one collection, or list collections with no arguments. Check here before saying what the person owns or bought. Each row says when it last changed, and date_passed names a date that passed since.",
           QueryRecords, "read", _query_records,
           [Route("record_memory", when={"action": "query"}, inverse={"continuation": "more"}, bag="options"),
            Route("record_memory", when={"action": "find_title"}, inverse={"continuation": "more"}),

@@ -9,7 +9,7 @@ import pytest
 from test_collection_store_writer import CID, KEY, OTHER, manifest_path, manifest_text
 from test_collection_store_writer import store as store
 
-from evermatter import mutation_terminal, records
+from evermatter import mutation_terminal, record_currency, records
 from evermatter import structured_collections as collections
 from evermatter.cli_ops import OpError
 from evermatter.collection_store import connection
@@ -239,6 +239,9 @@ def _query_parity_projection(result):
         # The row `id` embeds the item version, which differs between the two modes.
         row.pop("item_version", None)
         row.pop("id", None)
+        # A store row knows when it last changed; a file row's age is unknown by design.
+        for slot in (*record_currency.CHANGED_SLOTS, *record_currency.BASIS_SLOTS, *record_currency.NOTE_SLOTS):
+            row.pop(slot, None)
     if isinstance(projected.get("aggregate"), dict):
         latest = projected["aggregate"].get("row")
         if isinstance(latest, dict):

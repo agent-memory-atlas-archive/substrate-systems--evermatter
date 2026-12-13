@@ -260,24 +260,26 @@ _GLOBAL_STANCE_CAPTURE = (
 #: What the owner settles in conversation is durable: stored advice that failed or a claim the user
 #: corrected (an uncorrected note keeps recommending what the user already found wrong, and recall returns
 #: it as authoritative), and a decision or standing rule agreed here (a harness-local file never reaches
-#: another session). Scoped by `proactive_capture`, so advisory offers the save and silent makes it. One
-#: sentence: `balanced`, `maximal` and the activation block share it, and the core has no spare bytes.
+#: another session). Scoped by `proactive_capture`, so advisory offers the save and silent makes it. A stale
+#: Records row is such a claim: an agent that only says a row is stale leaves it wrong for the next reader.
+#: `balanced`, `maximal` and the activation block share it, and the core has no spare bytes.
 _CORRECTION_CAPTURE = (
-    "Failed stored advice, a corrected claim, or an agreed decision or standing rule is durable: save under "
-    "proactive_capture."
+    "Failed stored advice, a corrected claim (e.g. a Records row a newer note or the user shows out of "
+    "date), or an agreed decision or standing rule is durable: save under proactive_capture; fix such a row "
+    "with edit_record, citing the source in why."
 )
 
 #: The durable-baseline doctrine that `balanced` and `maximal` share word for word, and the
 #: activation `capture_policy` block repeats. Product doctrine, not vault data: one source, so
 #: bootstrap and the per-turn carrier cannot state different classes or routes.
 _BASELINE_CAPTURE = (
-    "Capture stable preferences, recurring routines, historical baselines, or durable "
-    "affiliations only when stability or recurrence and reusable comparison, interpretation, "
+    "Capture stable preferences, recurring routines, historical baselines or durable "
+    "affiliations only if stability or recurrence and reusable comparison, interpretation "
     "or decision value are clear. Route a uniquely resolved Entity facet or affiliation "
     "there, else one concise compiled observation; Records for recurring named items or "
     "measurements. Before an affiliation facet, check the relation queue: a match the user "
-    "confirms goes to link_acceptance; else save the facet. Fleeting preferences, one-offs, "
-    "incidental associations and trivia get no note."
+    "confirms goes to link_acceptance; else save the facet. One-offs and incidental "
+    "associations get no note."
 )
 
 #: The one-sentence form of `_CAPTURE_RULES`, in the `say` text that every hook revision renders. A
@@ -286,9 +288,10 @@ _BASELINE_CAPTURE = (
 #: ended on one, with nothing decided, save nothing. It names no excluded material: agents echoed a "not X"
 #: clause into their writes as a disclaimer that kept X. Short by budget: above `_CAPTURE_POLICY_MAX_CHARS`
 #: the hook keeps only the block's lead sentence, so a longer text here silences every capture rule.
+#: "A write never mentions what stays unwritten" lives once, in `_CAPTURE_RULES`, which renders after `say`.
 _EPISTEMIC_CAPTURE = (
-    "Held views, open questions, unsure reports and settled values are stepping stones: save each at its "
-    "true strength, attributed; values in full. A write never mentions what goes unsaved."
+    "Save held views, open questions, unsure reports and settled values as stepping stones at true strength, "
+    "attributed; values in full."
 )
 
 #: The key the full capture rule travels under in the activation `capture_policy` block.
@@ -338,7 +341,7 @@ _DATED_CAPTURE = (
 #: activation block carries it with the baseline doctrine; the rest stays in bootstrap.
 _ADOPTION_TRIGGER = (
     "Keep the exact bytes of every generated file you hand the user under proactive_capture: "
-    "Source/Evidence by role, never MIME. Drafts not handed over stay ephemeral."
+    "Source/Evidence by role, never MIME."
 )
 
 #: Where a captured document's identity comes from. An agent that took it from a search hit stored a
@@ -353,9 +356,8 @@ _ORIGINAL_CAPTURE = (
 #: The route for a delivery the user reports: find the receipt the adoption left, then link it.
 #: Shared like the doctrine above, so the block and bootstrap give one route.
 _DELIVERY_CAPTURE = (
-    "Reported delivery: search for the artifact's Evidence receipt, then append a "
-    "delivery Record linking it to the compatible collection; no remote byte "
-    "inference."
+    "Reported delivery: search for the artifact's Evidence receipt, append a "
+    "delivery Record linking it in a compatible collection; infer no remote bytes."
 )
 
 #: The identity rule rides the per-turn `capture_policy` only: the bootstrap core is at its byte
@@ -569,7 +571,8 @@ CONTRACTS: dict[str, ProminenceContract] = {
             LINK_NAMED_IDENTITIES_LINE
             + " "
             + _GLOBAL_STANCE_CAPTURE
-            + "Capture at every stepping stone; treat the bar for 'durable' as low: "
+            # "Treat the bar for 'durable' as low" said this twice over with "When torn ... capture" below.
+            + "Capture at every stepping stone: "
             "a decision, a resolved problem, a diagnosed failure, a reusable pattern, "
             "a fact about a central or recurring entity, or a method you actually ran and "
             "how it turned out. "

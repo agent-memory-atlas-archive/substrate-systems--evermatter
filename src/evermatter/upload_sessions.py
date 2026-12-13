@@ -603,6 +603,10 @@ def _sweep_entry(vault_root: Path, store: Path, path: Path, now: float) -> None:
     if path.suffix == ".json":
         if valid_session_id(path.stem):
             record = _read_record_at(path.parent, path.stem)
+            if record is None and path.parent == store:
+                # A receipt outlives its session, so only a live record ends this way.
+                _remove_unparseable(store, path, now)
+                return
             expiry = _expiry_timestamp(record)
             if expiry is not None and expiry <= now:
                 try:
@@ -630,6 +634,35 @@ def _sweep_entry(vault_root: Path, store: Path, path: Path, now: float) -> None:
                 leaf = f"{session_id}.json"
                 if _absent(store / leaf, store / _RECEIPTS_DIRNAME / leaf):
                     _remove(path)
+    except (OSError, Timeout):
+        pass
+
+
+def _unparseable_since(path: Path, before: float) -> bool:
+    """Whether the record file reads but does not parse, and was last written before `before`."""
+    try:
+        if path.stat().st_mtime >= before:
+            return False
+        json.loads(path.read_text(encoding="utf-8"))
+    except ValueError:
+        return True
+    except OSError:
+        # A read that fails, such as `EIO` on a busy cell, is no proof that the record is broken.
+        return False
+    return False
+
+
+def _remove_unparseable(store: Path, path: Path, now: float) -> None:
+    """Remove a record that has not parsed for a whole session lifetime, so the session answers as gone.
+
+    Every part and state change rewrites the record whole, so no write has reached it for that long, and the
+    session would have expired by now. Until then `open_session` answers a retryable 503 for it. The part file
+    goes on a later pass, as for any part whose record is gone.
+    """
+    try:
+        with _session_lock(store, path.stem):
+            if _unparseable_since(path, now - TTL_SECONDS):
+                _remove(path)
     except (OSError, Timeout):
         pass
 
@@ -731,6 +764,8 @@ def create(
     `target` is what the commit needs (destination, filename, flags); the route
     has validated it. With `supersede`, the open first retires every older session
     that `supersedes` matches, so its slot and room come back before they are counted.
+    The Cloud route that supersedes fenced the commit's room before it spent the ticket,
+    counting those sessions as free; when one of them stays, the open fences it again.
     """
     if length < 0:
         raise SessionError("INVALID_UPLOAD", "`Upload-Length` must be a non-negative integer", 400)
@@ -746,9 +781,11 @@ def create(
             if source_handoff is not None:
                 store = _store(vault_root, delegated=True)
                 private_state.sync_directory(store.parent)
-            if supersede:
-                # Inside the create lock, so no other open counts the slots and room in between.
-                _retire_superseded(vault_root, supersedes(binding, sha256, target))
+            # Inside the create lock, so no other open counts the slots and room in between.
+            if supersede and not _retire_superseded(vault_root, supersedes(binding, sha256, target)):
+                # An older session stayed with the room that the precheck counted as free. This refusal comes
+                # before any record, so the route gives the ticket back.
+                require_commit_room(vault_root, length, target)
             return _create_locked(vault_root, store, binding, length, sha256, target, source_handoff, recover_open)
     except Timeout as exc:
         raise SessionError("UPLOAD_SESSION_BUSY", "another upload session is being opened", 409) from exc
@@ -777,11 +814,16 @@ def supersedes(binding: str, sha256: str, target: dict[str, Any], *, forecast: b
     return matches
 
 
-def _retire_superseded(vault_root: Path, replaces: Callable[[dict], bool]) -> None:
-    """Retire every live session that `replaces` matches, with its bytes, slot and commit credit."""
+def _retire_superseded(vault_root: Path, replaces: Callable[[dict], bool]) -> bool:
+    """Retire every live session that `replaces` matches, with its bytes, slot and commit credit.
+
+    Whether every match was retired. One that a part holds, that a part completed since the scan, or whose
+    cleanup fails, stays.
+    """
     from .cli_ops import OpError
 
     retired = []
+    stayed = False
     for existing_store in _existing_stores(vault_root):
         for meta in existing_store.glob("*.json"):
             record = _read_record_at(existing_store, meta.stem)
@@ -791,21 +833,23 @@ def _retire_superseded(vault_root: Path, replaces: Callable[[dict], bool]) -> No
                 with _session_lock(existing_store, record["id"]):
                     # Re-read under the lock: a part may have completed it since the scan.
                     current = _read_record_at(existing_store, record["id"])
-                    if current is None or _expired(current, _now()) or not replaces(current):
+                    if current is not None and not _expired(current, _now()) and replaces(current):
+                        _drop(existing_store, current["id"], vault_root)
+                        retired.append(current)
                         continue
-                    _drop(existing_store, current["id"], vault_root)
             except Timeout:
                 # A part is being written to it now, so its sender is still there: that session stays.
-                continue
+                pass
             except (OpError, OSError, sqlite3.Error):
                 # The new open goes on and counts what remains; expiry retires the older session as before.
                 log.warning("a superseded upload session could not be retired", exc_info=True)
-                continue
-            retired.append(current)
+            # Matched when the open's precheck counted its room as free, and not retired now.
+            stayed = True
     for record in retired:
         _end_ticket_arrival(record, vault_root, state="failed", code="UPLOAD_SESSION_SUPERSEDED",
                             reason="a newer upload of the same file to the same place replaced this one, "
                                    "so nothing was kept from it")
+    return not stayed
 
 
 def _open_sessions(

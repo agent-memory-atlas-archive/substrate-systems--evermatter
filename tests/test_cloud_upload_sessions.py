@@ -40,7 +40,14 @@ from test_cloud_upload_bridge import (
     _upload_origin,
 )
 
-from evermatter import cloud_origin, server, upload_handoff, upload_sessions, wire_headers
+from evermatter import (
+    cloud_origin,
+    server,
+    state_paths,
+    upload_handoff,
+    upload_sessions,
+    wire_headers,
+)
 from evermatter.__main__ import _attach_main
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -758,8 +765,6 @@ def test_a_session_that_fits_alone_is_refused_beside_an_open_sessions_unsent_byt
 
 def test_a_second_open_of_the_same_file_supersedes_the_older_receiving_session(session_cell, monkeypatch):
     """Catches an abandoned send that keeps its slot and room for a day, so the retry of that file is refused."""
-    from evermatter import state_paths
-
     key, app, vault = session_cell
     free = _vault_free_bytes(monkeypatch, vault)
     gateway_base = UPLOAD_URL.removesuffix("/upload")
@@ -800,6 +805,47 @@ def test_a_second_open_of_the_same_file_supersedes_the_older_receiving_session(s
     assert head(abandoned) == 404
     assert not list(state_paths.vault_state_dir(vault).rglob(f"{abandoned_id}.part"))
     assert [head(session) for session in [*kept, retried]] == [200, 200, 200, 200]
+
+
+def test_an_older_send_that_a_part_holds_keeps_its_room_from_the_retry(session_cell, monkeypatch):
+    """Catches a retry admitted on room the older send still holds, because a part in flight kept it from retiring."""
+    key, app, vault = session_cell
+    free = _vault_free_bytes(monkeypatch, vault)
+    gateway_base = UPLOAD_URL.removesuffix("/upload")
+
+    def ticket():
+        descriptor = _run(app, lambda client: _prepare(
+            client, key, len(DATA), lane="evidence", hold=None, filename="recording.bin",
+            expected_sha256=hashlib.sha256(DATA).hexdigest()))
+        assert "token" in descriptor, descriptor
+        return descriptor["token"]
+
+    def open_with(token):
+        with httpx.Client(transport=_SessionGateway(key, app)) as client:
+            return client.post(SESSIONS_URL, headers=_open_request(token))
+
+    older = open_with(ticket())
+    assert older.status_code == 201, older.text
+    with httpx.Client(transport=_SessionGateway(key, app)) as client:
+        sent = client.patch(gateway_base + older.headers["location"], content=DATA[:1024], headers={
+            "Tus-Resumable": upload_sessions.TUS_VERSION, "Upload-Offset": "0",
+            "Content-Type": "application/offset+octet-stream",
+            upload_sessions.SECRET_HEADER: older.headers[upload_sessions.SECRET_HEADER]})
+    assert sent.status_code == 204, sent.text
+    older_id = older.headers["location"].removeprefix(upload_sessions.SESSIONS_PATH + "/")
+    [part] = state_paths.vault_state_dir(vault).rglob(f"{older_id}.part")
+    # Room for the retry's parts and its save's two copies only once the older send's unsent parts are freed.
+    free["bytes"] = 3 * len(DATA)
+    retry = ticket()
+
+    # A part being written holds the session's lock, as this test does.
+    with upload_sessions._session_lock(part.parent, older_id):
+        refused = open_with(retry)
+
+    assert refused.status_code == 507 and refused.json()["code"] == "UPLOAD_SESSION_NO_SPACE", refused.text
+    # Once the part ends, the same ticket opens and retires the older send.
+    assert open_with(retry).status_code == 201
+    assert not part.exists()
 
 
 # The sender line on a session cell (D8, D9): a real shell and curl against the gateway as the contract writes it.
@@ -1206,3 +1252,31 @@ def test_the_cell_marks_only_a_session_it_knows_is_gone(session_cell):
             for name, answer in answers.items()} == {
         "live": (200, None), "wrong secret": (404, upload_sessions.SESSION_GONE),
         "no record": (404, upload_sessions.SESSION_GONE)}
+
+def test_a_session_record_that_never_parses_answers_gone_after_a_session_lifetime(session_cell):
+    """Catches a corrupt record that answers a retryable 503 forever, so its kept upload never ends."""
+    key, app, vault = session_cell
+    descriptor = _run(app, lambda client: _prepare(client, key, len(DATA)))
+    with httpx.Client(transport=_SessionGateway(key, app)) as client:
+        created = client.post(SESSIONS_URL, headers=_open_request(descriptor["token"]))
+    assert created.status_code == 201, created.text
+    session_id = created.headers["location"].removeprefix(upload_sessions.SESSIONS_PATH + "/")
+    secret = created.headers[upload_sessions.SECRET_HEADER].partition(":")[2]
+    [record] = state_paths.vault_state_dir(vault).rglob(f"{session_id}.json")
+    record.write_text("{", encoding="utf-8")
+
+    def check():
+        async def head(client):
+            return await client.head(upload_sessions.SESSIONS_PATH + "/" + session_id, headers={
+                **_session_headers(key, session_id), upload_sessions.SECRET_HEADER: secret,
+                "tus-resumable": upload_sessions.TUS_VERSION})
+
+        answer = _run(app, head)
+        return answer.status_code, answer.headers.get(upload_sessions.CELL_REFUSAL_HEADER)
+
+    upload_sessions.sweep(vault)
+    assert check() == (503, None)
+    a_lifetime_ago = time.time() - upload_sessions.TTL_SECONDS - 60
+    os.utime(record, (a_lifetime_ago, a_lifetime_ago))
+    upload_sessions.sweep(vault)
+    assert check() == (404, upload_sessions.SESSION_GONE)

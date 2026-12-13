@@ -415,6 +415,27 @@ The collection store publishes a copy of its collection tables into the vault at
 
 Alternatives: a claim file beside the copy (rejected: it needs a three-source merge and a release wait, and a failed publication after its write locks the only root out; the register-only file needs neither); the decision inside `mode.json` (rejected: a pending create intent compares the marker's raw bytes, so a decision write would hold it at `SYNC_PENDING`); a new archive member path (rejected: earlier importers and the archive verifier would break).
 
+### D18. A Markdown capture moves as one unit
+
+A preserved Markdown file is two files: the original, whose bytes the capture fixes, and its note, which binds the original by path. Four review rounds on the pair move each found one more surface that treated the pair as one file, or that kept derived state on the original's own bytes. This decision states the whole contract, so that every surface follows one rule.
+
+1. **The unit.** The note's binding pairs the two files, not their names. A move of either half moves both. A note whose original is gone moves alone.
+2. **The bytes.** A move never rewrites the original. Only the note's bytes change: its binding path and its lineage.
+3. **Lineage and links.** The note's lineage entry for the move names the path that the original left, as `original_path`. The note claims each such path as a prior path, except the original's current path. A link that still names a former path of the original resolves to the note, as a link to a binary capture's name does. An undo removes the entry and its claims. File mode, store mode and index rebuilds read the claims through one parser, `page_lineage.prior_paths`.
+4. **Reports and refusals.** Every preview entry, receipt, blocked entry and refusal names both files. A pair that cannot move gets a refusal that names the file and the next step, never a retry.
+5. **The upload floor.** A move of a stored original charges the floor for its own rows, for the rows that it deletes at its source, and for the pages that link to any path that its note claims for it. Derivation reads those claims from the note's stored bytes, because an intent that failed is retried alone. The note itself is not metered, so the pages that link to the note's own names re-derive in bounded continuation batches.
+
+Alternatives rejected:
+
+- Lineage in the original's frontmatter: it changes the bytes that the capture fixes.
+- A relayout record row for each move: the record has no writer, and it would grow with every move.
+- Metering the note: every page that links to the note would re-derive in one transaction inside the move request.
+- A second metered value that charges in bounded batches: the derivation queue's schema allows only 0 and 1.
+
+Old debt that this decision keeps: the pages that link to a metered original's paths re-derive in the original's batch, without a bound, as they did before this decision. Bounding them needs a reservation for each continuation batch of authored dependents. That changes when a filing reports `NO_ROOM`, so a later change owns it.
+
+Proof: a file-mode test keeps a link through a move and a move back (`tests/test_tier2.py`), a store-mode test charges a second move of an original to the floor (`tests/test_personal_store_upload_floor.py`), and the maintenance-job and folder-portability tests check that previews, receipts and blocked entries name both files (`tests/test_maintenance_jobs.py`, `tests/test_vault_folder_portability.py`).
+
 ## Estimate
 
 **Evidence.**

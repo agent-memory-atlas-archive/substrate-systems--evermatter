@@ -736,7 +736,11 @@ def _store_arm(
             ):
                 raise RuntimeError("the vault did not migrate to store mode")
         migrated = time.perf_counter()
-    store_runtime.serve(vault, writer_lease.get_manager())
+    manager = writer_lease.get_manager()
+    store_runtime.serve(vault, manager)
+    # The service starts the renewer with its lifecycle; without it the lease lapses during read-only turns
+    # and a turn reacquires the store, a cost the shipped service never pays.
+    manager.start_renewer()
     rows = [SimpleNamespace(path=path, title=Path(path).stem) for path in named]
     external = RequestPrincipal(audience_id="external", surface="mcp")
 

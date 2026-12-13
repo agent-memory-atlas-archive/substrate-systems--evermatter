@@ -6821,20 +6821,29 @@ def test_v4_move_refuses_paired_artifact_until_companion_publication_exists(
     assert custody.control.activation_epoch == 1
 
 
+LOGS = "Knowledge Base/Evidence/garden/logs"
+ORCHARD = "Knowledge Base/Evidence/garden/orchard"
+
+
 @pytest.mark.parametrize(
-    ("diary_link", "update_wikilinks", "diary_target"),
+    ("diary_fields", "diary_body", "linked", "update_wikilinks", "diary_target"),
     [
-        # Rewritten to the new path, a bare-name link keeps its edge to the moved original.
-        ("rain", True, "Knowledge Base/Evidence/garden/orchard/rain.md"),
-        # A kept link to the original's old path no longer refuses the move. The graph reads no page's
-        # lineage, so it holds no edge for that link, as for any kept link to a moved page.
-        ("Knowledge Base/Evidence/garden/logs/rain", False, None),
+        # A bare-name link stays as it is and keeps its edge to the moved original.
+        ("", "[[rain]]", f"{LOGS}/rain.md", True, f"{ORCHARD}/rain.md"),
+        # The move rewrites a full-path link, and the edge follows it.
+        ("", f"[[{LOGS}/rain]]", f"{LOGS}/rain.md", True, f"{ORCHARD}/rain.md"),
+        # A body link that a move keeps has no edge, for a capture as for any page.
+        ("", f"[[{LOGS}/rain]]", f"{LOGS}/rain.md", False, None),
+        # A kept relation link to the note's old path resolves through the note's lineage.
+        (f'related: "[[{LOGS}/rain-notes]]"\n', "", f"{LOGS}/rain-notes.md", False, f"{ORCHARD}/rain-notes.md"),
     ],
 )
 def test_v4_move_publishes_a_markdown_original_with_its_note(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    diary_link: str,
+    diary_fields: str,
+    diary_body: str,
+    linked: str,
     update_wikilinks: bool,
     diary_target: str | None,
 ) -> None:
@@ -6846,10 +6855,8 @@ def test_v4_move_publishes_a_markdown_original_with_its_note(
     )
     writer_lease.reset_managers_for_tests()
     vault = tmp_path / "vault"
-    old_original = "Knowledge Base/Evidence/garden/logs/rain.md"
-    old_note = "Knowledge Base/Evidence/garden/logs/rain-notes.md"
-    new_original = "Knowledge Base/Evidence/garden/orchard/rain.md"
-    new_note = "Knowledge Base/Evidence/garden/orchard/rain-notes.md"
+    old_original, old_note = f"{LOGS}/rain.md", f"{LOGS}/rain-notes.md"
+    new_original, new_note = f"{ORCHARD}/rain.md", f"{ORCHARD}/rain-notes.md"
     target_page = "Knowledge Base/Notes/weather.md"
     target_source = "---\ntitle: Weather\nstatus: draft\n---\n\nWeather.\n"
     original = "# Rain\n\nMeasured at noon. See [[Knowledge Base/Notes/weather]].\n"
@@ -6860,7 +6867,7 @@ def test_v4_move_publishes_a_markdown_original_with_its_note(
         f"binary_size: {len(original.encode())}\n---\n\nA rain log.\n"
     )
     diary = "Knowledge Base/Notes/diary.md"
-    diary_source = f"---\ntitle: Diary\nstatus: draft\n---\n\nSee [[{diary_link}]].\n"
+    diary_source = f"---\ntitle: Diary\nstatus: draft\n{diary_fields}---\n\nSee {diary_body}.\n"
     pages = ((old_original, original), (old_note, note), (target_page, target_source), (diary, diary_source))
     for existing, content in pages:
         target = vault / existing
@@ -6873,7 +6880,7 @@ def test_v4_move_publishes_a_markdown_original_with_its_note(
         ceiling=6,
         graph_edges=(
             projected_graph.ProjectionGraphEdge(old_original, target_page, "links_to"),
-            projected_graph.ProjectionGraphEdge(diary, old_original, "links_to"),
+            projected_graph.ProjectionGraphEdge(diary, linked, "links_to"),
         ),
         now=now,
     )

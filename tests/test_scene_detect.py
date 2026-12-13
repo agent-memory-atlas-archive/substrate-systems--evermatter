@@ -294,7 +294,7 @@ def test_frames_show_the_time_they_name(tmp_path: Path, name, codec, options, fi
     with av.open(str(path)) as container:
         stream = container.streams.video[0]
         shown = {
-            embeddings._stream_seconds(stream, frame): shade_of(frame.to_image())
+            embeddings._stream_seconds(stream, frame.pts): shade_of(frame.to_image())
             for frame in container.decode(stream)
             if frame.key_frame
         }
@@ -310,8 +310,9 @@ def test_frames_show_the_time_they_name(tmp_path: Path, name, codec, options, fi
     assert [shown[ts] for ts, _ in sampled] == pytest.approx([shade_of(i) for _, i in sampled], abs=3)
 
 
-def test_a_clip_trimmed_without_re_encoding_keeps_its_first_shown_frame(tmp_path: Path) -> None:
-    """Its first keyframe lies before the cut and never shows, so a keyframe-only read finds nothing."""
+def test_a_clip_trimmed_without_re_encoding_shows_the_right_frames(tmp_path: Path) -> None:
+    """Its first keyframe lies before the cut and never shows, so a keyframe-only read loses the
+    start; and with reordered frames a seek to a later keyframe lands on the one before it."""
     av = pytest.importorskip("av")
     pytest.importorskip("PIL")
     full, trimmed = tmp_path / "full.mp4", tmp_path / "trimmed.mp4"
@@ -319,10 +320,10 @@ def test_a_clip_trimmed_without_re_encoding_keeps_its_first_shown_frame(tmp_path
         stream = container.add_stream("libx264", rate=30)
         stream.width = stream.height = 64
         stream.pix_fmt = "yuv420p"
-        stream.gop_size = 600
-        stream.options = {"sc_threshold": "0"}
-        for i in range(240):
-            shade = np.full((64, 64, 3), i, dtype=np.uint8)
+        stream.gop_size = 150
+        stream.options = {"sc_threshold": "0", "keyint_min": "150", "bf": "3"}
+        for i in range(750):  # one slide per 5 seconds
+            shade = np.full((64, 64, 3), 40 * (i // 150) + 10, dtype=np.uint8)
             for packet in stream.encode(av.VideoFrame.from_ndarray(shade, format="rgb24")):
                 container.mux(packet)
         for packet in stream.encode():
@@ -338,10 +339,13 @@ def test_a_clip_trimmed_without_re_encoding_keeps_its_first_shown_frame(tmp_path
             if packet.dts is not None:
                 packet.pts, packet.dts, packet.stream = packet.pts - cut, packet.dts - cut, copy
                 target.mux(packet)
-    sampled = embeddings._sample_video_keyframes(trimmed)
-    assert [ts for ts, _ in sampled] == [0.0]
-    assert int(np.asarray(sampled[0][1].convert("L")).mean()) == pytest.approx(90, abs=4)  # second 3
-    assert embeddings._decode_frames_at(trimmed, [2.0])[0] is not None
+
+    def shades(images) -> list[int]:
+        return [int(np.asarray(image.convert("L")).mean()) for image in images]
+
+    times = [0.0] + [ts for ts, _, _ in embeddings._iter_iframe_metrics(trimmed)]
+    assert times == pytest.approx([0, 2, 7, 12, 17], abs=0.01)
+    assert shades(embeddings._decode_frames_at(trimmed, times)) == pytest.approx([10, 50, 90, 130, 170], abs=4)
 
 
 def test_samples_that_share_a_keyframe_yield_one_frame(tmp_path: Path) -> None:

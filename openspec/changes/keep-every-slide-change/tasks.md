@@ -21,7 +21,7 @@
 
 - [x] 3.1 Test the three threshold settings: environment over file over default, and a bad or out-of-range value
 - [x] 3.2 Add the float setting reader and read the three threshold settings through it
-- [x] 3.3 Test that a frame shows the time it names, by exact and by whole-millisecond time, in an indexed file at 29.97 frames per second and in a transport stream that starts late; that a trimmed clip keeps its first shown frame; and that samples on one keyframe yield one frame
+- [x] 3.3 Test that a frame shows the time it names, by exact and by whole-millisecond time, in an indexed file at 29.97 frames per second and in a transport stream that starts late; that a trimmed clip with reordered frames keeps its first shown frame and reads each later keyframe; and that samples on one keyframe yield one frame
 - [x] 3.4 Read every sampled keyframe through one helper on the stream's clock, and name each uniform sample by its decoded time (D8)
 
 ## 4. Budget, batches and re-detection (ships when the gate passes)

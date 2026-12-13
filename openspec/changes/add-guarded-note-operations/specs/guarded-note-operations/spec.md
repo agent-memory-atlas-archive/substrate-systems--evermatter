@@ -285,10 +285,11 @@ Each of the four operations SHALL declare `read_views`, apply the `read-views` r
 - **WHEN** a caller sends `notes.read` under `owner_memory` for a note outside the view
 - **THEN** the refusal equals the refusal for a path that does not exist
 
-#### Scenario: A status transition that leaves the view
+#### Scenario: A status transition keeps its note in the view
 
-- **WHEN** a view scope selects notes by status and a caller sets a status that the scope does not select
-- **THEN** the service refuses with `READ_VIEW_WRITE_OUTSIDE`
+- **WHEN** a caller sends `notes.set_status` under `owner_memory` for a note inside the view
+- **THEN** the transition commits and its reply echoes the view
+- **AND** the note stays in the view, because no scope selector reads `status`
 
 ### Requirement: Each note operation has a fixed bound
 

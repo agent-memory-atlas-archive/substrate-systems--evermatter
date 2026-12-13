@@ -45,7 +45,7 @@ An operation accepts a view only when it declares the `read_views` feature (D8).
 
 This change declares the feature on the operations that the owner-memory caller needs now, and on no other:
 
-- The page search of `search_memory`. Its passage search refuses (D5). Under a view, it also refuses `more` and `deep` with `READ_VIEW_UNSUPPORTED`, because continuation binding and packed context belong to the full floor.
+- The page search of `search_memory`. Its passage search refuses (D5). Under a view, it also refuses `more` and `deep` with `READ_VIEW_UNSUPPORTED`, because continuation binding and packed context belong to the full floor. The declaration sits on `ask_memory`, the one command behind `search_memory`, and that command refuses `more` and `deep` itself.
 - The guarded unit door operations of issue #3970, when they ship: the guarded read, create, supersede and status transition. Each write among them applies both D6 checks. Each operation has its D10 sample.
 
 Every other operation refuses under a view: each other typed read, `recall_context`, the `inspect_memory` operations, and the typed note writes. `govern_memory`, `maintain_memory` and `capture_source` change policy, maintain the vault or capture Sources, so no view check applies, and they never declare it. An operation joins the view in a later change only when its author declares the feature, applies the checks and adds the sample. The Stage 3 member-view change does that for the reads that the member view needs.
@@ -121,7 +121,11 @@ A view never admits a write that the same caller could not make without the view
 1. The write ceiling that the caller has without the view admits it. For an owner with no connector restriction, `write_ceiling` returns none (`governance/connector_boundary.py:600-625`), so the owner passes. A restricted writer still creates only in a capture folder (`_target_admitted`, `:664-667`).
 2. The resulting page belongs to the view scope. The kernel decides it from the proposed page alone.
 
-A write that passes the first check and fails the second refuses with `READ_VIEW_WRITE_OUTSIDE`. A write that fails the first check keeps its existing refusal. A target that exists outside the view keeps the existing answer, `WRITE_REFUSED: target is unavailable` (`cli_ops.py:304-307`), so a write never reveals an outside page.
+The first check reads the ceiling without the view at every write admission, a side-effect write included. A vocabulary auxiliary that a status write binds lies outside the view scope's selectors, so its admission (`vocabulary_auxiliaries.primary_admission`) reads the ceiling with `view=False`. The second check, in the semantic preflight, decides the primary page.
+
+A write that passes the first check and fails the second refuses with `READ_VIEW_WRITE_OUTSIDE`. A write that fails the first check keeps its existing refusal. A target that exists outside the view receives the answer for a target that does not exist: `NOT_FOUND` for a status transition and `OLD_NOT_FOUND` for a supersede. A write therefore never reveals an outside page.
+
+A reply under a view alone may name a page that no page holds, such as a create preview's own destination. The terminal filter releases that name, because a missing-alike refusal names it too. A denied scope keeps its refusal of such a name.
 
 ### D7. Refusal codes
 

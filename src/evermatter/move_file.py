@@ -759,10 +759,10 @@ def iter_inbound_rewrites(
 
 
 def _name_withholder(
-    vault_root: Path, old_rel: str, new_rel: str, moved_text: str | None, linking: list[str],
+    vault_root: Path, old_rel: str, new_rel: str, moved_text: str | None, linking: Sequence[str] = (),
 ) -> Callable[[str, str], bool] | None:
     """Which linking pages keep their old link, so the moved page's new name reaches no reader that may not
-    read the moved page at its new path (`name_disclosure.withholder`)."""
+    read the moved page at its new path (`name_disclosure.withholder`). `linking` only batches their class reads."""
     from .governance import name_disclosure
 
     frontmatter: dict[str, Any] | None = {}

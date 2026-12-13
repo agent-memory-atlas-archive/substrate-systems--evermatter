@@ -989,11 +989,11 @@
       "properties": {
         "more": {
           "type": "string",
-          "description": "Pass sensitivity_lineage.more alone to list more removed items."
+          "description": "Continuation token."
         },
         "change": {
           "type": "object",
-          "description": "Settings to change, by name, such as {\"involvement\": \"light\"}; sensitivity_lineage goes in a change of its own. Only when the person asks."
+          "description": "Settings to change, by name, such as {\"involvement\": \"light\"}."
         },
         "reset": {
           "items": {
@@ -1008,7 +1008,7 @@
             "conversation"
           ],
           "type": "string",
-          "description": "conversation or coding: change only that context's involvement; without it the change applies everywhere."
+          "description": "Limit an involvement change to conversation or coding."
         },
         "why": {
           "type": "string",

@@ -209,29 +209,32 @@ def create_schema(conn: sqlite3.Connection, *, temp: bool = False) -> None:
     ) STRICT, WITHOUT ROWID""")
     if temp:
         return
+    # Each trigger keeps an existing debt row with an upsert, never `OR IGNORE`: SQLite runs a trigger under the
+    # firing statement's conflict policy, and an outer upsert's DO UPDATE turns `OR IGNORE` into an abort.
+    skip = "ON CONFLICT(key) DO NOTHING; END"
     # Every page derivation writes `page_admission` and no commit does, so these rows are the page's debt.
     for event, row in (("INSERT", "NEW"), ("DELETE", "OLD")):
         conn.execute(
             f"CREATE TRIGGER IF NOT EXISTS sensitivity_owed_page_{event.lower()} AFTER {event} ON page_admission "
-            f"BEGIN INSERT OR IGNORE INTO {OWED}(key, cited) VALUES ({row}.path, 0); END"
+            f"BEGIN INSERT INTO {OWED}(key, cited) VALUES ({row}.path, 0) {skip}"
         )
         conn.execute(
             f"CREATE TRIGGER IF NOT EXISTS sensitivity_owed_binary_{event.lower()} AFTER {event} ON store_binaries "
-            f"BEGIN INSERT OR IGNORE INTO {OWED}(key) VALUES ('{BINARY_KEY}' || {row}.path); END"
+            f"BEGIN INSERT INTO {OWED}(key) VALUES ('{BINARY_KEY}' || {row}.path) {skip}"
         )
     # A new or removed body link changes which pages a binary claims. Look up only existing binary names.
     for event, row in (("INSERT", "NEW"), ("DELETE", "OLD"), ("UPDATE", "NEW")):
         body_link = "OLD.body_link OR NEW.body_link" if event == "UPDATE" else f"{row}.body_link"
         conn.execute(
             f"CREATE TRIGGER IF NOT EXISTS sensitivity_owed_binary_link_{event.lower()} "
-            f"AFTER {event} ON graph_dependencies WHEN {body_link} BEGIN INSERT OR IGNORE INTO {OWED}(key) "
+            f"AFTER {event} ON graph_dependencies WHEN {body_link} BEGIN INSERT INTO {OWED}(key) "
             "SELECT i.key FROM sensitivity_names n JOIN sensitivity_items i ON i.item_id = n.item_id "
-            f"WHERE n.lookup_key = {row}.lookup_key AND i.key >= '{BINARY_KEY}' AND i.key < '{BINARY_KEY[:-1]}0'; END"
+            f"WHERE n.lookup_key = {row}.lookup_key AND i.key >= '{BINARY_KEY}' AND i.key < '{BINARY_KEY[:-1]}0' {skip}"
         )
     # Replacing bytes at the same path changes the content proof even when none of the claims moves.
     conn.execute(
         "CREATE TRIGGER IF NOT EXISTS sensitivity_owed_binary_update AFTER UPDATE OF sha256 ON store_binaries "
-        f"WHEN OLD.sha256 != NEW.sha256 BEGIN INSERT OR IGNORE INTO {OWED}(key) VALUES ('{BINARY_KEY}' || NEW.path); END"
+        f"WHEN OLD.sha256 != NEW.sha256 BEGIN INSERT INTO {OWED}(key) VALUES ('{BINARY_KEY}' || NEW.path) {skip}"
     )
     if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'item_rows'").fetchone():
         # A new row, a row version, a floor reprojection or a moved view owes the row. The debt is marked `cited`

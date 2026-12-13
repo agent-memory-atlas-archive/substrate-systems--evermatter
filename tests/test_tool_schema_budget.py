@@ -155,6 +155,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 # the measured wire up to 10.
 # `add_plan_item` and `edit_plan_item` name window_start and window_end for a day or period, so the recall agenda can
 # list it (carry-dated-agenda-in-recall); the total and both ceilings round the measured wire up to 10.
+# `memory_settings.more`, which pages the owner's list of removed items (derive-sensitivity-lineage), added 102 B.
+# The `change` text dropped its repeat of the tool's "only when the person asks", and `context` says its limit in
+# fewer words, so memory_settings grew 23 B and the total and its ceiling hold.
 TOTAL_BUDGET = 39_510
 
 #: Per-tool ceilings for the tools that discovery lists.

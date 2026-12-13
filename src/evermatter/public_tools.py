@@ -1406,16 +1406,16 @@ def _decide_review_item(wire: dict[str, Any], ctx: Context) -> Translated:
 
 
 class MemorySettings(Wire):
-    more: str | None = Field(default=None, description="Pass sensitivity_lineage.more alone to list more removed items.")
+    more: str | None = Field(default=None, description="Continuation token.")
     change: dict[str, Any] | None = Field(
         default=None,
-        description='Settings to change, by name, such as {"involvement": "light"}; sensitivity_lineage goes in a '
-                    'change of its own. Only when the person asks.')
+        # The tool's own text says "only when the person asks"; the lineage refusal says to send that key alone.
+        description='Settings to change, by name, such as {"involvement": "light"}.')
     reset: list[str] | None = Field(default=None, description="Settings to return to their defaults, by name.")
     # prominence.CONTEXTS is the one list, so this field and configure_memory's cannot drift.
     context: Literal[prominence.CONTEXTS] | None = Field(
         default=None,
-        description="conversation or coding: change only that context's involvement; without it the change applies everywhere.")
+        description="Limit an involvement change to conversation or coding.")
     why: str | None = Field(default=None, description="Why the person wants it; kept with a notice change.")
     detail: Detail | None = _DETAIL
 

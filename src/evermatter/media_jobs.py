@@ -447,6 +447,29 @@ def _presents_as_waiting(state: object, blocked_reason: object) -> bool:
     return state == BLOCKED and blocked_reason in _WAITING_REASONS
 
 
+def redetection_report(
+    outcome: str, *, kept: int = 0, added: int = 0, replaced: bool = False, trashed: int = 0,
+    linked: list[str] | None = None, reason: str | None = None, stayed: list[str] | None = None,
+) -> dict[str, object]:
+    """A re-detection's report, as `status` shows it under `last_redetection`."""
+    report: dict[str, object] = {"outcome": outcome, "kept": kept, "added": added, "trashed": trashed,
+                                 "linked": linked or []}
+    if replaced:
+        report["replaced"] = True
+    if reason is not None:
+        report["reason"] = reason
+    if stayed:
+        report["stayed"] = stayed
+    return report
+
+
+#: Ends a waiting re-detection: `status` reports it failed until a new request or new bytes (`settle_scene_state`).
+_FAIL_REDETECTION_SQL = (
+    "UPDATE scene_redetection SET requested = 0, failed_sha256 = ?, report = ?, updated_at = ? "
+    "WHERE binary_rel = ? AND requested = 1 AND request_seq = ?"
+)
+
+
 def _returns_by_itself(state: object, blocked_reason: object) -> bool:
     """Whether a row leaves its state without a person: waiting or over budget."""
     return state == BLOCKED and (blocked_reason in _WAITING_REASONS or blocked_reason == OVER_BUDGET)
@@ -1146,12 +1169,14 @@ class MediaJobStore:
                 self._migrate_match_stage(conn)
                 # A video's scene-frame state that outlives its jobs (keep-every-slide-change D5, D6): the
                 # "needs re-detection" verdict for the page hash a rebuild missed on, an owner's request
-                # to re-detect with the count of requests made, the last re-detection's report, and the
-                # page hash a failed one ran on. The scan compares stored values only.
+                # to re-detect with the count of requests made and the count a settled claim queued again,
+                # the last re-detection's report, and the page hash a failed one ran on. The scan compares
+                # stored values only.
                 conn.execute(
                     "CREATE TABLE IF NOT EXISTS scene_redetection ("
                     "binary_rel TEXT PRIMARY KEY, verdict_sha256 TEXT, "
                     "requested INTEGER NOT NULL DEFAULT 0, request_seq INTEGER NOT NULL DEFAULT 0, "
+                    "requeued_seq INTEGER NOT NULL DEFAULT 0, "
                     "report TEXT, failed_sha256 TEXT, updated_at REAL NOT NULL)"
                 )
                 conn.execute(
@@ -3076,8 +3101,7 @@ class MediaJobStore:
         try:
             with conn:
                 cursor = conn.execute(
-                    "UPDATE scene_redetection SET requested = 0, failed_sha256 = ?, report = ?, updated_at = ? "
-                    "WHERE binary_rel = ? AND requested = 1 AND request_seq = ?",
+                    _FAIL_REDETECTION_SQL,
                     (
                         page_sha256 or "",
                         json.dumps(report, ensure_ascii=False, sort_keys=True),
@@ -3200,6 +3224,100 @@ class MediaJobStore:
         finally:
             conn.close()
         return [str(row["binary_rel"]) for row in rows]
+
+    def requeue_waiting_redetection(self, binary_path: Path, media_type: str, *, live_jobs: bool = True) -> bool:
+        """Whether a settled claim queues the video's picture stage again for its waiting re-detection (D6).
+
+        True at most once for each request, so a job that cannot run it never loops. With `live_jobs`, a
+        pending or running picture stage of the video, or a result that the parent has yet to settle,
+        runs the request, so this is False. An inline worker passes False: it never claims these rows.
+        """
+        binary_rel = self._relative(binary_path)
+        conn = self._connect()
+        try:
+            row = conn.execute(
+                "SELECT requested, request_seq, requeued_seq FROM scene_redetection WHERE binary_rel = ?", (binary_rel,)
+            ).fetchone()
+            if row is None or not row["requested"] or row["requeued_seq"] >= row["request_seq"]:
+                return False  # the common case writes nothing
+            live = (
+                " AND NOT EXISTS (SELECT 1 FROM jobs WHERE jobs.job_key = ? AND ("
+                "(jobs.state IN ('pending', 'running') AND jobs.do_clip = 1) "
+                "OR EXISTS (SELECT 1 FROM media_job_results WHERE media_job_results.job_id = jobs.id)))"
+            )
+            with conn:
+                return conn.execute(
+                    "UPDATE scene_redetection SET requeued_seq = request_seq, updated_at = ? "
+                    "WHERE binary_rel = ? AND requested = 1 AND requeued_seq < request_seq" + (live if live_jobs else ""),
+                    (time.time(), binary_rel, *((self._key(binary_rel, media_type),) if live_jobs else ())),
+                ).rowcount == 1
+        finally:
+            conn.close()
+
+    def end_unrunnable_redetection(
+        self, binary_path: Path, media_type: str, page_sha256: Callable[[], str | None]
+    ) -> str | None:
+        """End the video's waiting re-detection when no worker can claim its picture stage (D6); why, else None.
+
+        A worker claims the stage while the video's job row is pending or running with it, has a result
+        to settle, or waits on something that ends by itself. A failed or blocked row that `retry` leaves,
+        such as a stopped reprocess or a batch write that needs reconciliation, holds the request where no
+        job runs it, and so does any other row once the request's one requeue is spent
+        (`requeue_waiting_redetection`). The reason names the row's error and the step that clears it, as
+        `status` names them. Callers run this after their own retry of the row. `page_sha256` gives the hash
+        that the video's page records; it is read only when a request ends.
+        """
+        binary_rel = self._relative(binary_path)
+        if not (self.scene_state(binary_rel) or {}).get("requested"):
+            return None  # the common case: no request waits, so nothing is locked or read
+        page = page_sha256()
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            with conn:
+                request = conn.execute(
+                    "SELECT requested, request_seq, requeued_seq FROM scene_redetection WHERE binary_rel = ?",
+                    (binary_rel,),
+                ).fetchone()
+                if request is None or not request["requested"]:
+                    return None
+                row = conn.execute(
+                    "SELECT * FROM jobs WHERE job_key = ?", (self._key(binary_rel, media_type),)
+                ).fetchone()
+                reason = self._unrunnable_reason(conn, row, spent=request["requeued_seq"] >= request["request_seq"])
+                if reason is not None:
+                    conn.execute(
+                        _FAIL_REDETECTION_SQL,
+                        (
+                            page or "",
+                            json.dumps(redetection_report("failed", reason=reason), ensure_ascii=False, sort_keys=True),
+                            time.time(),
+                            binary_rel,
+                            request["request_seq"],
+                        ),
+                    )
+                return reason
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _unrunnable_reason(conn: sqlite3.Connection, row: sqlite3.Row | None, *, spent: bool) -> str | None:
+        """Why the job row cannot run a waiting re-detection, in `status`'s words, or None when a worker will."""
+        if row is not None:
+            if conn.execute("SELECT 1 FROM media_job_results WHERE job_id = ?", (row["id"],)).fetchone() is not None:
+                return None  # the parent settles the result first, then checks again
+            if (row["state"] in (PENDING, RUNNING) and row["do_clip"]) or _returns_by_itself(
+                row["state"], row["blocked_reason"]
+            ):
+                return None
+            if row["state"] in (FAILED, BLOCKED):
+                shown = _status_job(row)
+                return (
+                    f"its media job {row['state']} ({shown['error'] or 'no error recorded'}); "
+                    f"{shown['next_action']}; then ask for re-detection again"
+                )
+        # One requeue per request: a job that ended without the picture stage twice is not queued a third time.
+        return "its media job ended twice without running it; ask for re-detection again" if spent else None
 
     def record_gpu_preflight(self, result: str, reason: str | None, *, serving_worker_cuda_hidden: bool) -> None:
         """Record the preflight verdict ("passed", "failed" or "not tested", and why) and how CUDA is split.

@@ -7,6 +7,8 @@ model are the seams a test sets; the worker, the frame commits, the trash and th
 from __future__ import annotations
 
 import gc
+import io
+import os
 import threading
 import time
 import weakref
@@ -23,7 +25,9 @@ from evermatter import (
     commands,
     delete_file,
     embeddings,
+    extract,
     media_jobs,
+    media_processing,
     media_worker,
     memory_refs,
     move_file,
@@ -33,6 +37,7 @@ from evermatter import (
     trash_metadata,
     writer_lease,
 )
+from evermatter import vault as vault_module
 from evermatter.cli_ops import OpError
 from evermatter.embeddings import Scene, SceneDetection
 from evermatter.governance import store as governance_store
@@ -57,11 +62,20 @@ class _Video:
     `unreadable`, whose decode fails.
     """
 
-    def __init__(self, vault: Path, monkeypatch: pytest.MonkeyPatch, *, data: bytes = b"talk-v1") -> None:
+    def __init__(
+        self, vault: Path, monkeypatch: pytest.MonkeyPatch, *, data: bytes = b"talk-v1", pending: bool = False
+    ) -> None:
+        """`pending` stores an upload whose page waits for its transcript; otherwise the page holds one."""
         monkeypatch.delenv("EVERMATTER_DISABLE_CLIP", raising=False)
         monkeypatch.setenv("EVERMATTER_VIDEO_SCENE_FRAMES", "1")
         self.vault = vault
-        saved = preserve.preserve_bytes(vault, scope="Rental", category="video", filename="talk.mp4", data=data, text="talk")
+        saved = (
+            preserve.preserve_stream(
+                vault, scope="Rental", category="video", filename="talk.mp4", stream=io.BytesIO(data), media_pending=True
+            )
+            if pending
+            else preserve.preserve_bytes(vault, scope="Rental", category="video", filename="talk.mp4", data=data, text="talk")
+        )
         self.rel = saved.path
         self.path = vault / saved.path
         self.sidecar = vault / saved.sidecar_path
@@ -536,6 +550,26 @@ def test_backfill_gives_a_frame_whose_picture_is_gone_a_new_one(vault, monkeypat
     assert {frame.ms for frame in video.frames() if frame.jpg.is_file()} == {0, 10_000, 20_000}
 
 
+@pytest.mark.parametrize("writer", ["job", "backfill"])
+def test_a_new_frame_for_a_lost_picture_sends_the_old_page_to_the_trash(vault, monkeypatch, writer) -> None:
+    """Catches a new frame written beside the page whose JPEG is gone: search holds that slide's text twice
+    until a re-detection."""
+    video = _Video(vault, monkeypatch)
+    video.times = [0.0, 10.0, 20.0]
+    video.process()
+    lost = next(frame for frame in video.frames() if frame.ms == 10_000)
+    lost.jpg.unlink()
+
+    if writer == "job":
+        video.process()
+    else:
+        backfill.backfill_media(vault, do_ocr=False, log_fn=lambda *_: None)
+
+    assert video.frame_ms() == [0, 10_000, 20_000]
+    assert all(frame.jpg.is_file() for frame in video.frames())
+    assert [name for name in video.trashed() if name.endswith(lost.sidecar.name)]
+
+
 # ---------------- D6: owner re-detection ----------------
 
 
@@ -752,11 +786,19 @@ def test_a_save_during_the_trash_step_waits_for_one_frame_at_most(vault, monkeyp
     assert video.scene_status()["last_redetection"]["trashed"] == 3
 
 
-def test_an_agent_that_asks_for_redetection_reads_a_sentence_naming_the_video(build, vault, monkeypatch) -> None:
-    """Catches a reply that hands the agent the raw job record, sync fields included, with no outcome to repeat."""
+@pytest.mark.parametrize("speech", ["done", "failed"])
+def test_an_agent_that_asks_for_redetection_reads_a_sentence_naming_the_video(build, vault, monkeypatch, speech) -> None:
+    """Catches a reply that hands the agent the raw job record, sync fields included, with no outcome to repeat,
+    or that hides the failed transcription that the re-detection's job runs again."""
     video = _Video(vault, monkeypatch)
     video.times = _slides(2)
     video.process()
+    if speech == "failed":
+        store = media_jobs.MediaJobStore(vault)
+        store.enqueue(media_jobs.MediaJob(video.path, video.sidecar, "video", do_ocr=True))
+        claimed = store.claim_next()
+        assert claimed is not None
+        store.mark(claimed, media_jobs.FAILED, "the speech engine failed")
 
     async def ask(client):
         return await _call(
@@ -765,7 +807,8 @@ def test_an_agent_that_asks_for_redetection_reads_a_sentence_naming_the_video(bu
 
     reply = _session(build(), ask)
 
-    assert reply["user_summary"].startswith(f"Queued scene re-detection -> {video.rel}")
+    rerun = "; the transcription that had stopped runs again too" if speech == "failed" else ""
+    assert reply["user_summary"].startswith(f"Queued scene re-detection -> {video.rel}{rerun}")
     assert "graph_sync" not in reply
     assert video.scene_status()["redetection"] == "queued"
 
@@ -810,16 +853,15 @@ def test_a_busy_boundary_keeps_the_frames_and_the_request_until_a_later_run(vaul
 
 
 def test_a_request_made_while_a_redetection_runs_is_run_after_it(vault, monkeypatch) -> None:
-    """Catches the running job ending a request that the owner made after its detection read the video, so
+    """Catches an inline worker ending a request that the owner made after its detection read the video, so
     the owner's second re-detection never runs."""
     video = _Video(vault, monkeypatch)
     video.times = [0.0, 10.0, 20.0]
     video.process()
     video.times = [0.0, 10.0]
     video.redetect()
-    worker = media_worker.MediaWorker(vault, execution_mode="inline")
-    queued: list[Path] = []
-    monkeypatch.setattr(worker, "enqueue", lambda **job: queued.append(job["binary_path"]))
+    monkeypatch.setattr(extract, "asr_prewarm_enabled", lambda: False)
+    monkeypatch.setattr(extract, "log_diarization_readiness", lambda _vault: None)
     asked_again: list[dict] = []
 
     def detect_while_the_owner_asks_again(path, *, capacity=None):
@@ -828,14 +870,172 @@ def test_a_request_made_while_a_redetection_runs_is_run_after_it(vault, monkeypa
         return video._detect(path, capacity=capacity)
 
     monkeypatch.setattr(embeddings, "detect_video_scenes", detect_while_the_owner_asks_again)
+    worker = media_worker.MediaWorker(vault, execution_mode="inline")
+    worker.start()
+    try:
+        worker.enqueue(binary_path=video.path, sidecar_path=video.sidecar, media_type="video", do_ocr=False, do_clip=True)
+        worker.join(timeout=30)
+    finally:
+        worker.stop()
 
-    video.process(worker)
-
+    assert asked_again
     assert video.frame_ms() == [0, 10_000]
-    assert video.scene_status()["redetection"] == "queued"
-    assert queued == [video.path]
-    video.process(worker)
     assert video.scene_status()["redetection"] == "finished"
+
+
+@pytest.mark.parametrize("claim", ["completes", "fails"])
+def test_a_request_made_while_a_job_with_more_stages_runs_is_run_after_it(vault, monkeypatch, claim) -> None:
+    """Catches the settlement of a job that also has a speech stage ending, or failing, the job that a request
+    made during it merged into: `status` reports the owner's second re-detection queued, and no job runs it."""
+    video = _Video(vault, monkeypatch, pending=claim == "fails")
+    if claim == "completes":
+        video.times = [0.0, 10.0, 20.0]
+        video.process()
+    video.times = [0.0, 10.0]
+    monkeypatch.setattr(extract, "asr_prewarm_enabled", lambda: False)
+    monkeypatch.setattr(extract, "log_diarization_readiness", lambda _vault: None)
+    asked_again: list[dict] = []
+
+    def transcribe(*_args, **_kwargs):
+        if claim == "fails" and not asked_again:
+            asked_again.append(video.redetect())
+            raise RuntimeError("the decoder stopped")
+        return extract.ExtractResult(text="[0:00] talk", media_type="video", engine="faster-whisper:test+timed")
+
+    def detect(path, *, capacity=None):
+        if claim == "completes" and not asked_again:
+            asked_again.append(video.redetect())
+        return video._detect(path, capacity=capacity)
+
+    monkeypatch.setattr(extract, "extract_text", transcribe)
+    monkeypatch.setattr(embeddings, "detect_video_scenes", detect)
+    store = media_jobs.MediaJobStore(vault)
+    if claim == "completes":
+        # The page already holds its transcript, so the speech stage ends at once and the claim runs the re-detection.
+        store.enqueue(media_jobs.MediaJob(video.path, video.sidecar, "video", do_ocr=True))
+        video.redetect()
+    else:
+        # An upload's job: the owner asks while its speech runs, and the speech fails once.
+        store.enqueue(media_jobs.MediaJob(video.path, video.sidecar, "video", do_ocr=True, do_clip=True))
+    parent = media_worker.MediaWorker(vault, execution_mode="process")
+
+    for _ in range(3):  # a child claims and settles; the parent publishes what the child handed it
+        assert media_worker.run_child(vault, parent_pid=os.getpid(), idle_seconds=0.1) == 0
+        parent._drain_parent_results()
+
+    assert asked_again
+    assert video.frame_ms() == [0, 10_000]
+    assert video.scene_status()["redetection"] == "finished"
+
+
+def test_a_request_whose_job_keeps_failing_ends_with_its_reason_after_one_more_run(vault, monkeypatch) -> None:
+    """Catches a waiting request that returns its failed job to the queue after each failure, so a speech stage
+    that always fails runs in a loop, or that shows "queued" for good once no job will run it."""
+    video = _Video(vault, monkeypatch, pending=True)
+    video.times = [0.0, 10.0]
+    monkeypatch.setattr(extract, "asr_prewarm_enabled", lambda: False)
+    monkeypatch.setattr(extract, "log_diarization_readiness", lambda _vault: None)
+    speech_runs: list[str] = []
+
+    def transcribe(*_args, **_kwargs):
+        if not speech_runs:
+            video.redetect()
+        speech_runs.append("ran")
+        raise RuntimeError("the decoder stopped")
+
+    monkeypatch.setattr(extract, "extract_text", transcribe)
+    media_jobs.MediaJobStore(vault).enqueue(media_jobs.MediaJob(video.path, video.sidecar, "video", do_ocr=True, do_clip=True))
+    parent = media_worker.MediaWorker(vault, execution_mode="process")
+
+    for _ in range(4):
+        assert media_worker.run_child(vault, parent_pid=os.getpid(), idle_seconds=0.1) == 0
+        parent._drain_parent_results()
+
+    assert len(speech_runs) == 2
+    status = video.scene_status()
+    assert status["redetection"] == "failed"
+    assert "the decoder stopped" in status["last_redetection"]["reason"]
+
+
+def _batch_write_error(video: _Video) -> vault_module.BatchWriteError:
+    """The error of a batch whose rollback did not finish, which leaves the row for reconciliation."""
+    target = video.sidecar.relative_to(video.vault).as_posix()
+    return vault_module.BatchWriteError(
+        "BATCH_ROLLBACK_INCOMPLETE", vault_module.BatchTargetSummary(1, (target,), 0), committed=False
+    )
+
+
+# The step that `status` names for each failed row that `retry` leaves.
+_LEFT_BY_RETRY = [("reprocess", "reprocess the file again"), ("batch write", "reconcile")]
+
+
+@pytest.mark.parametrize(("left", "step"), _LEFT_BY_RETRY)
+def test_a_request_on_a_job_that_retry_leaves_fails_with_the_step_that_clears_it(vault, monkeypatch, left, step) -> None:
+    """Catches a request merged into a failed row that `retry` leaves and no worker claims: the reply says
+    "Queued", and `status` reports the re-detection queued for good."""
+    video = _Video(vault, monkeypatch)
+    video.times = _slides(2)
+    video.process()
+    store = media_jobs.MediaJobStore(vault)
+    speech = media_jobs.MediaJob(video.path, video.sidecar, "video", do_ocr=True)
+    if left == "reprocess":
+        store.request_extraction(speech, None, None, reprocess=True)
+        error = "RuntimeError: the decoder stopped"
+    else:
+        store.enqueue(speech)
+        error = f"BatchWriteError: {_batch_write_error(video)}"
+    claimed = store.claim_next()
+    assert claimed is not None
+    store.mark(claimed, media_jobs.FAILED, error)
+
+    with pytest.raises(OpError) as refused:
+        video.redetect()
+
+    assert refused.value.code == media_processing.REDETECTION_CANNOT_RUN
+    assert step in str(refused.value)
+    status = video.scene_status()
+    assert status["redetection"] == "failed"
+    assert step in status["last_redetection"]["reason"]
+
+
+@pytest.mark.parametrize(("left", "step"), _LEFT_BY_RETRY)
+def test_a_request_whose_job_stops_where_retry_leaves_it_fails_with_the_step_that_clears_it(
+    vault, monkeypatch, left, step
+) -> None:
+    """Catches the settlement of a request's job that stops as a row `retry` leaves: no worker claims it,
+    so `status` reports the re-detection queued for good, or the job runs again in a loop."""
+    video = _Video(vault, monkeypatch, pending=left == "batch write")
+    video.times = [0.0, 10.0]
+    if left == "reprocess":
+        video.process()
+    monkeypatch.setattr(extract, "asr_prewarm_enabled", lambda: False)
+    monkeypatch.setattr(extract, "log_diarization_readiness", lambda _vault: None)
+    asked: list[dict] = []
+
+    def transcribe(*_args, **_kwargs):
+        if not asked:
+            asked.append(video.redetect())  # the owner asks while the speech stage runs
+        if left == "reprocess":
+            raise RuntimeError("the decoder stopped")
+        raise _batch_write_error(video)
+
+    monkeypatch.setattr(extract, "extract_text", transcribe)
+    store = media_jobs.MediaJobStore(vault)
+    speech = media_jobs.MediaJob(video.path, video.sidecar, "video", do_ocr=True, do_clip=left == "batch write")
+    if left == "reprocess":
+        store.request_extraction(speech, None, None, reprocess=True)
+    else:
+        store.enqueue(speech)
+    parent = media_worker.MediaWorker(vault, execution_mode="process")
+
+    for _ in range(3):
+        assert media_worker.run_child(vault, parent_pid=os.getpid(), idle_seconds=0.1) == 0
+        parent._drain_parent_results()
+
+    assert len(asked) == 1
+    status = video.scene_status()
+    assert status["redetection"] == "failed"
+    assert step in status["last_redetection"]["reason"]
 
 
 @pytest.mark.parametrize("ended", ["failed", "blocked"])
@@ -854,6 +1054,25 @@ def test_a_request_on_a_video_whose_job_ended_returns_its_job_to_the_queue(vault
     reply = video.redetect()
 
     assert reply["state"] == "pending"
+    claimed = store.claim_next()
+    assert claimed is not None and claimed.do_clip
+
+
+def test_a_start_returns_the_failed_job_of_a_waiting_request_to_the_queue(vault, monkeypatch) -> None:
+    """Catches the startup scan merging a waiting request into the failed job of a claim that a stopped worker
+    never settled further: no worker claims it, so the re-detection stays queued after every restart."""
+    video = _Video(vault, monkeypatch)
+    video.times = _slides(2)
+    video.process()
+    store = media_jobs.MediaJobStore(vault)
+    store.enqueue(media_jobs.MediaJob(video.path, video.sidecar, "video", do_ocr=True))
+    speech = store.claim_next()
+    assert speech is not None
+    video.redetect()  # its picture stage merges into the running speech job
+    store.mark(speech, media_jobs.FAILED, "the speech engine failed")
+
+    media_worker.MediaWorker(vault, execution_mode="process")._scan_unindexed_images()
+
     claimed = store.claim_next()
     assert claimed is not None and claimed.do_clip
 

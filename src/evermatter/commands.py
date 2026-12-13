@@ -11887,6 +11887,8 @@ def _process_media(
             }
             if result.document_container is not None:
                 row["document_container"] = result.document_container
+            if result.reran:
+                row["reran"] = list(result.reran)
             return row
 
         results: list[dict[str, object]] = []
@@ -11985,6 +11987,8 @@ def _process_media(
     }
     if result.document_container is not None:
         payload["document_container"] = result.document_container
+    if result.reran:
+        payload["reran"] = list(result.reran)
     if operation in mutation_terminal_module.MEDIA_REQUEUE_OPERATIONS:
         payload["requeued"] = result.requeued
     payload["index_refreshed"] = 0
@@ -12080,6 +12084,8 @@ def _selected_media_paths(
 
 
 def _media_remediation(code: str) -> str:
+    from . import media_processing
+
     if code == "MEDIA_PATH_ACCESS_DENIED":
         return "Restore access to the governed media path, then retry processing."
     if code in {"MEDIA_NOT_FOUND", "MEDIA_PATH_OUTSIDE_KB"}:
@@ -12102,6 +12108,8 @@ def _media_remediation(code: str) -> str:
         return "Wait for the current processing run to end, then ask again."
     if code == "MEDIA_RUNTIME_UNAVAILABLE":
         return "Restore the media runtime, then ask again."
+    if code == media_processing.REDETECTION_CANNOT_RUN:
+        return "Do the step that the video's status names under its last re-detection, then ask again."
     if code == "MEDIA_ORIGINAL_UNVERIFIED":
         return "Restore the original from a verified copy, as an original fixity pass does, then retry processing."
     return "Inspect the media artifact and retry processing."

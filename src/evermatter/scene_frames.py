@@ -348,6 +348,17 @@ def frames_to_add(
     return out
 
 
+def orphan_pages(frames: FrameSet) -> list[StoredFrame]:
+    """The pages of the current bytes whose JPEG is gone, at a time that a frame with its JPEG now holds.
+
+    The new frame shows that slide, so the old page would only hold its text twice in search. The page
+    goes to the trash rather than getting a new JPEG under its name: it records the old JPEG's hash and
+    size, which a fresh encode of the same keyframe does not reproduce on another host.
+    """
+    shown = frames.times()
+    return [frame for frame in frames.current if not frame.picture and frame.ms in shown]
+
+
 def frames_to_trash(frames: FrameSet, detected_ms: Sequence[int]) -> list[StoredFrame]:
     """The frames of the current bytes that re-detection moves to the trash: each that matches no detected scene.
 

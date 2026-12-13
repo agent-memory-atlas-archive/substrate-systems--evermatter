@@ -2648,9 +2648,27 @@ def _queued_media_summary(result: Mapping[str, Any], batch: Sequence[tuple[str, 
     if not queued:
         return f"Nothing queued; {lost}" if failed else None
     if len(queued) == 1 and not failed:
-        return _lead(head, queued)
-    lead = _lead(f"{head} for", queued, of=len(queued) + failed if failed else None)
+        return _lead(head, queued) + _reran_clause(leaf)
+    lead = _lead(f"{head} for", queued, of=len(queued) + failed if failed else None) + _reran_clause(leaf)
     return f"{lead}; {lost}" if failed else lead
+
+
+def _reran_clause(leaf: Mapping[str, Any]) -> str:
+    """The clause naming the stages of a failed or blocked job that the queued job runs again (`reran`), else ""."""
+    rows = leaf.get("results")
+    rows = rows if isinstance(rows, list) else [leaf]
+    reran = [
+        [str(stage) for stage in row["reran"]]
+        for row in rows
+        if isinstance(row, Mapping) and isinstance(row.get("reran"), list) and row["reran"]
+    ]
+    if not reran:
+        return ""
+    if len(rows) > 1:
+        return f"; {len(reran)} of them also {'runs' if len(reran) == 1 else 'run'} a job that had stopped"
+    stages = reran[0]
+    named = stages[0] if len(stages) == 1 else f"{', '.join(stages[:-1])} and {stages[-1]}"
+    return f"; the {named} that had stopped {'runs' if len(stages) == 1 else 'run'} again too"
 
 
 def written_paths(result: Mapping[str, Any]) -> list[str]:

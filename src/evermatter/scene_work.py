@@ -240,6 +240,40 @@ class Commit:
         return self
 
 
+def trash_orphan_pages(
+    vault_root: Path, video: Path, done: Commit, hold: Callable[[Callable[[], bool]], object]
+) -> int:
+    """After a finished commit, move to the trash each page whose JPEG is gone at a time that a frame
+    with its JPEG now shows (`scene_frames.orphan_pages`, D5); the number of pages moved.
+
+    One page per `hold(unit)`, which runs `unit` holding the vault boundary and returns what it returns.
+    A page that another page links to stays. Any other value from `hold` stops the step: the page then
+    stays until a re-detection trashes it.
+    """
+    from . import delete_file
+
+    if not done.finished or all(frame.picture for frame in done.frames.current):
+        return 0  # no page lost its JPEG before the commit, so no time holds two pages after it
+    orphans = scene_frames.orphan_pages(scene_frames.frame_set(vault_root, video, digest=done.digest))
+    linked = scene_frames.linked_frames(vault_root, orphans) if orphans else set()
+    moved = 0
+    for frame in (frame for frame in orphans if frame.jpg.name not in linked):
+        def unit(frame: scene_frames.StoredFrame = frame) -> bool:
+            try:
+                # A link made since the check above refuses the page, which then stays.
+                return scene_frames.trash_scene_frame(vault_root, frame)
+            except (delete_file.DeleteFileError, OSError, ValueError):
+                log.warning("scene frames of %s: the page %s stayed", video.name, frame.sidecar.name, exc_info=True)
+                return False
+
+        outcome = hold(unit)
+        if outcome is True:
+            moved += 1
+        elif outcome is not False:
+            break
+    return moved
+
+
 def commit(
     vault_root: Path,
     video: Path,

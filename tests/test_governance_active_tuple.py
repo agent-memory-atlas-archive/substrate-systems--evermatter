@@ -6821,6 +6821,104 @@ def test_v4_move_refuses_paired_artifact_until_companion_publication_exists(
     assert custody.control.activation_epoch == 1
 
 
+def test_v4_move_publishes_a_markdown_original_with_its_note(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect: the catalog had no exact predecessor for a Markdown original, so every capture move refused."""
+    now = int(time.time())
+    monkeypatch.setenv(
+        "EVERMATTER_WRITER_LEASE_STATE_DIR", str(tmp_path / "writer-state")
+    )
+    writer_lease.reset_managers_for_tests()
+    vault = tmp_path / "vault"
+    old_original = "Knowledge Base/Evidence/garden/logs/rain.md"
+    old_note = "Knowledge Base/Evidence/garden/logs/rain-notes.md"
+    new_original = "Knowledge Base/Evidence/garden/orchard/rain.md"
+    new_note = "Knowledge Base/Evidence/garden/orchard/rain-notes.md"
+    target_page = "Knowledge Base/Notes/weather.md"
+    target_source = "---\ntitle: Weather\nstatus: draft\n---\n\nWeather.\n"
+    original = "# Rain\n\nMeasured at noon. See [[Knowledge Base/Notes/weather]].\n"
+    note = (
+        "---\ntitle: Rain\nstatus: draft\n"
+        f"evidence_file: {old_original}\n"
+        f"binary_sha256: {hashlib.sha256(original.encode()).hexdigest()}\n"
+        f"binary_size: {len(original.encode())}\n---\n\nA rain log.\n"
+    )
+    for existing, content in ((old_original, original), (old_note, note), (target_page, target_source)):
+        target = vault / existing
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    _write_workspace(vault, _documents(ceiling=6))
+    migration = _migrate_with_projection_items(
+        vault,
+        items=((old_original, original), (old_note, note), (target_page, target_source)),
+        ceiling=6,
+        graph_edges=(projected_graph.ProjectionGraphEdge(old_original, target_page, "links_to"),),
+        now=now,
+    )
+    _configure_custody(
+        monkeypatch,
+        tmp_path / "custody",
+        activation_epoch=1,
+        activation_state_digest=migration.activation_state_digest,
+        now=now,
+    )
+
+    with library_scope():
+        move_file_module.move_file(
+            vault,
+            old_path=old_original,
+            new_path=new_original,
+            today=dt.date(2026, 8, 25),
+        )
+
+    assert (vault / new_original).read_text(encoding="utf-8") == original
+    assert not (vault / old_original).exists() and not (vault / old_note).exists()
+    custody = authorization_custody.load_authorization_custody(vault, now=now + 1)
+    connection = store.open_authorization_session_connection(vault)
+    try:
+        active = schema_v4.load_active_policy(
+            connection,
+            expected_logical_vault_id=LOGICAL_VAULT_ID,
+            expected_activation_store_id=ACTIVATION_STORE_ID,
+            expected_activation_epoch=custody.control.activation_epoch,
+            expected_activation_state_digest=custody.control.activation_state_digest or "",
+        )
+    finally:
+        connection.close()
+    evidence = projection_store.namespace_evidence_from_snapshot(active)
+    manifest, items = projection_store.load_projection_catalog(
+        vault,
+        key=evidence.manifest.namespace_key,
+        expected_rows_digest=evidence.manifest.rows_digest,
+    )
+    published = {item.item_identity: item.content_hash for item in items}
+    assert published[new_original] == vault_module.content_hash(original)
+    assert published[new_note] == vault_module.content_hash(
+        (vault / new_note).read_text(encoding="utf-8")
+    )
+    assert old_original not in published and old_note not in published
+    graph_root = next(
+        root for root in evidence.required_measurement_roots if root.lane == "graph"
+    )
+    _graph_manifest, graph_rows = projection_measurement_store.load_measurement_store(
+        vault,
+        namespace=projection_store.bind_active_projection_namespace(
+            active, manifest=manifest, items=items
+        ),
+        family=projection_measurement_store.MeasurementFamilyKey(
+            namespace_key=evidence.manifest.namespace_key,
+            lane=graph_root.lane,
+            extractor_version=graph_root.extractor_version,
+            model_version=graph_root.model_version,
+        ),
+        expected_rows_digest=graph_root.rows_digest,
+    )
+    sources = {edge.source_item_identity for row in graph_rows for edge in row.edges}
+    assert new_original in sources and old_original not in sources
+
+
 def test_v4_move_does_not_undo_bytes_after_catalog_outcome_becomes_uncertain(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

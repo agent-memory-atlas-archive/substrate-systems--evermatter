@@ -143,6 +143,9 @@ class ReplaceResult:
     old_ref: str | None = None
     new_ref: str | None = None
     creation: dict | None = None
+    #: On a replay of a committed draft, the hash of the page that the draft wrote. A service reply reports it;
+    #: `as_dict` leaves it out, so the typed tool's reply does not change.
+    committed_content_hash: str | None = None
 
     def as_dict(self) -> dict:
         value = {
@@ -720,6 +723,7 @@ def replace(
     except note_module.NoteError as error:
         if error.code == "DRAFT_ALREADY_COMMITTED" and recovery_receipt is not None:
             destination = semantic_writes.DraftToken.decode(draft_token).destination
+            committed = relation_review.committed_output(error)
             return ReplaceResult(
                 rel_old_with_ext,
                 destination,
@@ -727,6 +731,7 @@ def replace(
                 memory_refs.ReferenceIndex(root).ref_for_path(rel_old_with_ext),
                 memory_refs.memory_ref(draft_id),
                 {"applicability": "full", "mutated": False, "already_committed": True},
+                committed_content_hash=committed[1] if committed is not None else None,
             )
         raise
     if isinstance(prepared, vocabulary_resolution.VocabularyPreparation):

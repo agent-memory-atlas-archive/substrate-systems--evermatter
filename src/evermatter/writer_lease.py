@@ -12001,6 +12001,8 @@ def invoke_command(
                 from .source_capture import require_authority
 
                 require_authority(injected[0])
+            if command.admit_before_replay is not None and injected and is_vault_root(injected[0]):
+                command.admit_before_replay(injected[0], kwargs)
             return get_manager().invoke(
                 dispatch_command,
                 injected,

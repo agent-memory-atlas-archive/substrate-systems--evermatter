@@ -8,12 +8,12 @@ Run `uv run python scripts/generate-capabilities.py --check` to verify it is cur
 
 ## Summary
 
-- Product commands: 48
-- Tier 1 commands: 43
+- Product commands: 52
+- Tier 1 commands: 47
 - Tier 2 commands: 5
 - Public MCP tools: 38
-- REST commands: 44
-- CLI commands: 43
+- REST commands: 48
+- CLI commands: 47
 - Hand-registered MCP tools: none
 
 ## Hosted Cell Capability Boundary
@@ -102,6 +102,10 @@ REST and CLI calls keep the grouped commands in the following registry.
 | edit_note | 1 | MCP, REST, CLI | write | yes | path | edit | path*, why*, operation*, validate_only, identity_decision, retire_units, response_detail | Edit an existing memory page with an auditable reason. |
 | observe_memory | 1 | MCP, REST, CLI | write | yes | path | observe_memory | path*, operation, category, content, kind, tags, context, relations, verdict, check_by, as_of, until, id, unit_ref, unit, span, expected_fingerprint, expected_hash, expected_revision, transition_token, relation_disposition, relation_review_hash, relation_review_reason, reason, target_fingerprints, validate_only, response_detail | Check or edit one semantic unit on a compiled note. |
 | supersede_note | 1 | MCP, REST, CLI | write | yes | old_path | replace | old_path*, content*, title*, slug, note_type, reason, project, projects, sources, tags, status, severity, pattern_type, domain, started, duration, hypothesis, n, concluded, outcome, medium, recorded, published, host, editor, bridge_of, bridge_scope, bridge_review, project_category, validate_only, draft_id, draft_hash, draft_token, relation_disposition, relation_review_hash, relation_review_reason, vocabulary_decision, response_detail | Supersede compiled memory with a new version. |
+| read_guarded_note | 1 | MCP, REST, CLI | read | no | - | get | path*, history_limit, history_continuation | Read one note with the content_hash that guards its next write, and one page of its revision history. |
+| create_guarded_note | 1 | MCP, REST, CLI | write | no | - | - | title*, text*, note_type, slug, project, projects, sources, tags, status, severity, pattern_type, domain, started, duration, hypothesis, n, concluded, outcome, medium, recorded, published, host, editor, bridge_of, bridge_scope, bridge_review, project_category, summary, topics, sensitivity, validate_only, draft_id, draft_hash, draft_token, relation_disposition, relation_review_hash, relation_review_reason | Create one note: preview it with validate_only, then commit the previewed draft. |
+| supersede_guarded_note | 1 | MCP, REST, CLI | write | no | - | - | path*, expected_hash*, title*, text*, note_type*, reason, slug, project, projects, sources, tags, status, severity, pattern_type, domain, started, duration, hypothesis, n, concluded, outcome, medium, recorded, published, host, editor, bridge_of, bridge_scope, bridge_review, project_category, validate_only, draft_id, draft_hash, draft_token, relation_disposition, relation_review_hash, relation_review_reason | Supersede one note with a new note, only while it still holds the version the caller read. |
+| set_guarded_note_status | 1 | MCP, REST, CLI | write | no | - | - | path*, expected_hash*, status*, why*, relation_disposition, relation_review_hash, relation_review_reason | Set one note's status to a status its type declares, only while it holds the version the caller read. |
 | reserve_source_capture | 1 | MCP, REST, CLI | write | no | - | - | source_identity*, request_sha256*, capture_wire_version, response_detail | Reserve exact text-capture admission without sending or retaining its content. |
 | settle_source_capture | 1 | MCP, REST, CLI | write | no | - | - | reservation*, retire_owned, response_detail | Close local capture admission or observe its retained receipt under the canonical boundary. |
 | capture_source | 1 | MCP, REST, CLI | write | no | - | add, propose_compilation | title*, content, slug, source_type, url, tags, why_captured, compile_guidance, suggested_title, source_kind, domain, projects, files, adoption, raw_protection, source_identity, expected_sha256, correction, passages, capture_reservation, document_form, custody_only, import_identity, sensitivity, link, discussion, transcriptions, upload, fetch_link, response_detail | Save Source text or original files. |

@@ -114,6 +114,7 @@ from . import find as find_module
 from . import foreground_priority as foreground_priority_module
 from . import freshness as freshness_module
 from . import get_page as get_page_module
+from . import guarded_notes as guarded_notes_module
 from . import held_operation as held_operation_module
 from . import hook_cadence_carrier as hook_cadence_carrier_module
 from . import import_filing as import_filing_module
@@ -17478,7 +17479,7 @@ def invocation_is_read_only(command: Command, kwargs: dict[str, Any]) -> bool:
         if isinstance(operation, dict):
             return operation.get("validate_only") is True
         return False
-    if command.name in {"remember", "replace_memory"}:
+    if command.name in {"remember", "replace_memory", "create_guarded_note", "supersede_guarded_note"}:
         # A validate-only remember builds and returns an immutable draft and
         # writes nothing (note() returns its preflight before any commit), so
         # it needs neither writer authority nor the mutation boundary. Any
@@ -18717,6 +18718,38 @@ _PRODUCT_SPEC: tuple[tuple, ...] = (
         {"public_title": "Supersede a knowledge note", "preferred_name": "supersede_note", "surface": "primary", "actions": ("update",), "first_run_safe": False},
     ),
     (
+        "read_guarded_note",
+        guarded_notes_module.op_read_guarded_note,
+        1, False, False, None, _MCRC, ("get",),
+        # A direct read by path, as read_memory is: a restricted caller's refusal waits for the same floor.
+        {"public_title": "Read a note for a guarded write", "surface": "service", "actions": (), "first_run_safe": True,
+         "restricted_refusal_floor": True,
+         "mcp_meta": {capabilities_module.SERVICE_CAPABILITIES_META_KEY: (guarded_notes_module.FEATURE,)}},
+    ),
+    (
+        "create_guarded_note",
+        guarded_notes_module.op_create_guarded_note,
+        1, True, False, None, _MCRC, (),
+        {"public_title": "Create a note from a previewed draft", "surface": "service", "actions": ("save",), "first_run_safe": False,
+         "mcp_meta": {capabilities_module.SERVICE_CAPABILITIES_META_KEY: (guarded_notes_module.FEATURE,)}, "leaf_reply": True},
+    ),
+    (
+        "supersede_guarded_note",
+        guarded_notes_module.op_supersede_guarded_note,
+        1, True, False, None, _MCRC, (),
+        {"public_title": "Supersede the note version you read", "surface": "service", "actions": ("update",), "first_run_safe": False,
+         "mcp_meta": {capabilities_module.SERVICE_CAPABILITIES_META_KEY: (guarded_notes_module.FEATURE,)}, "leaf_reply": True,
+         "admit_before_replay": guarded_notes_module.admit_supersede_target},
+    ),
+    (
+        "set_guarded_note_status",
+        guarded_notes_module.op_set_guarded_note_status,
+        1, True, False, None, _MCRC, (),
+        {"public_title": "Set the status of the note version you read", "surface": "service", "actions": ("update",), "first_run_safe": False,
+         "mcp_meta": {capabilities_module.SERVICE_CAPABILITIES_META_KEY: (guarded_notes_module.FEATURE,)}, "leaf_reply": True,
+         "admit_before_replay": guarded_notes_module.admit_status_change},
+    ),
+    (
         "reserve_source_capture",
         op_reserve_source_capture,
         1, True, False, None, _MCRC, (),
@@ -19222,6 +19255,11 @@ def _build_product_commands() -> tuple[Command, ...]:
             if writes and meta.get("executor", "cell") == "cell"
             else None
         )
+        # A service write whose reply is a closed contract returns its leaf's fields: the compact
+        # projection would drop them, so the caller gets no detail level to choose.
+        fixed_reply = response_detail is not None and meta.get("leaf_reply", False)
+        if fixed_reply:
+            response_detail = "legacy"
         if name == "edit_memory":
             edit_parameters = inspect.signature(leaf).parameters
             params = tuple(
@@ -19229,7 +19267,7 @@ def _build_product_commands() -> tuple[Command, ...]:
                 for param in params
                 if edit_parameters[param.name].kind is not inspect.Parameter.VAR_KEYWORD
             )
-        if response_detail is not None:
+        if response_detail is not None and not fixed_reply:
             response_detail_help = (
                 "Success detail: full (default), compact, or legacy."
                 if response_detail == "full"
@@ -19340,6 +19378,7 @@ def _build_product_commands() -> tuple[Command, ...]:
                 sets_any_frontmatter_field=bool(meta.get("sets_any_frontmatter_field", False)),
                 takes_upload=bool(meta.get("takes_upload", False)),
                 prepare_arguments=meta.get("prepare_arguments"),
+                admit_before_replay=meta.get("admit_before_replay"),
             )
         )
     return tuple(cmds)

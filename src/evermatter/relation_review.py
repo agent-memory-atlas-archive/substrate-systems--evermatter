@@ -174,6 +174,9 @@ class RelationReviewError(ValueError):
     missing: tuple[str, ...] = ()
     #: The contract findings that blocked the write, so a refusal can name the specific one.
     validation_findings: tuple[Any, ...] = ()
+    #: On a refusal of a committed draft, the hash of the page that the draft wrote, when the page or the
+    #: draft's receipt proves it. A replay reports it; `as_dict` leaves it out, so no refusal shows it.
+    committed_content_hash: str | None = None
 
     def __post_init__(self) -> None:
         ValueError.__init__(self, f"{self.code}: {self.reason}")
@@ -3777,6 +3780,54 @@ def _occupied_destination_refusal(
     )
 
 
+def _receipt_proves_draft(
+    artifact: RelationReviewRecord | None,
+    *,
+    fingerprint: str,
+    destination: str,
+    operation: str,
+    draft_token_hash: str | None,
+    predecessor_path: str | None,
+    predecessor_content_hash: str | None,
+) -> bool:
+    """Whether the receipt was written by the commit of this draft: its token, operation, page and content.
+
+    The fingerprint covers the whole draft source, so the draft rendered again is the page that commit wrote,
+    whatever the page holds now.
+    """
+    return bool(
+        artifact is not None
+        and artifact.schema_version == 2
+        and draft_token_hash is not None
+        and artifact.draft_token_hash == draft_token_hash
+        and artifact.content_fingerprint == fingerprint
+        and artifact.operation == operation
+        and artifact.page_path_at_review == destination
+        and artifact.predecessor_path == predecessor_path
+        and artifact.predecessor_content_hash == predecessor_content_hash
+    )
+
+
+def _naming_output(refusal: RelationReviewError, committed_content_hash: str | None) -> RelationReviewError:
+    """`refusal`, naming the committed draft's output when it refuses this draft's own identity."""
+    if committed_content_hash is not None and refusal.code == "DRAFT_ID_IN_USE":
+        refusal.committed_content_hash = committed_content_hash
+    return refusal
+
+
+def committed_output(error: BaseException | None) -> tuple[str, str] | None:
+    """The refusal code and output hash when `error` refused a draft because that draft already committed.
+
+    A writer wraps this module's refusal in its own error, so the cause chain is walked. None when no refusal
+    in the chain proves which bytes the draft wrote.
+    """
+    while error is not None:
+        if isinstance(error, RelationReviewError) and error.committed_content_hash is not None:
+            return error.code, error.committed_content_hash
+        error = error.__cause__
+    return None
+
+
 def _occupancy_refusal(
     id_paths: tuple[str, ...],
     *,
@@ -3901,13 +3952,22 @@ def _attempt(
     fingerprint = semantic_contract.review_content_fingerprint(identity, normalized)
     if candidate.review_fingerprint != fingerprint:
         raise RelationReviewError("INVALID_DRAFT_SOURCE", "draft fingerprint is inconsistent")
+    proven_output = (
+        vault.content_hash(normalized)
+        if _receipt_proves_draft(
+            artifact, fingerprint=fingerprint, destination=destination, operation=operation,
+            draft_token_hash=draft_token_hash, predecessor_path=predecessor_path,
+            predecessor_content_hash=predecessor_content_hash,
+        )
+        else None
+    )
     if reused is None:
         if destination_exists:
             occupied = _occupied_destination_refusal(
                 root, destination_path, normalized, identity, artifact=artifact
             )
             if occupied is not None:
-                raise occupied
+                raise _naming_output(occupied, proven_output)
         before, before_census = semantic_contract.build_corpus_context_with_census(
             root,
             registry=corpus_registry,
@@ -3931,7 +3991,7 @@ def _attempt(
         exact_destination=exact_destination,
     )
     if refusal is not None:
-        raise refusal
+        raise _naming_output(refusal, proven_output)
     # `with_candidate` is a pure function of the two inputs a reuse carries, and of the two that the
     # structural evaluation judged: the same corpus object and an equal candidate.
     if reused is not None:
@@ -4042,8 +4102,14 @@ def _attempt(
                 exact_replay = False
             exact_replay = exact_replay and _all_auxiliaries_match(commit_auxiliaries, root)
         if exact_replay:
-            raise RelationReviewError("DRAFT_ALREADY_COMMITTED", "draft is already committed")
-        raise RelationReviewError("DRAFT_ID_IN_USE", "draft identity is already in use")
+            # The destination holds exactly this draft's bytes (`exact_destination`).
+            raise RelationReviewError(
+                "DRAFT_ALREADY_COMMITTED", "draft is already committed",
+                committed_content_hash=vault.content_hash(normalized),
+            )
+        raise _naming_output(
+            RelationReviewError("DRAFT_ID_IN_USE", "draft identity is already in use"), proven_output
+        )
     return _Attempt(
         normalized,
         destination,

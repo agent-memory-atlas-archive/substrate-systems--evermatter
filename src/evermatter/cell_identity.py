@@ -44,7 +44,7 @@ def software_identity(package_root: Path | None = None) -> dict:
 
 def service_contract(surface: capabilities.ActiveSurfaceDescriptor) -> dict:
     """Read service features from their command declarations, never a second allowlist."""
-    from . import capture_inventory, passage_evidence, source_capture
+    from . import capture_inventory, guarded_notes, passage_evidence, source_capture
 
     features = sorted({feature for command in surface.contributing_commands
                        for feature in command.mcp_meta.get(capabilities.SERVICE_CAPABILITIES_META_KEY, ())})
@@ -57,6 +57,9 @@ def service_contract(surface: capabilities.ActiveSurfaceDescriptor) -> dict:
         limits["passage_results"] = passage_evidence.MAX_RESULTS
     if "captured_source_inventory" in features:
         limits["captured_source_inventory_page"] = capture_inventory.MAX_PAGE_SIZE
+    if guarded_notes.FEATURE in features:
+        limits.update(guarded_note_text_bytes=guarded_notes.MAX_TEXT_BYTES,
+                      guarded_note_history_page=guarded_notes.MAX_HISTORY_PAGE)
     return {"operations": features, "limits": limits, "surface_sha256": surface.fingerprint}
 
 

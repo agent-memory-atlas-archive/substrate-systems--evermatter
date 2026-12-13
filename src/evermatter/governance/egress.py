@@ -7570,7 +7570,8 @@ def _postfilter(
         return cleaned
     vault_root = Path(vault_root)
     parent_binding = None
-    if (command_name == "read_memory" and isinstance(result, Mapping)
+    # The guarded read returns a page's revision history as `read_memory` does, under the same binding.
+    if (command_name in {"read_memory", "read_guarded_note"} and isinstance(result, Mapping)
             and ("unit_ref" in result or "revision_history" in result)):
         parent = result if "path" in result else result.get("parent")
         if isinstance(parent, Mapping) and memory_refs.parse_memory_ref(parent.get("ref")) is not None:
@@ -7921,6 +7922,10 @@ _METADATA_ONLY_COMMANDS: frozenset[str] = frozenset(
         "audit_fix",
         "preserve",
         "remember",
+        # The guarded note writes run the note leaves on the path and draft the caller supplied.
+        "create_guarded_note",
+        "supersede_guarded_note",
+        "set_guarded_note_status",
         "capture_source",
         # Attempt receipts require whole-namespace authority at lookup and release.
         "reserve_source_capture",

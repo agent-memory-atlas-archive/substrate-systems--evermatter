@@ -1305,6 +1305,13 @@ _COMMAND_PATH_ROLES = MappingProxyType(
             ("old_path", "source", "path"),
             ("sources", "source", "path-or-ref-list"),
         ),
+        "read_guarded_note": _roles(("path", "source", "path-or-ref")),
+        "create_guarded_note": _roles(("sources", "source", "path-or-ref-list")),
+        "supersede_guarded_note": _roles(
+            ("path", "source", "path-or-ref"),
+            ("sources", "source", "path-or-ref-list"),
+        ),
+        "set_guarded_note_status": _roles(("path", "source-destination", "path-or-ref")),
         "compile_source": _roles(("sources", "source", "path-or-ref-list")),
         "preserve_artifacts": _roles(("files", "external-source", "external-artifacts")),
         "process_media": _roles(

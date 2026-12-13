@@ -443,6 +443,8 @@ def reply(
     sentences = (message, _at_fault(message, refusal), fix, retry_hint, fate)
     body: dict[str, Any] = {"code": code, "message": " ".join(filter(None, sentences))}
     diagnostics = dict(kept_diagnostics)
+    # A producer's own diagnostics are what its caller needs to act, such as a vocabulary preparation.
+    diagnostics.update(_mapping(refusal.get("diagnostics")) or {})
     if code in _COMPOSED_REFUSALS:
         diagnostics.update(_busy_diagnostics(refusal, error))
         if producer_message:

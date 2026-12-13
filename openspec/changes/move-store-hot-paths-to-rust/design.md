@@ -21,7 +21,7 @@ The store thread is one thread among many in the serving process. Moving the sto
 **Non-Goals**
 - No rewrite of model-facing work: embeddings, reranking, OCR, ASR and media stay in Python.
 - No port of governance or admission. `_request_admitted_paths` stays in Python.
-- No Python fix of spike 1's targets beyond group 3 (D2, Result). Spike 1 stops. Its targets are Python-side: admission's per-request work, and the FTS5 match beside busy threads on an unspaced-script corpus. Group 3 (background work gives way to requests) is the lever for the match under contention. The admission fix lies outside this change. It has no issue or change yet, and its diagnosis left one design choice open.
+- No Python fix of spike 1's targets beyond group 3 (D2, Result). Spike 1 stops. Its targets are Python-side: admission's per-request work, and the FTS5 match beside busy threads on an unspaced-script corpus. Group 3 (background work gives way to requests) is the lever for the match beside background work. The match under concurrent requests stays open. The admission fix lies outside this change. It has no issue or change yet, and its diagnosis left one design choice open.
 - No change to the vocabulary registries, derivation parsing, or the MCP and HTTP surface.
 - No change to the store schema, its migrations or the tokenizer.
 - No store spike, store process, store command or store engine. `move-store-writer-out-of-process` carries them (D6).
@@ -106,7 +106,7 @@ The spike builds the native postings store first as an in-memory index: term to 
 
 **Result.** Task 1.3's stop rule fired: in the busy-thread conditions that D2's bar uses, the attribution found the stage's time outside the stages that a native call would replace. Beside uploads, each catalogue change makes the stage recount its kept postings. That recount is a Python cache cost. The owner's private evidence names the sub-spans.
 
-Spike 1 stops. Its targets are Python-side: admission's per-request work, and the FTS5 match beside busy threads on an unspaced-script corpus. Group 3 (background work gives way to requests) is the lever for the match under contention. The admission fix lies outside this change. It has no issue or change yet, and its diagnosis left one design choice open.
+Spike 1 stops. Its targets are Python-side: admission's per-request work, and the FTS5 match beside busy threads on an unspaced-script corpus. Group 3 (background work gives way to requests) is the lever for the match beside background work. The match under concurrent requests stays open. The admission fix lies outside this change. It has no issue or change yet, and its diagnosis left one design choice open.
 
 Both candidates exist only on the diagnostic branch, and task 1.4 records their parity check. Neither ran task 1.5's comparison, so neither met the criteria. The outcome:
 - Neither candidate ships, and no native lexical stage ships.
@@ -143,7 +143,7 @@ Each treatment has a setting that returns its thread to today's behaviour.
 
 A child gets a progress floor, so a busy service slows background work but never stops it.
 
-**Gate.** A contention drill on a scratch vault measures the interim. It runs a fixed request mix alone, and then beside every inventoried thread at work. The mix holds an activation on the harness's store-mode restricted arm, a find and a save acknowledgement. The interim passes when the drill shows three results over the median of five repeats:
+**Gate.** A contention drill on a scratch vault measures the interim. It runs a fixed request mix alone, and then beside every inventoried thread at work. The mix holds an activation on the harness's store-mode restricted arm, a find and a save acknowledgement. The activation runs on the Zipf and the unspaced-script corpora, so a drill on one corpus alone cannot pass the interim. The interim passes when the drill shows three results over the median of five repeats:
 1. Each request's p95 beside the background work is at most 1.5 times its p95 alone.
 2. Every background job still finishes within its progress floor.
 3. The serving process and the child together peak at most 1.25 times the baseline: the serving process alone, with every moved pass returned. The drill reports the child's own peak too.
@@ -240,7 +240,7 @@ The other compiled dependencies checked keep the GIL off, including `numpy`, `sc
 Once these packages ship, only a store process of its own keeps a case for Rust. It keeps the store's crashes out of the serving process and keeps one SQLite library per process, whatever the language.
 
 The other parts have no case for Rust:
-- **CPU cost in hot loops.** Free threading runs Python loops in parallel, but it does not make one call faster. Spike 1 found the served stage's time outside statistics and scoring (D2, Result), so a faster scorer would not move it.
+- **CPU cost in hot loops.** Free threading runs Python loops in parallel, but it does not make one call faster. Beside busy threads, in the conditions of D2's bar, spike 1 found the served stage's time outside statistics and scoring (D2, Result). A faster scorer would not move it there.
 - **The GIL wait.** Free threading removes classes 1 and 2. A released C call no longer waits behind a busy Python thread, and background passes use more than one core. D1's GIL reason then addresses a problem that free threading also fixes.
 - **Disk waits.** A Rust writer uses the same journal with the same syncs (class 3).
 

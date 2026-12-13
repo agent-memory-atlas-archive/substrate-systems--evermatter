@@ -134,8 +134,8 @@ def _zip_tree(source: Path, target: Path) -> None:
 def _refuse_former_name(package: Path) -> None:
     """Refuse a public listing that shows the former product name or the company host to a reviewer.
 
-    The skill scaffold is the source of these files, and other changes edit it for installed vaults,
-    where the old key names are still useful.
+    Every edition copies the skill scaffold, so a mention there stops the whole build: write
+    "legacy identity key" or "legacy scheme" in the scaffold instead.
     """
     for path in sorted(package.rglob("*")):
         if not path.is_file():

@@ -59,7 +59,7 @@ searchable text, and its preview lists the pages it would repair.
 `maintenance.rewrite_identity` renames the stored legacy identity key of each older page to `evermatter_id`, and
 `maintenance.rollback_identity` renames it back in the pages that rewrite wrote and nobody has edited since.
 A page that holds both keys with one value loses the old one, and a page whose two keys differ stays as it is
-and is listed. Each preview also lists the pages whose body names the key, such as a saved query or a dashboard
+and is listed. Each preview also lists the pages whose body names the legacy key, such as a saved query or a dashboard
 anywhere in the vault, which the job never edits.
 Before a rewrite starts, every computer that shares the vault must run the Evermatter release that writes
 `evermatter_id`, or a later one: an older computer does not read the new key. On a Cloud vault Evermatter runs

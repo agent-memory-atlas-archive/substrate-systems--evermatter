@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -526,6 +527,25 @@ def test_directory_edition_refuses_the_former_name_and_host(tmp_path: Path, form
     (tmp_path / "skills/guide.md").write_text(former)
     with pytest.raises(ValueError, match="skills/guide.md"):
         cloud_plugins._validate_claude_directory(tmp_path)
+
+
+def test_the_check_command_names_the_file_that_holds_the_former_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # The command once printed only "ValueError", so the author of a scaffold edit could not find the line.
+    spec = importlib.util.spec_from_file_location("cloud_plugin_cli", ROOT / "scripts/cloud-plugin.py")
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+
+    def refuse(*_: object) -> dict:
+        (tmp_path / "guide.md").write_text("keep the `exomem_id` key")
+        cloud_plugins._refuse_former_name(tmp_path)
+        return {}
+
+    monkeypatch.setattr(cloud_plugins, "check_packages", refuse)
+    monkeypatch.setattr("sys.argv", ["cloud-plugin.py", "check"])
+    assert cli.main() == 1
+    assert "must not name exomem: guide.md" in capsys.readouterr().out
 
 
 def test_cloud_packages_are_deterministic_and_drift_is_rejected(tmp_path: Path) -> None:

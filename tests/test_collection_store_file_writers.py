@@ -853,7 +853,15 @@ def test_a_prepared_store_leaf_advances_the_commit_generation_once_like_a_page_l
         record_an_episode(root)
         bumps = []
         advance = writer_lease._bump_commit_generation
-        monkeypatch.setattr(writer_lease, "_bump_commit_generation", lambda *a, **k: (bumps.append(1), advance(*a, **k))[1])
+
+        def counted(*a, **k):
+            # The running service also commits in the background under its own operations;
+            # count only the command's boundary, which a nested second boundary would repeat.
+            if k.get("operation") == "episode_memory":
+                bumps.append(1)
+            return advance(*a, **k)
+
+        monkeypatch.setattr(writer_lease, "_bump_commit_generation", counted)
         episode(root, action="prepare", candidate="work", proposal=leaf_into_work(container_of(root)))
         assert len(bumps) == 1
     finally:

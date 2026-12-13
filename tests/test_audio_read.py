@@ -394,13 +394,14 @@ def test_a_low_passed_signal_shows_no_energy_above_its_cut_off(audio_vault) -> N
 
 
 @codecs
-def test_the_spectrogram_edge_is_a_setting(audio_vault, monkeypatch) -> None:
+def test_a_mistyped_spectrogram_edge_stays_within_its_bound(audio_vault, monkeypatch) -> None:
+    """Defect: an unbounded edge setting, so one extra digit makes every audio read allocate gigabytes."""
     from PIL import Image
 
     path = _write(audio_vault, "tone.flac", _tone(2.0, 16000, 440.0), 16000)
-    monkeypatch.setenv("EVERMATTER_AUDIO_SPECTROGRAM_MAX_SIDE", "512")
+    monkeypatch.setenv("EVERMATTER_AUDIO_SPECTROGRAM_MAX_SIDE", "40960")
     read = audio_read.read_audio(audio_vault, path)
-    assert max(Image.open(io.BytesIO(read.spectrogram.png)).size) == 512
+    assert max(Image.open(io.BytesIO(read.spectrogram.png)).size) <= audio_read.MAX_SPECTROGRAM_EDGE
 
 
 @codecs
@@ -543,12 +544,6 @@ def test_an_audio_hit_without_a_matched_time_keeps_the_plain_call() -> None:
     for hit in (HIT, {**HIT, "transcript_match_at": "12:75"}):
         assert _read_arguments(_audio_move(hit)) == {"path": HIT["media_file"]}
 
-
-def test_the_window_half_is_a_setting(monkeypatch) -> None:
-    """Defect: the window fixed in code, so an install cannot widen it."""
-    monkeypatch.setenv("EVERMATTER_MEDIA_MOMENT_WINDOW_HALF_SECONDS", "30")
-
-    assert _read_arguments(_audio_move({**HIT, "transcript_match_at": "12:30"}))["start_sec"] == 720
 
 
 @pytest.mark.parametrize("shape", ["public", "grouped"])

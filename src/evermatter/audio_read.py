@@ -27,6 +27,7 @@ CAP_SECONDS_SETTING = "audio_read_cap_seconds"
 DEFAULT_CAP_SECONDS = 60
 SPECTROGRAM_EDGE_SETTING = "audio_spectrogram_max_side"
 DEFAULT_SPECTROGRAM_EDGE = 1024
+MAX_SPECTROGRAM_EDGE = 4096
 
 LOSSY_NOTE = ("This codec is lossy. Lossy encoders often remove content near and above a cut-off frequency, so this "
               "measurement cannot settle what the recording held near its band edge.")
@@ -84,7 +85,8 @@ def cap_seconds() -> int:
 
 
 def spectrogram_edge() -> int:
-    return mode.int_setting(SPECTROGRAM_EDGE_SETTING, DEFAULT_SPECTROGRAM_EDGE)
+    # Bounded: the spectrogram's memory grows with the square of its side, so a mistyped value must not reach it.
+    return min(mode.int_setting(SPECTROGRAM_EDGE_SETTING, DEFAULT_SPECTROGRAM_EDGE), MAX_SPECTROGRAM_EDGE)
 
 
 def lossy_note(lossy: bool | None) -> str:
@@ -97,14 +99,9 @@ def check_range(start_sec: float | None, end_sec: float | None) -> tuple[float, 
     A missing start reads from 0 and a missing end reads to the cap after the start. A longer range keeps its first
     cap of seconds. The end of the file cuts it later, as it decodes.
     """
-    for name, value in (("start_sec", start_sec), ("end_sec", end_sec)):
-        if value is not None and not math.isfinite(value):
-            raise AudioReadError("BAD_RANGE", f"{name} must be a finite number of seconds")
+    if problem := media_clock.range_problem(start_sec, end_sec):
+        raise AudioReadError("BAD_RANGE", problem)
     start = 0.0 if start_sec is None else float(start_sec)
-    if start < 0:
-        raise AudioReadError("BAD_RANGE", "start_sec must be >= 0")
-    if end_sec is not None and end_sec <= start:
-        raise AudioReadError("BAD_RANGE", "end_sec must be greater than start_sec")
     cap = float(cap_seconds())
     end = start + cap if end_sec is None else float(end_sec)
     return start, min(end, start + cap), end > start + cap

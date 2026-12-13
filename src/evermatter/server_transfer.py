@@ -1288,14 +1288,27 @@ async def _send_excerpt(vault_root: Path, capability: str, found: tuple, scope, 
         response = refusal(503, {"code": "EXCERPT_BUSY",
                                  "reason": "other downloads are running; open this link again in a few seconds"},
                            retry_after=_EXCERPT_BUSY_RETRY_SECONDS)
-    except (artifact_recovery.RecoveryUnavailable, reserved_paths.ReservedPathLeafError):
-        response = refusal(404, {"code": "ORIGINAL_UNAVAILABLE", "reason": "original recovery is unavailable"})
+    except (artifact_recovery.RecoveryUnavailable, reserved_paths.ReservedPathLeafError) as error:
+        # Answered as the whole-file route answers: a store fault is not "this original is gone".
+        cause = error.__cause__
+        if too_large := _hydration_too_large(cause):
+            response = too_large
+        elif isinstance(cause, media_store.MediaStoreError) and cause.code == media_restore.RESTORE_EXPIRED_CODE:
+            response = refusal(503, {"code": cause.code,
+                                     "reason": "the restore waited too long for room; open this link again later"},
+                               retry_after=_RESTORING_RETRY_SECONDS)
+        elif isinstance(cause, media_store.MediaStoreError):
+            response = refusal(503, {"code": "ORIGINAL_UNAVAILABLE",
+                                     "reason": "the original is stored off this cell and the store is unreachable"})
+        else:
+            response = refusal(404, {"code": "ORIGINAL_UNAVAILABLE", "reason": "original recovery is unavailable"})
     except audio_read.AudioReadError as error:
         response = refusal(503 if error.code == "AUDIO_TIMEOUT" else 422, {"code": error.code, "reason": error.reason})
     except disk_report.SpaceRefusal as error:
         # No room to restore the original. Retry-After only where eviction can free the room: else the reason
         # says what the person must free, and a retry would not help.
-        answer = error.as_public_dict()
+        with principal_module.request_scope(who):  # the caller's view: a non-owner never sees the owner's disk
+            answer = error.as_public_dict()
         response = refusal(503, {"code": answer["code"], "reason": answer["message"]},
                            retry_after=_RESTORING_RETRY_SECONDS if answer.get("waiting_can_help") else None)
     except OpError as error:

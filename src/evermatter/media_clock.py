@@ -8,7 +8,20 @@ of that stream too early by the gap.
 
 from __future__ import annotations
 
+import math
 from fractions import Fraction
+
+
+def range_problem(start_sec: float | None, end_sec: float | None, **times: float | None) -> str | None:
+    """Why no read can answer this range on the file's clock, or None: every media read checks a range here."""
+    for name, value in (("start_sec", start_sec), ("end_sec", end_sec), *times.items()):
+        if value is not None and not math.isfinite(value):
+            return f"{name} must be a finite number of seconds"
+        if value is not None and value < 0 and name != "end_sec":
+            return f"{name} must be >= 0"
+    if end_sec is not None and end_sec <= (start_sec or 0.0):
+        return "end_sec must be greater than start_sec"
+    return None
 
 
 def origin(container, stream) -> int:

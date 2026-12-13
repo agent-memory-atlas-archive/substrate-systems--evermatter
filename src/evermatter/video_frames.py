@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import dataclasses
 import io
-import math
 import time
 from contextlib import contextmanager
 from pathlib import Path
@@ -19,7 +18,7 @@ from typing import BinaryIO
 
 import numpy as np
 
-from . import access, embeddings, frame_decode, mode, request_budget, reserved_paths
+from . import access, embeddings, frame_decode, media_clock, mode, request_budget, reserved_paths
 from .extract import media_type_for
 from .vault import VaultPathError, resolve_under_vault
 
@@ -139,14 +138,9 @@ def get_frames(
 def _check_arguments(max_frames: int | None, start_sec: float | None, end_sec: float | None,
                      at_sec: float | None) -> None:
     """Refuse a time and window that no read can answer, before anything is opened."""
-    for name, value in (("start_sec", start_sec), ("end_sec", end_sec), ("at_sec", at_sec)):
-        if value is not None and not math.isfinite(value):
-            raise VideoFramesError("BAD_RANGE", f"{name} must be a finite number of seconds")
-    if start_sec is not None and start_sec < 0:
-        raise VideoFramesError("BAD_RANGE", "start_sec must be >= 0")
-    if end_sec is not None and end_sec <= (start_sec or 0.0):
-        raise VideoFramesError("BAD_RANGE", "end_sec must be greater than start_sec")
     if at_sec is None:
+        if problem := media_clock.range_problem(start_sec, end_sec):
+            raise VideoFramesError("BAD_RANGE", problem)
         return
     conflicts = [name for name, value in (("start_sec", start_sec), ("end_sec", end_sec)) if value is not None]
     if max_frames is not None and max_frames > 1:
@@ -157,8 +151,8 @@ def _check_arguments(max_frames: int | None, start_sec: float | None, end_sec: f
             f"at_sec reads the one frame on screen at a time and cannot be combined with {', '.join(conflicts)}; "
             "send at_sec alone, or a window (start_sec, end_sec) without it",
         )
-    if at_sec < 0:
-        raise VideoFramesError("BAD_RANGE", "at_sec must be >= 0")
+    if problem := media_clock.range_problem(None, None, at_sec=at_sec):
+        raise VideoFramesError("BAD_RANGE", problem)
 
 
 def _call(path: str, **arguments) -> str:

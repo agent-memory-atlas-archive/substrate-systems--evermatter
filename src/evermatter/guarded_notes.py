@@ -399,8 +399,11 @@ def recover_create_reply(vault_root: Path, kwargs: Mapping[str, Any]) -> dict | 
 def recover_supersede_reply(vault_root: Path, kwargs: Mapping[str, Any]) -> dict | None:
     """The reply of a supersede commit whose writer kept only its portable receipt (`Command.recover_reply`).
 
-    As `recover_create_reply`: a preview of the committed draft proves the bytes that its commit wrote.
+    As `recover_create_reply`: a preview of the committed draft proves the bytes that its commit wrote, also
+    after another writer edited the successor (`DRAFT_ID_IN_USE`).
     """
+    from . import memory_refs
+    from . import note as note_module
     from . import page_names as page_names_module
     from . import replace as replace_module
 
@@ -411,7 +414,15 @@ def recover_supersede_reply(vault_root: Path, kwargs: Mapping[str, Any]) -> dict
         vault_root, values["path"], prefer=page_names_module.prefer_editable, field="path"
     )
     fields = {name: value for name, value in _note_fields(values).items() if name != "path"}
-    result = replace_module.replace(vault_root, old_path=old_path, **fields, validate_only=True)
+    try:
+        result = replace_module.replace(vault_root, old_path=old_path, **fields, validate_only=True)
+    except (replace_module.ReplaceError, note_module.NoteError) as error:
+        replay = _draft_replay(
+            vault_root, error, draft_id=str(values["draft_id"]), draft_token=str(values["draft_token"])
+        )
+        if replay is None:
+            return None
+        return replay | {"old_path": old_path, "old_ref": memory_refs.ReferenceIndex(vault_root).ref_for_path(old_path)}
     if not isinstance(result, replace_module.ReplaceResult) or result.committed_content_hash is None:
         return None
     return _replayed(
@@ -468,24 +479,40 @@ def _note_fields(values: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def admit_create_target(vault_root: Path, kwargs: Mapping[str, Any]) -> None:
-    """Under a read view, refuse a create whose committed note the view withholds (`Command.admit_before_replay`).
+    """Under a read view, refuse a create resend whose committed note lies outside the view (`Command.admit_before_replay`).
 
-    A key replay would otherwise answer with a note outside the view. A fresh create has no note yet: the
-    view's write check decides its proposed page in the leaf.
+    A key or draft replay would otherwise answer with a note outside the view, so such a note refuses as a
+    target this caller cannot use (`WRITE_REFUSED`). A fresh create has no note yet: the view's write check
+    decides its proposed page in the leaf.
     """
-    from . import semantic_writes
+    from dataclasses import replace
+
+    from . import reserved_paths, semantic_writes
     from .cli_ops import target_unavailable
-    from .governance import egress, principal
+    from .governance import connector_boundary, egress, principal
 
     token = kwargs.get("draft_token")
-    if principal.effective_principal().read_view is None or not isinstance(token, str):
+    who = principal.effective_principal()
+    if who.read_view is None or not isinstance(token, str):
         return
     try:
         destination = semantic_writes.DraftToken.decode(token).destination
     except semantic_writes.SemanticWriteError:
         return  # the leaf refuses the token
-    if egress.write_target_withheld(vault_root, destination):
+    try:
+        written = reserved_paths.read_generic_bytes(vault_root, destination).data
+    except (reserved_paths.ReservedPathLeafError, OSError):
+        return
+    # The two write checks of a view: the caller's own ceiling without the view, then the view scope decided
+    # from the note's path and bytes (`require_in_view`), never from rows that a store derivation still owes.
+    if egress.write_target_withheld(vault_root, destination, principal=replace(who, read_view=None)):
         raise target_unavailable()
+    try:
+        connector_boundary.require_in_view(vault_root, destination, content=written)
+    except OpError as error:
+        if error.code != "READ_VIEW_WRITE_OUTSIDE":
+            raise
+        raise target_unavailable() from None
 
 
 def admit_supersede_target(vault_root: Path, kwargs: Mapping[str, Any]) -> None:

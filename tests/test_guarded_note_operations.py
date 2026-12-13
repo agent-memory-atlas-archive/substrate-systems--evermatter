@@ -459,6 +459,29 @@ def test_a_reply_that_only_the_receipt_kept_carries_its_fields_and_the_hash_of_t
     assert len(_notes_named(vault, "Harbour tides")) == len(_notes_named(vault, "Rank fusion revisited")) == 1
 
 
+def test_a_lost_supersede_reply_after_an_edit_of_its_successor_replays_the_draft(vault, monkeypatch):
+    """A resend after a lost supersede reply and an edit of the successor that says only that the save is stored."""
+
+    async def scenario(call, client):
+        supersede = {"path": LINKED, "expected_hash": _hash(vault, LINKED), "note_type": "insight",
+                     "title": "Rank fusion revisited", "text": TEXT}
+        preview = await call("notes.supersede", {**supersede, "validate_only": True})
+        supersede |= {**{name: preview[name] for name in ("draft_id", "draft_hash", "draft_token")},
+                      "relation_disposition": "reviewed_none",
+                      "relation_review_hash": preview["relation_review_hash"], "relation_review_reason": REVIEW_REASON}
+        _lose_the_next_terminal(monkeypatch)
+        lost = await call("notes.supersede", supersede, key="k-supersede")
+        written = _hash(vault, preview["path"])
+        _edit_on_disk(vault, preview["path"], "harbour tide table", "harbour tide chart")
+        return lost, written, await call("notes.supersede", supersede, key="k-supersede")
+
+    lost, written, again = _serve(scenario)
+    assert _code(lost) == "MUTATION_COMMITTED_ACKNOWLEDGEMENT_UNCERTAIN", lost
+    assert set(again) == SUPERSEDE_REPLY | {"current_content_hash"}, again
+    assert again["already_committed"] is True and again["old_path"] == LINKED, again
+    assert again["content_hash"] == written != again["current_content_hash"] == _hash(vault, again["path"])
+
+
 def test_a_lost_reply_that_the_vault_no_longer_proves_says_the_save_is_stored(vault, monkeypatch):
     """A resend after a lost reply that answers with no fields as if it were the whole reply."""
 

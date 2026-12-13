@@ -8,7 +8,8 @@ Where the caller's current access shows stored save details, the notice also nam
 those saves, newest first, with the reason each one ended and how it clears. A caller that cannot
 see stored details gets the counts alone, so the counts need no disclosure check. The notice records
 no delivery: a save stays named on every reply until it is dismissed, settled or redeemed, or until
-its own call lands, or until `RETIRE_SECONDS` after it failed, when the notice stops announcing it and its row stays. A later applied save to the same target supersedes a kept row, but only marks a
+its own call lands, or until `RETIRE_SECONDS` after it failed, when the notice stops announcing it and
+its row stays. A later applied save to the same target supersedes a kept row, but only marks a
 queued failure, which stays named until its own call lands. Error codes and references stay in a
 marked diagnostics line.
 
@@ -539,7 +540,12 @@ def _read(conn: sqlite3.Connection, scopes: tuple[str, ...], deadline: float | N
     holding, candidates, retired, retire_at = {}, [], 0, None
     if failed_rows + open_kept > 0:
         holding, candidates = _holding(conn, scopes)
-        retired, retire_at = _aged(conn, holding, candidates, time.time())
+        try:
+            retired, retire_at = _aged(conn, holding, candidates, time.time())
+        except sqlite3.OperationalError:
+            # Like the names: the counts above are complete, so a slow age read leaves them unretired, as before.
+            log.warning("the save notice went without retiring old saves: the read ran past its bound",
+                        exc_info=True)
         if deadline is not None and time.monotonic() >= deadline:
             raise TimeoutError("save notice refresh timed out")
     try:
@@ -598,22 +604,27 @@ def _names(conn: sqlite3.Connection, holding: dict[str, set[str]], candidates: l
     return tuple(named[:NAMED_LIMIT + in_grace])
 
 
-#: When a save failed. A row that records no finish time failed at its last update.
-_FAILED_AT = "COALESCE(intake.finished_at, intake.updated_at)"
+#: When a save failed: its last write to the row, because a repeated refusal moves only `updated_at`.
+_FAILED_AT = "COALESCE(MAX(intake.finished_at, intake.updated_at), intake.updated_at)"
+#: The newest failed saves, and the newest kept ones, that one scope's age read looks at. A save past them is
+#: announced as before, never retired, so the read costs the same however large the backlog grows.
+_AGE_SCAN = 256
 
 
 def _aged(conn: sqlite3.Connection, holding: dict[str, set[str]], candidates: list[str], now: float,
           ) -> tuple[int, float | None]:
     """How many announced failed or kept saves of the candidates are past `RETIRE_SECONDS`, and when the next one is.
 
-    A failed save whose outcome is unknown is left out: it is never retired. Each candidate costs at most two
-    indexed seeks over its own failed and kept rows, which the kept caps and the owner's dismissals bound.
+    A failed save whose outcome is unknown is left out: it is never retired. A kept save still in its grace is left
+    out too: the grace count already holds it back. Each candidate costs at most two indexed seeks of at most
+    `_AGE_SCAN` rows, newest first, so a save past them is announced and never retired.
     """
     from . import write_intake, write_intake_access, write_intake_kept
 
     cutoff = now - RETIRE_SECONDS
-    aggregate = (f"SELECT COALESCE(SUM({_FAILED_AT} < ?1), 0), "
-                 f"MIN(CASE WHEN {_FAILED_AT} >= ?1 THEN {_FAILED_AT} END) ")
+    told_before = now - write_intake_kept.GRACE_SECONDS
+    aggregate = ("SELECT COALESCE(SUM(failed_at < ?1), 0), MIN(CASE WHEN failed_at >= ?1 THEN failed_at END) "
+                 f"FROM (SELECT {_FAILED_AT} AS failed_at ")
     aged, oldest = 0, None
     for scope in candidates:
         rows = []
@@ -621,12 +632,14 @@ def _aged(conn: sqlite3.Connection, holding: dict[str, set[str]], candidates: li
             rows.append(conn.execute(
                 aggregate + "FROM intake_scoped_receipts AS scope_row INDEXED BY intake_receipt_scope "
                 "JOIN intake USING (seq) WHERE scope_row.receipt_scope = ?2 AND scope_row.state = ?3 "
-                f"AND NOT {write_intake_access.unresolved_effect_sql('intake')}",
-                (cutoff, scope, write_intake.FAILED)).fetchone())
+                f"AND NOT {write_intake_access.unresolved_effect_sql('intake')} "
+                "ORDER BY scope_row.seq DESC LIMIT ?4)",
+                (cutoff, scope, write_intake.FAILED, _AGE_SCAN)).fetchone())
         if write_intake_kept.KEPT in holding[scope]:
             rows.append(conn.execute(
                 aggregate + "FROM intake INDEXED BY intake_kept_grace WHERE intake.scope = ?2 "
-                "AND intake.state = 'kept' AND intake.superseded_at IS NULL", (cutoff, scope)).fetchone())
+                "AND intake.state = 'kept' AND intake.superseded_at IS NULL AND COALESCE(intake.told_at, 0) <= ?3 "
+                "ORDER BY intake.seq DESC LIMIT ?4)", (cutoff, scope, told_before, _AGE_SCAN)).fetchone())
         for count, newest_young in rows:
             aged += count
             if newest_young is not None and (oldest is None or newest_young < oldest):

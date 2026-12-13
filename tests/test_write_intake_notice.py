@@ -1401,9 +1401,32 @@ def test_a_save_passes_its_week_without_any_store_change_and_leaves_the_notice(
 def test_a_save_whose_outcome_is_unknown_is_never_retired_by_age(
     vault: Path, managers, drainer, signed_logins,
 ) -> None:
-    """Defect: retiring an unconfirmed save would hide the one failure that may have lost the person's data."""
+    """Defect: retiring an unconfirmed save would hide the one failure that may have lost the person's data, or
+    would take a young failed save off the count in its place."""
     sender = _login("login-a")
-    ref = _keep_as(vault, sender, "Maybe lost notes", unknown=True)
-    _fail_long_ago(vault, ref, 30)
+    unknown = _keep_as(vault, sender, "Maybe lost notes", unknown=True)
+    _keep_as(vault, sender, "Recent refused notes")
+    old = _keep_as(vault, sender, "Old refused notes")
+    _end_every_grace(vault)
+    _fail_long_ago(vault, unknown, 30)
+    _fail_long_ago(vault, old, 30)
 
-    assert _counts(_notice_for(vault, sender)) == "1 save not confirmed; see review."
+    notice = _notice_for(vault, sender)
+
+    assert _counts(notice) == "1 save failed, 1 save not confirmed; see review."
+    assert "Maybe lost notes" in notice and "Recent refused notes" in notice and "Old refused notes" not in notice
+
+
+def test_the_age_read_looks_only_at_the_newest_saves_so_an_old_backlog_does_not_slow_a_reply(
+    vault: Path, managers, drainer, signed_logins, monkeypatch,
+) -> None:
+    """Defect: reading the age of every failed save made a reply cost more as the owner's undismissed failures
+    grew. A save past the scan stays announced, which is the safe side of a count."""
+    monkeypatch.setattr(write_intake_notice, "_AGE_SCAN", 2)
+    sender = _login("login-a")
+    refs = [_keep_as(vault, sender, f"Old notes {number}") for number in range(4)]
+    _end_every_grace(vault)
+    for ref in refs:
+        _fail_long_ago(vault, ref, 30)
+
+    assert _counts(_notice_for(vault, sender)) == "2 saves failed; see review."

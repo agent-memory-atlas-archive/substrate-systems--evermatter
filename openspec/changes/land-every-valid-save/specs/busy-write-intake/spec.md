@@ -199,7 +199,7 @@ The service SHALL persist a covered save and its resume inputs before it reports
 
 ### Requirement: Every owner reply carries a save notice
 
-An owner command's reply object from the serving process SHALL carry `save_notice` for unresolved saves, a full kept cap or unreadable counts. Closed schemas, MCP replies with a separate text projection, authorization refusals before dispatch and exact receipt replies SHALL keep their wire shape. It SHALL count its registration's saves only, unknown outcomes apart, record no delivery and name saves only as `name-every-failed-save` says. Delegated sessions, stdio, CLI and disabled Cloud get none.
+An owner command's reply object from the serving process SHALL carry `save_notice` for unresolved saves that failed within seven days (see "A failure stops being announced a week after it failed"), a full kept cap or unreadable counts. Closed schemas, MCP replies with a separate text projection, authorization refusals before dispatch and exact receipt replies SHALL keep their wire shape. It SHALL count its registration's saves only, unknown outcomes apart, record no delivery and name saves only as `name-every-failed-save` says. Delegated sessions, stdio, CLI and disabled Cloud get none.
 
 #### Scenario: A read carries the notice
 
@@ -237,7 +237,7 @@ An owner command's reply object from the serving process SHALL carry `save_notic
 
 ### Requirement: A failure stops being announced a week after it failed
 
-The save notice SHALL stop counting and naming a failed save, or a kept save, once seven days have passed since it failed. Only the announcement ends. The save's row, its kept input and its review entry SHALL stay until it lands, a later save supersedes it or the owner dismisses it. A save whose outcome is unknown SHALL stay in the notice until it is settled.
+The save notice SHALL stop counting and naming a failed save, or a kept save, once seven days have passed since it failed, within the bounded read that it already makes: a save past that read stays counted. Only the notice ends. The save's entry in `unsettled_writes` on a save or recall reply is unchanged. The save's row, its kept input and its review entry SHALL stay until it lands, a later save supersedes it or the owner dismisses it. A save whose outcome is unknown SHALL stay in the notice until it is settled.
 
 #### Scenario: A failure a week old is no longer announced
 

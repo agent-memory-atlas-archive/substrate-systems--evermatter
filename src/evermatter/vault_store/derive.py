@@ -885,8 +885,7 @@ class _Derivation:
             if found is None or not page_lineage.may_hold_lineage(found[0]):
                 continue
             front, _ = page_lineage.read_front_of_bytes(found[0])
-            binding = originals.binary_binding(front)
-            if binding is not None and binding.path == rel:
+            if page_lineage.bound_original(front) == rel:
                 claims = page_lineage.original_paths(front)
                 break
         self.original_claims[rel] = claims

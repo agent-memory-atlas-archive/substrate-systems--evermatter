@@ -573,7 +573,7 @@ def _move(root: Path, unit: dict) -> dict:
     for _attempt in (1, 2):
         previewed = _previewed(root, unit)
         if "digest" not in previewed:
-            return {"path": unit["from"], "code": previewed["code"], "reason": previewed["reason"]}
+            return _skipped(unit, previewed["code"], previewed["reason"])
         try:
             # The hold waits out another writer's turn instead of failing the move.
             result = maintenance_jobs.in_hold(
@@ -593,10 +593,18 @@ def _move(root: Path, unit: dict) -> dict:
             if error.code == PREVIEW_REQUIRED:
                 # A page this move rewrites changed between its preview and its commit.
                 continue
-            return {"path": unit["from"], "code": error.code, "reason": error.reason}
+            return _skipped(unit, error.code, error.reason)
         moved = {"from": result.old_path, "to": result.new_path}
         if result.paired_original is not None:
             original, destination = result.paired_original
             moved["original"] = {"from": original, "to": destination}
         return moved
-    return {"path": unit["from"], "code": PREVIEW_REQUIRED, "reason": "its referrers kept changing; preview again"}
+    return _skipped(unit, PREVIEW_REQUIRED, "its referrers kept changing; preview again")
+
+
+def _skipped(unit: dict, code: str, reason: str) -> dict:
+    """A unit that did not move, and why: a capture names its original beside its note."""
+    row = {"path": unit["from"], "code": code, "reason": reason}
+    if "original" in unit:
+        row["original"] = unit["original"]["from"]
+    return row

@@ -474,15 +474,17 @@ def _lineage_transform(
     undo: bool,
     *,
     keep_vacated: bool = False,
+    vacated_extra: Mapping[str, Any] | None = None,
 ) -> Callable[[str], str]:
     """A content transform that records the move in the page's lineage, or undoes the entry.
 
-    With `keep_vacated`, an undo also records the path it vacates, as a move back does.
+    With `keep_vacated`, an undo also records the path it vacates, as a move back does, with the
+    keys of `vacated_extra`.
     """
     from . import page_lineage
 
     change = (
-        page_lineage.undo_transform(new_rel, old_rel if keep_vacated else None)
+        page_lineage.undo_transform(new_rel, old_rel if keep_vacated else None, vacated_extra)
         if undo
         else page_lineage.append_transform(old_rel, extra)
     )
@@ -803,7 +805,8 @@ def iter_inbound_rewrites(
             refusal = (
                 "AMBIGUOUS_PATH",
                 f"the original and its note have one link name, so a rewritten link in {rel} could name either file. "
-                "Retry with `update_wikilinks=false`, which leaves the links unchanged.",
+                "Move this capture with `move_file` and `update_wikilinks=false`, which leaves the links unchanged; "
+                "a folder merge rewrites links, so it needs that move first.",
             )
         elif append_tree is not None and n_changed:
             record = None
@@ -1298,7 +1301,15 @@ def _move_file_local(
                 else:
                     store_targets.resolve_existing(vault_root, sibling)
             except VaultPathError as error:
-                raise MoveFileError("WRITE_REFUSED", "the other half of the capture is unavailable") from error
+                from .governance import egress
+
+                if egress.caller_restricted(vault_root):
+                    # A restricted caller hears nothing about a half that may be withheld from it.
+                    raise MoveFileError("WRITE_REFUSED", "the other half of the capture is unavailable") from error
+                raise MoveFileError(
+                    "MISSING_ORIGINAL" if sibling == binary_rel else "WRITE_REFUSED",
+                    f"the other half of this capture, {sibling}, is not a file this vault holds; restore it, then move the capture",
+                ) from error
         if old_rel == binary_rel:
             if originals.is_note_path(binary_rel):
                 from .preserve import _sidecar_path
@@ -1925,16 +1936,23 @@ def _move_file_local(
             if kind_change is not None:
                 # The kind change's prior values join the lineage entry, so a move back can restore the page.
                 lineage_entry = {**dict(lineage_entry or {}), **kind_change.lineage()}
-            if paired_binary is not None and originals.is_note_path(paired_binary[0]) and not undo_lineage:
-                # A captured Markdown original keeps its bytes, so it records no lineage of its own. Its
-                # note's entry claims the path the original leaves, and links that still name it resolve.
-                lineage_entry = {**dict(lineage_entry or {}), page_lineage.ORIGINAL_PATH_KEY: paired_binary[0]}
+            # A captured Markdown original keeps its bytes, so it records no lineage of its own. Its
+            # note's entry claims the path the original leaves, and links that still name it resolve.
+            # A restricted undo's entry for the path it vacates claims the original's vacated path too.
+            original_claim = (
+                {page_lineage.ORIGINAL_PATH_KEY: paired_binary[0]}
+                if paired_binary is not None and originals.is_note_path(paired_binary[0])
+                else None
+            )
+            if original_claim is not None and not undo_lineage:
+                lineage_entry = {**dict(lineage_entry or {}), **original_claim}
             # The page's lineage changes last, so it records the move of the final bytes.
             lineage = (
                 None
                 if _exact_content or orphan
                 else _lineage_transform(
-                    old_rel, new_rel, lineage_entry, undo_lineage, keep_vacated=keep_vacated
+                    old_rel, new_rel, lineage_entry, undo_lineage, keep_vacated=keep_vacated,
+                    vacated_extra=original_claim,
                 )
             )
             content_transform = (
@@ -2582,6 +2600,14 @@ def _move_file_local(
             index_sync.delete_after_remove(vault_root, [old_part.as_posix() for old_part in moved_parts])
         except Exception:  # noqa: BLE001 — move remains authoritative; reconcile repairs the index
             log.exception("index update failed for the moved parts of %s", new_rel)
+            reconcile_parts = True
+    if paired_binary is not None and originals.is_note_path(paired_binary[0]):
+        # A captured Markdown original is a page of the index too: its row follows it to its new path.
+        try:
+            index_sync.upsert_after_write(vault_root, [vault_root / paired_binary[1]])
+            index_sync.delete_after_remove(vault_root, [paired_binary[0]])
+        except Exception:  # noqa: BLE001 — move remains authoritative; reconcile repairs the index
+            log.exception("index update failed for the original moved with %s", new_rel)
             reconcile_parts = True
     try:
         raw_delete_report = index_sync.delete_after_remove(vault_root, [old_rel])

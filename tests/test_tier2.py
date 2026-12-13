@@ -424,6 +424,57 @@ def test_a_kept_link_to_a_moved_markdown_original_resolves_to_its_capture(vault:
     assert physical.path == captured.path
 
 
+def test_a_protected_original_moved_back_takes_its_kept_links_again(vault: Path) -> None:
+    """Defect: a protected note kept claiming its original's path after a move back, so the link opened the note."""
+    original, _note = _field_log(vault)
+    referrer = vault / "Knowledge Base/Notes/Weather.md"
+    referrer.write_text(f"# Weather\n\n[[{original[:-3]}]]\n")
+    away = original.replace("garden/", "orchard/")
+    for old, new in ((original, away), (away, original)):
+        move_module.move_file(vault, old_path=old, new_path=new, update_wikilinks=False, today=TODAY)
+    (link,) = vault_module.find_body_wikilinks(_read(referrer))
+    _, warning, physical = vault_module._normalize_wikilink(link.group(1), vault)
+    assert warning is None
+    assert physical.path == original
+
+
+def test_moving_a_protected_note_without_its_original_names_the_original(vault: Path) -> None:
+    """Defect: the refusal named no file, so the owner could not tell what to restore."""
+    original, note = _field_log(vault)
+    (vault / original).unlink()
+    with pytest.raises(move_module.MoveFileError) as refused:
+        move_module.move_file(vault, old_path=note, new_path=note.replace("garden/", "orchard/"), today=TODAY)
+    assert refused.value.code == "MISSING_ORIGINAL"
+    assert original in refused.value.reason
+
+
+def test_a_restricted_undo_of_a_capture_move_keeps_the_original_path_it_vacates(
+    vault: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect: a restricted undo kept the note's vacated path but not the original's, so a link to it broke."""
+    from evermatter.governance import egress
+
+    captured = preserve_module.preserve(
+        vault, scope="garden", category="logs", filename="rain.md", content="# Rain\n", today=TODAY
+    )
+    original = captured.path.replace("/logs/", "/orchard/")
+    note = captured.sidecar_path.replace("/logs/", "/orchard/")
+    move_module.move_file(vault, old_path=captured.path, new_path=original, today=TODAY)
+    referrer = vault / "Knowledge Base/Notes/Weather.md"
+    referrer.write_text(f"# Weather\n\n[[{original[:-3]}]]\n")
+    with monkeypatch.context() as restricted:
+        restricted.setattr(egress, "caller_restricted", lambda _root, **_kw: True)
+        restricted.setattr(egress, "restricted_release_filter", lambda _root, **_kw: lambda _path: True)
+        move_module.move_file(
+            vault, old_path=note, new_path=captured.sidecar_path, update_wikilinks=False, undo_lineage=True, today=TODAY
+        )
+    assert (vault / captured.path).read_bytes() == b"# Rain\n"
+    (link,) = vault_module.find_body_wikilinks(_read(referrer))
+    _, warning, physical = vault_module._normalize_wikilink(link.group(1), vault)
+    assert warning is None
+    assert physical.path == captured.sidecar_path
+
+
 def _field_log(vault: Path, suffix: str = ".md", *, legacy: bool = False) -> tuple[str, str]:
     import hashlib
 

@@ -93,7 +93,7 @@ def prior_paths(front: Mapping[str, Any], current: str) -> tuple[str, ...]:
     claims nothing: an in-place correction records one, and a page that moved back stands at it again.
     """
     current = _clean(current) or ""
-    held = _bound_original(front)
+    held = bound_original(front)
     seen: dict[str, None] = {}
     for entry in entries(front):
         original = _original_path(entry)
@@ -109,7 +109,7 @@ def original_paths(front: Mapping[str, Any]) -> tuple[str, ...]:
     The original's current path, which the note's binding names, claims nothing: an original that
     moved back stands at it again, and its links resolve to it.
     """
-    held = _bound_original(front)
+    held = bound_original(front)
     found = (_original_path(entry) for entry in entries(front))
     return tuple(dict.fromkeys(path for path in found if path is not None and path != held))
 
@@ -118,10 +118,11 @@ def _original_path(entry: Any) -> str | None:
     return _clean(entry.get(ORIGINAL_PATH_KEY)) if isinstance(entry, Mapping) else None
 
 
-def _bound_original(front: Mapping[str, Any]) -> str | None:
+def bound_original(front: Mapping[str, Any]) -> str | None:
+    """The original that a capture note binds, cleaned as lineage paths are (`originals.note_original`)."""
     from . import originals
 
-    return _clean(originals.bound_path(dict(front)))
+    return _clean(originals.note_original(front))
 
 
 def read_front(text: str) -> tuple[dict[str, Any], bool]:
@@ -298,15 +299,18 @@ def append_transform(
     return lambda text: append_entry(text, old_path, extra)
 
 
-def undo_transform(expected_path: str, vacated: str | None = None) -> Callable[[str], str]:
+def undo_transform(
+    expected_path: str, vacated: str | None = None, extra: Mapping[str, Any] | None = None
+) -> Callable[[str], str]:
     """An undo's content transform that removes the entry naming `expected_path`.
 
     With `vacated`, it then appends an entry naming the path the undo leaves, so a link that
-    still names that path resolves to the page.
+    still names that path resolves to the page. `extra` adds keys to that entry, such as the path
+    that a capture's Markdown original leaves in the same undo.
     """
     if vacated is None:
         return lambda text: remove_latest(text, expected_path)
-    return lambda text: append_entry(remove_latest(text, expected_path), vacated)
+    return lambda text: append_entry(remove_latest(text, expected_path), vacated, extra)
 
 
 def iter_claims(

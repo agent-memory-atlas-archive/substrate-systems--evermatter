@@ -733,6 +733,72 @@ def test_a_page_that_keeps_failing_to_index_does_not_hold_an_unrelated_deletion(
     assert (view["removals_pending"], view["removals_waiting"]) == (0, [])
 
 
+def test_a_change_that_labels_a_source_and_deletes_its_citer_keeps_the_next_citer_withheld(stored, writer, monkeypatch):  # noqa: F811
+    """Defect: one change labels a source and deletes the page that cites it. The delete reads stored lineage before
+    the label's save joins the queue, so the note that cites the deleted page is released without the class."""
+    restrict_external(stored, HEALTH)
+    commit(writer, {
+        CLINIC: UNLABELLED,
+        SUMMARY: cites("Visit Summary", "Clinic Visit"),
+        DIGEST: cites("Visit Digest", "Visit Summary"),
+        OPEN: note("title: Harbour Walk\ntype: note\n"),
+    })
+    settle_lineage(stored, writer)
+    with monkeypatch.context() as paused:
+        paused.setattr(derivation, "committed", lambda *_arguments: None)
+        write.commit(writer, write.StoreChange(
+            write.Origin.GOVERNED, "label and delete",
+            puts=(write.PagePut(CLINIC, LABELLED),), deletes=(write.PageDelete(SUMMARY),),
+        ))
+        assert withheld_from_external(stored, [DIGEST, OPEN]) == {DIGEST}
+    derivation.drain(stored, writer)
+    settle_lineage(stored, writer)
+    assert classes(stored, DIGEST) == ("health",)
+    assert withheld_from_external(stored, [DIGEST, OPEN]) == {DIGEST}
+    reads_as_fresh(stored)
+
+
+def test_many_deletes_that_share_one_small_cone_resolve_one_by_one(stored, writer, monkeypatch):  # noqa: F811
+    """Defect: the bound on what removed names reach counts each removal's items apart, so several deletes cited by one
+    note wait for an unrelated page that fails to index, and the owner's view names no page that holds them."""
+    restrict_external(stored, HEALTH)
+    removed = [SUMMARY, REVIEW, LINKER]
+    commit(writer, {
+        CLINIC: LABELLED,
+        SUMMARY: cites("Visit Summary", "Clinic Visit"),
+        REVIEW: cites("Visit Review", "Clinic Visit"),
+        LINKER: cites("Visit Links", "Clinic Visit"),
+        DIGEST: note('title: Visit Digest\ntype: note\nsources: ["[[Visit Summary]]", "[[Visit Review]]", '
+                     '"[[Visit Links]]"]\n'),
+        TWIN: note("title: Visit Twin\ntype: note\n"),
+        OPEN: note("title: Harbour Walk\ntype: note\n"),
+    })
+    settle_lineage(stored, writer)
+    with monkeypatch.context() as paused:
+        paused.setattr(derivation, "committed", lambda *_arguments: None)
+        commit(writer, {TWIN: note("title: Visit Twin\ntype: note\n", "An edit that keeps failing.\n")})
+    back_off(writer, TWIN, attempts=derivation.ATTEMPTS)
+    write.commit(writer, write.StoreChange(
+        write.Origin.GOVERNED, "delete", deletes=tuple(write.PageDelete(path) for path in removed),
+    ))
+    with monkeypatch.context() as bounded:
+        # No cone fits, so every removal waits for the whole queue and names the page that holds it.
+        bounded.setattr(sensitivity_lineage, "OVERLAY_ITEMS", 0)
+        with request_scope(OWNER):
+            view = sensitivity_lineage.owner_view(stored)
+        assert view["removals_waiting"] == [{"removed": path, "waits_for": [TWIN]} for path in sorted(removed)]
+        assert TWIN in sensitivity_lineage.owner_sentence(view)
+    with monkeypatch.context() as bounded:
+        # One note cites all three removed pages: more removals than the bound, but a cone of one item.
+        bounded.setattr(sensitivity_lineage, "OVERLAY_ITEMS", len(removed) - 1)
+        settle_lineage(stored, writer)
+        with request_scope(OWNER):
+            view = sensitivity_lineage.owner_view(stored)
+    assert (view["removals_pending"], view["removals_waiting"]) == (0, [])
+    assert classes(stored, DIGEST) == ("health",)
+    assert withheld_from_external(stored, [DIGEST, OPEN]) == {DIGEST}
+
+
 def test_a_file_removed_while_its_embedding_page_waits_keeps_its_citer_class_across_a_rollback(stored, tmp_path, monkeypatch):  # noqa: F811
     """Defect: a file is removed while the label of the page that embeds it waits for indexing. A rollback empties the
     lineage debt that held the removal, so after a new migration the note that cites the file loses the class."""

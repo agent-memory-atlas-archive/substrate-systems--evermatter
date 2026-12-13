@@ -1070,7 +1070,10 @@ def commit(
             from . import sensitivity_lineage
 
             # Deleting a page supersedes its pending save. Retain its class evidence before the bytes disappear.
-            sensitivity_lineage.keep_deleted_inputs(tx, writer.root, (page.rel for page in change.deletes))
+            # A put or move of the same change lands after this call, so the delete cannot read it as stored yet.
+            sensitivity_lineage.keep_deleted_inputs(
+                tx, writer.root, (page.rel for page in change.deletes), saving=bool(change.puts or change.moves),
+            )
         for put in change.puts:
             expected = change.expect.get(put.rel) if change.relationship_change is not None else None
             _put_page(

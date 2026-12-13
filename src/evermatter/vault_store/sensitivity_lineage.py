@@ -737,11 +737,12 @@ def _retire(
         )
 
 
-def keep_deleted_inputs(tx: sqlite3.Connection, root: Path, paths: Iterable[str]) -> None:
+def keep_deleted_inputs(tx: sqlite3.Connection, root: Path, paths: Iterable[str], *, saving: bool = False) -> None:
     """Keep each deleted page's protection before the delete loses the only copy of its inputs (design D3).
 
     The classes that the page holds now retire at once. So do the classes that its claims bring, when stored lineage
-    is final (`_resolvable`) and no other save waits in the derivation queue. Otherwise a pending removal keeps the
+    is final (`_resolvable`) and no other save waits in the derivation queue. `saving` says that the same change also
+    saves a page; its save joins the queue only after this call, so it counts as waiting. Otherwise a pending removal keeps the
     page's names, claim keys and known classes, no body, and the store thread resolves it once what it claims is
     final (`_plan_removals`). The delete builds no request overlay.
     """
@@ -764,7 +765,7 @@ def keep_deleted_inputs(tx: sqlite3.Connection, root: Path, paths: Iterable[str]
         held = frozenset(sensitivity_classes.held_keys(root))
     # One deletion reads its own pending save from its bytes. Several may claim each other, so a pending save of any
     # of them leaves the claims to the store thread.
-    exact = ready and _resolvable(tx, rules.digest()) and not derivation.queued(
+    exact = ready and not saving and _resolvable(tx, rules.digest()) and not derivation.queued(
         tx, deleting if len(deleting) == 1 else (),
     )
     # A body is read only where the stored proof cannot answer, so a settled batch delete loads no page bytes.
@@ -898,6 +899,15 @@ class _Plan:
     reason: str | None = None
 
 
+def _whole_queue(conn: sqlite3.Connection, removals: list[_Removal], reason: str, limit: int) -> _Plan:
+    """Every removal waits for the whole derivation queue, so each names the queued pages that hold it, at most
+    `limit`, for the owner to fix or wait for."""
+    from . import derivation
+
+    queued = set(derivation.queued_paths(conn, limit))
+    return _Plan(waiting={removal.item: set(queued) for removal in removals}, reason=reason)
+
+
 def _plan_removals(conn: sqlite3.Connection, root: Path, limit: int) -> _Plan:
     """Which pending removals resolve now, at most `limit` unless a group that depends on itself is larger (design D3).
 
@@ -922,7 +932,7 @@ def _plan_removals(conn: sqlite3.Connection, root: Path, limit: int) -> _Plan:
         if len(external) > OVERLAY_ITEMS:
             reason = "a recent change reaches more items than one read can check"
     if reason is not None:
-        return _Plan(waiting={removal.item: set() for removal in removals}, reason=reason)
+        return _whole_queue(conn, removals, reason, limit)
     by_id = {removal.removal_id: removal for removal in removals}
     claims = {removal.removal_id: _removal_claims(conn, removal) for removal in removals}
     waits: dict[str, set[str]] = {removal.removal_id: set() for removal in removals}
@@ -964,27 +974,37 @@ def _plan_removals(conn: sqlite3.Connection, root: Path, limit: int) -> _Plan:
         ))
         for rid, items in claimed.items():
             waits[rid].update(_item_label(conn, keys[item]) for item in items & unproven)
-    # Each item that a removal's resolution may give a class: what cites its names, transitively, tagged with it.
-    reached = conn.execute(
-        "WITH RECURSIVE up(removal, item_id) AS (SELECT p.value->>0, c.stater FROM json_each(?1) p "
+    named = json.dumps([[removal.removal_id, key, reverse] for removal in removals for key, reverse in removal.names])
+    # What cites the removed names, transitively: the items that resolving the removals may give a class. The bound
+    # counts distinct items, so many removals that share one small cone still resolve one by one.
+    cone = conn.execute(
+        "WITH RECURSIVE up(item_id) AS (SELECT c.stater FROM json_each(?1) p "
         "CROSS JOIN sensitivity_claims c ON c.lookup_key = p.value->>1 AND c.reverse = 0 WHERE p.value->>2 = 0 "
-        "UNION SELECT p.value->>0, n.item_id FROM json_each(?1) p CROSS JOIN sensitivity_names n "
+        "UNION SELECT n.item_id FROM json_each(?1) p CROSS JOIN sensitivity_names n "
         "ON n.lookup_key = p.value->>1 WHERE p.value->>2 = 1 "
-        "UNION SELECT up.removal, e.citer FROM sensitivity_edges e JOIN up ON e.target = up.item_id LIMIT ?2) "
-        "SELECT removal, item_id FROM up",
-        (json.dumps([[removal.removal_id, key, reverse] for removal in removals for key, reverse in removal.names]),
-         OVERLAY_ITEMS + 1),
-    ).fetchall()
-    if len(reached) > OVERLAY_ITEMS:
+        "UNION SELECT e.citer FROM sensitivity_edges e JOIN up ON e.target = up.item_id LIMIT ?2) "
+        "SELECT COUNT(*) FROM up",
+        (named, OVERLAY_ITEMS + 1),
+    ).fetchone()[0]
+    if cone > OVERLAY_ITEMS:
         # Too many citers to order the removals: the whole-queue wait, then every removal in one pass.
         with _owner_lineage_inputs(root):
             digest = claim_rules(root).digest()
         if not derivation.queued(conn) and _final(conn, digest):
             return _Plan(batch=removals)
-        reason = "more removed names wait for lineage than one read can check"
-        return _Plan(waiting={removal.item: set() for removal in removals}, reason=reason)
+        return _whole_queue(conn, removals, "more removed names wait for lineage than one read can check", limit)
+    # The same cone, tagged with each removal that reaches an item. Only the items that a removal claims are kept.
+    # The walk holds at most one row per removal and cone item, and the bound above caps the cone.
     reaching: dict[int, set[str]] = {}
-    for rid, item in reached:
+    for rid, item in conn.execute(
+        "WITH RECURSIVE up(removal, item_id) AS (SELECT p.value->>0, c.stater FROM json_each(?1) p "
+        "CROSS JOIN sensitivity_claims c ON c.lookup_key = p.value->>1 AND c.reverse = 0 WHERE p.value->>2 = 0 "
+        "UNION SELECT p.value->>0, n.item_id FROM json_each(?1) p CROSS JOIN sensitivity_names n "
+        "ON n.lookup_key = p.value->>1 WHERE p.value->>2 = 1 "
+        "UNION SELECT up.removal, e.citer FROM sensitivity_edges e JOIN up ON e.target = up.item_id) "
+        "SELECT removal, item_id FROM up WHERE item_id IN (SELECT value FROM json_each(?2))",
+        (named, json.dumps(sorted({item for items in claimed.values() for item in items}))),
+    ):
         reaching.setdefault(item, set()).add(rid)
     named_by: dict[str, set[str]] = {}
     reversed_by: dict[str, set[str]] = {}
@@ -2638,20 +2658,22 @@ def owner_sentence(view: Mapping[str, Any]) -> str | None:
     if view.get("state") == "absent":
         return ("Pages with an inherited sensitivity class are withheld from connectors until the store derives "
                 "which items inherit one; a store-mode migration or restart starts it.")
+    removals = view.get("removals_waiting") or []
+    blockers = sorted({path for entry in removals for path in entry["waits_for"]})
+    settle = f"for {', '.join(blockers[:3])}{' and more' if len(blockers) > 3 else ''} to settle" if blockers else None
     if view["state"] == "unsettled":
-        return f"Connectors cannot read pages yet because {view['reason']}; they can again once it finishes."
+        # A removal past the read bound unsettles the whole vault; the pages that hold it are what the owner can fix.
+        held = f" Removed items wait {settle}." if settle else ""
+        return f"Connectors cannot read pages yet because {view['reason']}; they can again once it finishes.{held}"
     waiting, rows = view["waiting_for_indexing"], view["rows_waiting"]
     unreadable = view["unreadable_labels"] + view["inheriting_unreadable"]
-    removals = view.get("removals_waiting") or []
     if not waiting and not rows and not unreadable and not removals:
         return None
     causes = []
     if waiting:
         causes.append(f"{waiting} {'item depends' if waiting == 1 else 'items depend'} on pending indexing")
     if removals:
-        blockers = sorted({path for entry in removals for path in entry["waits_for"]})
-        named = f"for {', '.join(blockers[:3])}{' and more' if len(blockers) > 3 else ''} to settle" if blockers \
-            else f"because {view['removals_reason']}"
+        named = settle or f"because {view['removals_reason']}"
         causes.append(f"{len(removals)} removed {'item waits' if len(removals) == 1 else 'items wait'} {named}")
     if rows:
         causes.append(f"{rows} {'row awaits' if rows == 1 else 'rows await'} a class check")

@@ -404,6 +404,12 @@ def queued(conn: Connection, besides: Iterable[str] = ()) -> bool:
     return bool(rows)
 
 
+def queued_paths(conn: Connection, limit: int) -> list[str]:
+    """At most ``limit`` paths that wait in the queue, due or waiting for their retry, in path order."""
+    rows = _queue_rows(conn, "SELECT path FROM store_derivation_queue ORDER BY path LIMIT ?", (limit,))
+    return [path for (path,) in rows or ()]
+
+
 def pending_paths(conn: Connection, paths: list[str]) -> set[str]:
     """Which of ``paths`` still have an intent, failed or not."""
     found: set[str] = set()

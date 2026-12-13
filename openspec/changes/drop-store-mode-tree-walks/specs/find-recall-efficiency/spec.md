@@ -31,9 +31,9 @@ A corpus read is a read through `corpus_paths` or `corpus_sources`, or one of th
 - **WHEN** a corpus read has filled the cache and a caller of `walk_vault_md` that is not a corpus read walks the same store-mode vault
 - **THEN** that caller lists every folder as today and yields the page files
 
-### Requirement: Only the serving process takes the listing cache
+### Requirement: Only a server process takes the listing cache
 
-Only the serving process SHALL hand the listing cache to a corpus read. A corpus read in a CLI process SHALL take no cache and SHALL list every folder as today.
+Only a long-lived server process on the vault, the HTTP serving runtime or a stdio server, SHALL hand the listing cache to a corpus read. Each server process SHALL hold its own cache. A corpus read in a CLI process SHALL take no cache and SHALL list every folder as today.
 
 #### Scenario: A CLI find walks as today
 
@@ -53,11 +53,11 @@ A cached listing SHALL be stale when the folder's device, inode, modification ti
 
 ### Requirement: A cached corpus listing is stale when the ownership configuration changes
 
-A cached corpus listing SHALL be stale when the ownership configuration that the read classifies by, the layout that the serving process has bound, differs from the one that it was filled under: the bound layout with its unmanaged names, the managed root's name, the collection profiles or the reserved registry.
+A cached corpus listing SHALL be stale when the ownership configuration that the read classifies by, the layout that the server process has bound, differs from the one that it was filled under: the bound layout with its unmanaged names, the managed root's name, the collection profiles or the reserved registry.
 
 #### Scenario: A layout edit makes every corpus listing stale
 
-- **WHEN** a person adds a top-level folder or a top-level file to `unmanaged` in the vault layout record, no listed folder's time moves, and the serving process rebinds the layout
+- **WHEN** a person adds a top-level folder or a top-level file to `unmanaged` in the vault layout record, no listed folder's time moves, and the server process rebinds the layout
 - **THEN** the next corpus read lists the owned folders again and judges each entry by the new layout
 - **AND** its results equal today's walk
 
@@ -111,7 +111,7 @@ A store-mode corpus read SHALL reach a folder only from its parent's entries, ju
 
 ### Requirement: The cache's memory is bounded
 
-The listing cache SHALL live in the serving process. Each vault's corpus listings SHALL hold at most a configured number of folders and kept entries. At the cap the cache SHALL admit no new folder and SHALL NOT evict a folder within the vault; a folder that it does not hold SHALL be listed at every read. The cache SHALL hold the listings of at most a fixed number of vaults per process and evict the least recently used vault whole.
+Each vault's corpus listings SHALL hold at most `EVERMATTER_LISTING_CACHE_MAX_ENTRIES` folders and kept entries, 50,000 by default. At the cap the cache SHALL admit no new folder and SHALL NOT evict a folder within the vault; a folder that it does not hold SHALL be listed at every read. The cache SHALL hold the corpus listings of at most eight vaults per process, keyed by vault alone, and evict the least recently used vault whole.
 
 #### Scenario: The cap costs listings, not a wrong answer
 
@@ -121,7 +121,7 @@ The listing cache SHALL live in the serving process. Each vault's corpus listing
 
 ### Requirement: Without the cache a corpus read walks as today
 
-When the listing cache is not on for the vault, or the rollback setting turns it off, a store-mode corpus read SHALL list every folder as it does today. A file-mode corpus read SHALL walk as it does today.
+When the listing cache is not on for the vault, its lease has lapsed, or the rollback setting `EVERMATTER_DISABLE_LISTING_CACHE` turns it off, a store-mode corpus read SHALL list every folder as it does today. A file-mode corpus read SHALL walk as it does today.
 
 #### Scenario: The rollback setting restores the walk
 

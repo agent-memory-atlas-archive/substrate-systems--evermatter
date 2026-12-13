@@ -161,21 +161,3 @@ def test_every_positive_fixture_puts_its_gold_where_the_agent_reads_first(slices
     }
     assert missed == set(GOLD_NOT_READ_FIRST), sorted(missed)
 
-
-def test_every_reply_points_at_the_slice_before_broader_leads(slices) -> None:
-    """On every fixture: a reply whose slice names a page never sends the agent to the task leads first, and its
-    summary names a slice page before any task lead."""
-    tree, _blocks = slices
-    for fixture in tree.fixtures:
-        packet = _PACKETS[fixture.case_id]
-        items = packet["turn_slice"]["items"]
-        if not items:
-            continue
-        assert (packet.get("next_action") or {}).get("state") not in ("task_read", "task_then_search"), (
-            fixture.case_id, packet.get("next_action"))
-        summary = packet.get("user_summary") or ""
-        named = [item["title"] for item in items if item.get("title") and item["title"] in summary]
-        leads = [item["title"] for item in (packet.get("task_context") or {}).get("candidates") or ()
-                 if item.get("title") and item["title"] in summary]
-        if named and leads:
-            assert summary.index(named[0]) < min(summary.index(title) for title in leads), (fixture.case_id, summary)

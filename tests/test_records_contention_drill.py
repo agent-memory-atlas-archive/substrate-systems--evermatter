@@ -11,6 +11,13 @@ Two arms alternate, with readers and without, so that readers' cost to a save sh
 An idle cell reads the same bars with no job and no saves. The test reports measurements; it asserts none,
 so a bar that a stage has not reached yet reads as its "before". Dispatched through
 `.github/workflows/store-load-drill.yml`.
+
+A create cell runs the contended load with readers and makes one routine create of a new collection with its
+first row (OpenSpec publish-collection-creates-off-boundary, task 5.1). The load goes on until the store serves
+the new collection. The cell reports the create's answer and request time, each replica copy against the deadline
+that the code gave it, the write-ahead log's growth and the saves that committed during each copy, and the longest
+holds of the vault boundary against the mutation timeout. The workflow runs the same module on the merge base
+with main, where the create publishes under the boundary: that run is the "before".
 """
 
 from __future__ import annotations
@@ -22,20 +29,32 @@ import random
 import statistics
 import threading
 import time
+import uuid
 from collections import Counter
+from contextlib import ExitStack, closing, nullcontext
 from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
 import pytest
 from test_collection_store_importer import ndjson, write_source
-from test_collection_store_service import CID, MAPPING, OWNER, SOURCE, call, imported, runtime
+from test_collection_store_service import (
+    CID,
+    MAPPING,
+    OWNER,
+    SOURCE,
+    call,
+    imported,
+    runtime,
+    store_meta,
+)
 from test_collection_store_service import service as service  # noqa: F401  (the pytest fixture)
 from test_records_read_routes_agree import LINKED, a_collection_with_a_link
 from test_records_reads_last_commit import a_collection_with_title_lookup
 
-from evermatter import access, call_spans
+from evermatter import access, call_spans, mutation_lock, writer_lease
 from evermatter.cli_ops import OpError
+from evermatter.collection_store import admission, authority, connection, replica, snapshot
 from evermatter.collection_store.connection import CollectionStoreError
 from evermatter.governance.principal import ClientBinding, RequestPrincipal, request_scope
 
@@ -43,6 +62,15 @@ pytestmark = pytest.mark.skipif(not os.environ.get("EVERMATTER_RECORDS_DRILL_REP
 
 RESTRICTED = RequestPrincipal(audience_id="drill-restricted-caller", surface="mcp")
 NOT_MEASURED = {"status": "not_measured"}
+#: A routine create's own check of the acknowledged head, read before the service fixture replaces it: the fixture
+#: makes it wait for the renewal so that a test reads one answer, and the drill measures the answer that the service
+#: gives. Main's code before the change has no such check, so this is None there.
+CONFIRM_PENDING_CREATE = getattr(admission, "confirm_pending_create", None)
+#: How often the create cell samples the write-ahead log and polls for the new collection.
+SAMPLE_SECONDS = 0.1
+#: The pause before the create cell sends its create again after a refusal that committed nothing and asks for a
+#: retry, as an agent does.
+RETRY_SECONDS = 1.0
 
 
 def setting(name, default):
@@ -106,10 +134,248 @@ def outcome(error):
     return type(error).__name__
 
 
+def routed(root):
+    """The collections that the vault's marker routes to the store. Main's tests lack the service tests' helper."""
+    return {entry["collection_id"] for entry in json.loads(authority.read_marker(root))["collections"]}
+
+
+class CreateProbe:
+    """One routine create of a new collection with its first row, made while a cell's load runs, and what it cost.
+
+    It times each replica publication against the deadline that the code passed it, and the snapshot copy inside
+    it. `publish_replica` holds the vault boundary throughout; `publish_replica_concurrently` copies outside it.
+    It samples the store's write-ahead log and times each outer hold of the vault boundary.
+    """
+
+    def __init__(self, cell, title, wait_seconds):
+        self.cell, self.title, self.wait_seconds = cell, title, wait_seconds
+        self.lock = threading.Lock()
+        self.local = threading.local()
+        self.publications, self.holds, self.wal = [], [], []
+        self.boundary = cell.manager._mutation_coordinator_for(cell.root)
+        self.wal_path = Path(f"{connection.store_path(cell.root)}-wal")
+        self.request_ids = []  # one per attempt: a refused attempt committed nothing, so a resend is a new call
+        self.refusals = Counter()  # the attempts refused before a commit, by code
+        self.first_attempt_at = self.started_at = self.answered_at = self.served_at = self.waited_until = None
+        self.reply = self.error = self.collection_id = None
+        self.first_rows = None
+
+    def patches(self):
+        stack = ExitStack()
+        for module, name, wrap in (
+            (replica, "publish_replica", self.timed_publication("publish_replica")),
+            (replica, "publish_replica_concurrently", self.timed_publication("publish_replica_concurrently")),
+            (snapshot, "_collection_fill", self.timed_fill),
+            (mutation_lock, "_record_timing", self.timed_hold),
+        ):
+            stack.enter_context(mock.patch.object(module, name, wrap(getattr(module, name))))
+        if CONFIRM_PENDING_CREATE is not None:
+            stack.enter_context(mock.patch.object(admission, "confirm_pending_create", CONFIRM_PENDING_CREATE))
+        return stack
+
+    def timed_publication(self, function):
+        def wrap(publish):
+            def timed(*args, deadline, **kwargs):
+                started = time.monotonic()
+                record = {"function": function, "thread": threading.current_thread().name, "started_at": started,
+                          "ceiling_seconds": deadline - started, "fills": []}
+                with self.lock:
+                    self.publications.append(record)
+                self.local.publication = record
+                try:
+                    result = publish(*args, deadline=deadline, **kwargs)
+                except BaseException as error:
+                    record["outcome"] = outcome(error)
+                    raise
+                finally:
+                    record["finished_at"] = time.monotonic()
+                    self.local.publication = None
+                record.update(outcome=result.status, commit_seq=result.commit_seq,
+                              stopped=getattr(result, "stopped", None))
+                return result
+            return timed
+        return wrap
+
+    def timed_fill(self, fill_for):
+        def timed_fill_for(source_path):
+            fill, publication = fill_for(source_path), getattr(self.local, "publication", None)
+
+            def timed(destination, check, paced_check):
+                record = {"started_at": time.monotonic(), "wal_bytes_at_start": self.wal_bytes()}
+                if publication is not None:
+                    publication["fills"].append(record)
+                try:
+                    return fill(destination, check, paced_check)
+                except BaseException as error:
+                    record["stopped_by"] = outcome(error)
+                    raise
+                finally:
+                    record["finished_at"], record["wal_bytes_at_end"] = time.monotonic(), self.wal_bytes()
+            return timed
+        return timed_fill_for
+
+    def timed_hold(self, record_timing):
+        def timed(coordinator, timing):
+            if coordinator.lock_path == self.boundary.lock_path:
+                # The store thread runs a request's work in the caller's context, so this names the request
+                # on any thread. The create's step identity extends the call's own.
+                request = writer_lease.active_mutation_request_id()
+                with self.lock:
+                    self.holds.append({
+                        "released_at": time.monotonic(), "ms": timing["hold_ms"], "operation": timing["operation"],
+                        "holder_kind": timing["holder_kind"], "thread": threading.current_thread().name,
+                        "this_create": request is not None and any(map(request.startswith, self.request_ids)),
+                    })
+            return record_timing(coordinator, timing)
+        return timed
+
+    def wal_bytes(self):
+        try:
+            return self.wal_path.stat().st_size
+        except FileNotFoundError:
+            return None
+
+    def sample(self, stop):
+        """Sample the log's size and the frames that a snapshot kept the store thread from copying."""
+        while not stop.wait(SAMPLE_SECONDS):
+            with self.lock:
+                self.wal.append((time.monotonic(), self.wal_bytes(), self.cell.server._wal_pending))
+
+    def store_rows(self, sql, *parameters):
+        with closing(connection.open_reader(connection.store_path(self.cell.root))) as reader:
+            return reader.execute(sql, parameters).fetchall()
+
+    def served(self):
+        return self.collection_id in routed(self.cell.root) and authority.PENDING_CREATE not in store_meta(self.cell.root)
+
+    def run(self, stop):
+        stop.wait(self.cell.seconds / 4)  # the readers, the saver and the job run first
+        before = {row[0] for row in self.store_rows("SELECT collection_id FROM collections")}
+        self.first_attempt_at = time.monotonic()
+        while True:
+            self.request_ids.append(str(uuid.uuid4()))
+            self.started_at, self.reply, self.error = time.monotonic(), None, None
+            try:
+                self.reply = call(self.cell.root, "record_memory", action="append", collection=self.title,
+                                  item={"title": "First row", "count": 1}, why="drill create",
+                                  new_collection={"natural_key": ["title"]}, mutation_request_id=self.request_ids[-1])
+            except Exception as error:  # noqa: BLE001 - every outcome is a measurement
+                self.error = error
+            self.answered_at = time.monotonic()
+            details = getattr(self.error, "details", None) or {}
+            if not (details.get("committed") is False and details.get("status") == "retryable") or (
+                    self.answered_at - self.first_attempt_at >= self.wait_seconds):
+                break
+            self.refusals[outcome(self.error)] += 1
+            time.sleep(RETRY_SECONDS)
+        made = {row[0] for row in self.store_rows("SELECT collection_id FROM collections")} - before
+        self.collection_id = next(iter(made), None)
+        self.waited_until = self.answered_at
+        if self.collection_id is None:
+            return  # refused before its commit: no collection waits to be served
+        while self.waited_until - self.answered_at < self.wait_seconds:
+            if self.served():
+                self.served_at = self.waited_until
+                break
+            time.sleep(SAMPLE_SECONDS)
+            self.waited_until = time.monotonic()
+        self.first_rows = self.store_rows(
+            "SELECT COUNT(*) FROM items WHERE collection_id = ?", self.collection_id)[0][0]
+
+    def copy_summary(self, fill, saves):
+        """One snapshot copy: its lifetime, the log's growth meanwhile and the saves that committed inside it."""
+        start, end = fill["started_at"], fill.get("finished_at")
+        if end is None:
+            return {"status": "still_running"}
+        with self.lock:
+            samples = [sample for sample in self.wal if start <= sample[0] <= end]
+        sizes = [size for _, size, _ in samples if size is not None] + [
+            size for size in (fill["wal_bytes_at_start"], fill["wal_bytes_at_end"]) if size is not None]
+        growth = (max(sizes) - fill["wal_bytes_at_start"]
+                  if sizes and fill["wal_bytes_at_start"] is not None else None)
+        return {
+            "snapshot_seconds": end - start, "stopped_by": fill.get("stopped_by"),
+            "wal_bytes_at_start": fill["wal_bytes_at_start"], "wal_bytes_peak": max(sizes, default=None),
+            "wal_growth_bytes": growth,
+            "wal_growth_bytes_per_second": growth / (end - start) if growth is not None and end > start else None,
+            # Sampled every SAMPLE_SECONDS, so a copy shorter than that may show none.
+            "wal_frames_held_peak": max((frames for _, _, frames in samples), default=None),
+            "saves_started_and_committed_inside": sum(
+                save["outcome"] == "committed" and start <= save["started_at"] and save["finished_at"] <= end
+                for save in saves),
+        }
+
+    def publication_summary(self, record, create_seq, saves):
+        """One publication: its time against the deadline that the code gave it, and the copies it made."""
+        seconds = record["finished_at"] - record["started_at"] if "finished_at" in record else None
+        ceiling = record["ceiling_seconds"]
+        return {
+            "function": record["function"], "thread": record["thread"],
+            "started_after_request_seconds": record["started_at"] - self.started_at,
+            "seconds": seconds, "ceiling_seconds": ceiling,
+            "share_of_ceiling": seconds / ceiling if seconds is not None and ceiling > 0 else None,
+            "outcome": record.get("outcome"), "stopped": record.get("stopped"),
+            "covers_create": (None if record.get("commit_seq") is None or create_seq is None
+                              else record["commit_seq"] >= create_seq),
+            "snapshot_copies": [self.copy_summary(fill, saves) for fill in record["fills"]],
+        }
+
+    def summary(self, saves):
+        if self.started_at is None:
+            return {"status": "not_started"}
+        start, end = self.first_attempt_at, self.served_at or self.waited_until
+        create_seq = None
+        if self.collection_id is not None:
+            found = self.store_rows("SELECT t.commit_seq FROM collections c JOIN txns t ON t.txn_id = c.created_txn "
+                                    "WHERE c.collection_id = ?", self.collection_id)
+            create_seq = found[0][0] if found else None
+        with self.lock:
+            publications = [dict(record) for record in self.publications
+                            if record["started_at"] <= end and record.get("finished_at", end) >= start]
+            holds = [hold for hold in self.holds
+                     if hold["released_at"] >= start and hold["released_at"] - hold["ms"] / 1000 <= end]
+        # A publication that copies nothing (another one runs, or the replica is current) only adds noise.
+        copies = [record for record in publications if record["fills"] or record["function"] == "publish_replica"]
+        timeout = self.cell.manager._mutation_timeout_seconds
+        reply = self.reply or {}
+        return {
+            "request_id": self.request_ids[-1],
+            # The last attempt's own time; the refused attempts before it and their codes follow.
+            "request_ms": (self.answered_at - self.started_at) * 1000,
+            "attempts_refused_before_commit": dict(self.refusals),
+            "seconds_from_first_attempt_to_answer": self.answered_at - start,
+            # "confirmed" when the call returned; otherwise the code it raised, such as the uncertain acknowledgement.
+            "answer": "confirmed" if self.error is None else outcome(self.error),
+            "answer_message": None if self.error is None else str(self.error)[:240],
+            "reply_outcome": reply.get("outcome"),
+            "created_collection_status": (reply.get("created_collection") or {}).get("status"),
+            "collection_committed": self.collection_id is not None,
+            "first_rows_stored": self.first_rows,
+            "served": self.served_at is not None,
+            "served_seconds_after_answer": None if self.served_at is None else self.served_at - self.answered_at,
+            "wait_limit_seconds": self.wait_seconds,
+            "named_copy_ceiling_seconds": getattr(runtime, "PUBLISH_CEILING_SECONDS", None),
+            "copies": [self.publication_summary(record, create_seq, saves) for record in copies],
+            "publication_attempts_without_copy": len(publications) - len(copies),
+            "saves_committed_during_create": sum(save["outcome"] == "committed" and start <= save["finished_at"] <= end
+                                                 for save in saves),
+            "mutation_timeout_seconds": timeout,
+            "longest_hold_of_this_create_ms": max((hold["ms"] for hold in holds if hold["this_create"]), default=None),
+            "longest_hold_ms": max((hold["ms"] for hold in holds), default=None),
+            "holds_at_or_over_mutation_timeout": sum(hold["ms"] >= timeout * 1000 for hold in holds),
+            "longest_holds": [{
+                "ms": hold["ms"], "operation": hold["operation"], "holder_kind": hold["holder_kind"],
+                "thread": hold["thread"], "this_create": hold["this_create"],
+                "after_answer": hold["released_at"] - hold["ms"] / 1000 >= self.answered_at,
+            } for hold in sorted(holds, key=lambda hold: hold["ms"], reverse=True)[:5]],
+        }
+
+
 class Cell:
     """One timed cell: the clients, the saver and the maintenance job, and what each recorded."""
 
-    def __init__(self, service, rows, *, contended, readers, seconds, clients, saves_per_second):
+    def __init__(self, service, rows, *, contended, readers, seconds, clients, saves_per_second, create=None,
+                 create_wait_seconds=0.0):
         self.root, self.server = service.root, runtime._server(service.root)
         self.manager = service.manager
         self.rows, self.contended, self.readers = rows, contended, readers
@@ -121,6 +387,7 @@ class Cell:
         self.wal_frames_held = 0  # the most frames that a snapshot kept the store thread from copying
         self.coordinator_gets = []  # seconds each passive coordinator read held the one slot that they share
         self.refusal_examples = {}  # the first message of each refusal code, so a count can be read as a cause
+        self.probe = None if create is None else CreateProbe(self, create, create_wait_seconds)
 
     def queries(self, principal):
         """The reads one client rotates through, by kind."""
@@ -196,8 +463,8 @@ class Cell:
                 code = outcome(error)
             finished = time.monotonic()
             with self.lock:
-                self.saves.append({"ms": (finished - started) * 1000, "outcome": code, "finished_at": finished,
-                                   "collection": LINKED})
+                self.saves.append({"ms": (finished - started) * 1000, "outcome": code, "started_at": started,
+                                   "finished_at": finished, "collection": LINKED})
                 self.wal_frames_held = max(self.wal_frames_held, self.server._wal_pending)
             next_at += interval
             self.stop.wait(max(0.0, next_at - time.monotonic()))
@@ -237,7 +504,7 @@ class Cell:
         return mock.patch.object(writer_lease.LeaseCoordinatorClient, "_read_json", timed)
 
     def run(self):
-        with self.timed_coordinator_reads():
+        with self.timed_coordinator_reads(), (nullcontext() if self.probe is None else self.probe.patches()):
             self._run()
 
     def _run(self):
@@ -252,17 +519,24 @@ class Cell:
         threads = [threading.Thread(target=self.client, args=(principal,)) for principal in principals]
         if self.contended:
             threads += [threading.Thread(target=self.saver), threading.Thread(target=self.job)]
+        creator = None
+        if self.probe is not None:
+            creator = threading.Thread(target=self.probe.run, args=(self.stop,))
+            threads += [creator, threading.Thread(target=self.probe.sample, args=(self.stop,))]
         self.started_at = time.monotonic()
         for thread in threads:
             thread.start()
         try:
             self.stop.wait(self.seconds / 2)
-            if self.contended:
+            if self.contended and self.probe is None:
                 # A policy change lands mid-cell: an Access exclusion that names nothing the reads touch.
                 # Mark the change first, so no read counted before it can have seen the exclusion.
                 self.policy_changed_at = time.monotonic()
                 access.access_config_path(self.root).write_text("excluded: ['Unrelated/**']\n", encoding="utf-8")
             self.stop.wait(self.seconds / 2)
+            if creator is not None:
+                # The load goes on until the store serves the new collection, so its copy and cutover run under it.
+                creator.join()
         finally:
             self.stopped_at = time.monotonic()
             self.stop.set()
@@ -309,7 +583,7 @@ class Cell:
                 [read for read in self.reads if read["after_policy_change"]])
         exits = Counter(exit for read in self.reads if read["route"] == "queue" for exit in read["exits"] or ["none"])
         return {
-            "rows": self.rows, "cell": "contended" if self.contended else "idle",
+            "rows": self.rows, "cell": "create" if self.probe else "contended" if self.contended else "idle",
             "arm": "readers" if self.readers else "no readers", "seconds": self.seconds,
             "reads": len(self.reads), "reads_by_outcome": dict(Counter(read["outcome"] for read in self.reads)),
             # The refusal-code bar includes every observed route.
@@ -360,6 +634,7 @@ class Cell:
                                         if self.coordinator_gets else None),
             "coordinator_gets_per_read": len(self.coordinator_gets) / len(self.reads) if self.reads else None,
             "sourced_append_refusals": {**NOT_MEASURED, "reason": "the cell saves no sourced append"},
+            **({} if self.probe is None else {"create": self.probe.summary(self.saves)}),
         }
 
 
@@ -421,6 +696,13 @@ def test_records_contention_drill(service, monkeypatch, tmp_path):  # noqa: F811
             idle = Cell(service, rows, contended=False, readers=True, **options)
             idle.run()
             report["cells"].append(idle.summary())
+        # Last, so the cells above stay comparable with runs from before this cell existed.
+        for number in range(repeats):
+            cell = Cell(service, rows, contended=True, readers=True, create=f"Drill create {rows} {number + 1}",
+                        # The drill's own bound on the wait for the new collection, not the code's copy ceiling.
+                        create_wait_seconds=setting("CREATE_WAIT_SECONDS", 600.0), **options)
+            cell.run()
+            report["cells"].append(cell.summary())
         report_path.write_text(json.dumps(report, indent=2, default=str))
     assert report["cells"], "the drill measured nothing"
     # Publishing the final large replica is cleanup. A larger mutation allowance would also change the timed job.

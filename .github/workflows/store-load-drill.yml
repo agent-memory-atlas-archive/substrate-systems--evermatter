@@ -18,8 +18,11 @@
 #
 # The second job is the Records contention drill: a Records collection at 5,000 and 100,000 rows read by eight
 # clients, one of them restricted, while a synthetic maintenance job holds the store thread and saves arrive at
-# the vault rate. It reports each measurement and asserts none. A dispatch on main records the "after" of S1 and
-# the "before" of the later stages of openspec/changes/serve-records-reads-from-the-last-commit (task 1.6).
+# the vault rate. Its create cells make a routine create of a new collection with its first row under that load
+# (openspec/changes/publish-collection-creates-off-boundary, task 5.1). It reports each measurement and asserts
+# none. A dispatch on main records the "after" of S1 and the "before" of the later stages of
+# openspec/changes/serve-records-reads-from-the-last-commit (task 1.6). A dispatch on a branch also runs this
+# branch's drill module on the merge base with main, on the same runner, and uploads that report as the "before".
 name: Store load drill
 
 on:
@@ -170,6 +173,7 @@ jobs:
     name: Records contention drill
     needs: repeats
     runs-on: ubuntu-24.04
+    # Each of the two drill runs gets 110 minutes; the rest covers setup, the base worktree and uploads.
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
@@ -180,8 +184,8 @@ jobs:
         with:
           enable-cache: true
           prune-cache: true
-      - name: Run the contended and idle Records cells
-        timeout-minutes: 230
+      - name: Run the contended, idle and create Records cells
+        timeout-minutes: 110
         env:
           EVERMATTER_DISABLE_CLIP: "1"
           EVERMATTER_DISABLE_EMBEDDINGS: "1"
@@ -193,13 +197,46 @@ jobs:
           EVERMATTER_RECORDS_DRILL_REPORT: ${{ runner.temp }}/records-contention-drill.json
         run: >-
           uv run --frozen --python 3.13 python -m pytest tests/test_records_contention_drill.py
-          -p no:randomly -q -rP --timeout 13800
+          -p no:randomly -q -rP --timeout 6600
+      - name: Add a worktree of the merge base with main
+        # Also after a failed branch run, so the base still measures; never after a cancel.
+        if: ${{ !cancelled() && github.ref != 'refs/heads/main' }}
+        # The base runs this branch's drill module on main's code, so both runs measure each cell the same way.
+        run: |
+          git worktree add --detach "${{ runner.temp }}/base" "$(git merge-base HEAD origin/main)"
+          cp tests/test_records_contention_drill.py "${{ runner.temp }}/base/tests/"
+      - name: Run the same cells on the merge base
+        # Also after a failed branch run, so the base still measures; never after a cancel.
+        if: ${{ !cancelled() && github.ref != 'refs/heads/main' }}
+        timeout-minutes: 110
+        # Main's code and lockfile with this branch's drill module (copied in the step above).
+        working-directory: ${{ runner.temp }}/base
+        env:
+          EVERMATTER_DISABLE_CLIP: "1"
+          EVERMATTER_DISABLE_EMBEDDINGS: "1"
+          EVERMATTER_DISABLE_MEDIA_EXTRACTION: "1"
+          PYTHONDONTWRITEBYTECODE: "1"
+          EVERMATTER_RECORDS_DRILL_ROWS: "5000,100000"
+          EVERMATTER_RECORDS_DRILL_SECONDS: "60"
+          EVERMATTER_RECORDS_DRILL_REPEATS: ${{ inputs.repeats }}
+          EVERMATTER_RECORDS_DRILL_REPORT: ${{ runner.temp }}/records-contention-drill-base.json
+        run: >-
+          uv run --frozen --python 3.13 python -m pytest tests/test_records_contention_drill.py
+          -p no:randomly -q -rP --timeout 6600
       - name: Upload the report
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: records-contention-drill
           path: ${{ runner.temp }}/records-contention-drill.json
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Upload the merge base report
+        if: always() && github.ref != 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: records-contention-drill-base
+          path: ${{ runner.temp }}/records-contention-drill-base.json
           if-no-files-found: warn
           retention-days: 7
 

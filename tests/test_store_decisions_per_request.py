@@ -176,12 +176,10 @@ def _refs(packet: dict) -> list[str]:
     return [item["ref"] for item in packet["turn_slice"]["items"]]
 
 
-#: Store requests per command, the same at every page count. An activation now offers the store's collections, and
-#: the components that decide them ask once each, except where a component decides pages an earlier one announced.
-#: A policy that withholds the store's pages leaves the map's one batched decision. Sharing one decision among the
-#: components is the store's own follow-up; until then, more requests here mean a new component or a per-page one.
-# A resolved turn reads the store's pages once for its context; the skills listing adds no read of its own
-# unless it overflows and needs turn items, which these seeded vaults never do.
+#: Store requests per command, the same at every page count. An activation offers the store's collections. The
+#: skills listing compiles before the turn stages, so its store decision is the first one and later components
+#: reuse it where they decide the same pages. A policy that withholds the store's pages leaves the map's one
+#: batched decision. More requests here mean a new component or a per-page one.
 STORE_REQUESTS = {
     "owner": {"unresolved turn": 2, "phrase turn": 2, "title turn": 2, "follow-up": 2, "ask_memory": 2},
     "owner_with_policy": {"unresolved turn": 2, "phrase turn": 2, "title turn": 2, "follow-up": 2, "ask_memory": 2},

@@ -346,8 +346,12 @@ def test_an_untopical_recall_carries_the_agenda_after_positions_and_before_the_m
     assert packet["budget"]["used_chars"] <= packet["budget"]["limit_chars"]
 
 
-def test_recall_keeps_dated_rows_when_the_checked_plan_names_do_not_fit(vault):
+@pytest.mark.parametrize("plans_have_dates", [True, False])
+def test_recall_keeps_dated_rows_when_plan_names_do_not_fit(vault, plans_have_dates):
+    """Checked plans list their names; plans that declare no dates list theirs as unchecked. Either list could crowd
+    out the day's commitments, so each collapses to its count before a dated row goes."""
     root, writer = vault
+    manifest = dated_plan() if plans_have_dates else plan_text("planning")
     for number, name in enumerate(
         (
             "Library volunteer rota and the spring collection inventory",
@@ -359,7 +363,7 @@ def test_recall_keeps_dated_rows_when_the_checked_plan_names_do_not_fit(vault):
     ):
         writer.create_collection(
             plan_path("planning").replace("/Work/", f"/{name}/"),
-            dated_plan().replace(CID, key(number)).replace("title: Work\n", f"title: {name}\n"),
+            manifest.replace(CID, key(number)).replace("title: Work\n", f"title: {name}\n"),
             why="Add a dated plan",
             scaffold=False,
         )

@@ -20,7 +20,7 @@ Proof: a generated large image of incompressible noise and a flat one, tiled thr
 
 Split reason: it is the only task that mints a new key, so PR 1 must be released first.
 
-- [ ] 2.1 Mint derivative links for a region or a tile; serve them on `/download` with `503` and `Retry-After` for a busy slot.
+- [x] 2.1 Mint derivative links for a region or a tile; serve them on `/download` with `503` and `Retry-After` for a busy slot.
 - [ ] 2.2 Real-client check of one derivative link on a generated image, by the operator's manager after release.
 - [ ] 2.3 Record lineage through `derived_from` and `sources:` with `verified` or `declared` and the decoder identity. No save operation takes a derivative yet, so this task first names the operation and its argument in the design, then builds it.
 

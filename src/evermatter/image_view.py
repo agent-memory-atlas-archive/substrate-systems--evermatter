@@ -378,7 +378,8 @@ def features() -> dict:
         "client_class": client_class,
         "deliveries": f"The whole original downloads with {_download_call('<path>')}. Only when the original's tiles "
         "could, at worst, overflow one call does a tile reply say so in whole_original, with original_link when a "
-        "link can be made.",
+        "link can be made. Each region or tile view names box_link when a link can be made: an HTTPS link that a "
+        "person opens for an exact PNG of its source_box at scale 1, turned by its rotation.",
     }
 
 
@@ -487,6 +488,25 @@ def _region_decode_ceiling() -> int:
     from PIL import Image
 
     return Image.MAX_IMAGE_PIXELS or _BUDGET_BYTES // _PIXEL_BYTES
+
+
+def _cut_over(decode: tuple[int, int], region: Region | None, most: int | None) -> bool:
+    """Whether cutting `region` (None for the whole image) out of a decode of this size outgrows the budget.
+
+    A region or a tile is cut out of the decoded pixels before anything else copies them, so the decode may be
+    larger than a whole view could hold, up to Pillow's own bound on one decode (no warning below it). The cut is
+    counted from the region's fractions, which turning leaves alone; `most` caps it where the caller knows a
+    smaller cut, such as one tile.
+    """
+    width, height = decode
+    decoded = width * height
+    fractions = (1.0, 1.0) if region is None else (region.width, region.height)
+    # Whether the decode turns or not, the region spans these fractions of one side each: count the larger.
+    cut = max(math.ceil(fractions[0] * a + 1) * math.ceil(fractions[1] * b + 1)
+              for a, b in ((width, height), (height, width)))
+    if most is not None:
+        cut = min(cut, decoded, most)
+    return decoded > _region_decode_ceiling() or _view_bytes(decoded, cut) > _BUDGET_BYTES
 
 
 # What turns a stored image upright, by EXIF orientation: the table Pillow's `exif_transpose` uses.
@@ -836,20 +856,10 @@ def _render(
         if scaled and region is None:
             over = decoded > MAX_DECODE_PIXELS
         else:
-            # A region or a tile is cut out of the decoded pixels before anything else copies them, so the decode
-            # may be larger than a whole view could hold, up to Pillow's own bound on one decode (no warning below
-            # it). The cut is counted from the region's fractions, which turning leaves alone; at the original
-            # scale it is at most one tile, because a larger view is refused before any pixel loads.
-            ceiling = _region_decode_ceiling()
-            width, height = opened.size
-            fractions = (1.0, 1.0) if region is None else (region.width, region.height)
-            # Whether the decode turns or not, the region spans these fractions of one side each: count the larger.
-            cut = max(math.ceil(fractions[0] * a + 1) * math.ceil(fractions[1] * b + 1)
-                      for a, b in ((width, height), (height, width)))
-            if not scaled:
-                cut = min(cut, decoded, request.tile_side ** 2)
-            over = decoded > ceiling or _view_bytes(decoded, cut) > _BUDGET_BYTES
-            smaller_helps = smaller_helps or decoded <= ceiling  # a smaller region fits what whole could not
+            # At the original scale the cut is at most one tile, because a larger view is refused before any
+            # pixel loads.
+            over = _cut_over(opened.size, region, None if scaled else request.tile_side ** 2)
+            smaller_helps = smaller_helps or decoded <= _region_decode_ceiling()  # a smaller region fits
         if over:
             raise _TooLarge(smaller_helps=smaller_helps)
         orientation = opened.getexif().get(_ORIENTATION)
@@ -1392,6 +1402,13 @@ def _read_frame(output, path: str, request: ViewRequest) -> Rendered:
         raise _undecodable(path) from None
 
 
+def _decode_deadline(clock: Callable[[], float]) -> float:
+    """When a decode must end: the request's deadline, else the request budget from now, less the delivery's time."""
+    budget = request_budget.current()
+    deadline = budget.deadline if budget is not None else clock() + request_budget.budget_seconds()
+    return deadline - request_budget.DELIVERY_RESERVE_SECONDS
+
+
 def _decode_in_child(
     spool, store: Path, suffix: str, request: ViewRequest, path: str,
     # Test seams: no product caller passes them; tests inject the clock and the process starter.
@@ -1412,9 +1429,7 @@ def _decode_in_child(
     # limit enforces it; the scheduler sees the pod's request raised by the budget over the
     # admission fraction, not this number.
     memory_limit = config.budget_for(media_engines.IMAGES).vmdata_bytes
-    budget = request_budget.current()
-    deadline = (budget.deadline if budget is not None else clock() + request_budget.budget_seconds())
-    deadline -= request_budget.DELIVERY_RESERVE_SECONDS
+    deadline = _decode_deadline(clock)
     # A tile call stops encoding while one more tile and the answer still fit before the deadline.
     request = replace(request, stop_at=deadline - _IMAGE_RESERVE_SECONDS)
     # The request's own deadline bounds how long a second caller may wait for the decode slot.
@@ -1601,3 +1616,77 @@ def show(
                 rendered.grid,
             )
     return Shown(shown, [])
+
+
+def box_derivative(image: ShownImage, region: Region | None) -> dict | None:
+    """The grant keys of a link to an exact PNG of what one view shows, at scale 1 and turned as it was turned.
+
+    None for a view of the whole image, whose link is the original's own, and for a box that the fetch could not
+    cut within the memory budget, so no reply offers a link that is sure to fail. `region` is the call's.
+    """
+    part = image.part
+    if part.tile is not None:
+        derivative: dict = {"tile": {"side": image.grid.side, "col": part.tile[0], "row": part.tile[1]}}
+        cut, most = None, image.grid.side ** 2
+    elif region is not None:
+        derivative = {"region": [region.x, region.y, region.width, region.height]}
+        cut, most = region, None
+    else:
+        return None
+    # The fetch decodes at the original scale, whose size is the upright size in either orientation.
+    if _cut_over(image.original_pixels, cut, most):
+        return None
+    if image.rotation:
+        derivative["rotation"] = image.rotation
+    return derivative
+
+
+def derivative_request(derivative: dict) -> ViewRequest:
+    """The view that a derivative grant's checked keys name: one region or one tile, at the original scale.
+
+    It has no inline or per-call bound, because a person's browser receives it, not a model's context. A region
+    takes one cell as large as any side the decode accepts, so it is never split into tiles. ImageViewError when
+    the keys name no box, which no minter writes.
+    """
+    rotate = derivative.get("rotation") or 0
+    tile, region = derivative.get("tile"), derivative.get("region")
+    unbounded = {"inline_bytes": sys.maxsize, "call_bytes": sys.maxsize}
+    if tile is not None:
+        return ViewRequest(
+            side=None, rotate=rotate, tiles=((tile["col"], tile["row"]),), tile_side=tile["side"],
+            grid_side=tile["side"], **unbounded,
+        )
+    if region is not None:
+        return ViewRequest(
+            side=None, region=Region(*region), rotate=rotate, tile_side=_region_decode_ceiling(), **unbounded,
+        )
+    raise ImageViewError("DERIVATIVE_NO_BOX", "a derivative link names a region or a tile of the original")
+
+
+def render_derivative(held, descriptor: dict, request: ViewRequest) -> tuple[Part, str]:
+    """Decode a held original and cut the one box that `request` names: its PNG part, and the decoder that read it.
+
+    The bytes are read through the held handle, which refuses bytes read across a change. The decode waits for
+    the process-wide decode slot until the request's deadline, then refuses with IMAGE_TIMEOUT.
+    """
+    from . import reserved_paths
+
+    path = descriptor["path"]
+    _, _, suffix = _check_image_kind(held, descriptor, path)
+    deadline = _decode_deadline(time.monotonic)
+    data = reserved_paths.read_held(held, 0, held.size)
+    try:
+        if not _DECODE.acquire(timeout=max(0.0, deadline - time.monotonic())):
+            raise ImageViewError("IMAGE_TIMEOUT", "another image was still decoding; open the link again shortly")
+        try:
+            rendered = _render(io.BytesIO(data), suffix, request)
+        except Exception as error:
+            frame = render_failure(error)
+            if frame is None:
+                raise
+            raise _refusal(path, frame, request) from error
+        finally:
+            _DECODE.release()
+    finally:
+        del data
+    return rendered.parts[0], rendered.decoder

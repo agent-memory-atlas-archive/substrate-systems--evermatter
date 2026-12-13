@@ -81,7 +81,7 @@ The grant checker SHALL refuse a claim that holds `tile` with `region`, an image
 
 ### Requirement: Whole-file routes refuse derivative claims
 
-A route that serves whole files SHALL send no bytes for a claim that holds a derivative key.
+A whole-file response SHALL send no bytes for a claim that holds a derivative key.
 
 #### Scenario: A region claim on the native route
 
@@ -93,10 +93,10 @@ A route that serves whole files SHALL send no bytes for a claim that holds a der
 - **WHEN** a claim with a `tile` key reaches the native route
 - **THEN** no bytes are sent
 
-#### Scenario: A region claim on the HTTPS whole-file route
+#### Scenario: A region claim on the HTTPS route
 
-- **WHEN** a `region` claim reaches the whole-file HTTPS route
-- **THEN** no bytes are sent
+- **WHEN** a `region` claim reaches the HTTPS download route
+- **THEN** none of the whole original's bytes are sent: the response is the region's PNG or a refusal
 
 ### Requirement: Derivative links are exact
 
@@ -106,6 +106,11 @@ A derivative link SHALL serve the requested box as PNG at scale 1 with a `Repr-D
 
 - **WHEN** a person opens a derivative link
 - **THEN** the response is that box's PNG at scale 1 with `Repr-Digest`
+
+#### Scenario: A view names its box's link
+
+- **WHEN** an image view shows a region or a tile on a server that makes download links
+- **THEN** the view names a derivative link to that box, and a view of the whole image names none
 
 #### Scenario: Both download slots are busy
 

@@ -401,12 +401,23 @@ def _signed_artifact(signing_root: str, payload: dict, *, delivery: str, exp: in
 
 def mint_artifact(signing_root: str, principal, descriptor: dict, *,
                   deployment: str, delivery: str, ttl: int = DEFAULT_TTL,
-                  now: int | None = None) -> tuple[str, int]:
-    """Delegate one stored version under the issuing principal, never a path wildcard."""
+                  now: int | None = None, derivative: dict | None = None) -> tuple[str, int]:
+    """Delegate one stored version under the issuing principal, never a path wildcard.
+
+    `derivative` holds `DERIVATIVE_KEYS` values that limit the grant to a cut of the original. The checker's own
+    validation runs here and its normalised values are signed, so no grant is minted that the checker refuses.
+    """
     if delivery not in (ARTIFACT_HTTPS, ARTIFACT_NATIVE):
         raise ValueError("invalid artifact delivery audience")
     exp = int(time.time() if now is None else now) + ttl
     payload = {"principal": asdict(principal), "artifact": descriptor, "deployment": deployment}
+    if derivative:
+        # A derivative key never replaces a required key: that would sign another descriptor.
+        checked = (_derivative({**payload, **derivative}, delivery=delivery)
+                   if set(derivative) <= set(DERIVATIVE_KEYS) else None)
+        if not checked:
+            raise ValueError("invalid artifact derivative")
+        payload.update(checked)
     return _signed_artifact(signing_root, payload, delivery=delivery, exp=exp), exp
 
 

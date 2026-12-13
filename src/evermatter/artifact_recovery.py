@@ -9,7 +9,7 @@ import os
 import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import ExitStack, asynccontextmanager, contextmanager, nullcontext
 from contextvars import Context, ContextVar
 from dataclasses import dataclass
@@ -162,19 +162,29 @@ def _resolve(root: Path, selected: str) -> tuple[str, dict]:
 
 
 def _descriptor(path: str, metadata: dict, copied: reserved_paths.GenericFileCopy) -> dict:
+    """The descriptor of the held bytes: the recorded one, refused unless the held copy has that identity."""
+    descriptor = _recorded_descriptor(path, metadata)
+    if descriptor["sha256"] != copied.sha256 or descriptor["size"] != copied.size:
+        raise RecoveryUnavailable
+    return descriptor
+
+
+def _recorded_descriptor(path: str, metadata: dict) -> dict:
+    """The descriptor that the companion records for the original at `path`, read without its bytes."""
     from .client_artifacts import _MAX_CONTENT_TYPE_CHARS
 
+    sha256, size = metadata.get("binary_sha256"), metadata.get("binary_size")
+    if not originals.is_sha256(sha256) or type(size) is not int or size < 0:
+        raise RecoveryUnavailable
     binding = metadata.get("governance_companion")
     if isinstance(binding, dict):
         if (
             binding.get("artifact_path") != path
-            or binding.get("artifact_sha256") != copied.sha256
-            or binding.get("artifact_size") != copied.size
+            or binding.get("artifact_sha256") != sha256
+            or binding.get("artifact_size") != size
         ):
             raise RecoveryUnavailable
     elif metadata.get("data_file") != path and metadata.get("evidence_file") != path:
-        raise RecoveryUnavailable
-    if metadata.get("binary_sha256") != copied.sha256 or metadata.get("binary_size") != copied.size:
         raise RecoveryUnavailable
     name = metadata.get("original_filename")
     if (
@@ -195,8 +205,8 @@ def _descriptor(path: str, metadata: dict, copied: reserved_paths.GenericFileCop
         raise RecoveryUnavailable
     return {
         "path": path,
-        "sha256": copied.sha256,
-        "size": copied.size,
+        "sha256": sha256,
+        "size": size,
         "file_name": name,
         "mime_type": mime,
         "mime_type_source": source,
@@ -432,8 +442,8 @@ async def staged(root: Path, selected: str, who, **kwargs):
 def claim(root: Path, capability: str, *, delivery: str):
     """The descriptor, issuer and expiry of a whole-file grant; every route that calls this serves whole files.
 
-    A grant that names a region, rotation or tile asks for a derivative, which no route here serves: it is
-    refused before any byte is read, as an unknown grant is.
+    A grant that names a region, rotation or tile asks for a derivative, which only `pixel_claim`'s route
+    serves: this refuses it before any byte is read, as it refuses an unknown grant.
     """
     result = upload_tokens.artifact_claim(
         capability, signing_root(), deployment=deployment(root), delivery=delivery
@@ -444,6 +454,23 @@ def claim(root: Path, capability: str, *, delivery: str):
     if derivative:
         raise RecoveryUnavailable
     return tuple(claim)
+
+
+def pixel_claim(root: Path, capability: str):
+    """An HTTPS grant for a cut of an image's pixels: (descriptor, principal, expiry, derivative), else None.
+
+    None covers a whole-file grant, a grant that cuts something else and a refused grant alike; the caller then
+    reads the grant as a whole-file claim, which refuses every derivative.
+    """
+    result = upload_tokens.artifact_claim(
+        capability, signing_root(), deployment=deployment(root), delivery=upload_tokens.ARTIFACT_HTTPS
+    )
+    if result is None or not result[3]:
+        return None
+    # `cuts` is the table's closed attribute; "pixels" is the value its image keys declare.
+    if any(upload_tokens.DERIVATIVE_KEYS[name].cuts != "pixels" for name in result[3]):
+        return None
+    return result
 
 
 def native_principal(root: Path, uri: str, caller):
@@ -503,11 +530,8 @@ def describe(root: Path, selected: str, *, expected_sha256: str | None = None) -
         return descriptor
 
 
-def prepare(root: Path, selected: str, *, expected_sha256: str | None = None) -> dict:
-    root_key = signing_root()
-    if root_key is None:
-        raise ValueError("ORIGINAL_RECOVERY_UNAVAILABLE: private signing authority is unavailable")
-    who = delegated_principal()
+def _https_base() -> str | None:
+    """The deployment's HTTPS base URL for download links, or None when it has none."""
     base = os.environ.get("EVERMATTER_BASE_URL", "").strip().rstrip("/")
     url = urlsplit(base)
     https = (
@@ -518,6 +542,54 @@ def prepare(root: Path, selected: str, *, expected_sha256: str | None = None) ->
         and not url.query
         and not url.fragment
     )
+    return base if https else None
+
+
+def _link(base: str, token: str, expires: int) -> str:
+    # A short id the serving process resolves; the full grant only where none can.
+    link = download_links.shorten(token, expires) or token
+    return f"{base}/download?grant={quote(link, safe='')}"
+
+
+def box_links(root: Path, selected: str, original_sha256: str, derivatives: Sequence[dict]) -> list[str]:
+    """HTTPS links to exact PNG cuts of one readable original, one per `DERIVATIVE_KEYS` set, in order (design D1).
+
+    A link needs what the whole original's HTTPS link needs: the private signing authority and an HTTPS base URL.
+    The grants name the identity that the original's companion records, so this reads no byte of the original:
+    the caller has just shown that original, and the fetch verifies the held bytes against that identity before
+    it decodes. ValueError when this deployment mints no link or the record no longer names `original_sha256`.
+    """
+    root_key, base = signing_root(), _https_base()
+    if root_key is None or base is None:
+        raise ValueError("ORIGINAL_RECOVERY_UNAVAILABLE: this server mints no download links")
+    who = delegated_principal()
+    if not who.resolved:
+        raise RecoveryUnavailable
+    try:
+        path, metadata = _resolve(root, selected)
+    except (reserved_paths.ReservedPathLeafError, vault.VaultPathError, vault.FrontmatterError, OSError,
+            UnicodeError) as error:
+        raise RecoveryUnavailable from error
+    descriptor = _recorded_descriptor(path, metadata)
+    if descriptor["sha256"] != original_sha256:
+        raise RecoveryUnavailable
+    links = []
+    for derivative in derivatives:
+        token, expires = upload_tokens.mint_artifact(
+            root_key, who, descriptor, deployment=deployment(root), delivery=upload_tokens.ARTIFACT_HTTPS,
+            derivative=derivative,
+        )
+        links.append(_link(base, token, expires))
+    return links
+
+
+def prepare(root: Path, selected: str, *, expected_sha256: str | None = None) -> dict:
+    root_key = signing_root()
+    if root_key is None:
+        raise ValueError("ORIGINAL_RECOVERY_UNAVAILABLE: private signing authority is unavailable")
+    who = delegated_principal()
+    base = _https_base()
+    https = base is not None
     proofs: dict[str, reserved_paths.GenericFileCopy] = {}
     with stage(root, selected, who, expected_sha256=expected_sha256, byte_proofs=proofs) as (copied, descriptor):
         deliveries = {}
@@ -529,12 +601,7 @@ def prepare(root: Path, selected: str, *, expected_sha256: str | None = None) ->
                 deployment=deployment(root),
                 delivery=upload_tokens.ARTIFACT_HTTPS,
             )
-            # A short id the serving process resolves; the full grant only where none can.
-            link = download_links.shorten(token, expires) or token
-            deliveries["https"] = {
-                "url": f"{base}/download?grant={quote(link, safe='')}",
-                "expires_at": expires,
-            }
+            deliveries["https"] = {"url": _link(base, token, expires), "expires_at": expires}
         if who.surface == "mcp" and copied.size <= native_max_bytes():
             token, expires = upload_tokens.mint_artifact(
                 root_key,

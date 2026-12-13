@@ -12189,6 +12189,7 @@ def _show_images(
         raise ValueError(f"ORIGINAL_UNAVAILABLE: {selected[0] if len(selected) == 1 else 'an image'} cannot be shown; check the path, or retry if the server was busy") from error
     shown = result.images
     images = [_shown_image_entry(vault_root, item) for item in shown]
+    _link_boxes(vault_root, shown, images, image_view.resolve_region(region))
     cause = "ran out of request time" if result.not_shown_reason == "time" else "did not fit in this call"
     # A tile call names one image; the time can run out before its first tile, so name it from the request.
     shown_path = shown[0].path if shown else selected[0]
@@ -12288,6 +12289,28 @@ def _tile_left_out(item) -> dict:
     entry = {"tile": list(item.tile), "source_box": list(item.box)}
     entry["measured_wire_bytes" if item.measured else "bound_wire_bytes"] = item.wire_bytes
     return entry
+
+
+def _link_boxes(vault_root: Path, shown, images: list[dict], region) -> None:
+    """Add `box_link` to each region or tile view: a person opens it for an exact PNG of the view's box (D1).
+
+    A link is offered where the original's own link is: the server signs links and has an HTTPS address.
+    """
+    from . import artifact_recovery, image_view
+
+    by_original: dict[tuple[str, str], list[tuple[dict, dict]]] = {}
+    for item, entry in zip(shown, images, strict=True):
+        derivative = image_view.box_derivative(item, region)
+        if derivative is not None:
+            by_original.setdefault((item.path, item.original_sha256), []).append((entry, derivative))
+    # One record read per original, however many of its tiles the call showed.
+    for (path, sha256), views in by_original.items():
+        try:
+            links = artifact_recovery.box_links(vault_root, path, sha256, [derivative for _, derivative in views])
+        except ValueError:  # Includes RecoveryUnavailable: a refused or unsigned original gets no link.
+            continue
+        for (entry, _), link in zip(views, links, strict=True):
+            entry["box_link"] = link
 
 
 def _original_link(vault_root: Path, path: str) -> str | None:

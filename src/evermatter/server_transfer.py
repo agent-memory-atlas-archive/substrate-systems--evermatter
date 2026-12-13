@@ -1181,8 +1181,93 @@ class _HeldFileResponse(FileResponse):
         await send({"type": "http.response.body", "body": f"--{boundary}--".encode("latin-1"), "more_body": False})
 
 
+def _original_busy() -> JSONResponse:
+    return JSONResponse({"code": "ORIGINAL_BUSY", "reason": "other downloads are in progress; retry shortly"},
+                        status_code=503, headers={**_RECOVERY_HEADERS, "retry-after": "5"})
+
+
+def _derivative_headers(descriptor: dict, part, decoder: str, rotation: int, body: bytes) -> dict[str, str]:
+    """What a derivative response is of: its original, box, turn, scale and codecs, and the digest of its bytes."""
+    left, top, width, height = part.box
+    stem = Path(descriptor["file_name"]).stem
+    name = f"{stem} {left},{top} {width}x{height}" + (f" turned {rotation}" if rotation else "") + ".png"
+    identity = {
+        "x-exomem-original-sha256": descriptor["sha256"],
+        "x-exomem-source-box": f"{left},{top},{width},{height}",
+        "x-exomem-rotation": str(rotation),
+        "x-exomem-scale": f"{part.scale:g}",
+        "x-exomem-encoder": part.encoder,
+        "x-exomem-decoder": decoder,
+        "x-exomem-lossy": "true" if part.lossy else "false",
+    }
+    if part.lossy_reason:
+        identity["x-exomem-lossy-reason"] = part.lossy_reason
+    return {
+        **_RECOVERY_HEADERS,
+        # Codec names and reasons are ASCII today; a header must never fail on one that is not.
+        **{key: value.encode("ascii", "replace").decode("ascii") for key, value in identity.items()},
+        "content-disposition": "inline; filename*=utf-8''" + quote(name, safe=""),
+        "repr-digest": repr_digest(hashlib.sha256(body).hexdigest()),
+    }
+
+
+async def _send_derivative(vault_root: Path, capability: str, found: tuple, scope, receive, send) -> None:
+    """Serve a pixel claim: hold the original under the whole-file checks, cut its box and send it as PNG (D1).
+
+    Nothing is filed and the original's bytes never leave. A busy download slot or decode slot answers 503 with
+    `Retry-After`; a box that cannot be cut answers 422; every other refusal is the whole-file route's 404.
+    """
+    from . import image_view
+
+    descriptor, who, _, derivative = found
+    try:
+        request = image_view.derivative_request(derivative)
+        if not await auth_sessions.origin_session_active(who):
+            raise artifact_recovery.RecoveryUnavailable
+        async with artifact_recovery.staged(
+            vault_root, descriptor["path"], who, expected=descriptor
+        ) as (held, _, proofs):
+            part, decoder = await run_in_threadpool(image_view.render_derivative, held, descriptor, request)
+            # Authority is live: the grant can expire, the session end or the release change while the box decodes.
+            if artifact_recovery.pixel_claim(vault_root, capability) is None:
+                raise artifact_recovery.RecoveryUnavailable
+            if not await auth_sessions.origin_session_active(who):
+                raise artifact_recovery.RecoveryUnavailable
+            revision = await run_in_threadpool(artifact_recovery.require_current, vault_root, held, who, byte_proofs=proofs)
+            if not await auth_sessions.origin_session_active(who):
+                raise artifact_recovery.RecoveryUnavailable
+            artifact_recovery.require_revision(vault_root, who, held, revision, byte_proofs=proofs)
+            if artifact_recovery.pixel_claim(vault_root, capability) is None:
+                raise artifact_recovery.RecoveryUnavailable
+    except artifact_recovery.RecoveryBusy:
+        response = _original_busy()
+    except (artifact_recovery.RecoveryUnavailable, reserved_paths.ReservedPathLeafError):
+        response = JSONResponse({"code": "ORIGINAL_UNAVAILABLE", "reason": "original recovery is unavailable"},
+                                status_code=404, headers=_RECOVERY_HEADERS)
+    except image_view.ImageViewError as error:
+        if error.code == "IMAGE_TIMEOUT":
+            response = _original_busy()
+        elif error.code == "DERIVATIVE_NO_BOX":
+            # A signed grant that no minter writes: refused as a grant this route does not serve.
+            response = JSONResponse({"code": "ORIGINAL_UNAVAILABLE", "reason": "original recovery is unavailable"},
+                                    status_code=404, headers=_RECOVERY_HEADERS)
+        else:
+            response = JSONResponse(
+                {"code": error.code, "reason": "this box of the original cannot be cut as a PNG here; download the "
+                 "whole original instead"},
+                status_code=422, headers=_RECOVERY_HEADERS)
+    else:
+        rotation = derivative.get("rotation") or 0
+        response = Response(part.data, media_type="image/png",
+                            headers=_derivative_headers(descriptor, part, decoder, rotation, part.data))
+    await response(scope, receive, send)
+
+
 class _OriginalDownloadResponse(Response):
-    """Starlette sends only a held, verified original; this response owns its lifetime."""
+    """Starlette sends only a held, verified original; this response owns its lifetime.
+
+    A claim that cuts an image's pixels is a derivative: its box is sent as PNG, never the whole file.
+    """
 
     def __init__(self, vault_root: Path, capability: str):
         super().__init__(headers=_RECOVERY_HEADERS)
@@ -1191,6 +1276,10 @@ class _OriginalDownloadResponse(Response):
         self.capability = download_links.expand(capability) or ""
 
     async def __call__(self, scope, receive, send):
+        cut = artifact_recovery.pixel_claim(self.vault_root, self.capability)
+        if cut is not None:
+            await _send_derivative(self.vault_root, self.capability, cut, scope, receive, send)
+            return
         started = False
         try:
             descriptor, who, _ = artifact_recovery.claim(
@@ -2060,8 +2149,7 @@ class _CloudOriginalDownloadResponse(Response):
                 raise
             # An evicted original whose store cannot supply it is retryable; anything else says nothing about the path.
             if isinstance(error, artifact_recovery.RecoveryBusy):
-                refusal = JSONResponse({"code": "ORIGINAL_BUSY", "reason": "other downloads are in progress; retry shortly"},
-                    status_code=503, headers={**_RECOVERY_HEADERS, "retry-after": "5"})
+                refusal = _original_busy()
             elif too_large := _hydration_too_large(error.__cause__):
                 refusal = too_large
             elif isinstance(error.__cause__, media_store.MediaStoreError):

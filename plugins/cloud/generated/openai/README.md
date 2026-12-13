@@ -28,7 +28,7 @@ Skills and the remote MCP connector carry the portable operating contract. This 
 
 ## Release notes
 
-Updates the Dot E branding and memory workflow guidance. Connect an existing Evermatter account through OAuth. Includes skills and the remote MCP connection, without lifecycle hooks or local service credentials.
+First release of Evermatter for ChatGPT. Connect an existing Evermatter account through OAuth. Includes skills and the remote MCP connection, without lifecycle hooks or local service credentials.
 
 Publisher: Substrate Systems OÜ.
 

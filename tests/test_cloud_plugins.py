@@ -519,6 +519,15 @@ def test_directory_edition_refuses_text_over_its_limit(tmp_path: Path) -> None:
         cloud_plugins._validate_claude_directory(tmp_path, max_text_bytes=1000)
 
 
+@pytest.mark.parametrize("former", ["keep the `exomem_id` key", "write to help@substratesystems.io"])
+def test_directory_edition_refuses_the_former_name_and_host(tmp_path: Path, former: str) -> None:
+    # A reviewer reads these files; a scaffold edit for installed vaults once brought the old key back.
+    (tmp_path / "skills").mkdir()
+    (tmp_path / "skills/guide.md").write_text(former)
+    with pytest.raises(ValueError, match="skills/guide.md"):
+        cloud_plugins._validate_claude_directory(tmp_path)
+
+
 def test_cloud_packages_are_deterministic_and_drift_is_rejected(tmp_path: Path) -> None:
     cloud_plugins.build_packages(ROOT, tmp_path)
     first = {

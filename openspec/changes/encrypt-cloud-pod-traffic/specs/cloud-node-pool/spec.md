@@ -7,7 +7,7 @@ The cluster SHALL carry all pod traffic between nodes through flannel's `wiregua
 #### Scenario: A request crosses nodes
 
 - **WHEN** the gateway on the server forwards a request to a cell on an agent
-- **THEN** a capture on the private link of the packets between the two nodes' private addresses, excluding Tang's port 7500, shows only UDP to flannel's WireGuard port and host-network traffic to the API server (6443) and kubelet (10250), with no VXLAN packet and no plaintext HTTP
+- **THEN** a capture on the private link of the packets between the two nodes' private addresses, excluding Tang's port 7500, and of any packet that carries the cell's pod IP, shows only UDP to flannel's WireGuard port and host-network traffic to the API server (6443) and kubelet (10250), with no VXLAN packet, no packet that carries a pod IP and no plaintext HTTP
 - **AND** a capture inside the tunnel of the packets between the gateway's and the cell's pod IPs holds the request
 
 #### Scenario: A node sends VXLAN

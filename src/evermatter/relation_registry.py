@@ -2079,7 +2079,9 @@ def _require_owner_rule_change(vault_root: Path, previous: str | None, rendered:
     if not sensitivity_classes.owner_must_make(vault_root):
         return
     before, after = (
-        sensitivity_lineage.ClaimRules(_parse_overlay_text(text, _content_hash(text or ""))).digest()
+        sensitivity_lineage.ClaimRules(
+            _parse_overlay_text(text, _content_hash(text or ""))
+        ).digest()
         for text in (previous, rendered)
     )
     if before != after:

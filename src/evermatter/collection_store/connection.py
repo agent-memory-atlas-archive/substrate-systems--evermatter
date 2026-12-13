@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import sys
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -29,11 +30,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 
-from .. import request_budget
+from .. import request_budget, stack_sites
 from . import schema
 
 if TYPE_CHECKING:
     from sqlalchemy.engine import Connection
+
+    from .derived_rows import ReleasePosition
+    from .ownership import Proof
 
 STORE_FILENAME = "collections.sqlite"
 MINIMUM_SQLITE_VERSION = (3, 38, 0)
@@ -45,6 +49,19 @@ UNSUPPORTED_WRITERS = (
     "unsupported: once one finds the other's replica, its collection writes refuse with "
     "COLLECTION_STORE_DIVERGED until the owner runs adopt-local, while reads and knowledge writes continue."
 )
+
+
+# Only shipped caller names belong in the log. This module carries the call rather than opening it.
+_TRANSACTION_PLUMBING = frozenset({__name__})
+
+
+def _transaction_owner() -> str | None:
+    """The package call site that opened the transaction, when it can be inspected."""
+    try:
+        site = stack_sites.caller_site(sys._getframe(), skip_modules=_TRANSACTION_PLUMBING, module_prefix="evermatter.")
+    except Exception:  # noqa: BLE001 - a runtime may refuse frame inspection
+        return None
+    return None if site == "unknown" else site.removeprefix("evermatter.")
 
 
 class _StoreConnection(sqlite3.Connection):
@@ -365,6 +382,8 @@ class WriterConnection:
         self._closed = False
         self._release_cache = None
         self._inspection_identity = self.writer_identity = object()
+        # A checkout wraps this handle anew on each access, so a cache keyed by the wrapper loses every sample.
+        self.derivation_page_seconds: float | None = None
         self._write_scope, self._owns_transaction = None, False
         # Host-local import job facts (``importer``), keyed by job id: this handle's
         # proofs of bound source bytes, the store refusal blocking a running job, and
@@ -455,6 +474,7 @@ class WriterConnection:
         from sqlalchemy.exc import DBAPIError
 
         self.require_write_authority(allow_diverged=resolve_divergence)
+        owner = _transaction_owner()
         from .. import write_intake
 
         # The store's commit gate: a queued save's replay records that it reached its commit first.
@@ -465,7 +485,7 @@ class WriterConnection:
             self.core.begin()
         except DBAPIError as error:
             raise error.orig from error
-        cache.begin(collection_free=collection_free)
+        cache.begin(collection_free=collection_free, owner=owner)
         self._owns_transaction = True
         try:
             yield self.connection
@@ -618,6 +638,8 @@ def collections_moved(conn: sqlite3.Connection, pinned: int, collection_ids) -> 
 @dataclass(slots=True)
 class _ReleaseContributors:
     collections: set[str] = field(default_factory=set)
+    derived_positions: dict[str, ReleasePosition] = field(default_factory=dict)
+    title_proofs: list[Proof] = field(default_factory=list)
     held_collections: set[str] = field(default_factory=set)
     held_ids: dict[str, str] = field(default_factory=dict)
     inventory_views: list[tuple[tuple[str, ...], frozenset[str]]] = field(default_factory=list)
@@ -627,6 +649,8 @@ class _ReleaseContributors:
 
     def include(self, other: _ReleaseContributors) -> None:
         self.collections.update(other.collections)
+        self.derived_positions.update(other.derived_positions)
+        self.title_proofs.extend(other.title_proofs)
         self.held_collections.update(other.held_collections)
         self.held_ids.update(other.held_ids)
         self.inventory_views.extend(other.inventory_views)
@@ -635,6 +659,16 @@ class _ReleaseContributors:
 
     def collections_moved(self, conn: sqlite3.Connection, pinned: int) -> bool:
         return collections_moved(conn, pinned, None if self.whole_vault else self.collections)
+
+    def titles_current(self, conn: sqlite3.Connection) -> bool:
+        return all(proof.titles_at(conn, check=request_budget.checkpoint) is not None for proof in self.title_proofs)
+
+    def derived_current(self, fresh: sqlite3.Connection, path: Path) -> bool:
+        if not self.derived_positions:
+            return True
+        from . import derived_rows
+
+        return derived_rows.positions_current(fresh, path, self.derived_positions)
 
     def holds_current(self, original: sqlite3.Connection, fresh: sqlite3.Connection) -> bool:
         if not self.held_collections and not self.held_ids:
@@ -692,6 +726,11 @@ def track_release_collection(conn: sqlite3.Connection, cid: str) -> None:
         witness.collections.add(cid)
 
 
+def track_release_titles(conn: sqlite3.Connection, proof: Proof) -> None:
+    if (witness := _release_witness(conn)) is not None:
+        witness.title_proofs.append(proof)
+
+
 def track_release_held(conn: sqlite3.Connection, cid: str, held_id: str | None = None) -> None:
     """Track a hold by key, or the held membership of a collection whose release enumerates it."""
     if (witness := _release_witness(conn)) is not None:
@@ -719,7 +758,7 @@ def track_inventory_views(conn: sqlite3.Connection, candidates: tuple[str, ...],
 
 @contextmanager
 def session_at_pin(handle, root: Path, *, limits=None, deadline=None, snapshot=None, collections=(),
-                   whole_vault=False):
+                   whole_vault=False, worker_scope=None):
     """A query session for a body that already reads the commit ``handle`` pinned, or ``CommitMoved``.
 
     A body on a snapshot writer opens its own query session beside the outer reader. A session that joins the
@@ -734,7 +773,8 @@ def session_at_pin(handle, root: Path, *, limits=None, deadline=None, snapshot=N
 
     pinned = getattr(handle, "pinned_commit", None)
     compared = snapshot is None and pinned is not None
-    with runtime.read_session(root, handle.path, limits=limits, deadline=deadline, snapshot=snapshot) as session:
+    with runtime.read_session(root, handle.path, limits=limits, deadline=deadline, snapshot=snapshot,
+                              worker_scope=worker_scope) as session:
         named = set() if whole_vault else set(collections)
         if compared and collections_moved(session.connection, pinned, None if whole_vault else named):
             raise CommitMoved
@@ -750,16 +790,28 @@ def session_at_pin(handle, root: Path, *, limits=None, deadline=None, snapshot=N
             if outer is not None:
                 readers[session.connection] = witness
         try:
-            yield session
+            refusal = None
+            try:
+                yield session
+            except runtime.QueryError as error:
+                # Discovery refusals include catalogue suggestions. Their read set must reach the release check.
+                if worker_scope is None:
+                    raise
+                refusal = error
+            if worker_scope is not None:
+                witness.derived_positions.update(session.derived_positions())
             witness.whole_vault |= whole_vault
             witness.collections.update(named)
             witness.collections.update(session.read_collections())
             if compared and (witness.collections_moved(session.connection, pinned)
+                             or not witness.titles_current(handle.connection)
                              or not witness.holds_current(handle.connection, session.connection)
                              or not witness.views_current(handle.connection)):
                 raise CommitMoved
             if outer is not None and witness is not outer:
                 outer.include(witness)
+            if refusal is not None:
+                raise refusal
         finally:
             if outer is not None and added:
                 del readers[session.connection]
@@ -906,6 +958,8 @@ class SnapshotHandle:
                 or not self.connection.in_transaction or not fresh_connection.in_transaction):
             raise RuntimeError("release comparison requires two pinned snapshots")
         return (not witness.collections_moved(fresh_connection, pinned)
+                and witness.titles_current(fresh_connection)
+                and witness.derived_current(fresh_connection, self.path)
                 and witness.holds_current(self.connection, fresh_connection)
                 and witness.views_current(fresh_connection)
                 and all(proof() for proof in witness.file_proofs))
@@ -1434,17 +1488,32 @@ def store_reader(path: Path, pool: ReaderPool | None = None, *, oldest: int | No
     return pool.lend(head=False, oldest=oldest)
 
 
+#: The pragmas of a query connection's memory policy. The SQL worker process runs them too, so they live here as data.
+QUERY_MEMORY_PRAGMAS = (
+    "PRAGMA cache_size=-8192",
+    "PRAGMA mmap_size=0",
+    "PRAGMA temp_store=FILE",
+    "PRAGMA temp.cache_size=-1024",
+)
+
+
+def apply_query_memory_policy(conn: sqlite3.Connection) -> None:
+    """Bound a query connection's memory: a small page cache, no memory map, and TEMP on disk.
+
+    Changing `temp_store` deletes every TEMP object, so a caller creates its TEMP objects after this.
+    """
+    for pragma in QUERY_MEMORY_PRAGMAS:
+        conn.execute(pragma)
+
+
 def open_query_reader(path: Path, *, busy_timeout_ms: int = 200) -> sqlite3.Connection:
     """A dedicated read-only main database with private, disk-backed TEMP."""
     # This is a new connection, never a pooled reader whose protection changes.
     conn = open_reader(path, busy_timeout_ms=busy_timeout_ms, governed=False)
     try:
         conn.execute("PRAGMA query_only=OFF")
-        conn.execute("PRAGMA cache_size=-8192")
-        conn.execute("PRAGMA mmap_size=0")
-        conn.execute("PRAGMA temp_store=FILE")
-        conn.execute("PRAGMA temp.cache_size=-1024")
-        # Changing `temp_store` deletes every TEMP object, so the governed views come after it.
+        apply_query_memory_policy(conn)
+        # The governed views are TEMP objects, so they come after the memory policy.
         from ..vault_store import governed_views
 
         governed_views.install(conn)

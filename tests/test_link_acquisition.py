@@ -13,6 +13,7 @@ import importlib.util
 import ipaddress
 import json
 import os
+import sqlite3
 import ssl
 import sys
 import threading
@@ -166,6 +167,11 @@ def _save(upload_env, monkeypatch, tmp_path, arguments: dict) -> dict:
     return _call(upload_env, monkeypatch, tmp_path, "save_source", arguments)
 
 
+def _source_page(reply: dict) -> str:
+    """The page a reply's `source` names. The id's tail is the page's version, which background work after a save can advance."""
+    return reply["source"]["id"].partition(".")[0]
+
+
 def _pages(vault: Path, suffix: str = ".html.md") -> list[Path]:
     """The Source pages that a fetch filed, by the file kind they sit beside; the fixture vault's own pages are others."""
     return sorted((vault / "Knowledge Base" / "Sources").rglob(f"*{suffix}"))
@@ -196,7 +202,7 @@ def test_a_second_call_for_a_saved_page_fetches_nothing(upload_env, origin, monk
 
     second = _save(upload_env, monkeypatch, tmp_path, {"title": "Notes on tides", "url": origin.url("/article")})
 
-    assert second["outcome"] == "already_saved" and second["source"] == first["source"]
+    assert second["outcome"] == "already_saved" and _source_page(second) == _source_page(first)
     assert len(origin.requests) == requests
 
 
@@ -267,7 +273,7 @@ def test_a_repeat_that_is_still_link_only_returns_the_source_that_is_there(uploa
 
     second = _save(upload_env, monkeypatch, tmp_path, {"title": "Members post", "url": origin.url("/members")})
 
-    assert second["outcome"] == "saved_link_only" and second["source"] == first["source"]
+    assert second["outcome"] == "saved_link_only" and _source_page(second) == _source_page(first)
     assert len(_holding(upload_env[0], origin.url("/members"))) == 1
 
 
@@ -615,6 +621,44 @@ def test_an_expired_record_answers_as_gone_and_the_read_sweeps_nothing(upload_en
     assert path.exists()  # a read is one primary-key read; the sweep stays on the acquirer's schedule
 
 
+def test_an_owner_that_finishes_after_a_reader_closed_failed_keeps_that_answer(upload_env, origin, monkeypatch, tmp_path):
+    """The late owner neither overwrites the failed record nor files the page it went on fetching."""
+    origin.hold = threading.Event()
+    origin.serve("/article", ARTICLE)
+    box: dict[str, dict] = {}
+    call = threading.Thread(target=lambda: box.setdefault(
+        "save", _save(upload_env, monkeypatch, tmp_path, {"title": "Notes on tides", "url": origin.url("/article")})),
+        daemon=True)
+    call.start()
+    vault = upload_env[0]
+    deadline = time.monotonic() + 10
+    record = None
+    while time.monotonic() < deadline and record is None and call.is_alive():
+        paths = sorted(link_acquisition._store(vault).glob("*.json"))
+        if paths:
+            record = link_acquisition._read(vault, paths[0].stem)
+        if record is None or record.get("phase") != "fetching":
+            record = None
+            time.sleep(0.05)
+    assert record is not None
+    job_id = record["id"]
+
+    # Close exactly as an orphaned-record reader does, while the owner's fetch is paused.
+    record.update(state="closed", result={
+        "outcome": "failed", "reason": "the save stopped when the app closed", "fix": "save the link again"},
+        updated_at=link_acquisition._now(), grant=None)
+    link_acquisition._write(vault, record)
+    link_acquisition._drop_lease(vault, job_id)
+    origin.hold.set()
+    call.join(30)
+
+    assert not call.is_alive()
+    latest = link_acquisition._read(vault, job_id)
+    assert latest["result"]["outcome"] == "failed"
+    assert box["save"]["outcome"] == "failed"
+    assert not _pages(vault)
+
+
 def _stranded_open_record(
         upload_env, monkeypatch, tmp_path, origin, *, lease_age: float, path: str = "/article") -> str:
     """A real job's record flipped back to open with no thread and no owner process — the shape a death mid-fetch leaves."""
@@ -626,11 +670,12 @@ def _stranded_open_record(
     record = link_acquisition._read(vault, job_id)
     record["state"] = "open"
     record.pop("result", None)
-    link_acquisition._write(vault, record)
-    lease = link_acquisition._lease_path(vault, job_id)
-    lease.touch()
-    moment = time.time() - lease_age
-    os.utime(lease, (moment, moment))
+    with link_acquisition._record_mutex(vault, job_id):
+        link_acquisition._write(vault, record)
+        lease = link_acquisition._lease_path(vault, job_id)
+        lease.touch()
+        moment = time.time() - lease_age
+        os.utime(lease, (moment, moment))
     return save["ref"]
 
 
@@ -681,13 +726,111 @@ def test_resume_adopts_a_stale_lease_but_leaves_a_live_one(upload_env, origin, m
         upload_env, monkeypatch, tmp_path, origin, lease_age=link_acquisition.LEASE_STALE_SECONDS + 60)
     live_ref = _stranded_open_record(upload_env, monkeypatch, tmp_path, origin, lease_age=0, path="/other")
     stale, live = stale_ref.rsplit("/", 1)[-1], live_ref.rsplit("/", 1)[-1]
+    origin.hold = threading.Event()  # an adopted job that finishes leaves `_open` before this test can look
     acquirer = link_acquisition._acquirer(vault)[0]
     try:
         acquirer.resume()
 
         assert stale in acquirer._open and live not in acquirer._open
     finally:
+        origin.hold.set()
         acquirer.stop(timeout=1)
+
+
+def test_the_heartbeat_adopts_a_lease_that_goes_stale_after_start(upload_env, origin, monkeypatch, tmp_path):
+    """A restart inside the stale window does not strand the job until a caller reads it failed."""
+    monkeypatch.setattr(link_acquisition, "LEASE_HEARTBEAT_SECONDS", 0.05)
+    monkeypatch.setattr(link_acquisition, "LEASE_STALE_SECONDS", 0.2)
+    ref = _stranded_open_record(upload_env, monkeypatch, tmp_path, origin, lease_age=0)
+    origin.hold = threading.Event()  # the adopted fetch stays open long enough to observe it
+    vault = upload_env[0]
+    job_id = ref.rsplit("/", 1)[-1]
+    first_owner = link_acquisition._read(vault, job_id)["owner"]
+    acquirer = link_acquisition.start(vault)  # the serving runtime's acquirer
+    assert link_acquisition._read(vault, job_id)["owner"] == first_owner
+
+    # The claim writes the new owner's token; the adopted job may already have finished by the time we look.
+    deadline = time.monotonic() + 5
+    while link_acquisition._read(vault, job_id)["owner"] == first_owner and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+    assert link_acquisition._read(vault, job_id)["owner"] != first_owner
+    origin.hold.set()
+    acquirer.stop(timeout=1)
+
+
+def test_a_call_scoped_acquirer_never_adopts_another_jobs_stale_lease(upload_env, origin, monkeypatch, tmp_path):
+    """A stdio or CLI call's acquirer runs only its own call's jobs, however stale another lease is."""
+    monkeypatch.setattr(link_acquisition, "LEASE_HEARTBEAT_SECONDS", 0.05)
+    monkeypatch.setattr(link_acquisition, "LEASE_STALE_SECONDS", 0.2)
+    ref = _stranded_open_record(upload_env, monkeypatch, tmp_path, origin, lease_age=0)
+    vault = upload_env[0]
+    job_id = ref.rsplit("/", 1)[-1]
+    acquirer = link_acquisition.acquirer_for(vault)
+    try:
+        time.sleep(0.6)  # several heartbeats after the lease went stale
+
+        assert job_id not in acquirer._open
+    finally:
+        acquirer.stop(timeout=1)
+
+
+def test_the_runtime_start_resumes_after_a_call_created_the_acquirer(upload_env, origin, monkeypatch, tmp_path):
+    """A save that reaches the vault before the runtime starts must not leave a clean stop's unfinished job behind."""
+    ref = _stranded_open_record(upload_env, monkeypatch, tmp_path, origin, lease_age=0)
+    vault = upload_env[0]
+    job_id = ref.rsplit("/", 1)[-1]
+    link_acquisition._lease_path(vault, job_id).unlink()  # a clean stop drops the lease of a job it could not finish
+    first_owner = link_acquisition._read(vault, job_id)["owner"]
+    link_acquisition.acquirer_for(vault)  # a call arrives first
+    acquirer = link_acquisition.start(vault)
+    try:
+        assert link_acquisition._read(vault, job_id)["owner"] != first_owner
+    finally:
+        acquirer.stop(timeout=1)
+
+
+def test_a_second_adopter_of_one_stale_job_loses_the_claim(upload_env, origin, monkeypatch, tmp_path):
+    """Two runtimes that both see the stale lease run the job once: the claim touches the lease under the mutex."""
+    ref = _stranded_open_record(
+        upload_env, monkeypatch, tmp_path, origin, lease_age=link_acquisition.LEASE_STALE_SECONDS + 60)
+    vault = upload_env[0]
+    job_id = ref.rsplit("/", 1)[-1]
+    first = link_acquisition.Acquirer(vault)
+    second = link_acquisition.Acquirer(vault)
+    try:
+        assert first._claim(job_id) is not None
+        assert second._claim(job_id) is None
+        assert job_id in first._open and job_id not in second._open
+    finally:
+        first.stop(timeout=1)
+        second.stop(timeout=1)
+
+
+def test_an_owner_that_wakes_after_another_adopted_the_job_writes_nothing(upload_env, origin, monkeypatch, tmp_path):
+    ref = _stranded_open_record(
+        upload_env, monkeypatch, tmp_path, origin, lease_age=link_acquisition.LEASE_STALE_SECONDS + 60)
+    vault = upload_env[0]
+    job_id = ref.rsplit("/", 1)[-1]
+    paused_owner = link_acquisition._read(vault, job_id).get("owner")
+    adopter = link_acquisition.Acquirer(vault)
+    try:
+        assert adopter._claim(job_id) is not None
+
+        assert link_acquisition._write_while_open(vault, job_id, {"phase": "filing"}, owner=paused_owner) is None
+        assert link_acquisition._write_while_open(
+            vault, job_id, {"phase": "filing"}, owner=adopter.token(job_id)) is not None
+    finally:
+        adopter.stop(timeout=1)
+
+
+def test_a_closed_record_keeps_no_mutex_file(upload_env, origin, monkeypatch, tmp_path):
+    origin.serve("/article", ARTICLE)
+    save = _save(upload_env, monkeypatch, tmp_path, {"title": "Notes on tides", "url": origin.url("/article")})
+    assert save["outcome"] == "saved"
+    store = link_acquisition._store(upload_env[0])
+
+    assert not list(store.glob("*.write.lock"))
 
 
 def test_only_the_caller_who_started_a_fetch_reads_its_ref(upload_env, origin, monkeypatch, tmp_path):
@@ -801,7 +944,7 @@ def test_a_job_that_deferred_the_earlier_save_check_still_answers_already_saved(
     done = _poll(upload_env, monkeypatch, tmp_path, reply["ref"])
 
     assert reply["outcome"] == "still_working"
-    assert (done["outcome"], done["source"]) == ("already_saved", first["source"])
+    assert (done["outcome"], _source_page(done)) == ("already_saved", _source_page(first))
     assert len(origin.requests) == requests
 
 
@@ -814,7 +957,8 @@ def test_a_link_only_reply_says_plainly_only_the_link_was_kept_and_names_the_nex
     assert reply["outcome"] == "saved_link_only"
     assert reply["user_summary"].startswith("Only the link to Members post was kept")
     assert "not stored" in reply["user_summary"]
-    assert reply["next_step"]
+    # The agent repeats the summary to the person as it is, so the agent's own step stays out of it.
+    assert reply["next_step"].lower() not in reply["user_summary"].lower()
 
 
 def _job_check(monkeypatch, misses: int) -> None:
@@ -849,7 +993,7 @@ def test_a_job_waits_for_an_unready_earlier_save_check_before_it_fetches(
     done = _poll(upload_env, monkeypatch, tmp_path, reply["ref"])
 
     assert reply["outcome"] == "still_working"
-    assert (done["outcome"], done["source"]) == ("already_saved", first["source"])
+    assert (done["outcome"], _source_page(done)) == ("already_saved", _source_page(first))
     assert len(origin.requests) == requests
 
 
@@ -907,6 +1051,40 @@ def test_the_longest_host_suffix_wins_the_override(upload_env, origin, monkeypat
     reply = _save(upload_env, monkeypatch, tmp_path, {"title": "Notes on tides", "url": origin.url("/go")})
 
     assert reply["outcome"] == "saved_link_only"
+
+
+@pytest.mark.parametrize(("answers", "named"), [
+    (["no row"], True),
+    (["no row"] * 3, False),
+    (["nothing"], True),
+    (["reply lost"], True),
+    (["no row", "refused"], False),
+])
+def test_a_save_that_landed_is_never_reported_as_failed_when_its_reply_names_no_page(
+        upload_env, origin, monkeypatch, tmp_path, answers, named):
+    """The reply filter drops the row, or the whole reply, of a page that background work rewrites while it looks."""
+    from evermatter import write_intake, writer_lease
+
+    real, forms = write_intake.invoke_in_background, iter(answers)
+
+    def answered(*args, **kwargs):
+        reply = real(*args, **kwargs)
+        form = next(forms, None)
+        if form == "reply lost":
+            raise writer_lease._PostCommitOutcomeUncertain()
+        if form == "refused":
+            raise sqlite3.OperationalError("database is locked")
+        if form == "nothing":
+            return None
+        return reply if form is None else {**{k: v for k, v in reply.items() if k != "path"}, "files": []}
+
+    monkeypatch.setattr(write_intake, "invoke_in_background", answered)
+    origin.serve("/article", ARTICLE)
+
+    reply = _save(upload_env, monkeypatch, tmp_path, {"title": "Notes on tides", "url": origin.url("/article")})
+
+    assert reply["outcome"] == "saved" and ("source" in reply) is named
+    assert len(_pages(upload_env[0])) == 1  # asking again for the reply saved nothing twice
 
 
 def test_a_redirect_target_with_a_fragment_is_fetched_without_the_fragment(
@@ -1170,4 +1348,6 @@ def test_read_page_follows_a_queued_write_to_its_final_state(
                             lambda *a, _view=views[state], **kw: {"queued_write": _view})
         follow = _read(upload_env, monkeypatch, tmp_path, first["ref"])
         assert follow["outcome"] == expected, state
+    # The queued write's own ref never names the fetch's outcome, so this reply sends the agent to the same ref.
+    assert follow["next_step"] == first["next_step"]
     assert reply["source"]["path"] == "Sources/notes-on-tides.md"

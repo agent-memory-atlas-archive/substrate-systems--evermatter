@@ -3134,18 +3134,23 @@ def _mark_runtime_retrieval_unavailable_if_current(vault_root: Path) -> None:
     readiness.mark_unready("retrieval_catalog")
 
 
+def _store_serves(vault_root: Path) -> bool | None:
+    """Whether the store serves this vault's pages, or `None` when its mode cannot be read."""
+    from . import find_corpus
+
+    try:
+        return find_corpus.store_serves(vault_root)
+    except (RuntimeError, OSError, sqlite3.Error):
+        return None
+
+
 def _file_repair_is_moot(vault_root: Path) -> bool:
     """Whether a repair of the lexical catalogue cannot help this vault.
 
     The repair rebuilds from files, so it never converges in a store-mode vault, whose pages are in
     the store. A mode that cannot be read counts as moot: no repair is scheduled on a guess.
     """
-    from . import find_corpus
-
-    try:
-        return find_corpus.store_serves(vault_root)
-    except (RuntimeError, OSError, sqlite3.Error):
-        return True
+    return _store_serves(vault_root) is not False
 
 
 def _schedule_runtime_catalog_repair(
@@ -4089,7 +4094,7 @@ def _schedule_repair(
                 except (OSError, ValueError, sqlite3.Error):
                     log.warning("could not settle the managed lexical repair record", exc_info=True)
 
-    # Static name, deliberately — every other exomem thread name is a literal
+    # Static name, deliberately — every other Evermatter thread name is a literal
     # too. Thread names now reach the log through `JsonLinesFormatter`'s
     # `thread` key, and `privacy_log._redact_for_hosted_cell` blanks a record's
     # message/fields/content in place rather than rebuilding it from an
@@ -5218,6 +5223,7 @@ def search_bm25_result(
     exclude_raw_material: bool = False,
     term_budget: QueryTermBudget | None = None,
     term_selection: dict[str, int] | None = None,
+    retained_query_units: list | None = None,
 ) -> CatalogQueryResult[list[tuple[str, float]]]:
     """Non-walking maintained-catalog BM25 query with explicit readiness.
 
@@ -5243,7 +5249,9 @@ def search_bm25_result(
     `select_query_units`): the units are chosen on the served snapshot, from
     the scope's own document frequencies, before the MATCH is built.
     `term_selection`, when given, receives `terms_kept` and `terms_dropped`
-    — counts only, never a term.
+    — counts only, never a term. `retained_query_units`, when given, receives
+    the units the MATCH asks for, chosen on the same snapshot, for a caller
+    that must tell the query's distinctive words from its common ones.
 
     `k` may be a function of the number of pages the request admits, with a
     `query_context`: it is applied to the count read in the ranking's own
@@ -5283,6 +5291,7 @@ def search_bm25_result(
         term_budget=term_budget,
         query_units=units if term_budget is not None or excluded_corroboration_stems else None,
         term_selection=term_selection,
+        retained_query_units=retained_query_units,
     )
 
 
@@ -6441,9 +6450,27 @@ def ensure_fresh(vault_root: Path) -> bool:
     it. No-op only when the sidecar is disabled outright (the ``python`` kill
     switch): the normal-table catalog builds even on an FTS5-less SQLite.
     Returns whether the pass ran to its end."""
+    return refresh(vault_root) == REFRESH_CURRENT
+
+
+#: `refresh` outcomes. Only `current` means the catalogue now matches the files.
+REFRESH_CURRENT = "current"
+#: This process may not rebuild now (a managed stop holds the work); the serving worker's repair was asked to.
+REFRESH_SCHEDULED = "scheduled"
+#: Another writer held the catalogue; the next reconcile retries.
+REFRESH_DEFERRED = "deferred"
+REFRESH_FAILED = "failed"
+#: The lexical catalogue is switched off, or this vault's pages are in the store, so there is nothing to refresh.
+REFRESH_NOT_APPLICABLE = "not_applicable"
+#: This process may not rebuild now and could not read whether the store serves the vault, so it did nothing.
+REFRESH_UNKNOWN = "unknown"
+
+
+def refresh(vault_root: Path, *, repair_legacy_structure: bool = False) -> str:
+    """`ensure_fresh`, returning which of the `REFRESH_*` outcomes the pass reached."""
     if not _catalog_usable():
-        return False
-    return get_store(vault_root).ensure_fresh()
+        return REFRESH_NOT_APPLICABLE
+    return get_store(vault_root).refresh(repair_legacy_structure=repair_legacy_structure)
 
 
 def cache_token(vault_root: Path) -> str:
@@ -7250,6 +7277,19 @@ class PageRows:
     mention_regions: ProseRegions | None = None
 
 
+def _structure_with_body_offset(raw: str | None) -> dict[str, Any] | None:
+    try:
+        structure = json.loads(raw or "")
+    except ValueError:
+        return None
+    if isinstance(structure, dict) and type(structure.get("source_body_start")) is int:
+        return structure
+    return None
+
+
+_BODY_OFFSET_REPAIR = "source_body_offset_repair_v1"
+
+
 def page_rows(
     vault_root: Path,
     rel: str,
@@ -7874,6 +7914,8 @@ class LexicalStore:
             if not missing:
                 if any(value.status == "incomplete" for value in selected.values()):
                     raise TimeoutError("stored family target proofs are incomplete")
+                self._resolve_family_path_history(conn, selected, admit=admit, allowed=allowed,
+                                                  checkpoint=checkpoint, released=released)
                 return selected
             # Lookup axes are the normalizer's closed protocol, never authored SQL identifiers.
             for axis in ("path", "stem", "title"):
@@ -7909,6 +7951,65 @@ class LexicalStore:
                                 del active[key]
                             else:
                                 active[key] = paths[-1]
+
+    def _resolve_family_path_history(
+        self, conn: sqlite3.Connection, selected: dict, *, admit: Callable[[Iterable[str]], None],
+        allowed: Callable[[str], bool], checkpoint: Callable[[], None], released: Released | None,
+    ) -> None:
+        from . import access, prior_claims, vault
+        from .collection_store import aliases
+
+        path_keys = {
+            target: [key for axis, key in vault.wikilink_lookup_stages(target) if axis == "path"]
+            for target, result in selected.items()
+            if (result.status == "missing" or result.axis == "title")
+            and "/" in vault.wikilink_page_key(vault.split_wikilink_target(target)[0])
+        }
+        if not path_keys:
+            return
+        pages = lexical_source(conn, "pages")
+        cut = "" if released is None else f" AND {released.page('p.path')}"
+        _, indexable = access.indexable_filter(self.vault_root)
+        visible: dict[str, vault.WikilinkCandidate] = {}
+        def admitted_paths(paths: set[str]) -> set[str]:
+            checkpoint()
+            rows = conn.execute(
+                f"SELECT p.path, p.title FROM json_each(?) r CROSS JOIN {pages} p ON p.path = r.value "
+                f"WHERE p.in_vault = 1{cut}",
+                (json.dumps(sorted(paths)),),
+            ).fetchall()
+            rows = [(path, title) for path, title in rows if indexable is None or indexable(path)]
+            admit(path for path, _ in rows)
+            found = {path: vault.WikilinkCandidate(path, vault.title_key(title) if title else None, title)
+                     for path, title in rows if allowed(path)}
+            visible.update(found)
+            return set(found)
+
+        claims = prior_claims.claimants_for_keys(
+            self.vault_root, (key for keys in path_keys.values() for key in keys), admitted_paths,
+        )
+
+        titled = {}
+        for target in path_keys:
+            checkpoint()
+
+            def prior_proof(axis: str, key: str) -> vault.WikilinkMatches:
+                paths = sorted(claims.get(key, ())) if axis == "path" else ()
+                witnesses = tuple(visible[path] for path in paths if path in visible)
+                return vault.WikilinkMatches(witnesses, len(witnesses) < 2)
+
+            historical = vault.select_wikilink(target, prior_proof)
+            if historical.status != "missing":
+                selected[target] = historical
+            elif selected[target].axis == "title":
+                titled[target] = vault.wikilink_page_key(vault.split_wikilink_target(target)[0])
+
+        if titled:
+            # Retired rows reserve their names, but cannot supply ordinary graph endpoints.
+            retired = aliases.stored_link_targets(self.vault_root, titled.values())
+            for target, key in titled.items():
+                if key in retired:
+                    selected[target] = vault.WikilinkResolution("missing")
 
     @contextlib.contextmanager
     def _query_connection(self):
@@ -9675,7 +9776,7 @@ class LexicalStore:
             signatures[Path(sp)] = signature
         return members, signatures
 
-    def _heal_delta(self, conn: sqlite3.Connection) -> None:
+    def _heal_delta(self, conn: sqlite3.Connection, *, reparse: frozenset[str] = frozenset()) -> None:
         """Reconcile the sidecar to the markdown walks by touching ONLY the rows
         that drifted — the incremental alternative to `_rebuild`'s wipe-and-repopulate.
 
@@ -9710,12 +9811,12 @@ class LexicalStore:
             self._delete_orphan_rows(conn)
             for rel, (rowid, mtime_ns, in_kb, in_vault) in stored.items():
                 w = walk.get(rel)
-                if w is None or (w[1][0], w[2], w[3]) != (mtime_ns, in_kb, in_vault):
+                if rel in reparse or w is None or (w[1][0], w[2], w[3]) != (mtime_ns, in_kb, in_vault):
                     self._delete_rowid(conn, rowid)  # removed, or replaced below
             type_basis = catalogue_type_basis(self.vault_root)
             for rel, (path, signature, in_kb, in_vault) in walk.items():
                 s = stored.get(rel)
-                if s is None or (s[1], s[2], s[3]) != (signature[0], in_kb, in_vault):
+                if rel in reparse or s is None or (s[1], s[2], s[3]) != (signature[0], in_kb, in_vault):
                     self._insert_page(conn, path, signature[0], in_kb, in_vault, type_basis)
         self._witnessed.clear()
         if any(
@@ -10875,34 +10976,45 @@ class LexicalStore:
         Returns whether the pass ran to its end, which a caller that needs the result
         (the duplicate lookup) must know and a declined or failed pass does not give.
         """
-        if self._failed or not _catalog_usable():
-            return False
+        return self.refresh() == REFRESH_CURRENT
+
+    def refresh(self, *, repair_legacy_structure: bool = False) -> str:
+        """`ensure_fresh`, returning which of the `REFRESH_*` outcomes the pass reached."""
+        if not _catalog_usable():
+            return REFRESH_NOT_APPLICABLE
+        if self._failed:
+            return REFRESH_FAILED
         from . import managed_stop
         from .vault import VaultLockError
 
         permit = managed_stop.claim_work()
         if permit is None:
-            if not _file_repair_is_moot(self.vault_root):
-                # The dispatcher records the fallback before dispatch. A withdrawn
-                # stop leaves this claim for the serving worker's recovery loop.
-                _schedule_repair(self.vault_root)
-            return False
+            serves = _store_serves(self.vault_root)
+            if serves is None:
+                # As `_file_repair_is_moot`: no repair on a guess, and the state stays visible as unknown.
+                return REFRESH_UNKNOWN
+            if serves:
+                return REFRESH_NOT_APPLICABLE
+            # The dispatcher records the fallback before dispatch. A withdrawn
+            # stop leaves this claim for the serving worker's recovery loop.
+            _schedule_repair(self.vault_root)
+            return REFRESH_SCHEDULED
 
         try:
             with contextlib.closing(permit), self._publication_lock():
-                self._ensure_fresh_locked()
+                self._ensure_fresh_locked(repair_legacy_structure=repair_legacy_structure)
         except VaultLockError as e:
             log.info("lexical ensure_fresh deferred (%s); live sidecar preserved", e)
-            return False
+            return REFRESH_DEFERRED
         except sqlite3.Error as e:
             self._note_query_failure(
                 e,
                 "lexical sidecar failed (%s); this process serves the in-process lexical paths",
             )
-            return False
-        return not self._failed
+            return REFRESH_FAILED
+        return REFRESH_FAILED if self._failed else REFRESH_CURRENT
 
-    def _ensure_fresh_locked(self) -> None:
+    def _ensure_fresh_locked(self, *, repair_legacy_structure: bool) -> None:
         """`ensure_fresh` body with the publication barrier already held."""
         conn = self._connect_setup()
         try:
@@ -10925,6 +11037,19 @@ class LexicalStore:
             # Barrier already held by `ensure_fresh`; reconcile without re-taking it.
             self._ensure_synced(conn, "vault", None, barrier_held=True)
             self._ensure_synced(conn, "kb", None, barrier_held=True)
+            if repair_legacy_structure and conn.execute(
+                "SELECT 1 FROM meta WHERE key = ?", (_BODY_OFFSET_REPAIR,),
+            ).fetchone() is None:
+                # The recall checkpoint attests source changes. The upgrade stamps the parser repair once per catalogue.
+                reparse = frozenset(
+                    rel for rel, structure_json in conn.execute(
+                        "SELECT path, structure_json FROM pages WHERE structure_json IS NOT NULL"
+                    ) if _structure_with_body_offset(structure_json) is None
+                )
+                if reparse:
+                    self._heal_delta(conn, reparse=reparse)
+                with conn:
+                    conn.execute("INSERT INTO meta(key, value) VALUES (?, 'done')", (_BODY_OFFSET_REPAIR,))
         finally:
             conn.close()
 
@@ -11710,12 +11835,11 @@ class LexicalStore:
         def generation_current(rel: str, content_hash: str, structure_json: str | None) -> bool:
             # The core registries enter the generation but not the catalogue
             # identity, so a registry change must re-parse the pages it moved.
-            try:
-                structure = json.loads(structure_json or "")
-            except ValueError:
-                return False
+            structure = _structure_with_body_offset(structure_json)
+            # Earlier incremental writes left `source_body_start` null on a reused parse; parsing such a
+            # row again is what lets a reconcile clear the store migration's verification refusal.
             return (
-                isinstance(structure, dict)
+                structure is not None
                 and structure.get("parser_version") == parser_version
                 and structure.get("parent_source_hash") == content_hash
                 and structure.get("parent_generation")
@@ -12932,7 +13056,7 @@ class LexicalStore:
                 _interrupt_at_budget(conn) if scope is not None and scope.bound_waits else contextlib.nullcontext()
             )
             try:
-                with bounded:
+                with call_spans.span(call_spans.LEXICAL_QUERY), bounded:
                     return query_fn(conn)
             except _CatalogueDeadline as stopped:
                 # A search's deadline stopped this query or a catalogue row fill it reads (`_bounded_fill`). The
@@ -13030,6 +13154,7 @@ class LexicalStore:
         term_budget: QueryTermBudget | None = None,
         query_units: list | None = None,
         term_selection: dict[str, int] | None = None,
+        retained_query_units: list | None = None,
     ) -> CatalogQueryResult[list[tuple[str, float]]]:
         return self._serve_from_ready_catalog_result(
             scope,
@@ -13048,6 +13173,7 @@ class LexicalStore:
                 term_budget=term_budget,
                 query_units=query_units,
                 term_selection=term_selection,
+                retained_query_units=retained_query_units,
             ),
             "lexical sidecar BM25 query failed (%s)",
             allow_delta=allow_delta,
@@ -13976,6 +14102,7 @@ class LexicalStore:
         term_budget: QueryTermBudget | None = None,
         query_units: list | None = None,
         term_selection: dict[str, int] | None = None,
+        retained_query_units: list | None = None,
     ) -> list[tuple[str, float]]:
         _require_current_parser(conn)
         if query_context is not None:
@@ -13983,17 +14110,20 @@ class LexicalStore:
             # nothing ranks on the catalogue, and every other request filters
             # and ranks on what it admits, so a withheld page neither takes a
             # row nor moves a score.
-            current_paths = self._request_admitted_paths(conn, query_context, scope)
+            with call_spans.span(call_spans.LexicalStage.ADMISSION, {}) as stage:
+                current_paths = self._request_admitted_paths(conn, query_context, scope)
+                stage[call_spans.ADMITTED_PAGES] = len(current_paths)
             admitted_paths = None if query_context.complete else current_paths
             if callable(k):
                 k = k(len(current_paths))
         if callable(k):
             raise ValueError("a row limit sized on admitted pages needs the request's query context")
-        admitted_entry, admitted_generation = (
-            self._admitted_corpus_statistics(conn, scope, admitted_paths)
-            if admitted_paths is not None
-            else (None, None)
-        )
+        admitted_entry, admitted_generation = None, None
+        if admitted_paths is not None:
+            with call_spans.span(call_spans.LexicalStage.STATISTICS):
+                admitted_entry, admitted_generation = self._admitted_corpus_statistics(
+                    conn, scope, admitted_paths
+                )
         admitted = admitted_entry.statistics if admitted_entry is not None else None
         counted = query_units
         if term_budget is not None and query_units is not None:
@@ -14007,7 +14137,8 @@ class LexicalStore:
                 )
             ]
             if admitted is None:
-                frequencies, pages = self._catalogue_term_frequencies(conn, measured, scope)
+                with call_spans.span(call_spans.LexicalStage.STATISTICS):
+                    frequencies, pages = self._catalogue_term_frequencies(conn, measured, scope)
             else:
                 frequencies = {
                     token: admitted.document_frequency.get(token, 0) for token in measured
@@ -14022,6 +14153,8 @@ class LexicalStore:
             )
             if term_selection is not None:
                 term_selection.update(terms_kept=len(kept), terms_dropped=dropped)
+            if retained_query_units is not None:
+                retained_query_units[:] = kept
             if not kept:
                 # Nothing the scope holds: no page can rank, so no MATCH.
                 return []
@@ -14145,50 +14278,61 @@ class LexicalStore:
             if owns_snapshot:
                 conn.execute("BEGIN")
             try:
-                postings = (
-                    None
-                    if admitted_entry.postings is None or self._snapshot_generation(conn) != admitted_generation
-                    else self._admitted_postings(
-                        conn, admitted_entry, col, admitted_paths,
-                        bm25_words(
-                            tokens, term_units=term_units,
-                            corroboration_tokens=corroboration_tokens, corroboration_groups=groups,
-                        ),
-                    )
-                )
-                pages = None if postings is None or excluded_clause else self._stored_page_rows(conn)
-                if pages is not None:
-                    # The pool holds admitted pages alone, so no other page's row can match.
-                    pool = self._pool_rowids(
-                        pages, col,
-                        admitted_paths if allowed_paths is None
-                        else (path for path in allowed_paths if path in admitted_paths),
-                    )
-                    paths = [
-                        pool[rowid]
-                        for rowid, _rank in self._pool_matches(conn, ranking_params[0], pool, ranked=False)
-                    ]
+                postings = None
+                if admitted_entry.postings is not None and self._snapshot_generation(conn) == admitted_generation:
+                    with call_spans.span(call_spans.LexicalStage.POSTINGS):
+                        postings = self._admitted_postings(
+                            conn, admitted_entry, col, admitted_paths,
+                            bm25_words(
+                                tokens, term_units=term_units,
+                                corroboration_tokens=corroboration_tokens, corroboration_groups=groups,
+                            ),
+                        )
+                pool = None
+                if postings is not None and not excluded_clause:
+                    with call_spans.span(call_spans.LexicalStage.CATALOGUE_ROWS):
+                        pages = self._stored_page_rows(conn)
+                        if pages is not None:
+                            # The pool holds admitted pages alone, so no other page's row can match.
+                            pool = self._pool_rowids(
+                                pages, col,
+                                admitted_paths if allowed_paths is None
+                                else (path for path in allowed_paths if path in admitted_paths),
+                            )
+                if pool is not None:
+                    with call_spans.span(call_spans.LexicalStage.MATCH, {}) as stage:
+                        paths = [
+                            pool[rowid]
+                            for rowid, _rank in self._pool_matches(conn, ranking_params[0], pool, ranked=False)
+                        ]
+                        stage[call_spans.CANDIDATES] = len(paths)
                     call_spans.measure(call_spans.CANDIDATES, len(paths))
-                    return admitted.score_counts(
-                        admitted_entry.postings.documents(paths, postings), tokens, k, **filters,
-                    )
+                    with call_spans.span(call_spans.LexicalStage.SCORING):
+                        return admitted.score_counts(
+                            admitted_entry.postings.documents(paths, postings), tokens, k, **filters,
+                        )
                 columns = "p.path, fts.stemmed" if postings is None else "p.path"
-                rows = conn.execute("SELECT " + columns + " " + ranked_rows, ranking_params)
-                try:
+                # SQLite steps to the first row during execute, before iteration starts.
+                with call_spans.span(call_spans.LexicalStage.MATCH, {}) as stage:
+                    cursor = conn.execute("SELECT " + columns + " " + ranked_rows, ranking_params)
+                    with contextlib.closing(cursor) as rows:
+                        if postings is None:
+                            # Unproved postings retain text scoring, over admitted matches alone.
+                            candidates = {
+                                path: stemmed.split() for path, stemmed in rows if admitted_candidate(path)
+                            }
+                            found = len(candidates)
+                        else:
+                            paths = [path for (path,) in rows if admitted_candidate(path)]
+                            found = len(paths)
+                    stage[call_spans.CANDIDATES] = found
+                call_spans.measure(call_spans.CANDIDATES, found)
+                with call_spans.span(call_spans.LexicalStage.SCORING):
                     if postings is None:
-                        # Unproved postings retain text scoring, over admitted matches alone.
-                        candidates = {
-                            path: stemmed.split() for path, stemmed in rows if admitted_candidate(path)
-                        }
-                        call_spans.measure(call_spans.CANDIDATES, len(candidates))
                         return admitted.score(candidates, tokens, k, **filters)
-                    paths = [path for (path,) in rows if admitted_candidate(path)]
-                    call_spans.measure(call_spans.CANDIDATES, len(paths))
                     return admitted.score_counts(
                         admitted_entry.postings.documents(paths, postings), tokens, k, **filters,
                     )
-                finally:
-                    rows.close()
             finally:
                 if owns_snapshot:
                     conn.rollback()
@@ -14198,34 +14342,42 @@ class LexicalStore:
             # path and exclusion filters, then run the corroboration test on
             # those rows in rank order, stopping once `k` qualify. No row is
             # left out, so the result is the one-statement query's.
-            return self._corroborated_in_rank_order(
-                conn,
-                f"SELECT p.path, fts.rowid, bm25(fts) FROM {_fts_pages(conn)} "
-                f"WHERE fts MATCH ? AND p.{col} = 1" + ranking_clause
-                + excluded_clause + " ORDER BY bm25(fts), p.path",
-                [*params[:corroboration_at], *params[corroboration_end:]],
-                corroborated,
-                params[corroboration_at:corroboration_end],
-                k,
-            )
-        pages = None if allowed_paths is None or excluded_clause else self._stored_page_rows(conn)
-        if pages is not None:
+            # The catalogue's own statement matches, ranks and tests the rows in one pass: all of it is the match.
+            with call_spans.span(call_spans.LexicalStage.MATCH):
+                return self._corroborated_in_rank_order(
+                    conn,
+                    f"SELECT p.path, fts.rowid, bm25(fts) FROM {_fts_pages(conn)} "
+                    f"WHERE fts MATCH ? AND p.{col} = 1" + ranking_clause
+                    + excluded_clause + " ORDER BY bm25(fts), p.path",
+                    [*params[:corroboration_at], *params[corroboration_end:]],
+                    corroborated,
+                    params[corroboration_at:corroboration_end],
+                    k,
+                )
+        pool = None
+        if allowed_paths is not None and not excluded_clause:
+            with call_spans.span(call_spans.LexicalStage.CATALOGUE_ROWS):
+                pages = self._stored_page_rows(conn)
+                if pages is not None:
+                    pool = self._pool_rowids(pages, col, allowed_paths)
+        if pool is not None:
             # The statement below, for a store's pool of paths: its rows, scores and order. The
             # rank is the same MATCH's bm25 over the catalogue, and ties order by path, whose
             # binary collation is Python's string order.
-            pool = self._pool_rowids(pages, col, allowed_paths)
-            ranked = sorted(
-                (rank, pool[rowid]) for rowid, rank in self._pool_matches(conn, match, pool, ranked=True)
-            )
+            with call_spans.span(call_spans.LexicalStage.MATCH):
+                ranked = sorted(
+                    (rank, pool[rowid]) for rowid, rank in self._pool_matches(conn, match, pool, ranked=True)
+                )
             return [(path, -float(rank)) for rank, path in (ranked if k < 0 else ranked[:k])]
         params.append(k)
-        rows = conn.execute(
-            "SELECT p.path, -bm25(fts) AS score "
-            f"FROM {_fts_pages(conn)} "
-            f"WHERE fts MATCH ? AND p.{col} = 1" + allowed_clause + " "
-            "ORDER BY bm25(fts), p.path LIMIT ?",
-            params,
-        ).fetchall()
+        with call_spans.span(call_spans.LexicalStage.MATCH):
+            rows = conn.execute(
+                "SELECT p.path, -bm25(fts) AS score "
+                f"FROM {_fts_pages(conn)} "
+                f"WHERE fts MATCH ? AND p.{col} = 1" + allowed_clause + " "
+                "ORDER BY bm25(fts), p.path LIMIT ?",
+                params,
+            ).fetchall()
         return [(p, float(s)) for p, s in rows]
 
     @staticmethod
@@ -15649,7 +15801,7 @@ class LexicalStore:
         a partial answer.
         """
         try:
-            with call_spans.span("lexical.query"), _interrupt_at_budget(conn):
+            with call_spans.span(call_spans.LEXICAL_QUERY), _interrupt_at_budget(conn):
                 value = query_fn(conn)
         except _CatalogueDeadline:
             return CatalogQueryResult(None, CatalogReadiness(DEADLINE_STATUS, False, readiness.backend))
@@ -16486,7 +16638,7 @@ class LexicalStore:
                         return incompatible
                     if stored != checkpoint_state(target):
                         return stale
-                with call_spans.span("lexical.query"):
+                with call_spans.span(call_spans.LEXICAL_QUERY):
                     tokens = {query: query.split() for query in queries}
                     # One extra row establishes overflow. All terms share
                     # the allowance, including pages that match several terms.

@@ -204,7 +204,7 @@ cellctl:
   # whose readiness reports file mode migrates in that hold's cell-init, behind a tagged restore point.
   # None of these values restarts a cell. The canary cells, e.g. ["<cell id>"]:
   storeMigrationCellIds: []
-  # true admits every cell, including a cell created later. cellctl refuses true until
+  # true admits every cell, including a cell created later. The chart schema and cellctl refuse true until
   # make-vault-store-canonical task 7.5 stops re-admitting a cell whose last attempt failed.
   storeMigrationFleetDefault: false
   # Cells to roll back to file mode in their next upgrade hold. A listed cell never migrates while listed.
@@ -553,8 +553,8 @@ artifactBroker:
     smallSlots: 8
     largeSlots: 4
     usedGrants: 16384
-    # slotsPerCell backs the cell's own in-flight bound (one small and one large fetch per vault): a
-    # cell over it answers busy rather than holding the fleet's slots.
+    # slotsPerCell backs the cell's own in-flight bound of two broker calls of any kind per vault:
+    # a cell over it answers busy rather than holding the fleet's slots.
     slotsPerCell: 2
     scratchMiB: 1792
   resources:
@@ -655,6 +655,17 @@ cloudGateway:
   # The chart checks the timeout only when cloudIngress.enabled; it never checks the Secrets,
   # and cellctl does not start without the public-key Secret whenever the gateway signs.
   uploadCellIds: []
+  # add-cloud-upload-sessions: the upload cells in cellIds also serve resumable upload sessions
+  # behind the gateway. maxGiB is the largest file one session commits, rendered on the cell as
+  # EVERMATTER_UPLOAD_SESSION_MAX_BYTES. It is only a ceiling: a file needs about three times its
+  # size free (its parts and two copies) on a cell that keeps shared originals, as every new
+  # Cloud cell does, so the cell's room bounds a file to about a third of its free bytes, below
+  # this cap. List a cell
+  # only after the gateway release that serves the session routes; list the canary alone first
+  # (runbook: docs/runbooks/cloud-upload-handoff.md).
+  uploadSessions:
+    cellIds: []
+    maxGiB: 4
   # Enable only after the matched web/gateway release, reviewer schema/grants,
   # and dedicated complimentary sample account are verified. Ordinary Cloud
   # accounts do not require this separate reviewer authority.
@@ -685,29 +696,29 @@ cloudGateway:
   image: ""
   replicas: 1
   hostname: ""
-  # Further public hostnames that the gateway serves and accepts, after `hostname`.
+  # Further public hostnames that the gateway serves and accepts.
   # Each gets the same routes and a place in the certificate and the DNS-01 solver, and
-  # the gateway accepts its MCP URL (EVERMATTER_CLOUD_MCP_URLS: `hostname` first, then these in
-  # order). `hostname` stays the one that discovery offers new clients and that
-  # EVERMATTER_CLOUD_MCP_URL names. Empty renders exactly as with one hostname.
+  # the gateway accepts its MCP URL. With no preference, EVERMATTER_CLOUD_MCP_URLS
+  # lists `hostname` first, then these in order. With no additional hosts, the gateway
+  # accepts only EVERMATTER_CLOUD_MCP_URL, which always names `hostname`.
   # A token is bound to the resource URL it was issued for, so a host change keeps
   # the old host served and accepted until its tokens are gone:
   #   Before cutover: hostname = the old host, additionalHostnames = [the new host].
   #     The new host is served and accepted; the old one is still offered.
-  #   At cutover: swap them. hostname = the new host, additionalHostnames = [the old host].
-  #     The new host is offered first; the old one is still served and accepted.
+  #   At cutover: set preferredMcpHostname to the new host. The old host stays served.
   # cloudIngress.hostname must equal `hostname`. The Cloudflare DNS-01 token
   # (cloudIngress.cloudflareApiTokenSecretName) must be able to edit the DNS zone of
   # every listed hostname, and every listed hostname's DNS record must be DNS-only
   # (not proxied), as the primary's is.
   # Before setting this list, the gateway image and the Substrate web app must both run
-  # a release that reads EVERMATTER_CLOUD_MCP_URLS, with the same list on both. An older
-  # gateway reads only EVERMATTER_CLOUD_MCP_URL, so the swap would make it refuse every token
-  # issued for the old host and sign out every connected client.
+  # a release that reads EVERMATTER_CLOUD_MCP_URLS, with the same hosts on both.
   # One certificate covers every listed name, and cert-manager renews none of them while
   # any one fails DNS-01. After each change, check that the Certificate is Ready with every
   # name; remove a name that fails.
   additionalHostnames: []
+  # Optional served hostname to put first in EVERMATTER_CLOUD_MCP_URLS. Set it
+  # after both hostnames serve their own OAuth issuer. Clear it to undo the preference.
+  preferredMcpHostname: ""
   # Substrate's public origin (EVERMATTER_PUBLIC_BASE_URL), and the MCP path on
   # `hostname` the gateway serves (EVERMATTER_CLOUD_MCP_URL is https://hostname+path).
   publicBaseUrl: ""

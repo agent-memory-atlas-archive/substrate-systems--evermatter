@@ -75,6 +75,7 @@ from .vault import (
     filename_adjusted_warning,
     kb_root,
     parse_frontmatter,
+    plan_log_content,
     read_guarded_text,
     refuse_busy_if_planned_write_moved,
     render_wikilink_target,
@@ -547,6 +548,7 @@ def add(
     custody_only: bool | None = None,
     sensitivity: Sequence[str] | None = None,
     link: Mapping[str, str] | None = None,
+    discussion: str | None = None,
     transcript: str | None = None,
     _allocation: Mapping[str, str | None] | None = None,
     _prepare: Callable[[dict], None] | None = None,
@@ -597,8 +599,9 @@ def add(
     the commit when the predecessor page or its receipt changed since.
 
     `link` is a validated link record (`link_record.validate`) that comes with an artifact: the page's provider
-    fields and its inert description. `transcript` is a text the client supplied for the artifact; the page records
-    it as `client-transcription`.
+    fields and its inert description. `discussion` is the page link of the Evidence page that keeps the post's comments
+    (`link_record.discussion_link`); the page records it as its `discussion` pointer in the same write.
+    `transcript` is a text the client supplied for the artifact; the page records it as `client-transcription`.
 
     `today` is dependency-injectable for tests; defaults to dt.date.today().
     """
@@ -699,7 +702,7 @@ def add(
     episode_lines = prepared.episode_lines
     filename_slug, slug_warnings = prepared.filename_slug, prepared.slug_warnings
     # Decided before anything is written or matched: an unknown class refuses the whole capture.
-    classification = _capture_classification(vault_root, sensitivity, kind, correction_plan)
+    classification = capture_classification(vault_root, sensitivity, kind, correction_plan)
 
     # Corpus-aware near-duplicate check (best-effort; warns, never blocks — the
     # 57% unprocessed-source backlog implies real dupes). Skipped when embeddings
@@ -940,6 +943,8 @@ def add(
             for name, value in link_record.frontmatter_values(
                 link or {}, page_fields.provenance_fields(vault_root)
             ).items()
+        ), *(
+            (f"{link_record.DISCUSSION_FIELD}: {yaml_scalar(discussion)}",) if discussion else ()
         )),
         document_form=form_plan.key,
         identity_check=identity_check,
@@ -1207,23 +1212,25 @@ def add(
         if defer_fanout_to_terminal:
             publication_intents: list[object] = []
             created_paths = [write.path for write in writes if not os.path.lexists(write.path)]
-            custody = (
-                full_refresh_custody(vault_root, writes) if custody_before_commit and _prepare is None else None
-            )
-            committed = batch_atomic_write(
-                writes,
-                vault_root=vault_root,
-                required_guards=required_guards,
-                post_commit_fanout=False,
-                _retained_original=retained_original,
-                _vocabulary_auxiliaries=bound_outputs,
-                publication_intents_out=publication_intents,
-                _validate_prepared_bindings=validate_bindings,
-                _prepare=prepare_final if _prepare is not None else None,
-                _publish_originals=publish_original,
-                _file_commit_witness=file_commit_witness,
-                **({"_payload_custody": payload_custody} if payload_custody is not None else {}),
-            )
+            with call_spans.span("source.custody"):
+                custody = (
+                    full_refresh_custody(vault_root, writes) if custody_before_commit and _prepare is None else None
+                )
+            with call_spans.span("source.commit"):
+                committed = batch_atomic_write(
+                    writes,
+                    vault_root=vault_root,
+                    required_guards=required_guards,
+                    post_commit_fanout=False,
+                    _retained_original=retained_original,
+                    _vocabulary_auxiliaries=bound_outputs,
+                    publication_intents_out=publication_intents,
+                    _validate_prepared_bindings=validate_bindings,
+                    _prepare=prepare_final if _prepare is not None else None,
+                    _publish_originals=publish_original,
+                    _file_commit_witness=file_commit_witness,
+                    **({"_payload_custody": payload_custody} if payload_custody is not None else {}),
+                )
         else:
             batch_atomic_write(writes, vault_root=vault_root, required_guards=required_guards,
                                _vocabulary_auxiliaries=bound_outputs,
@@ -1285,9 +1292,10 @@ def add(
     from . import due_state
 
     # A new Source is outstanding from the moment it lands, so the backlog counts it now.
-    due_state.refresh_after_writes(
-        vault_root, [due_state.PageWrite(source_path.relative_to(vault_root).as_posix())]
-    )
+    with call_spans.span("source.due_state"):
+        due_state.refresh_after_writes(
+            vault_root, [due_state.PageWrite(source_path.relative_to(vault_root).as_posix())]
+        )
 
     try:
         self_path = source_path.relative_to(vault_root).as_posix()
@@ -1347,7 +1355,7 @@ def stored_why(page_text: str) -> str | None:
     return "\n".join(quoted) or None
 
 
-def _capture_classification(
+def capture_classification(
     vault_root: Path,
     declared: Sequence[str] | None,
     kind: source_taxonomy.Resolution,
@@ -1660,6 +1668,7 @@ def known_kind_counts(
     return [{"kind": key, "sources": count} for count, key in rows]
 
 
+@call_spans.timed("source.fanout")
 def deferred_fanout(
     vault_root: Path,
     committed: list[Path],
@@ -2071,7 +2080,7 @@ def _activity_summary(
     The index is a derived output bound to the Source page, so the gate never classifies its
     links: the caller's title and tags stay inert text here, as they do in the log body.
     """
-    base = f"`{managed_relative(rel_source_no_ext)}` (source, {source_type}, mobile capture via exomem)"
+    base = f"`{managed_relative(rel_source_no_ext)}` (source, {source_type}, mobile capture via evermatter)"
     excerpt = f"\"{title.strip()}\""
     tags_part = f"; tags: {tags}" if tags else ""
     return f"{base} — {escape_wikilinks_for_log(excerpt + tags_part)}"
@@ -2089,17 +2098,22 @@ def _derived_index_writes(
 
     kb = kb_root(vault_root)
     effect_admitted = connector_boundary.effect_admission(vault_root)
-    return [
+    derived = [
         (role, write) for role, write in (
             ("index", PlannedWrite(
                 path=indexes.sources_index_path(vault_root), content=update.sources_index_content,
                 guard=update.sources_index_guard,
             )),
             ("index", PlannedWrite(path=kb / "index.md", content=top_index_content, guard=update.top_index_guard)),
-            ("operation-log", PlannedWrite(path=kb / "log.md", content=update.log_content, guard=update.log_guard)),
         )
         if effect_admitted(write.path)
     ]
+    if effect_admitted(kb / "log.md"):
+        # The log write carries its rotation, as every other log writer's does, so saves keep the live log
+        # bounded.
+        log_plan = plan_log_content(vault_root, log_text=update.log_content, live_guard=update.log_guard)
+        derived.extend(("operation-log", write) for write in log_plan.writes)
+    return derived
 
 
 def revision_activity_writes(
@@ -2143,7 +2157,7 @@ def _log_entry_body(
     """Multi-line description body for log.md."""
     parts: list[str] = []
     parts.append(
-        f"Mobile capture via exomem. source_type={source_type}. \"{title.strip()}\"."
+        f"Mobile capture via evermatter. source_type={source_type}. \"{title.strip()}\"."
     )
     if url:
         parts.append(f"url: {url}.")

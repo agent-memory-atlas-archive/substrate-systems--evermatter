@@ -30,7 +30,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
-from . import artifact_recovery, image_codecs, media_types, mode, request_budget, reserved_paths
+# `artifact_recovery` and `reserved_paths` are imported inside the parent-only functions below: the decode child
+# imports this module, and their import chain (the media store, governance) costs it hundreds of ms per decode.
+from . import image_codecs, media_types, mode, request_budget
 
 #: `max_side` value that keeps the original resolution.
 ORIGINAL = "original"
@@ -59,11 +61,26 @@ _JPEG_QUALITY = 85
 _SHRINK_ATTEMPTS = 4
 # A larger original is read into memory to decode; past this, the person downloads it instead.
 MAX_ORIGINAL_BYTES = 128 * 1024 * 1024
-# Decoded pixels, after JPEG's reduced-scale decode. 50 MP covers 48 MP phone HEIF photos; at
-# "original" one such image peaks at about 0.6 GB in the serving process while it is turned,
-# converted and encoded. A 50 MP camera JPEG asked for at a smaller size decodes at a quarter
-# scale, and a 13,000 px PNG is refused.
-MAX_DECODE_PIXELS = 50_000_000
+# What one view may hold in memory: the decode child's budget (`media_brakes.IMAGES_VMDATA_MIB`, which a test
+# keeps equal to `_BUDGET_MIB`) less a fifth for the interpreter and the allocator.
+_BUDGET_MIB = 1024
+_BUDGET_BYTES = _BUDGET_MIB * 2**20 * 4 // 5
+# Pillow keeps RGB and RGBA pixels at four bytes, and a view holds the decoded image, then three more copies of
+# what it shows: the region cut (or the whole image), the turn, the conversion and the shrink each copy it in turn
+# while the one before is still held.
+_PIXEL_BYTES = 4
+_COPIES = 3
+
+
+def _view_bytes(decoded_pixels: int, shown_pixels: int) -> int:
+    """The memory one view holds at its peak, from the pixels decoded and the pixels it cuts out of them."""
+    return _PIXEL_BYTES * (decoded_pixels + _COPIES * shown_pixels)
+
+
+# Decoded pixels, after JPEG's reduced-scale decode, for a view of a whole image: what the budget holds. It is
+# 8192 x 6144 and a little more, so the sensors that cameras call 50 MP, and 48 MP phone HEIF photos, view whole.
+# A larger JPEG asked for at a smaller size decodes at a reduced scale, and a 13,000 px PNG is refused.
+MAX_DECODE_PIXELS = _BUDGET_BYTES // _view_bytes(1, 1)
 # One decode at a time bounds the memory that concurrent image reads can take. On Cloud it
 # serialises the decode children a cell runs.
 _DECODE = threading.Lock()
@@ -215,6 +232,39 @@ def _rgb(image):
     return image if image.mode == "RGB" else image.convert("RGB")
 
 
+def _region_decode_ceiling() -> int:
+    """The decoded pixels a region read accepts: Pillow's own bound on one decode, else what the budget holds."""
+    from PIL import Image
+
+    return Image.MAX_IMAGE_PIXELS or _BUDGET_BYTES // _PIXEL_BYTES
+
+
+# What turns a stored image upright, by EXIF orientation: the table Pillow's `exif_transpose` uses.
+_UPRIGHT = {
+    2: "FLIP_LEFT_RIGHT", 3: "ROTATE_180", 4: "FLIP_TOP_BOTTOM", 5: "TRANSPOSE",
+    6: "ROTATE_270", 7: "TRANSVERSE", 8: "ROTATE_90",
+}
+
+
+def _stored_box(region: Region, stored: tuple[int, int], orientation: int | None) -> tuple[int, int, int, int]:
+    """The pixel box in the stored image that, turned upright, is the region of the upright image."""
+    width, height = stored[::-1] if orientation in _QUARTER_TURNS else stored
+    left = min(round(region.x * width), width - 1)
+    top = min(round(region.y * height), height - 1)
+    right = min(width, max(left + 1, round((region.x + region.width) * width)))
+    bottom = min(height, max(top + 1, round((region.y + region.height) * height)))
+    stored_width, stored_height = stored
+    return {
+        2: (stored_width - right, top, stored_width - left, bottom),
+        3: (stored_width - right, stored_height - bottom, stored_width - left, stored_height - top),
+        4: (left, stored_height - bottom, right, stored_height - top),
+        5: (top, left, bottom, right),
+        6: (top, stored_height - right, bottom, stored_height - left),
+        7: (stored_width - bottom, stored_height - right, stored_width - top, stored_height - left),
+        8: (stored_width - bottom, left, stored_width - top, right),
+    }.get(orientation, (left, top, right, bottom))
+
+
 def _render(
     source: BinaryIO, suffix: str, max_side: int | None, region: Region | None, inline_bytes: int, inline_side: int,
     *, pixels_only: bool = False,
@@ -236,28 +286,43 @@ def _render(
                     opened.draft("RGB", (math.ceil(stored[0] * scale), math.ceil(stored[1] * scale)))
         # The header names the decode size. Check it before anything that loads pixels:
         # Pillow decodes a whole PNG to read EXIF that follows the image data.
-        if opened.size[0] * opened.size[1] > MAX_DECODE_PIXELS:
-            # Only JPEG decodes at a reduced scale, so only there does a smaller request help.
-            raise _TooLarge(smaller_helps=opened.format == "JPEG")
+        decoded = opened.size[0] * opened.size[1]
+        smaller_helps = opened.format == "JPEG"  # Only JPEG decodes at a reduced scale.
+        if region is None:
+            over = decoded > MAX_DECODE_PIXELS
+        else:
+            # A region is cut out of the decoded pixels before anything else copies them, so the decode may be
+            # larger than a whole view could hold, up to Pillow's own bound on one decode (no warning below it).
+            # The cut is counted from the region's fractions, which turning leaves alone.
+            ceiling = _region_decode_ceiling()
+            cut = math.ceil(region.width * opened.size[0] + 1) * math.ceil(region.height * opened.size[1] + 1)
+            over = decoded > ceiling or _view_bytes(decoded, cut) > _BUDGET_BYTES
+            smaller_helps = smaller_helps or decoded <= ceiling  # a smaller region fits what whole could not
+        if over:
+            raise _TooLarge(smaller_helps=smaller_helps)
         exif = opened.getexif()
-        original = stored if exif.get(_ORIENTATION) not in _QUARTER_TURNS else stored[::-1]
+        orientation = exif.get(_ORIENTATION)
+        original = stored if orientation not in _QUARTER_TURNS else stored[::-1]
         taken_at = _taken_at(opened)
-        image = ImageOps.exif_transpose(opened)
+        if region is None:
+            image = ImageOps.exif_transpose(opened)
+        else:
+            # Cut the region out in the stored orientation, then turn only the cut: turning first would copy
+            # the whole decoded image.
+            # Some decoders (TIFF) turn the image upright as they load it and drop its orientation, so read the
+            # orientation after the load, or the cut is turned twice.
+            opened.load()
+            orientation = opened.getexif().get(_ORIENTATION)
+            image = opened.crop(_stored_box(region, opened.size, orientation))
+            transpose = _UPRIGHT.get(orientation)
+            if transpose is not None:
+                image = image.transpose(Image.Transpose[transpose])
         # Pillow shrinks bilevel and palette images by nearest neighbour, which drops thin
         # strokes in scans; give them a mode that LANCZOS resamples.
         if image.mode == "1":
             image = image.convert("L")
         elif image.mode == "P":
             image = image.convert("RGBA" if "transparency" in image.info else "RGB")
-        if region is not None:
-            width, height = image.size
-            left = min(round(region.x * width), width - 1)
-            top = min(round(region.y * height), height - 1)
-            image = image.crop((
-                left, top,
-                min(width, max(left + 1, round((region.x + region.width) * width))),
-                min(height, max(top + 1, round((region.y + region.height) * height))),
-            ))
         # Shrink before the remaining conversions, so they copy the small image.
         if max_side is not None:
             image.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
@@ -361,6 +426,8 @@ def _check_image_kind(copied, descriptor: dict, path: str) -> tuple[str, str, st
 
 def _read_original(vault_root: Path, path: str, who) -> tuple[str, str, str, bytes]:
     """The stored path, file name, suffix and verified bytes of one requested image."""
+    from . import artifact_recovery, reserved_paths
+
     # The recovery slot covers the verified read only; downloads share the two slots.
     with artifact_recovery.stage(vault_root, path, who) as (copied, descriptor):
         original_path, file_name, suffix = _check_image_kind(copied, descriptor, path)
@@ -377,7 +444,7 @@ def _spool_original(vault_root: Path, path: str, who):
     created under the disk-backed state root, because a memory-backed copy would charge
     the cell cgroup outside the child's VmData limit.
     """
-    from . import private_state
+    from . import artifact_recovery, private_state, reserved_paths
 
     with artifact_recovery.stage(vault_root, path, who) as (copied, descriptor):
         original_path, file_name, suffix = _check_image_kind(copied, descriptor, path)
@@ -437,6 +504,36 @@ def _undecodable(path: str) -> ImageViewError:
     return ImageViewError("IMAGE_UNDECODABLE", f"{path} could not be decoded as an image")
 
 
+def render_failure(error: Exception) -> dict | None:
+    """The refusal frame a failed `render_view` maps to, or None for an error that is not a decode failure.
+
+    The in-process read and the decode child both map through this one function; `_refusal` turns its
+    frame, or the child's, into the text the caller sees.
+    """
+    if isinstance(error, ImportError):
+        return {"error": "IMAGE_DEPS_MISSING", "reason": str(error)}
+    from PIL import Image
+
+    if isinstance(error, _TooLarge):
+        return {"error": "IMAGE_TOO_LARGE", "smaller_helps": error.smaller_helps}
+    if isinstance(error, (Image.DecompressionBombError, MemoryError)):
+        # A decoder out of memory names the same remedy as a declared size over the ceiling.
+        return {"error": "IMAGE_TOO_LARGE", "smaller_helps": False}
+    if isinstance(error, (OSError, ValueError)):
+        return {"error": "IMAGE_UNDECODABLE"}
+    return None
+
+
+def _refusal(path: str, frame: dict) -> ImageViewError:
+    """The refusal for a failure frame; an unknown code is an undecodable image."""
+    code = frame.get("error")
+    if code == "IMAGE_TOO_LARGE":
+        return ImageViewError("IMAGE_TOO_LARGE", _download_instead(path, smaller_helps=bool(frame.get("smaller_helps"))))
+    if code == "IMAGE_DEPS_MISSING":
+        return ImageViewError("IMAGE_DEPS_MISSING", str(frame.get("reason") or "the image codec is not installed"))
+    return _undecodable(path)
+
+
 def _read_frame(output, path: str, inline_bytes: int) -> tuple[tuple[int, int], tuple[int, int], str | None, bytes, bool]:
     """The child's bounded, validated answer; a malformed or oversized frame refuses."""
     raw = output.read(4)
@@ -451,15 +548,8 @@ def _read_frame(output, path: str, inline_bytes: int) -> tuple[tuple[int, int], 
         raise _undecodable(path) from None
     if not isinstance(meta, dict):
         raise _undecodable(path)
-    error = meta.get("error")
-    if error is not None:
-        if error == "IMAGE_TOO_LARGE":
-            raise ImageViewError(
-                "IMAGE_TOO_LARGE", _download_instead(path, smaller_helps=bool(meta.get("smaller_helps")))
-            )
-        if error == "IMAGE_DEPS_MISSING":
-            raise ImageViewError("IMAGE_DEPS_MISSING", str(meta.get("reason") or "the image codec is not installed"))
-        raise _undecodable(path)
+    if meta.get("error") is not None:
+        raise _refusal(path, meta)
     jpeg = output.read(inline_bytes + 1)
     if len(jpeg) > inline_bytes:
         # A frame past the byte bound is not the child's answer: refuse it whole rather
@@ -489,7 +579,7 @@ def _decode_in_child(
     The parent owns the deadline: a child that dies at or past it answers IMAGE_TIMEOUT
     whatever its own signal, and the child's own alarm is only the later backstop.
     """
-    from . import media_brakes, media_engines
+    from . import artifact_recovery, media_brakes, media_engines
 
     clock = time.monotonic if clock is None else clock
     start_process = subprocess.Popen if start_process is None else start_process
@@ -592,22 +682,15 @@ def _show_one(
 ) -> ShownImage:
     """The personal path: the serving process itself decodes the staged original."""
     original_path, file_name, suffix, data = _read_original(vault_root, path, who)
-    from PIL import Image
 
     try:
         with _DECODE:
             original, size, taken_at, jpeg, shrunk = _render(io.BytesIO(data), suffix, side, crop, inline_bytes, inline_side)
-    except ImportError as error:
-        raise ImageViewError("IMAGE_DEPS_MISSING", str(error)) from error
-    except _TooLarge as error:
-        raise ImageViewError(
-            "IMAGE_TOO_LARGE", _download_instead(path, smaller_helps=error.smaller_helps)
-        ) from error
-    except (Image.DecompressionBombError, MemoryError) as error:
-        # A decoder out of memory names the same remedy as a declared size over the ceiling.
-        raise ImageViewError("IMAGE_TOO_LARGE", _download_instead(path)) from error
-    except (OSError, ValueError) as error:
-        raise _undecodable(path) from error
+    except Exception as error:
+        frame = render_failure(error)
+        if frame is None:
+            raise
+        raise _refusal(path, frame) from error
     finally:
         del data
     return ShownImage(original_path, file_name, original, size, taken_at, jpeg, shrunk)
@@ -631,8 +714,9 @@ def show(
     inline_bytes = _setting(INLINE_BYTES_SETTING, DEFAULT_INLINE_BYTES)
     inline_side = _setting(INLINE_SIDE_SETTING, DEFAULT_INLINE_SIDE)
     call_bytes = _setting(CALL_BYTES_SETTING, DEFAULT_CALL_BYTES)
+    from . import artifact_recovery, cloud_cell
+
     who = artifact_recovery.delegated_principal()
-    from . import cloud_cell
 
     cloud = cloud_cell.cloud_mode_enabled()
     shown: list[ShownImage] = []

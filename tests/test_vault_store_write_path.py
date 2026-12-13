@@ -113,6 +113,36 @@ def planned(root, rel, text, **keywords):
     return vault_module.PlannedWrite(root / rel, text, **keywords)
 
 
+def test_settings_count_only_present_pages_without_opening_a_database_per_review_item(served, monkeypatch):
+    from evermatter import due_state, memory_settings
+
+    # A settings change returns this count while other saves wait for the writer.
+    missing = [f"Knowledge Base/Notes/Removed-{i}.md" for i in range(32)]
+    pages = {
+        path: {"open": [{"path": path, "item_id": f"item-{i}", "due_since": "2025-01-01",
+                         "ref": f"item-{i}", "fingerprint": f"version-{i}"}]}
+        for i, path in enumerate([ALPHA, BETA, *missing])
+    }
+    assert due_state.save(served, {
+        "version": due_state.SCHEMA_VERSION, "categories": {"prediction_window": pages},
+    })
+    opens = 0
+    database = connection.store_path(served).name
+    connect = sqlite3.connect
+
+    def counted(path, *args, **kwargs):
+        nonlocal opens
+        if database in str(path):
+            opens += 1
+        return connect(path, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", counted)
+    reply = memory_settings.op_memory_settings(served)
+
+    assert any("2 items" in sentence and "review" in sentence for sentence in reply["state"])
+    assert opens < len(missing)
+
+
 def test_source_metadata_between_request_checkouts_uses_canonical_store_without_a_projection(served, writer):  # noqa: F811
     from evermatter import memory_refs, source_custody, writer_lease
 
@@ -1143,6 +1173,33 @@ def test_a_stored_split_is_merged_into_its_canonical_spelling(served, writer):  
     ]
     rows = store_rows(served, "SELECT path FROM store_pages WHERE path LIKE ?", "Knowledge Base/Notes/%Epsilon.md")
     assert rows == [("Knowledge Base/Notes/Stored Only/Epsilon.md",)]
+
+
+@pytest.mark.skipif(sys.platform in {"win32", "darwin"}, reason="needs a case-sensitive volume")
+def test_a_stored_split_merges_a_subfolder_that_only_the_other_spelling_holds(served, writer):  # noqa: F811
+    """Defect: each move opened `Stored Only/Trip/` beside the rest of `stored only/Trip/`, which the case check
+    refused as a new split, so only a subfolder's last file moved and the merge never finished."""
+    from evermatter import path_variants
+
+    _store_pages(served, "Knowledge Base/Notes/Stored Only", ["Gamma", "Delta"])
+    trip = [f"Knowledge Base/Notes/stored only/Trip/{stem}.md" for stem in ("Epsilon", "Zeta")]
+    write.commit(
+        writer,
+        write.StoreChange(
+            write.Origin.OUTSIDE_EDITOR,
+            "an outside edit that splits a folder",
+            puts=tuple(write.PagePut(rel, GAMMA_TEXT.encode()) for rel in trip),
+        ),
+    )
+
+    preview = path_variants.preview(served)
+    result = path_variants.apply(served, plan_id=preview["plan_id"], why="merge the stored split")
+
+    assert (preview["split_count"], preview["move_count"]) == (1, 2)
+    assert (result["outcome"], result["moved_count"], result["skipped"]) == ("committed", 2, [])
+    rows = store_rows(served, "SELECT path FROM store_pages WHERE path LIKE ? ORDER BY path", "Knowledge Base/Notes/%/Trip/%")
+    assert rows == [(rel.replace("stored only", "Stored Only"),) for rel in trip]
+    assert path_variants.preview(served)["split_count"] == 0
 
 
 def _store_pages(root, folder, stems):

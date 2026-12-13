@@ -18,6 +18,7 @@ import hashlib
 import json
 import logging
 import os
+import secrets
 import tempfile
 import threading
 import time
@@ -32,6 +33,11 @@ from . import acquisition_fetch, context_refs, link_providers, private_state
 from . import acquisition_policy as policy
 from . import client_artifacts as artifacts
 from .cli_ops import OpError
+
+if os.name == "nt":  # pragma: no cover - exercised on Windows deployments
+    import msvcrt
+else:
+    import fcntl
 
 log = logging.getLogger(__name__)
 
@@ -68,6 +74,10 @@ _HOLD_MARGIN_SECONDS = 120
 
 _SAVE_TEXT = "save the text with content and keep url"
 _LINK_ONLY_FIX = f"keep the item itself on your device: save its file with files, or {_SAVE_TEXT}"
+_STILL_WORKING_STEP = "answer the person now; call read_page with `ref` once, when they next ask"
+#: How many times a job asks for a landed save's reply until it names the Source, and the wait between two.
+_CAPTURE_REPLIES = 3
+_CAPTURE_REPLY_WAIT_SECONDS = 0.5
 #: How often the call re-asks the earlier-save check while the index is unready, inside its answer window.
 _EARLIER_SAVE_POLL_SECONDS = 0.25
 #: How long a job waits for an unready check before it fetches: a cold index is a first-seconds
@@ -203,6 +213,65 @@ def _write(vault_root: Path, record: dict[str, Any]) -> None:
     private_state.sync_directory(store)
 
 
+def _drop_mutex(vault_root: Path, job_id: str) -> None:
+    try:
+        (_store(vault_root) / f"{job_id}.write.lock").unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
+@contextlib.contextmanager
+def _record_mutex(vault_root: Path, job_id: str) -> Iterator[None]:
+    """Serialize one record's compare-and-write sections across processes; the OS releases a dead holder."""
+    path = _store(vault_root) / f"{job_id}.write.lock"
+    with path.open("a+b") as handle:
+        if os.name == "nt":  # pragma: no cover - exercised on Windows deployments
+            handle.seek(0)
+            if not handle.read(1):
+                handle.write(b"\0")
+                handle.flush()
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if os.name == "nt":  # pragma: no cover - exercised on Windows deployments
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _write_while_open(
+    vault_root: Path, job_id: str, changes: Mapping[str, Any], *, owner: str | None = None,
+) -> dict[str, Any] | None:
+    """Write `changes` only over a still-open record, under the record mutex; None means it is already closed or gone.
+
+    With `owner`, the write also needs the record to carry that owner token: a paused owner that wakes after
+    another process adopted the job writes nothing, so it cannot overwrite the newer owner's record.
+    """
+    with _record_mutex(vault_root, job_id):
+        latest = _read(vault_root, job_id)
+        if latest is None or latest["state"] != _OPEN or (owner is not None and latest.get("owner") != owner):
+            return None
+        latest.update(changes, updated_at=_now())
+        _write(vault_root, latest)
+    if latest["state"] != _OPEN:
+        # A closed record is never written again, so its mutex file has nothing left to serialize; without
+        # this a mutex file would stay beside every record kept for `RETENTION_DAYS`.
+        _drop_mutex(vault_root, job_id)
+    return latest
+
+
+def _record_open(vault_root: Path, job_id: str, owner: str | None = None) -> bool:
+    """Whether the record is still open and, with `owner`, still this owner's."""
+    with _record_mutex(vault_root, job_id):
+        latest = _read(vault_root, job_id)
+        return latest is not None and latest["state"] == _OPEN and (owner is None or latest.get("owner") == owner)
+
+
 def _scopes(principal: Any) -> list[str] | None:
     """The stable identifiers of the principal that owns a job, or None for a caller whose job could not be replayed."""
     from . import write_intake, write_intake_access
@@ -232,16 +301,50 @@ class Acquirer:
         self._by_address: dict[tuple[str, str], str] = {}
         self._threads: dict[str, threading.Thread] = {}
         self._swept = 0.0
+        #: The owner token of each open job this process runs; `_write_while_open` compares it with the record's.
+        self._tokens: dict[str, str] = {}
+        #: Whether the heartbeat adopts other processes' stale jobs. Only the serving runtime sets it (`start()`):
+        #: a call-scoped acquirer lives as long as a client session, so a job adopted there would strand again.
+        self.adopts = False
         heartbeat = threading.Thread(target=self._heartbeat, name="exomem-link-lease", daemon=True)
         heartbeat.start()
 
     def _heartbeat(self) -> None:
-        """Rewrite the lease of each job this process owns, so a reader can tell a dead owner's record from a live one's."""
+        """Rewrite owned leases and, in a runtime acquirer, adopt a job whose owner's lease has gone stale."""
         while not self._stop.wait(LEASE_HEARTBEAT_SECONDS):
             with self._lock:
                 job_ids = list(self._open)
             for job_id in job_ids:
                 _touch_lease(self.vault_root, job_id)
+            if self.adopts:
+                # Only open jobs hold a lease, so this lists at most `MAX_OPEN_JOBS` files, not the kept records.
+                self._adopt([lease.stem for lease in _store(self.vault_root).glob("*.lease")
+                             if _lease_stale(self.vault_root, lease.stem)])
+
+    def _adopt(self, job_ids: list[str]) -> None:
+        for job_id in job_ids:
+            if self._claim(job_id) is not None:
+                self._run(job_id)
+
+    def _claim(self, job_id: str) -> dict[str, Any] | None:
+        """Take over one open job whose lease is stale, or None when it is closed, live or already ours.
+
+        The check and the claim share one record mutex: the lease is touched and the owner token written
+        before the mutex is released, so a second adopter sees a live lease and loses.
+        """
+        with _record_mutex(self.vault_root, job_id):
+            record = _read(self.vault_root, job_id)
+            if record is None or record["state"] != _OPEN:
+                _drop_lease(self.vault_root, job_id)  # a lease beside a closed record is a crash's leftover
+                return None
+            if not _lease_stale(self.vault_root, job_id):
+                return None
+            with self._lock:
+                if job_id in self._open:
+                    return None
+                self._index(record)
+            _write(self.vault_root, record)
+        return record
 
     # ----- lifecycle
 
@@ -251,10 +354,9 @@ class Acquirer:
         Only a record whose lease is stale is adopted: a live lease belongs to a running process,
         which finishes or fails its own job.
         """
-        for path in sorted(_store(self.vault_root).glob("*.json")):
-            record = _read(self.vault_root, path.stem)
-            if record is not None and record["state"] == _OPEN and _lease_stale(self.vault_root, record["id"]):
-                self._adopt(record)
+        # Unlike the heartbeat, this reads every record: a clean stop dropped the leases, so a lease listing misses them.
+        self._adopt([path.stem for path in sorted(_store(self.vault_root).glob("*.json"))
+                     if (record := _read(self.vault_root, path.stem)) is not None and record["state"] == _OPEN])
         self._sweep()
 
     def stop(self, *, timeout: float) -> None:
@@ -283,6 +385,11 @@ class Acquirer:
         self._swept = now
         _sweep_records(self.vault_root)
 
+    def token(self, job_id: str) -> str | None:
+        """The owner token this process holds for one open job."""
+        with self._lock:
+            return self._tokens.get(job_id)
+
     def running(self, job_id: str) -> bool:
         """Whether this process holds the job's thread: the only state that makes `still_working` honest."""
         with self._lock:
@@ -310,15 +417,9 @@ class Acquirer:
 
     def _index(self, record: dict[str, Any]) -> None:
         self._open[record["id"]] = threading.Event()
+        self._tokens[record["id"]] = record["owner"] = uuid.uuid4().hex
         self._by_address[(record["request"]["canonical"], record["scopes"][0])] = record["id"]
         _touch_lease(self.vault_root, record["id"])  # this process owns the job from here on
-
-    def _adopt(self, record: dict[str, Any]) -> None:
-        with self._lock:
-            if record["id"] in self._open:
-                return
-            self._index(record)
-        self._run(record["id"])
 
     def _run(self, job_id: str) -> None:
         thread = threading.Thread(target=self._work, args=(job_id,), name="exomem-link-acquirer", daemon=True)
@@ -337,7 +438,11 @@ class Acquirer:
             event = self._open.pop(record["id"], None)
             self._by_address.pop((record["request"]["canonical"], record["scopes"][0]), None)
             self._threads.pop(record["id"], None)
-        _drop_lease(self.vault_root, record["id"])  # the job settled: no owner needs the lease any more
+            token = self._tokens.pop(record["id"], None)
+        if record.get("owner") in (None, token) or record["state"] != _OPEN:
+            # The job settled, or this process still owns it: no owner needs the lease any more. A job that
+            # another process adopted keeps the lease its new owner rewrites.
+            _drop_lease(self.vault_root, record["id"])
         if event is not None:
             event.set()
 
@@ -345,6 +450,7 @@ class Acquirer:
         record = _read(self.vault_root, job_id)
         if record is None:
             return
+        token = self.token(job_id)
         try:
             result = _Job(self, record).run()
         except Exception:  # noqa: BLE001 - a fault in one job must not stop the others, and the caller still gets an outcome
@@ -355,9 +461,14 @@ class Acquirer:
             return  # the service is stopping: stop() releases the job's lease, and the next start adopts it at once
         record = _read(self.vault_root, job_id) or record
         if result is not None:
-            # The grant is a bearer credential that the job no longer needs.
-            record.update(state=_CLOSED, result=result, updated_at=_now(), grant=None)
-            _write(self.vault_root, record)
+            # The grant is a bearer credential that the job no longer needs. A reader may have closed the
+            # record while this owner was paused; the compare-and-write keeps that first final answer.
+            closed = _write_while_open(
+                self.vault_root, job_id, {"state": _CLOSED, "result": result, "grant": None}, owner=token)
+            if closed is None:
+                log.info("link acquisition job %s was closed or taken over; keeping its record", job_id)
+            else:
+                record = closed
         self._finish(record)
 
     # ----- lanes
@@ -400,7 +511,11 @@ def _acquirer(vault_root: Path) -> tuple[Acquirer, bool]:
 def start(vault_root: Path) -> Acquirer:
     """Start this process's acquirer for one vault and run its open jobs again: the serving runtime calls it once."""
     acquirer, created = _acquirer(vault_root)
-    if created:
+    # A call can create the acquirer before the runtime starts it; the start that turns adoption on still
+    # resumes, because a clean stop dropped its unfinished jobs' leases and the heartbeat sees only leases.
+    adopting = created or not acquirer.adopts
+    acquirer.adopts = True
+    if adopting:
         acquirer.resume()
     return acquirer
 
@@ -593,6 +708,9 @@ def _sweep_records(vault_root: Path) -> None:
     for lease in _store(vault_root).glob("*.lease"):
         if not _record_path(vault_root, lease.stem).exists():
             private_state.remove(lease)
+    for mutex in _store(vault_root).glob("*.write.lock"):
+        if not _record_path(vault_root, mutex.name[: -len(".write.lock")]).exists():
+            private_state.remove(mutex)
 
 
 def read_reply(vault_root: Path, ref: str, principal: Any) -> dict[str, Any]:
@@ -615,11 +733,16 @@ def read_reply(vault_root: Path, ref: str, principal: Any) -> dict[str, Any]:
         # again, and it is final — the record closes as failed, so a later resume never adopts it and a repeat read
         # never answers a different outcome for a ref the caller already saved again.
         outcome = {"outcome": FAILED, "reason": "the save stopped when the app closed", "fix": "save the link again"}
-        latest = _read(vault_root, job_id)  # compare-and-set: close it only if it is still open and still orphaned
-        if latest is not None and latest["state"] == _OPEN and _lease_stale(vault_root, job_id):
-            latest.update(state=_CLOSED, result=outcome, updated_at=_now(), grant=None)
-            _write(vault_root, latest)
-            _drop_lease(vault_root, job_id)
+        closed = False
+        with _record_mutex(vault_root, job_id):
+            latest = _read(vault_root, job_id)  # compare-and-set: close it only if it is still open and still orphaned
+            if latest is not None and latest["state"] == _OPEN and _lease_stale(vault_root, job_id):
+                latest.update(state=_CLOSED, result=outcome, updated_at=_now(), grant=None)
+                _write(vault_root, latest)
+                _drop_lease(vault_root, job_id)
+                closed = True
+        if closed:
+            _drop_mutex(vault_root, job_id)
         return _reply_for(record, outcome, title=record["request"]["title"])
     result = record.get("result") or {}
     queued = result.get("queued_write") or {}
@@ -680,6 +803,9 @@ def _reply_for(record: dict[str, Any] | None, result: dict[str, Any] | None, *, 
     for key in ("reason", "fix", "retry_after_ms", "episodes", "queued_write"):
         if result.get(key) is not None:
             reply[key if key != "fix" else "next_step"] = result[key]
+    if outcome == STILL_WORKING:
+        # `ref` follows the fetch and its queued save to the end; the `queued_write` ref never names the fetch's outcome.
+        reply["next_step"] = _STILL_WORKING_STEP
     reply["user_summary"] = _summary(outcome, result, title)
     if result.get("diagnostics"):
         reply["diagnostics"] = result["diagnostics"]
@@ -687,21 +813,29 @@ def _reply_for(record: dict[str, Any] | None, result: dict[str, Any] | None, *, 
 
 
 def _summary(outcome: str, result: Mapping[str, Any], title: str) -> str:
+    """The line the agent repeats to the person as it is: what the agent does next stays in `next_step`."""
     if outcome == SAVED:
         text = {TEXT_READY: "its text is ready to read", TEXT_PENDING: "its text is ready once extraction finishes",
                 TEXT_NONE: "this service does not extract its text"}[result["text"]]
         return f"Saved {title}. The original is stored; {text}."
     if outcome == SAVED_LINK_ONLY:
-        step = result.get("fix") or _LINK_ONLY_FIX
-        return (f"Only the link to {title} was kept — the item itself is not stored: "
-                f"{result.get('reason')}. {step[:1].upper()}{step[1:]}.")
+        return f"Only the link to {title} was kept — the item itself is not stored: {_sentence(result.get('reason'))}"
     if outcome == ALREADY_SAVED:
         return f"Already saved: {(result.get('source') or {}).get('path')} holds this link's content."
     if outcome == STILL_WORKING:
         if result.get("queued_write"):
+            pending = result.get("pending") or {}
+            if pending.get("outcome") == SAVED_LINK_ONLY:
+                return (f"Only the link to {title} will be kept, and its save is queued behind another write: "
+                        f"{_sentence(pending.get('reason'))}")
             return f"The fetch of {title} finished and its save is queued behind another write."
-        return f"Still fetching {title}; read the ref again shortly."
-    return f"Not saved: {result.get('reason')}."
+        return f"Still fetching {title}; the fetch continues on its own."
+    return f"Not saved: {_sentence(result.get('reason'))}"
+
+
+def _sentence(reason: object) -> str:
+    """A provider row's reason is full sentences and a job's is a clause; both end in one full stop."""
+    return f"{str(reason).rstrip('.')}."
 
 
 # --------------------------------------------------------------------------- the job
@@ -713,6 +847,10 @@ class _Fetched:
     row: link_providers.ProviderRow
     headers: Mapping[str, str]
     reservation: policy.Reservation | None
+
+
+class _RecordClosed(Exception):
+    """The job's record already carries a final answer, so its owner files nothing more."""
 
 
 class _Job:
@@ -742,9 +880,11 @@ class _Job:
     # ----- bookkeeping
 
     def _note(self, **changes: Any) -> None:
-        self.record = _read(self.vault_root, self.record["id"]) or self.record
-        self.record.update(changes, updated_at=_now())
-        _write(self.vault_root, self.record)
+        latest = _write_while_open(
+            self.vault_root, self.record["id"], changes, owner=self.acquirer.token(self.record["id"]))
+        if latest is None:
+            raise _RecordClosed
+        self.record = latest
 
     # ----- the run
 
@@ -758,8 +898,13 @@ class _Job:
         ):
             try:
                 result = self._pipeline(principal)
+            except _RecordClosed:
+                return None
             except _Stop as stop:
-                result = self._stopped(principal, stop)
+                try:
+                    result = self._stopped(principal, stop)
+                except _RecordClosed:  # the record closed while the link-only filing began: nothing more to file
+                    return None
             except artifacts.SafeFetchError as error:
                 if self.acquirer.stopped:
                     return None
@@ -1072,10 +1217,13 @@ class _Job:
         from .governance import principal as principal_module
 
         staged = fetched.staged
-        with principal_module.request_scope(principal), staged.path.open("rb") as stream:
-            handle = held_uploads.hold(
-                self.vault_root, stream, lane="source", filename=staged.filename, content_type=staged.content_type,
-                max_bytes=fetched.row.max_bytes, expected_sha256=staged.sha256)
+        # The fetch hashed the staged file as it wrote it, and the job's scratch directory removes it after the
+        # save without rewriting it, so the hold may link it instead of copying it a second time.
+        with principal_module.request_scope(principal):
+            handle = held_uploads.hold_verified_file(
+                self.vault_root, staged.path, sha256=staged.sha256, lane="source", filename=staged.filename,
+                content_type=staged.content_type, max_bytes=fetched.row.max_bytes,
+                secret=secrets.token_urlsafe(32))
         filing = {"supplied": supplied, "text": text_state, "row": fetched.row.key, "kind": fetched.row.source_kind,
                   "reservation": _reservation_record(fetched.reservation)}
         self._note(phase="filing", handle=handle, filing=filing)
@@ -1093,7 +1241,6 @@ class _Job:
         outcome = self._capture(principal, arguments)
         if outcome.get("queued_write") is not None:
             return {"outcome": STILL_WORKING, "queued_write": outcome["queued_write"],
-                    "fix": "read the save again with its queued_write ref",
                     "pending": {"outcome": SAVED, "text": filing["text"]}}
         return {"outcome": SAVED, "text": filing["text"], "source": outcome["source"]}
 
@@ -1121,25 +1268,45 @@ class _Job:
         outcome = self._capture(principal, arguments)
         if outcome.get("queued_write") is not None:
             return {"outcome": STILL_WORKING, "queued_write": outcome["queued_write"],
-                    "fix": "read the save again with its queued_write ref",
                     "pending": {"outcome": SAVED_LINK_ONLY, "reason": reason, "fix": _LINK_ONLY_FIX}}
         return {"outcome": SAVED_LINK_ONLY, "reason": reason, "fix": _LINK_ONLY_FIX, "source": outcome["source"]}
 
     def _capture(self, principal: Any, arguments: dict[str, Any]) -> dict[str, Any]:
         """File through the normal write path, as the owner who asked. The job's id is the identity, so a crash repeats it once."""
         from . import schema as schema_module
-        from . import write_intake, writer_lease
+        from . import write_intake, write_intake_kept, writer_lease
 
+        if not self.acquirer.running(self.record["id"]) or not _record_open(
+                self.vault_root, self.record["id"], self.acquirer.token(self.record["id"])):
+            raise _RecordClosed
         command = write_intake.command_named("capture_source")
         injected: tuple[Any, ...] = (
             (self.vault_root, schema_module.load_source_schema(self.vault_root)) if command.needs_schema
             else (self.vault_root,))
         descriptor = write_intake.restore_surface(self.record.get("surface"), command.name)
-        with writer_lease.as_background_work():
-            reply = write_intake.invoke_in_background(
-                principal, descriptor, command, *injected, idempotency_key=f"link-acquire:{self.record['id']}",
-                idempotency_principal_scope=principal.audience_id, mutation_request_id=str(uuid.uuid4()), **arguments)
-        return _filed(self.vault_root, reply)
+        # The reply filter withholds a page that background work rewrites while it looks, and a reply can be lost after
+        # its commit, so a save that landed can name no Source. The same identity replays the stored result: asking
+        # again never saves twice, and nothing a repeat answers takes back that the save landed.
+        landed = False
+        for attempt in range(_CAPTURE_REPLIES):
+            if attempt:
+                time.sleep(_CAPTURE_REPLY_WAIT_SECONDS)
+            try:
+                with writer_lease.as_background_work():
+                    filed = _filed(self.vault_root, write_intake.invoke_in_background(
+                        principal, descriptor, command, *injected, idempotency_key=f"link-acquire:{self.record['id']}",
+                        idempotency_principal_scope=principal.audience_id, mutation_request_id=str(uuid.uuid4()),
+                        **arguments))
+            except Exception as error:
+                if landed:
+                    break
+                if write_intake_kept.commit_answer(error) is not True:
+                    raise
+                filed = {"source": None}
+            if filed.get("source") is not None or (filed.get("queued_write") is not None and not landed):
+                return filed
+            landed = True
+        return {"source": None}
 
 
 def _staging(vault_root: Path) -> Path:
@@ -1198,9 +1365,14 @@ def _carried(request: Mapping[str, Any], reservation: Mapping[str, Any] | None) 
 
 
 def _filed(vault_root: Path, reply: Any) -> dict[str, Any]:
-    """What a capture reply says: the queued-write ref of a save that waits, or the Source page it filed."""
+    """What a capture reply says: the queued-write ref of a save that waits, or the Source page it filed.
+
+    `source` is None when the save landed and the reply names no page: the caller may not see it, or not yet.
+    """
     from . import memory_refs, write_intake
 
+    if reply is None:
+        return {"source": None}  # the filter withholds the whole reply when it names a page the caller may not see
     if not isinstance(reply, Mapping):
         raise RuntimeError("the capture reply was not an object")
     queued = reply.get("queued_write")
@@ -1211,7 +1383,9 @@ def _filed(vault_root: Path, reply: Any) -> dict[str, Any]:
     # A saved file's Source page is its `page`; the reply's own `path` names the stored original beside it.
     path = first.get("page") or reply.get("path")
     if not isinstance(path, str):
-        raise RuntimeError("the capture reply named no Source")
+        if first.get("outcome") == "failed":
+            raise RuntimeError("the capture reply named a file it did not store")
+        return {"source": None}
     ref = first.get("ref") or reply.get("ref")
     if not isinstance(ref, str):
         with contextlib.suppress(OSError):

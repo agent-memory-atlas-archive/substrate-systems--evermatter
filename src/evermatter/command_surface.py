@@ -229,10 +229,10 @@ def _log_tool_failure(
                 },
                 content={"message": str(message)[:300]},
             )
-            metrics.inc_counter("exomem_tool_calls_total", {"tool": tool, "outcome": "failure"})
-            metrics.inc_counter("exomem_tool_failures_total", {"tool": tool, "code": code})
+            metrics.inc_counter("evermatter_tool_calls_total", {"tool": tool, "outcome": "failure"})
+            metrics.inc_counter("evermatter_tool_failures_total", {"tool": tool, "code": code})
             if duration_ms is not None:
-                metrics.observe_duration_ms("exomem_tool_duration_ms", duration_ms, {"tool": tool})
+                metrics.observe_duration_ms("evermatter_tool_duration_ms", duration_ms, {"tool": tool})
         except Exception:  # noqa: BLE001 - observability must never break a tool call
             pass
 
@@ -267,8 +267,8 @@ def _log_tool_success(
                     "retry_scope_hash": _retry_scope_hash(retry_scope),
                 },
             )
-            metrics.inc_counter("exomem_tool_calls_total", {"tool": tool, "outcome": "success"})
-            metrics.observe_duration_ms("exomem_tool_duration_ms", duration_ms, {"tool": tool})
+            metrics.inc_counter("evermatter_tool_calls_total", {"tool": tool, "outcome": "success"})
+            metrics.observe_duration_ms("evermatter_tool_duration_ms", duration_ms, {"tool": tool})
         except Exception:  # noqa: BLE001 - observability must never break a tool call
             pass
 
@@ -467,6 +467,9 @@ class Command:
     #: and no added link behind it (a page's status can change what the relation barrier judges). A save that writes only fixed fields of its own,
     #: such as a supersession's `status` and `superseded_by`, leaves it unset.
     sets_any_frontmatter_field: bool = False
+    #: A save that takes an `upload` declaration. With one it issues a single-use ticket instead of writing, so the
+    #: writer lease never replays its reply to another call (`writer_lease._replay_route`).
+    takes_upload: bool = False
     #: Resolve read-only handles before writer admission; the leaf revalidates the bound guards.
     prepare_arguments: Callable[..., dict[str, typing.Any]] | None = field(
         default=None, compare=False, hash=False

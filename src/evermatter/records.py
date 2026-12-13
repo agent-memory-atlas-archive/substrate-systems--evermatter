@@ -65,8 +65,14 @@ _LOG_AUDIT_MARKER = re.compile(rb"<!--\s*exomem-record-audit:\s*([0-9a-f]{24})\s
 _ITEM_AUDIT_MARKER = re.compile(rb"#\s*exomem-record-audit:\s*([0-9a-f]{24})\s*")
 _MAX_AUDIT_SOURCE_BYTES = 2 * 1024 * 1024
 _MAX_AUDIT_MARKERS = 10_000
-_MAX_AUDIT_ARCHIVE_ENTRIES = 128
 _MAX_AUDIT_SEGMENT_BYTES = 2_000_000
+# The audit reads the live log and its archives up to this many bytes in total. The bound is on bytes, not
+# files: rotation writes one archive each time it runs, and the rotation threshold sets their size.
+_MAX_AUDIT_HISTORY_BYTES = 128 * _MAX_AUDIT_SEGMENT_BYTES
+# Most entries that one listing of the archive directory holds. It bounds the listing, not the history: a
+# rotation of ordinary entries writes an archive of half the rotation threshold or more, so the byte bound
+# binds first.
+_MAX_AUDIT_ARCHIVE_ENTRIES = _MAX_AUDIT_HISTORY_BYTES // (16 * 1024)
 _AUDIT_ARCHIVE_NAME = re.compile(r"log-[0-9a-f]{20}\.md", re.ASCII)
 _SPOOL_AUDIT_EVENTS = "INSERT INTO history(transition,parent,collection,original) VALUES (?,?,?,?)"
 _MAX_AGENT_AUDIT_HISTORY = 50
@@ -3225,6 +3231,7 @@ def _validate_revision_manifest(
     )
     _refuse_excluded_manifest_fields(proposed)
     collections.require_valid_subject(proposed)
+    collections.require_valid_dated(proposed)
     if proposed.view_diagnostics:
         diagnostic = proposed.view_diagnostics[0]
         raise collections.CollectionError(diagnostic.code, diagnostic.reason)
@@ -3639,6 +3646,7 @@ def _preflight_collection_create(
     manifest = collections.parse_manifest_bytes(root, path, manifest_text.encode("utf-8"))
     _refuse_excluded_manifest_fields(manifest)
     collections.require_valid_subject(manifest)
+    collections.require_valid_dated(manifest)
     if manifest.view_diagnostics:
         diagnostic = manifest.view_diagnostics[0]
         raise collections.CollectionError(diagnostic.code, diagnostic.reason)
@@ -4358,6 +4366,7 @@ def _audit_events(
     except vault.PathGuardError:
         return _AuditEvents((), False)
     file_guards: list[vault.PathGuard] = []
+    history_bytes = 0
     prefix = profile_for(semantic_profile).activity_prefix
     # An empty name opens a private temporary database that SQLite deletes on close; it
     # spills to a temporary file past its small page cache.
@@ -4377,7 +4386,10 @@ def _audit_events(
                 text = data.decode("utf-8")
             except (vault.PathGuardError, UnicodeDecodeError):
                 return _AuditEvents((), False)
+            history_bytes += len(data)
             del data
+            if history_bytes > _MAX_AUDIT_HISTORY_BYTES:
+                return _AuditEvents((), False)
             file_guards.append(file_guard)
             rows: list[tuple[str, str, str, str]] = []
             for line in text.splitlines():
@@ -4823,6 +4835,8 @@ class _Issue:
     #: candidate frontmatter round-trips as one block, so naming an empty field
     #: would claim an address the failure does not have.
     scope: str = ""
+    #: What the caller does next, when the refusal says it; kept out of `as_detail`, so a bulk report keeps its shape.
+    remediation: str = ""
 
     def as_detail(self) -> dict[str, str]:
         detail: dict[str, str] = {}
@@ -4842,6 +4856,8 @@ def _issue_refusal(issues: list[_Issue]) -> collections.CollectionError:
     if first.scope:
         details["scope"] = first.scope
     details["issues"] = [issue.as_detail() for issue in issues]
+    if first.remediation:
+        details["remediation"] = first.remediation
     return collections.CollectionError(first.code, first.headline or first.reason, details)
 
 
@@ -4981,13 +4997,14 @@ def _collect_schema_issues(
             value[name] = _exactly_converted(name, value[name], spec, coerced)
         absent = name not in value and name not in kept
         if check_required and spec.required and (absent or (name in value and supplied and value[name] is None)):
-            gap = "missing" if name not in value else "null"
+            refusal = collections.required_field_refusal(name, spec, gap="missing" if name not in value else "null")
             issues.append(
                 _Issue(
                     field=name,
-                    code="SCHEMA_REQUIRED_FIELD",
-                    reason=f"required field is {gap}: {name}",
+                    code=refusal.code,
+                    reason=refusal.reason,
                     received="null",
+                    remediation=collections.collection_remediation(refusal) or "",
                 )
             )
         if name in value:
@@ -5016,6 +5033,7 @@ def _collect_field_issues(
                 code=failure.code,
                 reason=failure.reason,
                 received=_value_class(value),
+                remediation=collections.collection_remediation(failure) or "",
             )
         )
         return
@@ -5026,6 +5044,7 @@ def _collect_field_issues(
                 code=sub_failure.code,
                 reason=sub_failure.reason,
                 received=_value_class(sub_value),
+                remediation=collections.collection_remediation(sub_failure) or "",
             )
         )
 

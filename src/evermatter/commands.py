@@ -93,6 +93,7 @@ from . import edit_operations as edit_operations_module
 from . import entity_candidates as entity_candidates_module
 from . import entity_types as entity_types_module
 from . import envelope as envelope_module
+from . import episode_capture as episode_capture_module
 from . import episode_materials as episode_materials_module
 from . import episode_memory as episode_memory_module
 from . import episode_nudge as episode_nudge_module
@@ -104,6 +105,7 @@ from . import foreground_priority as foreground_priority_module
 from . import freshness as freshness_module
 from . import get_page as get_page_module
 from . import held_operation as held_operation_module
+from . import hook_cadence_carrier as hook_cadence_carrier_module
 from . import import_filing as import_filing_module
 from . import import_windows as import_windows_module
 from . import install_info as install_info_module
@@ -188,7 +190,7 @@ from . import working_set_heat as working_set_heat_module
 from . import working_set_index as working_set_index_module
 from . import working_set_learning as working_set_learning_module
 from . import working_set_runtime as working_set_runtime_module
-from ._hooks.exomem_continuation_checkpoint import MEMORY_CITATION_GUIDANCE
+from ._hooks.evermatter_continuation_checkpoint import MEMORY_CITATION_GUIDANCE
 from .command_surface import (
     DESTRUCTIVE_OPS,  # noqa: F401 - re-exported for server.py
     GUARDED_WRITE_FIELDS,  # noqa: F401 - re-exported for server.py
@@ -5840,6 +5842,60 @@ def _note_committed_artifact_targets(result: object) -> None:
     call_ledger.note_committed_targets(paths)
 
 
+class _EvidenceText(NamedTuple):
+    """A text preservation's request as its commit stores it: the kept text, its checks passed."""
+
+    content: Any
+    description: str | None
+    warnings: list[str]
+    raw_protection: bool
+    sensitivity: list[str] | None
+    digest: str
+
+
+def _evidence_text(
+    vault_root: Path, *, scope: str, category: str, filename: str, content: Any, description: str | None,
+    raw_protection: bool, sensitivity: Sequence[str] | None,
+) -> _EvidenceText:
+    """The checks a text preservation passes before it looks for its bytes, and what it then stores.
+
+    `op_preserve` runs them first, and the busy intake's taken-name check runs the same ones
+    (`_taken_evidence_name_refusal`), so it refuses a name only where the commit reaches the name.
+    """
+    preserve_module = _preserve_module()
+    from .cli_ops import OpError
+
+    checked_sensitivity = _checked_sensitivity(vault_root, sensitivity)
+    # Before the duplicate lookup hashes it: the kept text never holds a card number or a labelled credential.
+    kept_content, description, _text, redaction_warnings = preserve_module.redact_capture_text(
+        content=content, description=description,
+    )
+    content = content if kept_content is None else kept_content
+    # Validated, never normalised: a separator in `scope` used to be deleted and
+    # the artifact written somewhere else, which forks one case across two trees.
+    for field, value in (("scope", scope), ("category", category)):
+        reason = preserve_module.destination_segment_refusal(value, field=field)
+        if reason is not None:
+            raise OpError(
+                "INVALID_PRESERVE",
+                reason,
+                "Supply the segment as one path segment and nest with `category`.",
+                details={
+                    "field": field,
+                    "reason": reason,
+                    "accepted_form": preserve_module.DESTINATION_ACCEPTED_FORM,
+                },
+            )
+    try:
+        raw_protection = preserve_module.validate_raw_capture(
+            filename, destination=str(Path(scope) / category), raw_protection=raw_protection,
+        )
+    except preserve_module.PreserveError as e:
+        raise ValueError(_leaf_error_message(e)) from e
+    digest = hashlib.sha256(content.encode("utf-8")).hexdigest() if isinstance(content, str) else ""
+    return _EvidenceText(content, description, redaction_warnings, raw_protection, checked_sensitivity, digest)
+
+
 def op_preserve(
     vault_root: Path,
     scope: str,
@@ -5883,42 +5939,18 @@ def op_preserve(
         exists — Evidence is append-only, pick a new filename).
     """
     preserve_module = _preserve_module()
-    from .cli_ops import OpError
-
-    sensitivity = _checked_sensitivity(vault_root, sensitivity)
-    # Before the duplicate lookup hashes it: the kept text never holds a card number or a labelled credential.
-    kept_content, description, _text, redaction_warnings = preserve_module.redact_capture_text(
-        content=content, description=description,
+    text = _evidence_text(
+        vault_root, scope=scope, category=category, filename=filename, content=content, description=description,
+        raw_protection=raw_protection, sensitivity=sensitivity,
     )
-    content = content if kept_content is None else kept_content
-    # Validated, never normalised: a separator in `scope` used to be deleted and
-    # the artifact written somewhere else, which forks one case across two trees.
-    for field, value in (("scope", scope), ("category", category)):
-        reason = preserve_module.destination_segment_refusal(value, field=field)
-        if reason is not None:
-            raise OpError(
-                "INVALID_PRESERVE",
-                reason,
-                "Supply the segment as one path segment and nest with `category`.",
-                details={
-                    "field": field,
-                    "reason": reason,
-                    "accepted_form": preserve_module.DESTINATION_ACCEPTED_FORM,
-                },
-            )
-    try:
-        raw_protection = preserve_module.validate_raw_capture(
-            filename, destination=str(Path(scope) / category), raw_protection=raw_protection,
-        )
-    except preserve_module.PreserveError as e:
-        raise ValueError(_leaf_error_message(e)) from e
+    content, description, raw_protection, sensitivity = text.content, text.description, text.raw_protection, text.sensitivity
+    digest, redaction_warnings = text.digest, text.warnings
     # The same lookup the batch command uses, under this command's mutation hold, which also covers the write
     # below: Evidence is append-only, so the same bytes in any family are one fact, and reporting the copy that is
     # already there, with the requested family added to its page, beats adding a second copy that no later
     # reader can tell apart.
     from . import evidence_reuse
 
-    digest = hashlib.sha256(content.encode("utf-8")).hexdigest() if isinstance(content, str) else ""
     held = evidence_reuse.reuse(
         vault_root, scope=scope, category=category, sha256=digest, protected=raw_protection,
         filename=filename, description=description, sensitivity=sensitivity,
@@ -6688,9 +6720,11 @@ def _list_directory_payload(
     if limit is not None:
         payload["truncated"] = result.truncated
         payload["next_cursor"] = (
-            list_directory_module.encode_cursor(listing, recursive, result.entries[-1])
-            if result.truncated and result.entries else None
+            list_directory_module.encode_cursor(listing, recursive, result.resume_after)
+            if result.resume_after is not None else None
         )
+        if result.truncated and result.resume_after is None:
+            payload["outcome"] = "This listing is partial. Evermatter could not continue it. Ask for the page again."
     return payload
 
 
@@ -6901,7 +6935,8 @@ def op_delete(
 
         keep = egress_module.restricted_release_filter(vault_root)
         if not list_directory_module._withheld_target(
-            vault_root, rel, keep, True, {}, is_dir=True
+            vault_root, rel, keep, True, {}, is_dir=True,
+            path_concealed=egress_module.browse_path_concealment(vault_root),
         ):
             raise ValueError(_FOLDER_DELETE_REFUSAL)
         if confirm:
@@ -7700,7 +7735,7 @@ def op_activate_context(
     # middleware: `request_budget.current()` is always None on the REST and
     # CLI doors, which makes every stage-boundary check below dead code
     # there — and those are the doors the shipped auto-activation hook uses
-    # (`_hooks/exomem_retrieve_nudge.py`: REST rung 4.0s, CLI rung 5.0s).
+    # (`_hooks/evermatter_retrieve_nudge.py`: REST rung 4.0s, CLI rung 5.0s).
     # Rather than binding a general REST/CLI budget (which would change
     # `find`/pack behaviour for every other operation), activation binds its
     # OWN short-lived budget here, only when none is already bound, for the
@@ -7712,7 +7747,7 @@ def op_activate_context(
     # match the shipped hook's REST/CLI door timeouts against a managed
     # server, where a request that gives up mid-stage costs nothing real: the
     # background watcher keeps converging and the NEXT request succeeds. An
-    # unmanaged process (a bare offline `exomem` invocation, no watcher, no
+    # unmanaged process (a bare offline `evermatter` invocation, no watcher, no
     # background convergence) has no such follow-up — cutting it off at 6s
     # would just turn a legitimately slower one-off cold walk into a hard
     # failure with nothing left to retry against. Unmanaged activation keeps
@@ -7759,7 +7794,7 @@ def op_activate_context(
     # What the final guard kept of the task context compile found, read for the activation log below.
     from . import context_task as context_task_module
 
-    guard_counts: dict[str, int] = {}
+    guard_counts: dict[str, object] = {}
     activation_scope.callback(context_task_module.GUARD_COUNTS.reset, context_task_module.GUARD_COUNTS.set(guard_counts))
     try:
         from .collection_store import ownership
@@ -7768,6 +7803,10 @@ def op_activate_context(
             try:
                 with ownership.read_scope(vault_root, finalize=True):
                     bounded = working_set_conversation_module.bound(conversation)
+                    if trigger == "user_turn" and turn == "" and conversation is None and not anchor:
+                        packet = hook_cadence_carrier_module.recovery_packet()
+                        if packet is not None:
+                            return packet
                     if bounded.refs:
                         # A title is resolved over the pages this caller may see for the purpose it declares.
                         with principal_module.declared_purpose_scope(purpose):
@@ -7811,8 +7850,24 @@ def op_activate_context(
                         # and a full map cannot starve it. Each reserve sizes itself from the room the
                         # reserves before it leave.
                         later_turns = read_next_action.later_turns_reserve(continuity, requested_chars)
-                        capture_policy = capture_carrier_module.current(
-                            continuity, room=requested_chars - read_next_action.MAX_CHARS - later_turns
+                        # The owner's dated agenda is read before the body, so its room is held back and a full
+                        # map cannot starve it. A caller who is not the owner gets no block and holds back nothing.
+                        from . import agenda as agenda_module
+
+                        with principal_module.declared_purpose_scope(purpose), call_spans_module.span(
+                            "activation.agenda"
+                        ):
+                            agenda_block = agenda_module.prepare(vault_root, requested_chars)
+                        agenda_reserve = agenda_module.reserve(agenda_block)
+                        carrier_room = requested_chars - read_next_action.MAX_CHARS - later_turns - agenda_reserve
+                        capture_policy = capture_carrier_module.current(continuity, room=carrier_room)
+                        # Only the hook's own session fetch is owed this; any other caller gets None.
+                        hook_cadence = hook_cadence_carrier_module.current(
+                            continuity,
+                            room=carrier_room - (capture_policy.reserve if capture_policy else 0),
+                        )
+                        carried_reserve = (capture_policy.reserve if capture_policy else 0) + (
+                            hook_cadence.reserve if hook_cadence else 0
                         )
                         # A ledger the turn touches holds back its own room the same way, so the packet's other
                         # lanes cannot leave a named person's sums no room. Decided under the declared purpose,
@@ -7823,8 +7878,7 @@ def op_activate_context(
                             "activation.subject_records_reserve"
                         ):
                             ledger_reserve = subject_records.reserve(
-                                vault_root, turn, requested_chars - read_next_action.MAX_CHARS - later_turns
-                                - (capture_policy.reserve if capture_policy else 0),
+                                vault_root, turn, carrier_room - carried_reserve,
                             )
                         packet = _op_activate_context_body(
                             vault_root,
@@ -7842,8 +7896,7 @@ def op_activate_context(
                             observation_timings=observation_timings,
                             trigger=trigger,
                             intent_resolution=intent_resolution,
-                            reserved_chars=(capture_policy.reserve if capture_policy else 0) + ledger_reserve
-                            + later_turns,
+                            reserved_chars=agenda_reserve + carried_reserve + ledger_reserve + later_turns,
                             native_skills=vault_skills_module.bounded_native_names(native_skills),
                         )
                         # Spend the reserved move before optional carriers share the public ceiling.
@@ -7851,8 +7904,12 @@ def op_activate_context(
                             packet["budget"]["limit_chars"] = requested_chars
                         read_next_action.attach(packet, trigger=trigger, turn=turn)
                         read_next_action.attach_later_turns(packet, continuity)
+                        # Reserved above, so it fits; a withheld packet carries none of the owner's schedule.
+                        if _abstention_reason(packet) != activation_result_module.WITHHELD:
+                            agenda_module.attach(packet, agenda_block)
                         # Outside the packet cache, like `continuity`: the live disposition is read per request.
                         capture_carrier_module.for_packet(packet, capture_policy)
+                        capture_carrier_module.for_packet(packet, hook_cadence, hook_cadence_carrier_module.PACKET_KEY)
                         # A named page's ledger rides its lead, so a starved task context cannot drop it, and it is
                         # charged into its reserve before any carrier without one, so a full packet cannot either.
                         # The sums are decided under the purpose the request declared, as its citations are.
@@ -9897,7 +9954,7 @@ def op_observe_memory(
         "relation_disposition": relation_disposition, "relation_review_hash": relation_review_hash,
         "relation_review_reason": relation_review_reason, "target_fingerprints": target_fingerprints,
         "validate_only": validate_only,
-    }, include_compact=False)
+    }, include_compact=False, vault_root=vault_root)
     if refusal is not None:
         raise refusal.leaf_error() if isinstance(refusal, observe_memory_module.ObserveMemoryError) else refusal
 
@@ -10157,6 +10214,55 @@ def validate_fetched_source_admission(arguments: Mapping[str, Any]) -> None:
     _validate_capture_file_digest(arguments["files"], arguments.get("expected_sha256"))
 
 
+#: The stand-in the `upload` declaration validates against; the save's own checks see a declared file.
+_DECLARED_UPLOAD_FILE: dict[str, str] = {"file_id": "declared-upload"}
+
+
+def _upload_declaration(upload: object) -> dict:
+    """The `{path[, filename]}` declaration a save's `upload` field takes, checked at issue.
+
+    The served line runs in the caller's shell, which the server cannot see, so only an absolute path names one
+    file there: `~`, `$` and a relative path would resolve against whatever that shell holds.
+    """
+    from . import held_uploads
+
+    if not isinstance(upload, dict) or not isinstance(upload.get("path"), str) or not upload["path"].strip():
+        raise ValueError("INVALID_UPLOAD: `upload` needs `path`, the file's absolute path")
+    stray = sorted(set(upload) - {"path", "filename"})
+    if stray:
+        raise ValueError(f"INVALID_UPLOAD: `upload` takes no `{stray[0]}`; give `path` and, if needed, `filename`")
+    path = upload["path"]
+    if not path.startswith("/"):
+        raise ValueError("INVALID_UPLOAD: `upload.path` must be absolute, starting with /. Expand ~ or $ "
+                         "yourself and pass the absolute path")
+    if path.splitlines() != [path] or "\0" in path:
+        raise ValueError("INVALID_UPLOAD: `upload.path` must be one line")
+    given = upload.get("filename")
+    if given is not None and not isinstance(given, str):
+        raise ValueError("INVALID_UPLOAD: `upload.filename` must be a file name")
+    filename = path.rsplit("/", 1)[1] if given is None else given
+    if not filename or filename != held_uploads.upload_filename(filename) or filename.splitlines() != [filename]:
+        field = "upload.filename" if given is not None else "upload.path's last segment"
+        raise ValueError(f"INVALID_UPLOAD: `{field}` is not a plain file name without folders or surrounding "
+                         "spaces; give `upload.filename`")
+    return {"path": path, "filename": filename}
+
+
+def _refuse_upload_extras(sent: Mapping[str, Any], *inputs: str) -> None:
+    """Refuse a save's `upload` call that sends a field it cannot take, naming the first one sent.
+
+    `sent` is the save's own arguments (its `locals()`), so the one list `held_uploads.UPLOAD_EXCLUDED_FIELDS` needs
+    no copy here; a field the save does not take reads as unsent. `inputs` names the save's file inputs that `upload`
+    replaces.
+    """
+    from . import held_uploads
+
+    for field in (*inputs, *held_uploads.UPLOAD_EXCLUDED_FIELDS):
+        # An empty list or tuple is a parameter's default, not a field sent.
+        if sent.get(field) not in (None, (), []):
+            raise ValueError(f"INVALID_UPLOAD: `upload` keeps one file on your disk and takes no `{field}`; remove it")
+
+
 def op_capture_source(
     vault_root: Path,
     source_schema: object,
@@ -10185,7 +10291,9 @@ def op_capture_source(
     import_identity: str | None = None,
     sensitivity: list[str] | None = None,
     link: dict[str, Any] | None = None,
+    discussion: str | None = None,
     transcriptions: _OptionalClientTranscriptions = (),  # noqa: B006 - read-only
+    upload: dict | None = None,
     fetch_link: bool = False,
 ) -> dict:
     """Save Source text or original files.
@@ -10222,7 +10330,12 @@ def op_capture_source(
         link: Where files saved from a link came from, with files: provider, provider_id, url (the page's canonical
             address; it becomes the Source url), published (YYYY-MM-DD), uploader, title and description. The
             description is kept as inert text.
+        discussion: With files, the vault path of the Evidence page that keeps the post's comments, as `evermatter save`
+            files it. The Source records it as its `discussion` pointer.
         transcriptions: With files, {file_id, text} for a file whose text you already hold.
+        upload: Keep one file on your disk in one call: {path[, filename]}, path absolute. The reply's send line
+            moves it once; the file is saved with these arguments as it arrives. Excludes files, content,
+            passages, adoption and transcriptions.
         fetch_link: Derived: url with no content, files or options. Evermatter fetches the link and saves what it finds.
     """
     from . import link_record, source_imports
@@ -10230,14 +10343,20 @@ def op_capture_source(
     if fetch_link:
         from . import link_acquisition
 
-        if (content or "").strip() or files:
+        if (content or "").strip() or files or upload is not None:
             raise ValueError(
-                "INVALID_FETCH_LINK: a link fetch takes url only; remove content and files and send them in a "
+                "INVALID_FETCH_LINK: a link fetch takes url only; remove content, files and upload and send them in a "
                 "separate save_source call")
         return link_acquisition.acquire(
             vault_root, title=title, url=url, source_kind=source_kind or source_type, domain=domain,
             projects=projects, tags=tags, why=why_captured, sensitivity=sensitivity, document_form=document_form)
 
+    if upload is not None:
+        # A reservation is a model object that the ticket store cannot write; a reserved capture sends its own text.
+        _refuse_upload_extras(locals(), "files", "content")
+        upload = _upload_declaration(upload)
+        # The declared file stands in for `files`, so every check below runs as it will at the arrival save.
+        files = (_DECLARED_UPLOAD_FILE,)
     sensitivity = _checked_sensitivity(vault_root, sensitivity)
     link_warnings: list[str] = []
     if link is not None:
@@ -10256,6 +10375,11 @@ def op_capture_source(
             link = {**link, "description": redaction.text}
             if redaction.removed:
                 link_warnings.append(capture_redaction.warning("description", redaction.removed))
+    discussion_page: str | None = None
+    if discussion is not None:
+        if not files or adoption is not None or correction is not None or passages is not None:
+            raise ValueError("INVALID_DISCUSSION: send `discussion` with the files it belongs to, and without adoption, correction or passages")
+        discussion_page = link_record.discussion_link(vault_root, discussion)
     if transcriptions and not files:
         raise ValueError("INVALID_TRANSCRIPTIONS: send transcriptions with the files they transcribe")
     import_key = None
@@ -10345,6 +10469,36 @@ def op_capture_source(
         else str(carried["source_type"]) if not named_kind and carried.get("source_type")
         else _resolve_source_kind_argument(vault_root, source_type, source_kind)
     )
+    if upload is not None:
+        from . import document_forms, upload_handoff
+
+        try:
+            safe_name = add_module.source_artifact_name(upload["filename"])
+            if import_key is not None:
+                source_imports.require_single_original(safe_name)
+            # Arrival generates a body from the file. The validated name satisfies the nonempty body check at issue.
+            prepared = add_module.prepare_source_metadata(
+                vault_root, source_schema, content=safe_name, title=title, source_type=kind,
+                domain=domain, url=url, slug=slug,
+            )
+            add_module.capture_classification(vault_root, sensitivity, prepared.kind, plan)
+        except add_module.AddError as error:
+            raise ValueError(f"{error.code}: {error.reason}") from error
+        # Planning checks the supplied form before any bytes move. The arriving save plans it again.
+        document_forms.plan(vault_root, document_form)
+        arguments = {
+            "title": title, "slug": slug, "source_type": kind, "url": url, "tags": tags,
+            "why_captured": why_captured, "domain": domain, "projects": projects,
+            "raw_protection": raw_protection, "expected_sha256": expected_sha256,
+            "document_form": document_form, "custody_only": custody_only,
+            "sensitivity": sensitivity, "link": link, "correction": correction,
+            "import_identity": import_identity,
+        }
+        return upload_handoff.prepare_upload(
+            vault_root, lane="source", expected_sha256=expected_sha256,
+            filename=upload["filename"], path=upload["path"],
+            save={"command": "capture_source",
+                  "arguments": {key: value for key, value in arguments.items() if value is not None}})
     from . import source_result_attribution
 
     out: dict
@@ -10358,13 +10512,14 @@ def op_capture_source(
             "expected_sha256": expected_sha256, "document_form": document_form,
             "custody_only": custody_only, "sensitivity": sensitivity,
             **({"link": link} if link else {}),
+            **({"discussion": discussion_page} if discussion_page else {}),
         }
         if metadata_only:
             captured = client_artifacts.capture_source_correction(
                 vault_root, source_schema=source_schema, title=title, correction=correction, **source_fields,
             )
         else:
-            with client_artifacts.batch_refusal(files):
+            with client_artifacts.batch_refusal(files, adoption):
                 captured = client_artifacts.capture_source_artifacts(
                     vault_root, source_schema=source_schema, title=title, files=files, adoption=adoption,
                     correction=plan, import_key=import_key, transcriptions=transcriptions, **source_fields,
@@ -10598,13 +10753,13 @@ def op_episode_memory(
         action: `record` and `input` write; `material`, `inspect`, `candidates`, `coverage` read.
         episode: The `ep-` key a record returned; omit on a conversation's
             first record, required otherwise.
-        subject: One line, max 120 characters.
-        summary: One line, max 180.
-        worked_on: Max 5 items, 200 characters each.
-        decided: Max 5 items, 200 characters each.
-        open: Max 5 items, 200 characters each. One of the three lists is required.
-        said: Max 3 facts the person stated, 300 characters.
-        about: Max 3 `evermatter://` refs.
+        subject: One line, max <MAX_SUBJECT_CHARS> characters.
+        summary: One short line.
+        worked_on: One short item per line.
+        decided: One short item per line, max <MAX_DECIDED> items.
+        open: One short item per line. One of the three lists is required.
+        said: Facts the person stated, one per line.
+        about: Max <MAX_ABOUT> `evermatter://` refs.
         sensitivity: `record` only: sensitivity classes you judge the recap to carry. A later revision keeps them.
         candidate: Your stable key for one change.
         proposal: For `prepare`; alternatives are up to 8 inspected pages
@@ -10624,8 +10779,9 @@ def op_episode_memory(
         max_leaves: For `resume`: 1 to 16.
         postcommit: For `resume`: true attests review instead of executing.
 
-    Newlines, credential-shaped text and over-cap items are refused; nothing is
-    written.
+    A line break or tab inside a line becomes a space. The summary and the
+    recap together fit <MAX_BODY_KIB> KiB. Credential-shaped text and a recap
+    past a bound are refused; nothing is written.
     """
     recap = {
         "subject": subject,
@@ -10739,6 +10895,16 @@ def op_episode_memory(
             postcommit=bool(postcommit),
         )
     return _carrying_batch_advisories(vault_root, resumed)
+
+
+# The recap bounds live in `episode_capture`; the tool text reads them so it never states another bound.
+op_episode_memory.__doc__ = (
+    (op_episode_memory.__doc__ or "")
+    .replace("<MAX_SUBJECT_CHARS>", str(episode_capture_module.MAX_SUBJECT_CHARS))
+    .replace("<MAX_DECIDED>", str(episode_capture_module.MAX_DECIDED))
+    .replace("<MAX_ABOUT>", str(episode_capture_module.MAX_ABOUT))
+    .replace("<MAX_BODY_KIB>", str(episode_capture_module.MAX_BODY_BYTES // 1024))
+)
 
 
 def op_approve_procedure(
@@ -10872,13 +11038,14 @@ def op_preserve_artifacts(
     vault_root: Path,
     scope: str,
     category: str,
-    files: _ClientArtifactFiles,
+    files: _ClientArtifactFiles = (),
     adoption: _OptionalArtifactAdoption = None,
     transcriptions: _OptionalClientTranscriptions = (),  # noqa: B006 - read-only
     raw_protection: bool = False,
     archive: Literal["members"] | None = None,
     description: str | None = None,
     sensitivity: Sequence[str] | None = None,
+    upload: dict | None = None,
 ) -> dict:
     """Preserve client file handles as append-only Evidence.
 
@@ -10895,13 +11062,51 @@ def op_preserve_artifacts(
         archive: Keep a held zip as members; path is an import source_ref.
         description: One caption for every file, kept on each new original's page.
         sensitivity: Sensitivity classes for every file, kept on each new original's page; the bytes stay whole.
+        upload: Keep one file on your disk in one call: {path[, filename]}, path absolute. The reply's send line
+            moves it once; the file is saved with these arguments as it arrives. Excludes files, adoption,
+            archive and transcriptions.
     """
     from . import client_artifacts
     from . import due_state as due_state_module
 
+    if upload is None and not files and adoption is None and not transcriptions and archive is None:
+        raise ValueError(
+            "INVALID_PRESERVE: name `files` or `upload` — `files` for a file already in hand, `upload` "
+            "for a file still on your disk")
+    if upload is not None:
+        _refuse_upload_extras(locals(), "files")
+        declaration = _upload_declaration(upload)
+        # The save's own destination checks run at issue, so a refused call never leaves a claim behind.
+        preserve_module = _preserve_module()
+        for field, value in (("scope", scope), ("category", category)):
+            reason = preserve_module.destination_segment_refusal(value, field=field)
+            if reason is not None:
+                raise ValueError(f"INVALID_PRESERVE: {reason}")
+        _content, caption, _text, warnings = preserve_module.redact_capture_text(description=description)
+        checked_sensitivity = _checked_sensitivity(vault_root, sensitivity)
+        if type(raw_protection) is not bool:
+            raise ValueError("INVALID_PRESERVE: raw_protection must be true or false")
+        artifact, _ = preserve_module.evidence_artifact(
+            vault_root, scope=scope, category=category, filename=declaration["filename"], raw_protection=raw_protection,
+        )
+        preserve_module.admit_destination(vault_root, artifact)
+        from . import upload_handoff
+
+        reply = upload_handoff.prepare_upload(
+            vault_root, lane="evidence", expected_sha256=None,
+            filename=declaration["filename"], path=declaration["path"],
+            save={"command": "preserve_artifacts",
+                  "arguments": {"scope": scope, "category": category,
+                                **({"description": caption} if caption else {}),
+                                **({"sensitivity": checked_sensitivity} if checked_sensitivity else {}),
+                                **({"raw_protection": True} if raw_protection else {})}})
+        if warnings:
+            reply["warnings"] = warnings
+        return reply
+
     # One invocation preserves N artifacts. The batch scope is what keeps that
     # one counters block rather than N: see `due_state.batch_scope`.
-    with due_state_module.batch_scope(vault_root), client_artifacts.batch_refusal(files):
+    with due_state_module.batch_scope(vault_root), client_artifacts.batch_refusal(files, adoption):
         result = client_artifacts.preserve_artifacts(
             vault_root,
             scope=scope,
@@ -11877,9 +12082,17 @@ def op_read_media(
         from . import cloud_cell
 
         if cloud_cell.cloud_mode_enabled() and not _cloud_images_selected():
+            asked = ([path] if path else []) + list(paths or [])
+            # One asked path of shell-safe characters gives the command to run as is. Any other path stays
+            # out of the command, because no quoting parses the same in a POSIX shell and in PowerShell.
+            # The character set is a format check on the path, not a reading of its meaning.
+            single = asked[0] if len(asked) == 1 else None
+            safe = single is not None and re.fullmatch(r"[A-Za-z0-9._/-]+", single) is not None
+            shown = single if safe else "<path>"
+            named = f" (replace `<path>` with `{single}`)" if single is not None and not safe else ""
             raise ValueError(
                 "IMAGE_VIEW_UNAVAILABLE: images are not shown here yet. Download the original with "
-                "`evermatter cloud download -- <path>`, or ask the operator to turn images on."
+                f"`evermatter cloud download -- {shown}`{named}, or ask the operator to turn images on."
             )
         return _show_images(vault_root, path=path, paths=paths, max_side=max_side, region=region)
     if path is None or paths is not None:
@@ -12379,14 +12592,18 @@ def _require_job_plan_arguments(mode: str, dry_run: bool | None, plan_id: str | 
     """
     from . import maintenance_jobs
 
+    # Outside a job, name the local route first: a `why` alone must not get the job's message, which asks
+    # for the plan_id that the next refusal then rejects.
+    if not maintenance_jobs.active():
+        if plan_id is not None or why is not None:
+            raise ValueError(
+                "INVALID_ARGUMENTS: plan_id and why belong to a remote maintenance job; "
+                f"the local command applies {mode} with dry_run=false alone, so leave out plan_id and why"
+            )
+        return
     if (plan_id is None) != (why is None) or (plan_id is not None and dry_run is not False):
         raise ValueError(
             f"INVALID_ARGUMENTS: {mode} applies a reviewed plan with dry_run=false, plan_id and why together"
-        )
-    if plan_id is not None and not maintenance_jobs.active():
-        raise ValueError(
-            "INVALID_ARGUMENTS: plan_id names the plan of a remote maintenance job; "
-            "the local command applies with dry_run=false alone"
         )
 
 
@@ -12829,7 +13046,7 @@ def op_triage_memory(
     decision: _VocabularyDecisionArgument = None,
     item_id: str | None = None,
     overrides: dict[str, Any] | None = None,
-    outcome: Literal["landed", "not_landed"] | None = None,
+    outcome: Literal["landed", "not_landed", "superseded"] | None = None,
 ) -> dict:
     """Save review decisions or attention settings; use returned refs and fingerprints.
 
@@ -12848,7 +13065,9 @@ def op_triage_memory(
         item_id: The id a review reply gives one item, or a write advisory's review ref; replaces
             `ref`, `expected_fingerprint` and `source_path`. A stale id refuses with the current one.
         overrides: For redeem-save: the fields to change in the kept save; null removes one.
-        outcome: For settle: whether the person found the save there (landed) or not.
+        outcome: For settle: landed (the save is there), not_landed (the person found it missing),
+            or superseded (the person no longer wants a save whose target changed). landed and
+            superseded complete at once.
     """
     from . import write_intake, write_intake_redeem, write_intake_settle
 
@@ -12863,7 +13082,7 @@ def op_triage_memory(
     if str(action or "").strip().lower() in get_args(write_intake_settle.Decision) and (
         context_refs.parse_ref(named, write_intake.NAMESPACE) if isinstance(named, str) else None
     ):
-        # A kept save's settlement or dismissal: prepared here, completed only by the person.
+        # Landed and superseded settle here. The person confirms dismissal and not-landed separately.
         others = (until, expected_fingerprint, source_path, decision)
         if (item_id is not None and ref is not None) or any(value is not None for value in others):
             raise ValueError(
@@ -16574,15 +16793,18 @@ def op_inspect_captured_sources(
 def op_inspect_source_url(
     vault_root: Path,
     url: Annotated[str, Field(min_length=1, max_length=2048)],
+    sha256: Annotated[str | None, Field(min_length=64, max_length=64)] = None,
 ) -> dict:
     """List the Sources you may read that hold one web address, at most five, and the largest file the service accepts.
 
     Read-only. state is found, none or unknown (the index could not answer, which is not none). The owner also
-    sees raw-protected Sources. The address is compared in its canonical form.
+    sees raw-protected Sources. The address is compared in its canonical form. Each Source says whether it
+    keeps_original. The reply carries the discussion settings. With sha256, same_bytes says whether an unprotected
+    Source already keeps a file with those bytes.
     """
     from . import sources_by_url
 
-    return sources_by_url.lookup(vault_root, url)
+    return sources_by_url.lookup(vault_root, url, sha256)
 
 
 def op_inspect_name_drift(
@@ -17194,7 +17416,8 @@ def busy_intake_applies(command: Command, arguments: Mapping[str, Any]) -> bool:
     passes this check and keeps the busy refusal after it: `writer_lease.replay_origin` gives it
     no replay identity.
     """
-    if not command.busy_intake:
+    if not command.busy_intake or (command.takes_upload and arguments.get("upload") is not None):
+        # An upload-carrying call issues a bearer credential; it writes nothing to queue.
         return False
     from . import operation_entries
 
@@ -17269,11 +17492,11 @@ def _arguments_with_defaults(operation: Callable[..., Any], arguments: Mapping[s
     return {**defaults, **arguments}
 
 
-def _observation_argument_refusal(arguments: Mapping[str, Any]) -> Exception | None:
+def _observation_argument_refusal(vault_root: Path, arguments: Mapping[str, Any]) -> Exception | None:
     arguments = _arguments_with_defaults(op_observe_memory, arguments)
     if (outside := _observation_absolute_path_refusal(str(arguments.get("path") or "").strip())) is not None:
         return outside
-    error = observe_memory_module.argument_refusal(arguments)
+    error = observe_memory_module.argument_refusal(arguments, vault_root=vault_root)
     if error is None:
         # The commit reads the kept text, and a page cannot change the lines it renders of a compact add.
         error = observe_memory_module.one_line_refusal(
@@ -17367,6 +17590,171 @@ def _added_relation_refusal(
     return None
 
 
+def _live_note_type(vault_root: Path, value: Any, status: Any) -> bool:
+    """Whether a page of note type `value` at `status`, or at the type's write default, is a live note, not an entity.
+
+    The relation barrier judges only a live page, and an edge between two entities takes other words.
+    """
+    from . import relation_endpoints
+
+    definition = note_types.Basis(vault_root).resolve(value).note_type
+    if definition is None or definition.role == relation_endpoints.ENTITY_ROLE:
+        return False
+    written = status or (definition.statuses[0] if definition.statuses else None)
+    return lifecycle_statuses_module.Basis(vault_root).classify(written).lifecycle_class == "live"
+
+
+def _listed_relation_lines(text: Any) -> list[tuple[str, str]] | None:
+    """The (relation, target) bullets of the `## Relations` section of `text`; None when it authors a relation line
+    elsewhere, which the commit may count too."""
+    from . import markdown_relations
+
+    scanned = markdown_relations.scan_markdown_relations(str(text or ""), include_legacy=True)
+    if not all(candidate.canonical for candidate in scanned.candidates):
+        return None
+    return [
+        (candidate.kind, candidate.target)
+        for candidate in scanned.candidates
+        if candidate.raw_kind is not None and candidate.target
+    ]
+
+
+def _note_relation_lines(arguments: Mapping[str, Any]) -> list[tuple[str, str]]:
+    """The relation lines of a `remember` save's `## Relations` section, read from the call alone; [] when the body
+    authors a relation line elsewhere, which the commit may count too."""
+    return _listed_relation_lines(arguments.get("content")) or []
+
+
+def _note_generic_lines(
+    vault_root: Path, arguments: Mapping[str, Any], lines: list[tuple[str, str]],
+) -> Exception | None:
+    """The refusal that a `remember` save gets at its commit for the generic relations among its `lines`.
+
+    Decided only for a note whose commit judges each of those bullets as new: a type that is not an entity, saved
+    live, and a body with no relation line elsewhere, so the count is the commit's.
+    """
+    from .vocabulary import instances
+
+    arguments = _arguments_with_defaults(op_remember, arguments)
+    try:
+        # The commit judges a note in its own instance, chosen by project or folder, and a private instance's saved
+        # alias can shadow the generic spelling. This reads only the public instance, so a vault that assigns any
+        # private instance leaves the judgment to the commit: a call-time refusal never refuses what it accepts.
+        configured = instances.configuration(vault_root)
+        if configured is not None and configured["private"]:
+            return None
+        if not _live_note_type(vault_root, arguments.get("note_type"), arguments.get("status")):
+            return None
+        registry = relation_registry_module.load_admitted(vault_root) or relation_registry_module.core_registry()
+    except Exception:  # noqa: BLE001 - a type, assignment or registry that cannot be read is the commit's to judge
+        return None
+    refusal = relation_barrier_module.generic_lines_refusal(registry, lines, writer=note_module.WRITER)
+    if refusal is None:
+        return None
+    error = note_module.semantic_note_error(semantic_writes_module.barrier_error(refusal))
+    refused = ValueError(_leaf_error_message(error))
+    refused.__cause__ = error
+    return refused
+
+
+def _observation_relation_lines(arguments: Mapping[str, Any]) -> list[tuple[str, str]]:
+    """The `relations` of an `observe_memory` save that writes a new unit with a governed `kind`, which typed
+    relations need first, read from the call alone; [] for any other save."""
+    operation = str(arguments.get("operation") or "add").strip().lower()
+    # A `validate` preview writes nothing, so the commit refusal that this check stands in for never reaches it.
+    new_unit = operation != "validate" and observe_memory_module.writes_new_unit(
+        operation, validate_only=bool(arguments.get("validate_only")),
+        unit=arguments.get("unit"), unit_ref=arguments.get("unit_ref"),
+    )
+    # A unit reference can choose the page (an insert names its position by one), so only a file path names it here.
+    if not new_unit or arguments.get("unit_ref") or not arguments.get("kind"):
+        return []
+    relations = arguments.get("relations")
+    # The unit's text must author no relation line of its own, so the `relations` it names are all the commit counts.
+    if not isinstance(relations, list) or _listed_relation_lines(arguments.get("content")) != []:
+        return []
+    return [
+        (str(item.get("kind") or ""), str(item.get("target") or ""))
+        for item in relations
+        if isinstance(item, Mapping)
+    ]
+
+
+def _observation_generic_lines(
+    vault_root: Path, arguments: Mapping[str, Any], lines: list[tuple[str, str]],
+) -> Exception | None:
+    """The refusal that an `observe_memory` add gets at its commit for a generic relation among its `lines`.
+
+    Decided only on a page that the call names by its file path (`_edited_source_refusal` says why), that is live
+    and is not an entity.
+    """
+    path = str(arguments.get("path") or "").strip()
+    try:
+        if not page_names_module.names_file(vault_root, path):
+            return None
+        rel_path = page_names_module.resolve_reference(vault_root, path)
+        source, _guard = vault.read_guarded_text(vault_root, vault_root / rel_path)
+        page = semantic_contract_module.build_page_state(vault_root, rel_path, source)
+        if page.status_class != "live" or not _live_note_type(vault_root, page.page_type, page.frontmatter.get("status")):
+            return None
+        registry = relation_registry_module.load_for_page(vault_root, rel_path, page.frontmatter)
+    except Exception:  # noqa: BLE001 - a page that cannot be named or read is the commit's to judge
+        return None
+    refusal = relation_barrier_module.generic_lines_refusal(registry, lines)
+    if refusal is None:
+        return None
+    semantic = semantic_writes_module.barrier_error(refusal)
+    error = observe_memory_module.ObserveMemoryError(semantic.code, semantic.reason)
+    error.__cause__ = semantic
+    refused = error.leaf_error()
+    refused.__cause__ = error
+    return refused
+
+
+#: For each command whose save can name a generic relation in its own lines (`_generic_line_refusal`): the lines,
+#: read from the call alone, and the check that reads the vault for them.
+_GENERIC_LINES = MappingProxyType({
+    "remember": (_note_relation_lines, _note_generic_lines),  # nosemgrep: ep-word-dict -- a registered command name.
+    "observe_memory": (  # nosemgrep: ep-word-dict -- a registered command name.
+        _observation_relation_lines, _observation_generic_lines,
+    ),
+})
+
+
+def _generic_line_refusal(
+    command: Command, vault_root: Path, arguments: Mapping[str, Any], budget: Any,
+) -> Exception | None:
+    """The refusal that a save's commit gives the generic relation its own relation lines name, or None.
+
+    The commit refuses a generic relation whatever its target, so the call's lines and the registry decide it,
+    with no corpus or link resolver read (`relation_barrier.generic_lines_refusal`). The page's status and type and
+    the registries can change before the save replays, so this holds the same guard as `_added_relation_refusal`:
+    the queue is marked first, and the refusal stands only while no save that may set a frontmatter field or
+    change a declaration was open at the mark, has been accepted since, or is in flight.
+    """
+    from . import save_answer, write_intake
+
+    if command.name not in _GENERIC_LINES:
+        return None
+    lines_of, check = _GENERIC_LINES[command.name]
+    # A save that names no relation line, the usual one, costs no read of the queue or the vault.
+    lines = lines_of(arguments)
+    if not lines or _frontmatter_save_in_flight(save_answer):
+        return None
+    marker = write_intake.declaration_mark(vault_root, seconds=budget.remaining())
+    if marker is None:
+        return None
+    try:
+        with request_budget_module.checking(request_budget_module.ReadCheckpoint(budget)):
+            refusal = check(vault_root, arguments, lines)
+    except request_budget_module.ReadBudgetExhausted:
+        return None
+    if refusal is None or budget.remaining() <= 0 or _frontmatter_save_in_flight(save_answer):
+        return None
+    changed = write_intake.declaration_changed_since(vault_root, marker, seconds=budget.remaining())
+    return refusal if changed is False else None
+
+
 def _frontmatter_save_in_flight(save_answer: Any) -> bool:
     """Whether a save in flight in this process may set a frontmatter field of any page."""
     return any(entry.declares for entry in save_answer.others_in_flight())
@@ -17404,11 +17792,11 @@ def _source_kind_refusal(vault_root: Path, arguments: Mapping[str, Any]) -> Exce
 
 
 #: The request-only check of each command whose own arguments can condemn a save before it waits. The keys
-#: are the registry's own command names. A check decides from the arguments alone; a refusal may read the
-#: vault only to list the caller's choices.
+#: are the registry's own command names. A check decides from the arguments alone, except the one cached read of
+#: an insert's vault mode; a refusal may read the vault only to list the caller's choices.
 _ARGUMENT_REFUSALS: Mapping[str, Callable[[Path, Mapping[str, Any]], Exception | None]] = MappingProxyType({  # nosemgrep: ep-word-dict -- the registry's own command names, each mapped to its request-only check.
     "remember": lambda _vault, arguments: _note_argument_refusal(arguments),
-    "observe_memory": lambda _vault, arguments: _observation_argument_refusal(arguments),
+    "observe_memory": _observation_argument_refusal,
     "episode_memory": lambda _vault, arguments: episode_memory_module.argument_refusal(dict(arguments)),
     operation_entries.RECORDS.command: lambda _vault, arguments: record_memory_module.reference_refusal(arguments),
     operation_entries.PLANS.command: lambda _vault, arguments: plan_memory_module.reference_refusal(arguments),
@@ -17433,8 +17821,9 @@ def refusal_before_waiting(command: Command, vault_root: Path, arguments: Mappin
 
     A write that waits, in the intake queue or behind a long write on the store thread, reaches a
     caller whose wait ran out as an unknown outcome. So the intake and the store-thread hop both ask
-    here first. Each check decides from the arguments alone, so a save that depends on an earlier
-    queued save is never refused for what that save has not written yet.
+    here first. Each check decides from the arguments alone (an insert also reads the vault's store mode, which
+    no queued save changes), so a save that depends on an earlier queued save is never refused for what that
+    save has not written yet.
     """
     # The tool's own presentation arguments (`response_detail`) sit beside the leaf's arguments on the wire, and
     # the leaf never sees them, so no early check may read them as a leaf argument.
@@ -17474,6 +17863,99 @@ _DECLARED_VALUE_REFUSALS = MappingProxyType({
 })
 
 
+def _taken_evidence_name_refusal(vault_root: Path, arguments: Mapping[str, Any], budget: Any) -> Exception | None:
+    """The `ARTIFACT_EXISTS` refusal that a text preservation's commit gives a name the vault holds, or None.
+
+    The commit first reuses an Evidence page that holds the same text, so a name counts only where no page that
+    the caller can read holds that text. Any open or newly accepted save can store the text or free the name,
+    so it leaves the check to the replay (`write_intake.declaration_mark` with `guard_sensitive`), as a save in
+    flight in this process does.
+    """
+    from . import evidence_reuse, save_answer, write_intake
+
+    marker = write_intake.declaration_mark(vault_root, seconds=budget.remaining(), guard_sensitive=True)
+    if marker is None or save_answer.others_in_flight():
+        return None
+    preserve_module = _preserve_module()
+    arguments = _arguments_with_defaults(op_preserve_evidence, arguments)
+    scope, category, filename = arguments["scope"], arguments["category"], arguments["filename"]
+    try:
+        with request_budget_module.checking(request_budget_module.ReadCheckpoint(budget)):
+            text = _evidence_text(
+                vault_root, scope=scope, category=category, filename=filename, content=arguments["content"],
+                description=arguments["description"], raw_protection=arguments["raw_protection"],
+                sensitivity=arguments["sensitivity"],
+            )
+            if not isinstance(text.content, str):
+                return None
+            artifact_path, _protected = preserve_module.evidence_artifact(
+                vault_root, scope=scope, category=category, filename=filename, raw_protection=text.raw_protection,
+            )
+            preserve_module.admit_destination(vault_root, artifact_path)
+            refusal = preserve_module.taken_name_refusal(vault_root, artifact_path)
+            if refusal is None or evidence_reuse.holds(
+                vault_root, scope=scope, category=category, sha256=text.digest, protected=text.raw_protection,
+            ) is not False:
+                return None
+    except Exception:  # noqa: BLE001 - any other refusal, or a read past the budget, is the commit's to give
+        return None
+    if budget.remaining() <= 0 or save_answer.others_in_flight():
+        return None
+    changed = write_intake.declaration_changed_since(
+        vault_root, marker, seconds=budget.remaining(), guard_sensitive=True,
+    )
+    return ValueError(_leaf_error_message(refusal)) if changed is False else None
+
+
+def _edited_source_refusal(
+    vault_root: Path, arguments: Mapping[str, Any], leaf_refusal: Callable[[Any], Exception],
+) -> Exception | None:
+    """The refusal that an edit of a page under Sources/ or Evidence/ gets from its commit, or None.
+
+    No save makes such a page editable, so this needs no guard. It reads only a page that the call names by
+    the path of a file it holds (`page_names.names_file`): an id or a title can name another page once an
+    earlier save lands, and a memory ref can need a scan of the vault to resolve. `leaf_refusal` turns the
+    shared refusal into the command's own.
+    """
+    path = str(arguments.get("path") or "").strip()
+    try:
+        if not page_names_module.names_file(vault_root, path):
+            return None
+        refusal = edit_module.append_only_refusal(vault_root, page_names_module.resolve_reference(vault_root, path))
+    except Exception:  # noqa: BLE001 - a page that cannot be named or read is the commit's to judge
+        return None
+    return None if refusal is None else leaf_refusal(refusal)
+
+
+def _edit_memory_source_refusal(vault_root: Path, arguments: Mapping[str, Any], _budget: Any) -> Exception | None:
+    try:
+        leaf = edit_operations_module.normalize_edit_arguments(dict(arguments))
+    except Exception:  # noqa: BLE001 - the commit refuses an edit it cannot read
+        return None
+    # A row's take and a frontmatter field are edited by their own leaves, which word this refusal their own way.
+    if leaf.get("row_key") is not None or leaf.get("field") is not None:
+        return None
+    return _edited_source_refusal(vault_root, arguments, lambda error: ValueError(_leaf_error_message(error)))
+
+
+def _observation_source_refusal(vault_root: Path, arguments: Mapping[str, Any], _budget: Any) -> Exception | None:
+    # A unit reference can move the observation to the page that holds the unit, which an earlier save can change.
+    if arguments.get("unit_ref"):
+        return None
+    return _edited_source_refusal(
+        vault_root, arguments, lambda error: observe_memory_module.page_refusal(error).leaf_error(),
+    )
+
+
+#: The busy check of each command whose commit refuses its target page or file for what the vault already
+#: holds: each answers the refusal its own commit gives, and decides for itself whether an open save can change it.
+_TARGET_REFUSALS = MappingProxyType({
+    "preserve_evidence": _taken_evidence_name_refusal,  # nosemgrep: ep-word-dict -- a registered command name.
+    "edit_memory": _edit_memory_source_refusal,  # nosemgrep: ep-word-dict -- a registered command name.
+    "observe_memory": _observation_source_refusal,  # nosemgrep: ep-word-dict -- a registered command name.
+})
+
+
 #: The preview that runs the relation barrier for each command whose save can add a generic relation or a plain
 #: link (`_added_relation_refusal`). A queued or in-flight save that sets a frontmatter field leaves the save to its replay.
 _RELATION_PREVIEWS = MappingProxyType({
@@ -17489,14 +17971,21 @@ def declared_refusal_before_queueing(
 
     `refusal_before_queueing` decides from the arguments alone. This one reads the vault, so the intake runs it only for a save
     that is about to queue. Every read shares one budget, and an answer after it queues the save. It checks
-    what a collection or the note types declare (`_declared_value_refusal`), then the generic relation or plain
-    link that a `remember` or an `edit_memory` save adds (`_added_relation_refusal`).
+    the target that the commit refuses first (`_TARGET_REFUSALS`), then what a collection or the note types
+    declare (`_declared_value_refusal`), then the generic relation that a `remember` or an `observe_memory` save
+    names in its own lines (`_generic_line_refusal`), then the generic relation or plain link that a `remember` or
+    an `edit_memory` save adds (`_added_relation_refusal`).
     """
     from . import request_budget
 
     budget = request_budget.RequestBudget(seconds=_DECLARED_REFUSAL_SECONDS)
     leaf_arguments, _ = mutation_terminal_module.split_response_detail(arguments)
+    target = _TARGET_REFUSALS.get(command.name)
+    if target is not None and (refusal := target(vault_root, leaf_arguments, budget)) is not None:
+        return refusal
     if (refusal := _declared_value_refusal(command, leaf_arguments, vault_root, budget)) is not None:
+        return refusal
+    if (refusal := _generic_line_refusal(command, vault_root, leaf_arguments, budget)) is not None:
         return refusal
     if (preview := _RELATION_PREVIEWS.get(command.name)) is None:
         return None
@@ -17912,6 +18401,7 @@ _PRODUCT_SPEC: tuple[tuple, ...] = (
             "first_run_safe": False,
             "mcp_meta": {"openai/fileParams": ("files",),
                          capabilities_module.SERVICE_CAPABILITIES_META_KEY: ("declared_passages", "capture_attempt_commit")},
+            "takes_upload": True,
         },
     ),
     (
@@ -17967,6 +18457,7 @@ _PRODUCT_SPEC: tuple[tuple, ...] = (
             "actions": ("prove", "save"),
             "first_run_safe": False,
             "mcp_meta": {"openai/fileParams": ("files",)},
+            "takes_upload": True,
         },
     ),
     (
@@ -18480,6 +18971,7 @@ def _build_product_commands() -> tuple[Command, ...]:
                 busy_intake=name in _BUSY_INTAKE_COMMANDS,
                 receipted_intake=registered is not None and any(entry.receipted for entry in registered.entries),
                 sets_any_frontmatter_field=bool(meta.get("sets_any_frontmatter_field", False)),
+                takes_upload=bool(meta.get("takes_upload", False)),
                 prepare_arguments=meta.get("prepare_arguments"),
             )
         )

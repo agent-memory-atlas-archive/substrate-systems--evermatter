@@ -14,7 +14,7 @@ from pathlib import Path
 from filelock import FileLock
 from filelock import Timeout as FileLockTimeout
 
-from .. import cloud_cell, state_paths, vault_backup, writer_lease
+from .. import cloud_cell, state_paths, vault_backup
 from ..cli_ops import OpError
 from ..collection_store import admission as collection_admission
 from ..collection_store import capability, connection, preflight
@@ -86,7 +86,7 @@ def new_vault_admitted() -> bool:
     ):
         return False
     try:
-        availability.require_supported_lease(writer_lease.LeaseConfig.from_env())
+        availability.require_supported_lease()
     except connection.CollectionStoreError:
         return False
     return True
@@ -102,6 +102,10 @@ def _migrate_store_contents(root: Path, *, why: str, plan: dict, cell_admitted: 
             root, step="apply", create_empty=not store_exists
         )
         collections_migrated = len(collections_result.get("collection_ids") or ())
+    elif plan["collections"]["blocked"]:
+        # No collection can move, so the step does not run; its result still names each blocked collection.
+        rows, _pending, store_ids = preflight.candidates(root)
+        collections_result = {**preflight.report(rows, store_ids), "step": "skipped"}
 
     migration = vault_migrate.apply_route(root, why=why, cell_admitted=cell_admitted)
     return {

@@ -122,6 +122,13 @@ _SUBJECT_MEASURE_TYPES = ("integer", "number")
 # nosemgrep: ep-word-set -- the item schema's closed field type tokens that hold one exact value to group by.
 _SUBJECT_STATE_TYPES = ("enum", "string", "boolean", "integer")
 _SUBJECT_ORDER_TYPES = ("date", "datetime")
+#: The manifest key that declares which fields mark a date that binds the person (`parse_dated`).
+DATED_KEY = "dated"
+#: The roles of `dated` that name a date: the schema's own date field types, never a vault value.
+_DATED_DATE_TYPES = ("date", "datetime")
+# nosemgrep: ep-word-set -- the item schema's closed field type tokens whose value is one exact string.
+_DATED_STATE_TYPES = ("enum", "string")
+MAX_DATED_CLOSED_STATES = 32
 # A link is left out: its value names a page the caller may not be able to read, and the row's own ref rides with it.
 _SUBJECT_SHOW_TYPES = tuple(sorted(_NON_LINK_SCALAR_TYPES))
 _MUTABLE_FILENAME_FIELDS = frozenset(
@@ -216,6 +223,28 @@ def listed_within(names: Iterable[str]) -> str:
 def enum_listing(options: Iterable[Any]) -> str:
     """An enum's options in their JSON spelling, so `"1"` and `1` read apart as the validator tells them apart."""
     return listed_within(json.dumps(option, ensure_ascii=False) for option in options)
+
+
+#: The Planning spec caps every Planning refusal message at 512 UTF-8 bytes; `plan_memory` reads it from here. A
+#: required-field refusal leaves the field's description out rather than pass it, and the description stays in
+#: the declaration.
+REFUSAL_MESSAGE_MAX_BYTES = 512
+
+
+def required_field_refusal(path: str, spec: FieldSpec, *, gap: str = "missing") -> CollectionError:
+    """The refusal of a required field left without a value (`gap` is "missing" or "null"), naming what the
+    field's declaration says it takes: its type, its allowed values and its description.
+
+    A collection field declares no default, so a value the writer filled in would be invented, and one copied
+    from another row would look real and be wrong. The remediation therefore sends the agent to the person.
+    """
+    declared = f"type {spec.type}" + (f"; allowed: {enum_listing(spec.enum)}" if spec.enum else "")
+    reason = f"required field is {gap}: {path} ({declared})"
+    if spec.description:
+        described = f"{reason[:-1]}; description: {' '.join(spec.description.split())})"
+        reason = described if len(described.encode("utf-8")) <= REFUSAL_MESSAGE_MAX_BYTES else reason
+    remediation = f"Ask the person for the value of {path}, then send it. Do not fill in a default or a guess."
+    return CollectionError("SCHEMA_REQUIRED_FIELD", reason, {"remediation": remediation})
 
 
 def _own_operation_text(attempted: str, own: str, action: str | None) -> str:
@@ -402,6 +431,7 @@ def manifest_authoring_contract(*, store: bool = False) -> dict[str, Any]:
             "capture": _capture_json_schema(),
             "recurrence": {"type": "object"},
             SUBJECT_KEY: _subject_json_schema(),
+            DATED_KEY: _dated_json_schema(),
             "title_lookup": _title_lookup_json_schema(),
         },
         "additionalProperties": True,
@@ -509,6 +539,18 @@ def manifest_authoring_contract(*, store: bool = False) -> dict[str, Any]:
                 "a row, and settle is row (each row settles itself) or streak (a settled row closes every "
                 "earlier row). threshold is the open-row count a finding needs, default 3. An invalid "
                 "binding is reported as unevaluated by the audit and leaves the manifest readable"
+            ),
+        },
+        DATED_KEY: {
+            "keys": list(_DATED_KEYS),
+            "required": ["starts or due"],
+            "purpose": (
+                "which fields mark a date that binds the person. starts, ends and due name declared date or "
+                "datetime fields, and starts or due is required; state names an optional declared string or "
+                "enum field that a row shows, closed_states lists the state values that close a row, and label "
+                "names a field that titles it. Recall's agenda lists the rows that start, end or fall due "
+                "today or in the next seven days. A Planning collection with a window_start field needs no "
+                "declaration. A Records collection joins the agenda only when it declares this"
             ),
         },
         SUBJECT_KEY: {
@@ -982,6 +1024,35 @@ def _subject_json_schema() -> dict[str, Any]:
 _SUBJECT_KEYS = tuple(_subject_json_schema()["properties"])
 
 
+def _dated_json_schema() -> dict[str, Any]:
+    name = {"type": "string", "minLength": 1, "maxLength": 128}
+    return {
+        "type": "object",
+        "properties": {
+            "starts": name,
+            "ends": name,
+            "due": name,
+            "state": name,
+            "label": name,
+            "closed_states": {
+                "type": "array", "maxItems": MAX_DATED_CLOSED_STATES, "uniqueItems": True,
+                "items": {"type": "string", "minLength": 1, "maxLength": 128},
+            },
+        },
+        "anyOf": [{"required": ["starts"]}, {"required": ["due"]}],
+        "additionalProperties": False,
+        "description": (
+            "Declares which fields of this collection mark a date that binds the person, so recall can list "
+            "what is on today, due and coming. starts, ends and due name declared date or datetime fields, "
+            "and at least starts or due is required."
+        ),
+    }
+
+
+#: `dated` keys. The published schema holds them, so the parser and the schema cannot disagree.
+_DATED_KEYS = tuple(_dated_json_schema()["properties"])
+
+
 def _title_lookup_json_schema() -> dict[str, Any]:
     from .query_engine.ir import ITEM_KEY_FIELD
 
@@ -1252,7 +1323,7 @@ class ItemSchema:
             # A stored row is checked as it was written, so a read or a legacy migration asks for presence only.
             # The non-null rule for written values lives in `records._collect_schema_issues`.
             if spec.required and name not in value:
-                raise CollectionError("SCHEMA_REQUIRED_FIELD", f"required field is missing: {name}")
+                raise required_field_refusal(name, spec)
             if name in value:
                 _validate_field_value(name, value[name], spec)
         return value
@@ -1337,6 +1408,22 @@ class RecordPresentation:
 
 
 @dataclass(frozen=True, slots=True)
+class DatedDeclaration:
+    """`dated`: which fields of a collection mark a date that binds the person.
+
+    `starts`, `ends` and `due` name date or datetime fields; `state` names the string or enum field a row
+    shows, `closed_states` the values of it that close a row, and `label` the field that titles a row.
+    """
+
+    starts: str | None = None
+    ends: str | None = None
+    due: str | None = None
+    state: str | None = None
+    closed_states: tuple[str, ...] = ()
+    label: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class SubjectDeclaration:
     """`subject`: how the rows that cite one page through a link field add up for that page.
 
@@ -1401,6 +1488,10 @@ class CollectionManifest:
     subject: SubjectDeclaration | None = None
     #: Why the manifest's `subject` value was ignored, for a create or revise to refuse (`require_valid_subject`).
     subject_refusal: CollectionError | None = field(default=None, compare=False, repr=False)
+    #: `dated`: which fields mark a date that binds the person, as declared; None when undeclared.
+    dated: DatedDeclaration | None = None
+    #: Why the manifest's `dated` value was ignored, for a create or revise to refuse (`require_valid_dated`).
+    dated_refusal: CollectionError | None = field(default=None, compare=False, repr=False)
     title_lookup: TitleLookup | None = None
     #: The sensitivity classes the definition declares as a floor for every row. Only a store collection can
     #: carry it, in its rows' governance metadata, so a file collection refuses it.
@@ -2526,6 +2617,13 @@ def _manifest_from_frontmatter(
         # and only a create or a revise refuses it.
         log.debug("collection %s: subject ignored: %s", collection_id, error.reason)
         subject, subject_refusal = None, error
+    try:
+        dated, dated_refusal = parse_dated(frontmatter.get(DATED_KEY), schema, derived=derived), None
+    except CollectionError as error:
+        # As `subject`: a manifest that used the key before it meant a declaration stays readable, and only a
+        # create or a revise refuses it.
+        log.debug("collection %s: dated ignored: %s", collection_id, error.reason)
+        dated, dated_refusal = None, error
     if derived and (found := declared_references(schema)):
         raise CollectionError(
             "INVALID_FIELD_REFERENCE",
@@ -2565,6 +2663,8 @@ def _manifest_from_frontmatter(
         ),
         subject=subject,
         subject_refusal=subject_refusal,
+        dated=dated,
+        dated_refusal=dated_refusal,
         title_lookup=title_lookup,
         view_mode=view_mode,
         derived=derived,
@@ -4058,6 +4158,92 @@ def require_valid_subject(manifest: CollectionManifest) -> None:
         raise CollectionError(refused.code, refused.reason, refused.details)
 
 
+def require_valid_dated(manifest: CollectionManifest) -> None:
+    """Refuse a manifest being created or revised whose `dated` every reader ignores, naming what to change."""
+    refused = manifest.dated_refusal
+    if refused is not None:
+        raise CollectionError(refused.code, refused.reason, refused.details)
+
+
+def _dated_error(key: str, message: str, received: object, expected: str, example: str) -> CollectionError:
+    return CollectionError("INVALID_COLLECTION_DATED", f"dated.{key} {message}",
+                           {"field": f"dated.{key}", "received": received, "expected": expected,
+                            "example": f"dated: {{{example}}}"})
+
+
+def _dated_field(value: object, key: str, schema: ItemSchema, kinds: tuple[str, ...], example: str) -> str:
+    """One `dated` role's field: a declared top-level field of one of `kinds`, named exactly."""
+    candidates = sorted(name for name, spec in schema.fields.items() if spec.type in kinds)
+    if type(value) is not str or value not in schema.fields or schema.fields[value].type not in kinds:
+        found = schema.fields.get(value) if type(value) is str else None
+        problem = "names no declared field" if found is None else f"names the {found.type} field {value}"
+        expected = f"a declared {' or '.join(kinds)} field"
+        if candidates:
+            expected += f", one of: {', '.join(candidates)}"
+        raise _dated_error(key, f"{problem}; it must name {expected}", value, expected, example)
+    return value
+
+
+def parse_dated(value: object, schema: ItemSchema, *, derived: bool = False) -> DatedDeclaration | None:
+    """Parse `dated` against the collection's own fields; every name it holds must be declared and of its kind.
+
+    Nothing here knows a field name or a state value: the declaration names them, and the schema types them.
+    """
+    if value is None:
+        return None
+    example = "starts: begins_on, ends: ends_on, state: status, closed_states: [cancelled]"
+    if not isinstance(value, Mapping):
+        raise CollectionError(
+            "INVALID_COLLECTION_DATED",
+            f"dated must be a mapping of {', '.join(_DATED_KEYS)}; offending entry: {value!r}",
+            {"field": "dated", "received": value, "expected": "a mapping", "example": f"dated: {{{example}}}"},
+        )
+    unknown = sorted(str(key) for key in value if key not in _DATED_KEYS)
+    if unknown:
+        raise CollectionError(
+            "INVALID_COLLECTION_DATED",
+            f"dated has unknown key {unknown[0]}; remove it (dated takes only {', '.join(_DATED_KEYS)})",
+            {"field": f"dated.{unknown[0]}", "received": unknown[0], "allowed": list(_DATED_KEYS),
+             "example": f"dated: {{{example}}}"},
+        )
+    if derived:
+        raise CollectionError(
+            "INVALID_COLLECTION_DATED",
+            "a derived collection keeps its rows outside the store, so its dates cannot be indexed; remove dated",
+            {"field": "dated", "received": "derived: true", "expected": "a collection whose rows live in the store",
+             "example": "remove the dated declaration"},
+        )
+    if value.get("starts") is None and value.get("due") is None:
+        raise _dated_error("starts", "or dated.due is required: a declaration needs a date to list", None,
+                           "starts or due, naming a declared date or datetime field", example)
+    roles = {
+        role: (_dated_field(value[role], role, schema, _DATED_DATE_TYPES, example)
+               if value.get(role) is not None else None)
+        for role in ("starts", "ends", "due")
+    }
+    state = (_dated_field(value["state"], "state", schema, _DATED_STATE_TYPES, example)
+             if value.get("state") is not None else None)
+    label = (_dated_field(value["label"], "label", schema, _DATED_STATE_TYPES, example)
+             if value.get("label") is not None else None)
+    closed_raw = value.get("closed_states", [])
+    if (not isinstance(closed_raw, list) or len(closed_raw) > MAX_DATED_CLOSED_STATES
+            or not all(type(item) is str and item for item in closed_raw)):
+        raise _dated_error("closed_states", f"must be a list of at most {MAX_DATED_CLOSED_STATES} state values",
+                           closed_raw, "a list of values of the state field", "..., closed_states: [cancelled]")
+    if closed_raw and state is None:
+        raise _dated_error("closed_states", "needs dated.state: name the field whose values it lists", closed_raw,
+                           "dated.state naming a declared field", example)
+    choices = schema.fields[state].enum if state is not None else ()
+    unknown_states = [item for item in closed_raw if choices and item not in choices]
+    if unknown_states:
+        raise _dated_error("closed_states", f"lists {unknown_states[0]}, which is not a choice of {state}",
+                           unknown_states[0], f"values of {state}: {', '.join(map(str, choices))}", example)
+    if len(set(closed_raw)) != len(closed_raw):
+        raise _dated_error("closed_states", "names a value twice; list each value once", closed_raw,
+                           "distinct values", "..., closed_states: [cancelled]")
+    return DatedDeclaration(roles["starts"], roles["ends"], roles["due"], state, tuple(closed_raw), label)
+
+
 def parse_subject(value: object, schema: ItemSchema, *, derived: bool = False,
                   profile: str = "records") -> SubjectDeclaration | None:
     """Parse `subject` against the collection's own fields; every name it holds must be declared and of its kind.
@@ -4232,9 +4418,9 @@ def _validate_field_value(name: str, value: Any, spec: FieldSpec, non_null: bool
         for child, child_spec in spec.properties.items():
             path = f"{name}.{child}"
             if child_spec.required and child not in value:
-                raise CollectionError("SCHEMA_REQUIRED_FIELD", f"required field is missing: {path}")
+                raise required_field_refusal(path, child_spec)
             if child_spec.required and non_null and value[child] is None:
-                raise CollectionError("SCHEMA_REQUIRED_FIELD", f"required field is null: {path}")
+                raise required_field_refusal(path, child_spec, gap="null")
             if child in value:
                 _validate_field_value(path, value[child], child_spec, non_null)
     if spec.type == "link" and type(value) is not str:
@@ -4487,9 +4673,9 @@ def _non_path_reference_error(raw: str) -> CollectionError | None:
 
     Telling a caller who passed the collection's *title* that their path left
     the governed vault describes a path they never wrote, and sends them
-    checking a boundary that was never in question. A single segment that is
-    not the manifest filename is a name, not a route: say what a reference is,
-    and name the other spelling that works.
+    checking a boundary that was never in question. A title miss only shows
+    what the connected catalogue can resolve. Report that limit uniformly for
+    absent and withheld titles.
 
     A traversal spelled as one segment is still a traversal, though. `..`, `.`,
     a drive prefix and a NUL-bearing segment carry no separator but are not
@@ -4502,9 +4688,11 @@ def _non_path_reference_error(raw: str) -> CollectionError | None:
         return None
     return CollectionError(
         "INVALID_COLLECTION_PATH",
-        "collection reference must be a collection's title or its `_collection.md` manifest path; "
-        "no collection has this title",
-        {"remediation": "pass an existing collection's title, or its manifest path or UUID"},
+        "This collection title is unavailable in the connected catalogue.",
+        {
+            "remediation": "Check the connected vault if you used this collection before. "
+            "Use a collection title, manifest path, or UUID from the current catalogue.",
+        },
     )
 
 

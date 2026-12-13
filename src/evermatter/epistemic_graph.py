@@ -6141,7 +6141,16 @@ class EpistemicGraphIndex:
         Inside `_publishing_behind()` a pass that saw only recorded movement
         publishes behind: the report carries `behind`, the graph reports itself
         not current, and the queue holds every change the pass did not derive.
+
+        Every whole-vault pass starts here, so this is where a store-mode vault
+        refuses one (design D9): its graph rows live in the store, so the pass
+        could not publish, and each drain or worker start paid it again.
         """
+        from .vault_store import mode
+
+        if mode.store_mode_active(self.vault_root):
+            # Keep the debt for a rollback to file mode, which can publish the rebuilt sidecar.
+            raise graph_sync.GraphRowsInStore()
         with foreground_priority.bulk():
             return self._rebuild_all_off_boundary_bulk(
                 accept_stabilized_build=accept_stabilized_build
@@ -14808,6 +14817,9 @@ def _converge_full_graph_marker(vault_root: Path) -> GraphDispatchResult:
         # after failing to acquire the canonical boundary merely to decorate
         # the outcome with a checkpoint sampled outside that boundary.
         return GraphDispatchResult("failed", "graph_boundary_busy")
+    except graph_sync.GraphRowsInStore:
+        # A rollback to file mode needs the marker to bring the sidecar current.
+        return GraphDispatchResult("not_required", "graph_rows_in_store", checkpoint)
     except graph_sync.GraphRebuildInProgress:
         if checkpoint is None:
             return GraphDispatchResult("failed", "graph_rebuild_in_progress")
@@ -17442,7 +17454,7 @@ class _Homonyms:
     """The pages that share a link name with another page, for one resident resolver publication.
 
     ``groups`` holds each name's candidates where they are more than one, and ``names_by_title``
-    each name without a folder under its title key: a patch reads both to regroup what it reaches.
+    each name under its title key: a patch reads both to regroup what it reaches.
     The first patch builds ``names_by_title``, so a read that only groups never pays for it.
     """
 
@@ -17513,13 +17525,13 @@ def homonyms_across_patch(
     """Carry the homonyms of ``resolver``'s publication across the body, which patches ``rels`` into
     ``resolver`` in place and gives it a new publication token.
 
-    A name's candidates read the path maps at the name and at its managed root spelling, and a
-    name without a folder also reads the stem and title buckets at the name and at its title key.
+    A name's candidates read the path maps at the name and at its managed root spelling, the title
+    bucket at its title key, and, for a name without a folder, the stem bucket at the name.
     The patch changes the path maps only at each touched path's key, the stem buckets only at its
     stem, and the title buckets only at the title keys of the key's candidates before and after it.
     So only these names can gain, lose or change candidates: each key and its managed root
-    relative spelling, each stem, each such title key, and each name without a folder that files
-    under one of those title keys. Every other name keeps its group. Without a kept entry for this
+    relative spelling, each stem, each such title key, and each name that files under one of those
+    title keys. Every other name keeps its group. Without a kept entry for this
     publication the body runs alone, and the next reader groups the whole resolver.
     """
     key, prefix = Path(vault_root), managed_join("")
@@ -17550,8 +17562,7 @@ def homonyms_across_patch(
             memo.groups[name] = frozenset(candidates)
         else:
             memo.groups.pop(name, None)
-        if "/" not in name:
-            _file_name(by_title, vault_module.title_key(name), name, held)
+        _file_name(by_title, vault_module.title_key(name), name, held)
     if resolver.publication is not None:
         _HOMONYM_PATHS[key] = _Homonyms(
             resolver.publication, prefix, frozenset().union(*memo.groups.values()),
@@ -17560,12 +17571,11 @@ def homonyms_across_patch(
 
 
 def _names_by_title(resolver: vault_module.WikilinkResolver) -> dict[str, str | tuple[str, ...]]:
-    """Each name without a folder in ``resolver``'s maps, under its title key."""
+    """Each name in ``resolver``'s maps, under its title key."""
     by_title: dict[str, str | tuple[str, ...]] = {}
     for names in (resolver.full_paths, resolver.stems.keys(), resolver.titles.keys()):
         for name in names:
-            if "/" not in name:
-                _file_name(by_title, vault_module.title_key(name), name, True)
+            _file_name(by_title, vault_module.title_key(name), name, True)
     return by_title
 
 
@@ -17611,14 +17621,14 @@ def _link_candidates_for_key(resolver: vault_module.WikilinkResolver, cleaned: s
     """Read a normalized resolver key without consuming its extension or link syntax again."""
     if not cleaned:
         return set()
-    found = {
-        candidate
-        for candidate in (cleaned, managed_join(cleaned))
-        if candidate in resolver.full_paths
-    }
-    if "/" not in cleaned:
-        found.update(resolver.stems.get(cleaned, ()))
-        found.update(resolver.titles.get(vault_module.title_key(cleaned), ()))
+    found: set[str] = set()
+    # The resolver's own lookup stages, so a name reads the maps that `normalize_wikilink` reads.
+    for axis, key in vault_module.wikilink_key_stages(cleaned):
+        if axis == "path":
+            if key in resolver.full_paths:
+                found.add(key)
+        else:
+            found.update((resolver.stems if axis == "stem" else resolver.titles).get(key, ()))
     return {f"{candidate}.md" for candidate in found}
 
 
@@ -19464,29 +19474,81 @@ def named_in_field(vault_root: Path, field: str, rel_paths: Iterable[str]) -> se
     direction, so the named page is one end of each edge that the field projects
     (`_page_level_edges`). Only that field's edges count, whatever else links the pages.
     """
+    naming = naming_in_field(vault_root, field, rel_paths)
+    return None if naming is None else set(naming)
+
+
+def source_fields() -> tuple[str, ...]:
+    """The frontmatter fields in which a page lists its own sources, from the core registry.
+
+    A field counts when the relation it binds has the `sources` behaviour and the page is
+    the edge's start, so the field names the pages that this page draws on (such as
+    `sources` or `evidence`).
+    """
+    registry = relation_registry.core_registry()
+    return tuple(
+        sorted(
+            field
+            for field, binding in registry.frontmatter_fields().items()
+            if binding.direction == "forward" and registry.has(binding.relation, "sources")
+        )
+    )
+
+
+def source_links(frontmatter: Mapping[str, Any]) -> list[str]:
+    """The links that a page's frontmatter lists in its source fields, as written."""
+    return [
+        link for field in source_fields() for link in _frontmatter_links(frontmatter.get(field))
+    ]
+
+
+def naming_in_fields(
+    vault_root: Path, fields: Iterable[str], rel_paths: Iterable[str]
+) -> dict[str, set[str]] | None:
+    """`naming_in_field` over several fields: the pages naming each of `rel_paths` in any."""
+    found: dict[str, set[str]] = {}
+    paths = list(rel_paths)
+    for field in fields:
+        naming = naming_in_field(vault_root, field, paths)
+        if naming is None:
+            return None
+        for named, declaring in naming.items():
+            found.setdefault(named, set()).update(declaring)
+    return found
+
+
+def naming_in_field(
+    vault_root: Path, field: str, rel_paths: Iterable[str]
+) -> dict[str, set[str]] | None:
+    """The pages that name each of `rel_paths` in their frontmatter `field`, by named page.
+
+    None while the graph cannot say. The core pack binds the field to a relation and a
+    direction, so the named page is one end of each edge that the field projects
+    (`_page_level_edges`), and the edge records its declaring page (`source_path`). Only
+    that field's edges count, whatever else links the pages. A page that no page names is
+    absent from the result.
+    """
     binding = relation_registry.core_registry().frontmatter_fields().get(field)
     if binding is None:
-        return set()
+        return {}
     named_end = "src_key" if binding.direction == "reverse" else "dst_key"
     keys = {_file_key(rel): rel for rel in rel_paths}
     conn = EpistemicGraphIndex(vault_root)._open_read_snapshot(require_current_projection=False)
     if conn is None:
         return None
     try:
-        found: set[str] = set()
+        found: dict[str, set[str]] = {}
         ordered = sorted(keys)
         edges = trusted_source(conn, "graph_edges")
         for start in range(0, len(ordered), 500):
             batch = ordered[start : start + 500]
-            found.update(
-                keys[str(row[0])]
-                for row in conn.execute(
-                    f"SELECT DISTINCT {named_end} FROM {edges} "  # noqa: S608
-                    f"WHERE {named_end} IN ({_marks(batch)}) "
-                    "AND origin = 'frontmatter' AND source_anchor = ?",
-                    (*batch, field),
-                )
-            )
+            for named, declaring in conn.execute(
+                f"SELECT DISTINCT {named_end}, source_path FROM {edges} "  # noqa: S608
+                f"WHERE {named_end} IN ({_marks(batch)}) "
+                "AND origin = 'frontmatter' AND source_anchor = ?",
+                (*batch, field),
+            ):
+                found.setdefault(keys[str(named)], set()).add(str(declaring))
         return found
     finally:
         conn.close()
@@ -20090,7 +20152,7 @@ def _question_units(
 
 
 def _page_identity(conn: sqlite3.Connection, path: str) -> tuple[bool, Any, int]:
-    """Whether the page has a file node, and its exomem id and id multiplicity."""
+    """Whether the page has a file node, and its Evermatter id and id multiplicity."""
     nodes = trusted_source(conn, "graph_nodes")
     row = conn.execute(
         "SELECT n.exomem_id, CASE WHEN n.exomem_id IS NULL THEN 0 ELSE "

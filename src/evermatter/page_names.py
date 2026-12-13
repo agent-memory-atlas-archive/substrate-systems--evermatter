@@ -100,6 +100,10 @@ def resolve_reference(root: Path, value: str, *, serve_stale: bool = False) -> s
     so the lookup answers from the identity projection even while the watcher publishes an outside
     edit, rather than scanning the vault.
     """
+    classification = reserved_paths.classify_logical(value)
+    if classification.invalid_code == "UNSAFE_NAME":
+        # A syntax refusal answers the caller's spelling without consulting whether a file exists.
+        raise ValueError(f"{classification.invalid_code}: {classification.reason}")
     try:
         resolved = egress.resolve_visible_identifier(root, value, serve_stale=serve_stale)
     except memory_refs.ReferenceError as exc:
@@ -132,6 +136,13 @@ def _names_a_file(root: Path, raw: str, visible: Callable[[str], bool] | None) -
             except (OSError, ValueError):
                 return False
     return False
+
+
+def names_file(root: Path, value: str) -> bool:
+    """Whether `value` names a file the caller may see by its path, which `resolve_page` answers before any id or
+    title lookup, so a save that adds a page cannot make `value` name another page."""
+    raw = str(value or "").strip()
+    return bool(raw) and _names_a_file(root, raw, egress.visible_page_filter(root))
 
 
 def _identity_owners(root: Path, serve_stale: bool) -> Iterable[str]:

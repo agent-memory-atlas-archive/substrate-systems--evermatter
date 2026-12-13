@@ -367,7 +367,7 @@ class StoreSnapshot:
                         continue
                     parent, slash, leaf = path.rpartition("/")
                     folder = parent + slash
-                    counted = leaf.endswith(".md") and leaf != "index.md"
+                    counted = ownership.is_markdown(leaf) and leaf != "index.md"
                     counts[folder] = counts.get(folder, 0) + counted
                 if len(rows) < KEYS_PER_QUERY:
                     break
@@ -540,10 +540,15 @@ class StoreSnapshot:
 
     def bodies(self, rels: Iterable[str]) -> dict[str, bytes]:
         """The exact bytes of each page in ``rels`` that the store holds, read in a few queries."""
+        return dict(self.iter_bodies(rels))
+
+    def iter_bodies(self, rels: Iterable[str]) -> Iterator[tuple[str, bytes]]:
+        """Stream a batch without retaining all its page bodies during rollback."""
         sources = self.memo.get("corpus_sources")
         if sources is not None:
-            return {rel: sources[rel].body for rel in rels if rel in sources}
-        return dict(self._each(rels, "path, body"))
+            yield from ((rel, sources[rel].body) for rel in rels if rel in sources)
+        else:
+            yield from self._each(rels, "path, body")
 
     def _each(
         self, rels: Iterable[str], columns: str, *, source: str | None = None,

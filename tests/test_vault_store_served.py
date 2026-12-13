@@ -168,6 +168,40 @@ def commit(root, **change):
     )
 
 
+@pytest.mark.parametrize("vault", [{"work_item_name": "Observations.v1.md"}], indirect=True)
+def test_recall_does_not_count_a_retired_alias_as_an_ordinary_relation(stored, service):
+    from test_collection_store_migration import WORK
+
+    from evermatter import vault as paths
+    from evermatter.collection_store import conversion, preview
+    from evermatter.governance.principal import library_scope
+
+    with library_scope():
+        (retired,) = store_rows(stored, (
+            "SELECT i.view_path FROM items i JOIN collections c USING(collection_id) "
+            "WHERE c.manifest_path = ? LIMIT 1"
+        ), WORK)[0]
+        assert retired.endswith("/Observations.v1.md")
+        assert conversion.convert(stored, WORK, why="Retire the item view")["phase"] == "complete"
+        title = retired.removesuffix(".md")
+        origin = "Knowledge Base/Notes/Retired origin.md"
+        commit(stored, puts=(
+            write.PagePut("Knowledge Base/Notes/Retired title.md", f"---\ntitle: {title}\n---\n\n# Former item\n".encode()),
+            write.PagePut(origin, (
+                f"# Retired origin\n\n## Claim\n- relations: derived_from: [[{retired}]]\n\n"
+                "The archived signal has no ordinary page endpoint.\n"
+            ).encode()),
+        ))
+        assert preview.bound_writer(stored) is None
+        assert paths.normalize_wikilink(retired, stored)[0] == title
+        with pytest.raises(paths.UnresolvedWikilinkError):
+            paths.normalize_wikilink(retired, stored, strict=True)
+        arguments = dict(query="archived signal", mode="keyword", scope="kb-only", result_level="unit", limit=2, graph=False)
+        assert origin in {hit["parent_path"] for hit in commands.op_ask_memory(stored, **arguments)["hits"]}
+        filtered = commands.op_ask_memory(stored, filters={"unit.dimension": {"$eq": "provenance"}}, **arguments)
+        assert filtered["hits"] == []
+
+
 def test_a_collection_snapshot_and_its_page_reads_share_the_same_commit(stored, service):
     server = runtime._server(stored)
     earlier = b"# Earlier page\n"
@@ -234,7 +268,7 @@ def test_store_occupancy_times_served_work_from_the_take(stored, service, caplog
                for fields in occupancy)
     assert 0 <= entry["cpu_ms"] <= entry["elapsed_ms"] + 1
     assert entry["elapsed_ms"] < (releasing["taken"] - queued_at) * 1000
-    assert any(histogram["name"] == "exomem_store_thread_occupancy_ms"
+    assert any(histogram["name"] == "evermatter_store_thread_occupancy_ms"
                and histogram["labels"] == {"execution": entry["execution"], "site": entry["site"]}
                for histogram in metrics.snapshot()["histograms"])
 
@@ -598,6 +632,7 @@ def test_a_cold_keyed_and_unkeyed_save_leave_the_corpus_build_to_startup(stored,
 @pytest.mark.parametrize(("release_route", "detail"), [
     ("snapshot", "compact"), ("open_timeout", "compact"),
     ("started_filter_busy", "compact"), ("started_filter_busy", "legacy"),
+    ("fallback_filter_busy", "compact"),
 ])
 def test_a_served_save_filters_only_once_after_the_store_leaf(
     stored, monkeypatch, release_route, detail
@@ -614,8 +649,10 @@ def test_a_served_save_filters_only_once_after_the_store_leaf(
     postfilter = egress.postfilter
     invocations = []
     filters = []
-    filter_busy = release_route == "started_filter_busy"
-    replay_cut = filter_busy and detail == "compact"
+    # The snapshot open fails in these routes, so the reply is filtered on the store thread.
+    fallback = release_route in ("open_timeout", "fallback_filter_busy")
+    filter_busy = release_route in ("started_filter_busy", "fallback_filter_busy")
+    replay_cut = release_route == "started_filter_busy" and detail == "compact"
     # This test checks where the reply is filtered, not how fast the snapshot opens: a slow open or
     # a replica publication landing on the save would send it to the store thread by design.
     monkeypatch.setattr(runtime, "_TERMINAL_SNAPSHOT_OPEN_SECONDS", 1.0)
@@ -649,7 +686,7 @@ def test_a_served_save_filters_only_once_after_the_store_leaf(
     monkeypatch.setattr(egress, "postfilter", filter_reply)
     with store_thread(stored):
         _until(lambda: semantic_contract.cached_corpus_census(stored) is not None, seconds=15)
-        if release_route == "open_timeout":
+        if fallback:
             server = runtime._SERVERS[stored.resolve()]
 
             def refuse_snapshot(*_args, **_kwargs):
@@ -659,7 +696,7 @@ def test_a_served_save_filters_only_once_after_the_store_leaf(
             monkeypatch.setattr(server, "read_beside", refuse_snapshot)
         key = {"idempotency_key": "quokka-cut-replay"} if replay_cut else {}
         reply = call(stored, "remember", **QUOKKA, **key, response_detail=detail)
-        if release_route == "started_filter_busy":
+        if filter_busy:
             with get_manager().idempotency._connect(read_only=True) as db:
                 assert db.execute("SELECT reason FROM terminal_withheld WHERE request_id = ?",
                                   (reply["request_id"],)).fetchone() == ("terminal_filter_failed",)
@@ -671,8 +708,8 @@ def test_a_served_save_filters_only_once_after_the_store_leaf(
             assert "sync" not in replay, "the leaf stored this save's advice; the replay marked it"
 
     assert invocations == ([True, True] if replay_cut else [True])
-    assert filters == ([False, False] if replay_cut else [release_route == "open_timeout"])
-    if release_route == "started_filter_busy":
+    assert filters == ([False, False] if replay_cut else [fallback])
+    if release_route in ("started_filter_busy", "fallback_filter_busy"):
         assert reply["committed"] is True
         assert reply["request_id"]
         assert reply["withheld"] == {"state": "unavailable", "reason": "terminal_filter_failed"}
@@ -733,7 +770,7 @@ def test_a_restricted_keyed_save_replays_through_the_worker_filter(stored, tmp_p
 
 @pytest.mark.parametrize("taken", [False, True])
 def test_a_committed_save_keeps_its_outcome_at_the_terminal_queue_deadline(
-    stored, monkeypatch, caplog, taken
+    stored, monkeypatch, taken
 ):
     from test_collection_store_s1_gate import _until
 
@@ -796,7 +833,7 @@ def test_a_committed_save_keeps_its_outcome_at_the_terminal_queue_deadline(
                 if blocker is not None:
                     blocker.join(5)
 
-        with monkeypatch.context() as queued_terminal, caplog.at_level("WARNING"):
+        with monkeypatch.context() as queued_terminal:
             queued_terminal.setattr(server, "read_write_terminal", after_leaf)
             cut = call(stored, "remember", **arguments)
         assert filter_entered.is_set() is taken
@@ -1717,6 +1754,61 @@ def test_a_started_maintenance_job_answers_with_its_handle_when_the_terminal_rea
         "args": {"mode": maintenance_jobs.MODE_STATUS, "run_id": started["run_id"]},
     }
     assert [job["run_id"] for job in jobs if not job["preview"]] == [started["run_id"]]
+
+
+@pytest.mark.parametrize("failure", ["not_released", "not_released_in_budget", "filter_fault"])
+def test_a_save_that_wrote_nothing_answers_retry_when_its_reply_cannot_be_released(stored, monkeypatch, failure):
+    """Defect: a save whose leaf wrote nothing (the same evidence kept again) answered
+    MUTATION_ACKNOWLEDGEMENT_PENDING "uncertain" when the store could not release its reply, as if
+    it might have committed. Nothing committed, so the caller is told a retry is safe. A filter
+    that fails on such a reply may carry page text in its error, so that reply stays content-free."""
+    from evermatter import save_answer
+    from evermatter.cli_ops import OpError, error_dict
+    from evermatter.governance import egress
+
+    worker_writes(monkeypatch)
+    evidence = {"scope": "northwind-hp7", "category": "notes", "filename": "visit.txt",
+                "content": "The technician replaced the fan on the second visit.\n"}
+    postfilter = egress.postfilter
+
+    def no_turn_left(_work):
+        raise runtime.TerminalReadUnavailable("terminal_read_not_taken")
+
+    def failing_filter(name, result, root, **kwargs):
+        if name == "preserve_evidence":
+            raise RuntimeError(f"private contents of {result['path']}")
+        return postfilter(name, result, root, **kwargs)
+
+    with store_thread(stored):
+        kept = call(stored, "preserve_evidence", **evidence)
+        server = runtime._SERVERS[stored.resolve()]
+        with monkeypatch.context() as cut, pytest.raises(OpError) as refused:
+            if failure == "not_released_in_budget":
+                # Exercise the injected cutoff even if a loaded host delays ordinary processing.
+                cut.setenv(save_answer.SWITCH, "1")
+                cut.setenv(save_answer.BUDGET_ENV, "15000")
+            if failure != "filter_fault":
+                cut.setattr(server, "read_write_terminal", no_turn_left)
+            else:
+                cut.setattr(egress, "postfilter", failing_filter)
+            call(stored, "preserve_evidence", **evidence)
+        again = call(stored, "preserve_evidence", **evidence)
+
+    assert "duplicate_of" not in kept
+    assert again["duplicate_of"]["path"] == kept["path"]
+    if failure != "filter_fault":
+        assert refused.value.code == "COLLECTION_STORE_BUSY"
+        assert refused.value.details["committed"] is False
+        assert refused.value.details["status"] == "retryable"
+        assert refused.value.details["withheld"] == {"state": "unavailable", "reason": "terminal_read_not_taken"}
+        # Nothing is left to save, so the answer keeps no input that a resend could never settle.
+        assert "kept" not in error_dict(refused.value)
+        # The file was kept by the first call, so the answer must not say that nothing was saved.
+        assert "nothing new was saved" in str(refused.value) and "nothing was saved" not in str(refused.value)
+    else:
+        assert refused.value.code == "MUTATION_ACKNOWLEDGEMENT_PENDING"
+        assert refused.value.details["withheld"] == {"state": "unavailable", "reason": "terminal_filter_failed"}
+        assert "private contents" not in json.dumps(error_dict(refused.value))
 
 
 def test_an_unreflected_observation_stays_pending_in_a_large_collection_after_rebuilds(stored, monkeypatch):
@@ -3987,6 +4079,9 @@ def test_a_stop_drains_no_longer_than_its_bound_and_the_next_start_projects_the_
     activation.vault_projector = idle_service_projector(stored)
     created = [f"{NOTES}/Bounded {n:03d}.md" for n in range(150)]  # about 12 s of drain
     commit(stored, puts=tuple(write.PagePut(rel, f"# {rel}\n".encode()) for rel in created))
+    # A commit this large leaves part of its rows to the store thread's derivation slices, between
+    # which each projection waits its turn; this stop measures the projector's own bound.
+    derived(stored)
 
     began = time.monotonic()
     activation._stop_background_workers()
@@ -3996,6 +4091,51 @@ def test_a_stop_drains_no_longer_than_its_bound_and_the_next_start_projects_the_
     assert stopped_in < 4.0 and left and left <= set(created)
     projector.Projector(stored).run_pass()  # the next start
     assert queued(stored) == set()
+
+
+def test_a_stop_that_meets_a_revision_the_store_thread_has_begun_derives_only_what_fits_its_bound(
+    stored, monkeypatch
+):
+    """A save of more pages than one slice derives, all in one revision, that the store thread has
+    begun in pieces when the service stops. The stop derived the rest of that revision in one
+    transaction, whatever its size, so a large save held the stop past its bound. Every page here
+    costs at least ``page_cost``, so the pages that a stop derives count the time that it took."""
+    page_cost = 0.02
+    monkeypatch.setattr(runtime, "STOP_DERIVATION_SECONDS", 25 * page_cost)
+    bulk = [f"{NOTES}/Stop bulk {number:03d}.md" for number in range(300)]
+    stopping, stop_pages, real = threading.Event(), [], derive.derive_paths
+
+    def derive_paths(tx, vault_root, *, written, **keywords):
+        time.sleep(page_cost * len(written))
+        if stopping.is_set() and threading.current_thread() is not server.thread:
+            stop_pages.append(len(written))
+        return real(tx, vault_root, written=written, **keywords)
+
+    def due():
+        return {rel for (rel,) in store_rows(stored, "SELECT path FROM store_derivation_queue")} & set(bulk)
+
+    monkeypatch.setattr(derive, "derive_paths", derive_paths)
+    # A shutdown long enough to publish under any load: the stop's derivation keeps its own bound.
+    with store_thread(stored, shutdown_seconds=120):
+        server = runtime._SERVERS[stored.resolve()]
+        with monkeypatch.context() as patch:
+            # A save acknowledged at its commit, its rows left to the store thread's turns.
+            patch.setattr(derivation, "drain", lambda *_arguments, **_keywords: derivation.Drained())
+            commit(stored, puts=tuple(write.PagePut(rel, f"# {rel}\n".encode()) for rel in bulk))
+        deadline = time.monotonic() + 60
+        while len(due()) == len(bulk):
+            assert time.monotonic() < deadline, "the store thread began the save's revision"
+            time.sleep(0.02)
+        served_beside = []
+        projector.store_thread_runner(stored)(lambda _writer: served_beside.append(len(due())))
+        stopping.set()
+    left = due()
+
+    assert served_beside and served_beside[0] > 0, "a request queued meanwhile was served before the revision was derived"
+    assert sum(stop_pages) <= runtime.STOP_DERIVATION_SECONDS / page_cost + derivation.BATCH_PAGES, (
+        f"the stop derived {sum(stop_pages)} pages in batches of {stop_pages}, past its bound"
+    )
+    assert left, "the stop left the rest of the revision to the next start"
 
 
 REST_KEY = "replica-rest-key"
@@ -4265,7 +4405,7 @@ STARTS_AND_WAITS = """
 import asyncio, sys
 from contextlib import asynccontextmanager
 from pathlib import Path
-from evermatter.server import ExomemFastMCP
+from evermatter.server import EvermatterFastMCP
 
 started = Path(sys.argv[1])
 
@@ -4277,7 +4417,7 @@ async def lifespan(_server):
     yield
     started.with_suffix(".torn-down").touch()
 
-ExomemFastMCP("startup", lifespan=lifespan).run(
+EvermatterFastMCP("startup", lifespan=lifespan).run(
     transport="http", host="127.0.0.1", port=0, show_banner=False
 )
 """
@@ -4321,7 +4461,7 @@ starting, raised = marks.with_suffix(".starting"), marks.with_suffix(".raised")
 blocked = startup in ("masked", "all blocked")
 if blocked:  # the main thread blocks SIGTERM, as an embedding caller can, and so every later thread
     signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
-from evermatter.server import ExomemFastMCP
+from evermatter.server import EvermatterFastMCP
 
 def mark(word):
     with marks.open("a", encoding="utf-8") as out:
@@ -4373,7 +4513,7 @@ async def lifespan(_server):
 earlier = {"handler": lambda _signum, _frame: mark("handler"), "replacing": replacing,
            "ignore": signal.SIG_IGN, "default": signal.SIG_DFL}[action]
 signal.signal(signal.SIGTERM, earlier)
-ExomemFastMCP("earlier", lifespan=lifespan).run(
+EvermatterFastMCP("earlier", lifespan=lifespan).run(
     transport="http", host="127.0.0.1", port=port, show_banner=False
 )
 mark("returned")
@@ -4469,7 +4609,7 @@ ENDS_WITHOUT_UVICORNS_SHUTDOWN = """
 import asyncio, sys
 from contextlib import asynccontextmanager
 import uvicorn
-from evermatter.server import ExomemFastMCP
+from evermatter.server import EvermatterFastMCP
 
 ending, teardown, marks = sys.argv[1], sys.argv[2], []
 tearing = asyncio.Event()
@@ -4498,7 +4638,7 @@ async def main():
         await serve(server)
 
     uvicorn.Server.main_loop = main_loop
-    runner = asyncio.create_task(ExomemFastMCP("embedded", lifespan=lifespan).run_http_async(
+    runner = asyncio.create_task(EvermatterFastMCP("embedded", lifespan=lifespan).run_http_async(
         transport="http", host="127.0.0.1", port=0, show_banner=False))
     if ending.startswith("the caller cancels"):
         await serving.wait()
@@ -4835,6 +4975,157 @@ def test_an_arrival_save_whose_reply_is_withheld_after_its_commit_reports_it_sto
     assert hashlib.sha256((root / receipt["stored_path"]).read_bytes()).hexdigest() == receipt["hash"]
 
 
+def _bound_ticket(reply: dict) -> str:
+    """The save-bound ticket in a one-step reply's served line, the only place the reply carries it."""
+    import re
+
+    from evermatter import upload_handoff
+
+    return re.search(r"T='(" + re.escape(upload_handoff.TOKEN_PREFIX) + "[0-9a-f]{64})", reply["send"]["shell"])[1]
+
+
+def test_a_source_bound_arrival_save_with_a_withheld_reply_answers_saved_and_reads_its_receipt(
+        stored, upload_env, monkeypatch):  # noqa: F811
+    """Defect, as for the Evidence ticket above: a save-bound ticket's `capture_source` committed on
+    the store thread and its reply came back `{request_id, withheld, committed: true}`. The reply
+    carries no `files` row, so an empty lookup read the committed save as `failed` and the person
+    heard "Not saved". The commit is the outcome: the send answers saved, and the status reads the
+    receipt from the save's own replay record, never from a lookup that could name another page."""
+    from exomem.governance import principal
+
+    from evermatter import schema as schema_module
+    from evermatter import upload_handoff
+
+    root, who, app = upload_env
+    worker_writes(monkeypatch)
+
+    def no_turn_left(_work):
+        raise runtime.TerminalReadUnavailable("terminal_read_not_taken")
+
+    with store_thread(stored):
+        with principal.request_scope(who):
+            reply = commands.op_capture_source(
+                root, source_schema=schema_module.load_source_schema(root),
+                title="Withheld reply recording", source_kind="session",
+                upload={"path": "/data/label.png"},
+            )
+        server = runtime._SERVERS[stored.resolve()]
+        with monkeypatch.context() as cut:
+            cut.setattr(server, "read_write_terminal", no_turn_left)
+            arrived = _send(app, _bound_ticket(reply), lane="source")
+        with principal.request_scope(who):
+            status = upload_handoff.read_status(root, reply["diagnostics"]["status"])
+
+    assert arrived.status_code == 201, arrived.text
+    # The saved answer names the status and, with the receipt pending, no page; the committed save spent its
+    # hold, so it carries no file handle to redeem.
+    assert arrived.json() == {
+        "outcome": "Saved Withheld reply recording.",
+        "diagnostics": {"status": reply["diagnostics"]["status"], "receipt": "pending"},
+    }, arrived.json()
+    assert status["state"] == "saved", status
+    assert status["receipt"]["hash"] == hashlib.sha256(LABEL).hexdigest(), status
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        # The store would not release the reply of a leaf that wrote nothing.
+        runtime.TerminalReadUnavailable("terminal_read_not_taken"),
+        # A fault while reading the reply leaves the save's outcome unknown to the send.
+        RuntimeError("terminal filter fault"),
+    ],
+    ids=["reply-not-released", "reply-read-fault"],
+)
+def test_a_reused_source_capture_whose_reply_is_withheld_answers_already_saved_with_the_kept_page(
+        stored, upload_env, monkeypatch, fault):  # noqa: F811
+    """Defect: a second Source capture of the same bytes reuses the first capture's page, writes nothing and spends
+    its hold. With its reply withheld, the send answered that the file was held and named a redeem that could only
+    fail, and the status read held, then failed; after a read fault it read unknown for good. The save's own replay
+    record names the page that keeps the file, so the send answers already saved with that page by its own title,
+    and the status reads saved with it."""
+    from exomem.governance import principal
+
+    from evermatter import schema as schema_module
+    from evermatter import upload_handoff
+
+    root, who, app = upload_env
+    worker_writes(monkeypatch)
+
+    def no_turn_left(_work):
+        raise fault
+
+    with store_thread(stored):
+        with principal.request_scope(who):
+            first = commands.op_capture_source(
+                root, source_schema=schema_module.load_source_schema(root),
+                title="First kept recording", source_kind="session",
+                upload={"path": "/data/label.png"},
+            )
+            second = commands.op_capture_source(
+                root, source_schema=schema_module.load_source_schema(root),
+                title="Second kept recording", source_kind="session",
+                upload={"path": "/data/label.png"},
+            )
+        arrived_first = _send(app, _bound_ticket(first), lane="source")
+        server = runtime._SERVERS[stored.resolve()]
+        with monkeypatch.context() as cut:
+            cut.setattr(server, "read_write_terminal", no_turn_left)
+            arrived = _send(app, _bound_ticket(second), lane="source")
+        with principal.request_scope(who):
+            status = upload_handoff.read_status(root, second["diagnostics"]["status"])
+
+    assert arrived_first.status_code == 201, arrived_first.text
+    kept = arrived_first.json()["diagnostics"]
+    assert arrived.status_code == 201, arrived.text
+    assert arrived.json() == {
+        "outcome": "Already saved as First kept recording; this save's title and details were not added.",
+        "diagnostics": {"status": second["diagnostics"]["status"], "page": kept["page"], "ref": kept["ref"],
+                        "state": "already_stored"},
+    }, arrived.json()
+    assert status["state"] == "saved", status
+    assert status["receipt"]["page"] == kept["page"], status
+    # A spent hold has nothing to redeem: the status names neither the held file nor a save step.
+    assert "file" not in status and "next" not in status, status
+
+
+def test_a_reused_evidence_save_whose_reply_is_withheld_names_the_file_it_kept(stored, upload_env, monkeypatch):  # noqa: F811
+    """Defect: an Evidence reuse answered "Already saved; this save's details were not added." with no place, so the
+    person could not tell which file kept it. The arrival names the earlier Evidence page by its own title, as a
+    Source reuse does, even when the reply of the reusing save is withheld."""
+    from evermatter import upload_handoff
+    from evermatter.governance import principal
+
+    root, who, app = upload_env
+    worker_writes(monkeypatch)
+
+    def no_turn_left(_work):
+        raise runtime.TerminalReadUnavailable("terminal_read_not_taken")
+
+    with store_thread(stored):
+        with principal.request_scope(who):
+            arguments = {"scope": "northwind-hp7", "category": "warranty", "upload": {"path": "/data/label.png"}}
+            first = commands.op_preserve_artifacts(root, **arguments)
+            second = commands.op_preserve_artifacts(root, **arguments)
+        arrived_first = _send(app, _bound_ticket(first), lane="evidence")
+        server = runtime._SERVERS[stored.resolve()]
+        with monkeypatch.context() as cut:
+            cut.setattr(server, "read_write_terminal", no_turn_left)
+            arrived = _send(app, _bound_ticket(second), lane="evidence")
+        with principal.request_scope(who):
+            status = upload_handoff.read_status(root, second["diagnostics"]["status"])
+
+    assert arrived_first.status_code == 201, arrived_first.text
+    kept = arrived_first.json()["diagnostics"]
+    assert arrived.status_code == 201, arrived.text
+    assert arrived.json() == {
+        "outcome": "Already saved as Evidence: label.png; this save's details were not added.",
+        "diagnostics": {"status": second["diagnostics"]["status"], "ref": kept["ref"], "cite": kept["cite"],
+                        "state": "already_stored"},
+    }, arrived.json()
+    assert status["state"] == "saved" and status["receipt"]["state"] == "already_stored", status
+
+
 def test_a_plain_upload_whose_reply_is_withheld_after_its_commit_reports_it_stored(stored, upload_env, monkeypatch):  # noqa: F811
     """The `/upload` door takes the same receipt recovery as the arrival save: its save committed on
     the store thread, the reply was withheld, and indexing `result["path"]` on it answered 500 while
@@ -5042,10 +5333,10 @@ def test_a_committed_arrival_save_the_name_lookup_misses_reports_already_stored(
     assert status["state"] == "saved", status
 
 
-def test_a_committed_arrival_save_that_nothing_finds_reports_unknown(stored, upload_env, monkeypatch):  # noqa: F811
-    """When no destination read finds a committed save, the reply's top-level state is `unknown`
-    with `REPLY_WITHHELD`, the worker's internal reason stays in diagnostics, and the reply
-    carries no spent hold or redeem step."""
+def test_a_committed_arrival_save_that_nothing_finds_answers_unknown_and_reads_saved_later(stored, upload_env, monkeypatch):  # noqa: F811
+    """When no destination read finds a committed save, the reply's top-level state is `unknown`,
+    its save reads `committed` with `REPLY_WITHHELD`, the worker's internal reason stays in
+    diagnostics, and the reply carries no spent hold or redeem step."""
     from evermatter import server_transfer, upload_handoff
     from evermatter.governance import principal
 
@@ -5072,15 +5363,15 @@ def test_a_committed_arrival_save_that_nothing_finds_reports_unknown(stored, upl
     receipt = arrived.json()
     assert receipt["state"] == "unknown", receipt
     assert receipt["save"] == {
-        "state": "unknown",
+        "state": "committed",
         "code": "REPLY_WITHHELD",
         "reason": "the save committed but where it was filed is not known yet",
         "diagnostics": {"withheld": {"state": "unavailable", "reason": "terminal_read_not_taken"}},
     }
     assert "next" not in receipt and "file" not in receipt
-    assert status["state"] == "unknown", status
-    assert status["code"] == "REPLY_WITHHELD"
-    assert status["diagnostics"]["withheld"]["reason"] == "terminal_read_not_taken"
+    # The status reads the commit from the save's own replay record.
+    assert status["state"] == "saved", status
+    assert status["receipt"]["hash"] == hashlib.sha256(LABEL).hexdigest(), status
 
 
 def test_a_stored_artifact_is_read_from_the_store_right_after_its_commit(stored, monkeypatch):
@@ -5378,3 +5669,19 @@ def test_restricted_record_delta_keeps_a_withheld_projection_join(
     assert due_state.load(stored)["categories"][family] == {
         ALPHA: {"open": [visible]}, BETA: {"open": [withheld]},
     }
+
+
+def test_a_stored_note_named_with_fullwidth_brackets_takes_an_observation(stored: Path) -> None:
+    rel = f"{NOTES}/Insights/検索の気づき（RRF）.md"
+    body = (
+        "---\ntitle: 検索の気づき（RRF）\ntype: insight\nstatus: active\n---\n# 検索の気づき（RRF）\n\n"
+        "## Observations\n\n- [finding] The fused rank held.\n"
+    ).encode()
+    with store_thread(stored):
+        commit(stored, puts=(write.PagePut(rel, body),))
+        assert call(stored, "read_memory", path=rel)
+        preview = call(
+            stored, "observe_memory", path=rel, operation="validate", category="finding",
+            content="The fused rank held on a second corpus.",
+        )
+    assert preview

@@ -49,6 +49,7 @@ from . import (
     chain,
     connection,
     conversion,
+    date_index,
     derived_rows,
     edit_back,
     filenames,
@@ -476,17 +477,9 @@ class CollectionWriter:
         A collection of another profile costs nothing here; ``released_identities`` answers for the
         one case where the sweep still needs to know it exists.
         """
-        from . import ownership
-        from .preview import production_bound
-
         with self.read_snapshot():
-            proof = ownership.current(self.root, conn=self.connection, private=not production_bound(self.root))
-            entries = [(entry["collection_id"], entry["manifest_path"]) for entry in proof.entries
-                       if entry["collection_id"] in proof.admitted
-                       # A marker entry without a recorded profile may still be of the asked one.
-                       and (semantic_profile is None or entry.get("semantic_profile") in (None, semantic_profile))]
             manifests = []
-            for cid, path in sorted(entries, key=lambda entry: entry[1]):
+            for cid, path in self._admitted_entries(semantic_profile):
                 with call_spans.span("records.inventory_store_visibility"):
                     shown = self._shown(cid, path, authorize_path)
                 if not shown:
@@ -502,6 +495,26 @@ class CollectionWriter:
                 with call_spans.span("records.inventory_store_fields"):
                     manifests.append(self._operation.field_plan(manifest).manifest)
             return tuple(manifests), ()
+
+    def collection_proof(self):
+        """The store's ownership proof and title index, before it decides what one caller may read."""
+        with self.read_snapshot():
+            return self._ownership_proof()
+
+    def _admitted_entries(self, semantic_profile) -> list[tuple[str, str]]:
+        """The admitted collections of the store's ownership proof, by manifest path, of one profile when named."""
+        proof = self._ownership_proof()
+        return sorted(((entry["collection_id"], entry["manifest_path"]) for entry in proof.entries
+                       if entry["collection_id"] in proof.admitted
+                       # A marker entry without a recorded profile may still be of the asked one.
+                       and (semantic_profile is None or entry.get("semantic_profile") in (None, semantic_profile))),
+                      key=lambda entry: entry[1])
+
+    def _ownership_proof(self):
+        from . import ownership
+        from .preview import production_bound
+
+        return ownership.current(self.root, conn=self.connection, private=not production_bound(self.root))
 
     def released_identities(self, identities, *, authorize_path=None):
         """Which of these collection identities name an admitted collection whose manifest is releasable.
@@ -2258,8 +2271,8 @@ class CollectionWriter:
         return result
 
     def backfill_derived(self, collection, *, limit=128, projection=True, rollup=True,
-                         references=True, timeline=True) -> tuple[bool, bool]:
-        """Advance this collection's query projection, building rollups, reference index and one timeline index by one batch each, in one transaction.
+                         references=True, timeline=True, dates=True) -> tuple[bool, bool]:
+        """Advance this collection's query projection, building rollups, reference index, one timeline index and date index by one batch each, in one transaction.
 
         Internal maintenance under the writer lease and current authority, not a
         public route; the serving store thread drives it. A collection with no
@@ -2284,6 +2297,8 @@ class CollectionWriter:
                 reference_index.backfill(accounted, manifest, limit=limit)
             if timeline:
                 timeline_index.backfill(accounted, manifest, limit=limit)
+            if dates:
+                date_index.backfill(accounted, manifest, limit=limit)
             self._precommit(manifest)
         return published, ready
 
@@ -2315,6 +2330,11 @@ class CollectionWriter:
         with self._mutation():
             reference_index.seed_missing(
                 index_migrations.AccountedWriter(self.connection, self._execute))
+
+    def seed_dates(self) -> None:
+        """Seed warming state rows of the date index for collections a store gained outside the create path."""
+        with self._mutation():
+            date_index.seed_missing(index_migrations.AccountedWriter(self.connection, self._execute))
 
     def rebuild_references(self, collection) -> None:
         """Reset the collection's reference index to warming for test and repair rebuilds."""
@@ -2472,6 +2492,8 @@ class CollectionWriter:
             self._manifest(manifest, manifest_text, 1, txn["txn_id"])
             reference_index.revise(
                 index_migrations.AccountedWriter(self.connection, self._execute), None, manifest)
+            date_index.revise(
+                index_migrations.AccountedWriter(self.connection, self._execute), None, manifest)
             if manifest.view_mode == summary.SUMMARY:
                 # An empty summary collection publishes its native payload/query pair here.
                 if typed_storage.migrate_batch(index_migrations.AccountedWriter(self.connection, self._execute),
@@ -2540,6 +2562,7 @@ class CollectionWriter:
             planning.require_planning_profile(manifest, action)
         records._refuse_excluded_manifest_fields(manifest)
         collections.require_valid_subject(manifest)
+        collections.require_valid_dated(manifest)
         record_formats.validate_storage_contract(manifest)
         if manifest.storage.strategy == "dataset":
             raise collections.CollectionError("READ_ONLY_COLLECTION", "datasets remain file-canonical")
@@ -3067,6 +3090,8 @@ class CollectionWriter:
                                        previous=None if before is None or revived else json.loads(before["values_json"]))
         reference_index.maintain(index_migrations.AccountedWriter(self.connection, self._execute),
                                  manifest, row_id, values)
+        date_index.maintain(index_migrations.AccountedWriter(self.connection, self._execute),
+                            manifest, row_id, values)
         for source_ordinal, source in enumerate(sources):
             self._execute(tables.INSERT_SOURCE, {"row_id": row_id, "row_version": version,
                           "ordinal": source_ordinal, "source_ref": source})
@@ -3138,6 +3163,8 @@ class CollectionWriter:
         index_migrations.maintain_new_items(index_migrations.AccountedWriter(self.connection, self._execute),
             manifest.collection_id, [(row_ids[key], key, 1, values) for key, values, _, _, _, _ in plans])
         reference_index.maintain_many(index_migrations.AccountedWriter(self.connection, self._execute),
+            manifest, [(row_ids[key], values) for key, values, _, _, _, _ in plans])
+        date_index.maintain_many(index_migrations.AccountedWriter(self.connection, self._execute),
             manifest, [(row_ids[key], values) for key, values, _, _, _, _ in plans])
         # Immediate source FKs require every payload identity to exist before sources attach.
         self._insert_rows("item_sources", [{"row_id": row_ids[key], "row_version": 1,
@@ -3628,6 +3655,7 @@ class CollectionWriter:
                 typed_storage.forget_current(maintained, layout, row_id)
             index_migrations.forget_item(maintained, cid, row_id, key, json.loads(before["values_json"]))
             reference_index.forget(maintained, row_id)
+            date_index.forget(maintained, row_id)
             self._execute(tables.INSERT_EFFECT, {
                 "txn_id": txn["txn_id"], "ordinal": 0, "row_id": row_id, "item_key": key, "effect": "retract",
                 "version_before": version, "hash_before": payload})
@@ -3702,6 +3730,7 @@ class CollectionWriter:
             self.root, current.path, manifest_text.encode()
         )
         collections.require_valid_subject(proposed)
+        collections.require_valid_dated(proposed)
         if (
             proposed.collection_id,
             proposed.semantic_profile,
@@ -3847,6 +3876,8 @@ class CollectionWriter:
             self._manifest(proposed, manifest_text, txn["manifest_version_after"], txn["txn_id"])
             reference_index.revise(
                 index_migrations.AccountedWriter(self.connection, self._execute), current, proposed)
+            date_index.revise(
+                index_migrations.AccountedWriter(self.connection, self._execute), current, proposed)
             if mode_change:
                 self._execute("UPDATE collections SET view_mode=? WHERE collection_id=?",
                               (proposed.view_mode, current.collection_id))
@@ -3986,6 +4017,8 @@ class CollectionWriter:
             txn = self._txn(row, proposed, "revise", why, identity, digest)
             self._manifest(proposed, manifest_text, txn["manifest_version_after"], txn["txn_id"])
             reference_index.revise(
+                index_migrations.AccountedWriter(self.connection, self._execute), current, proposed)
+            date_index.revise(
                 index_migrations.AccountedWriter(self.connection, self._execute), current, proposed)
             self._execute("UPDATE collections SET view_mode=?, manifest_version=?, audit_reader_version=2 "
                           "WHERE collection_id=?", (summary.SUMMARY, txn["manifest_version_after"], cid))

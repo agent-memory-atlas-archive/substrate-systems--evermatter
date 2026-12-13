@@ -32,7 +32,6 @@ from .. import (
     state_migration,
     state_paths,
     vault,
-    writer_lease,
 )
 from ..cli_ops import OpError
 from ..collection_store import admission, authority, capability, connection
@@ -495,7 +494,7 @@ def preflight(vault_root: Path, *, cell_admitted: bool = False) -> dict:
         raise OpError(
             "VAULT_STORE_CLOUD_CELL", "a Cloud cell does not enter store mode with this command"
         )
-    availability.require_supported_lease(writer_lease.LeaseConfig.from_env())
+    availability.require_supported_lease()
     if not connection.store_path(vault_root).is_file():
         raise OpError(
             "VAULT_STORE_NEEDS_COLLECTION_STORE",
@@ -851,8 +850,9 @@ def _cutover(root: Path, session, token, writer, *, why: str, aliases_from: Path
                 ),
                 (
                     "The search index is behind the files, as a service that "
-                    "stopped early leaves it. Run `evermatter maintain --reconcile` to bring it up "
-                    "to date, then run this command again."
+                    "stopped early leaves it. Run `evermatter maintain --reconcile`, which rebuilds "
+                    "the search index from the files, and run this command again once its result "
+                    "shows lexical_status current."
                     if comparison.differences
                     else "The store cannot reproduce the named pages' bytes, so keep this vault "
                     "in file mode and report those pages."

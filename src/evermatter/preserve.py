@@ -77,6 +77,7 @@ from .vault import (
     folder_split_warnings,
     kb_root,
     parse_frontmatter,
+    plan_log_content,
     prepend_log_entry,
     read_guarded_text,
     relative_posix,
@@ -385,6 +386,30 @@ def _sidecar_path(artifact: Path, *, protected: bool) -> Path:
     return artifact.with_name(_sidecar_name(artifact.name, protected=protected))
 
 
+def _taken_companion_reason(
+    vault_root: Path, folder: Path, filename: str, companion: Path, protected: bool,
+) -> str:
+    """Why a capture cannot take its companion's path, and the one change that lets it land.
+
+    Two different files can reach one Evidence folder under one name, such as a download and a camera original
+    of a phone. The refusal names the free filename that the capture's own collision rule (`add.artifact_pair`)
+    picks, so the caller corrects it once. It never says the bytes are saved: the companion that blocks the
+    path says nothing of whether its file is still there.
+    """
+    from .add import AddError, artifact_pair
+
+    shown = companion.relative_to(vault_root).as_posix()
+    name = Path(filename)
+    try:
+        free, _page = artifact_pair(folder, name.stem, name.suffix, vault_root=vault_root, protected=protected)
+    except AddError:
+        return f"{shown!r} already exists. Send these bytes again with a new filename."
+    return (
+        f"{shown!r} already exists, and Evidence capture cannot adopt or overwrite a companion. "
+        f"Send these bytes again with filename={free.name!r}."
+    )
+
+
 def _refuse_reserved_capture(vault_root: Path, paths: tuple[Path, ...]) -> None:
     """Refuse a capture whose artifact or page would take a path a moved page still claims.
 
@@ -568,6 +593,34 @@ def evidence_artifact(
     return evidence_folder(vault_root, scope, category) / name, protected
 
 
+def taken_name_refusal(vault_root: Path, artifact_path: Path) -> PreserveError | None:
+    """The `ARTIFACT_EXISTS` refusal of a preservation whose name the vault already holds, or None.
+
+    Evidence is append-only, so the caller needs a new filename. `preserve` raises it, and the busy intake
+    asks it at the call (`commands.declared_refusal_before_queueing`).
+    """
+    # A pooled filing has no file at its logical name, which stays taken while its companion binds it.
+    try:
+        taken = artifact_path.exists() or originals.pooled(vault_root, artifact_path) is not None
+    except originals.RetirementUnconfirmed:
+        taken = True  # A filing whose deletion its witness cannot confirm still holds its name.
+    # The store's commit refuses a name that differs only by case from a stored path, so a twin of the stored
+    # name counts as taken here, and the upload refuses as for any taken name, before any bytes land.
+    collision = None if taken else case_collision(vault_root, artifact_path)
+    if collision is not None:
+        return PreserveError("ARTIFACT_EXISTS", ["filename"], collision)
+    if taken:
+        return PreserveError(
+            "ARTIFACT_EXISTS",
+            ["filename"],
+            (
+                f"{artifact_path.relative_to(vault_root).as_posix()!r} already "
+                "exists. Evidence is append-only; pick a new filename or rename."
+            ),
+        )
+    return None
+
+
 def case_collision(vault_root: Path, artifact_path: Path) -> str | None:
     """Why the artifact's path would split a stored spelling by case, or None; always None in file mode.
 
@@ -741,29 +794,10 @@ def preserve(
     if _allocation is not None and _allocation["artifact"] != artifact_path.relative_to(vault_root).as_posix():
         raise ValueError("native preservation destination changed")
 
-    # A pooled filing has no file at its logical name, which stays taken while its companion binds it.
-    try:
-        taken = artifact_path.exists() or originals.pooled(vault_root, artifact_path) is not None
-    except originals.RetirementUnconfirmed:
-        taken = True  # A filing whose deletion its witness cannot confirm still holds its name.
-    # The store's commit refuses a name that differs only by case from a stored path, so a twin of the stored
-    # name counts as taken here, and the upload refuses as for any taken name, before any bytes land.
-    collision = None if taken else case_collision(vault_root, artifact_path)
-    if collision is not None:
+    if (taken := taken_name_refusal(vault_root, artifact_path)) is not None:
         if _allocation is not None:
             raise DefiniteNoEffect.destination_exists(_allocation["destination"])
-        return _raise("ARTIFACT_EXISTS", ["filename"], collision)
-    if taken:
-        if _allocation is not None:
-            raise DefiniteNoEffect.destination_exists(_allocation["destination"])
-        return _raise(
-            "ARTIFACT_EXISTS",
-            ["filename"],
-            (
-                f"{artifact_path.relative_to(vault_root).as_posix()!r} already "
-                "exists. Evidence is append-only; pick a new filename or rename."
-            ),
-        )
+        raise taken
 
     if content_base64 is not None:
         try:
@@ -918,10 +952,7 @@ def preserve(
             return _raise(
                 "COMPANION_EXISTS",
                 ["filename"],
-                (
-                    f"{sidecar_path.relative_to(vault_root).as_posix()!r} already "
-                    "exists. Evidence capture cannot adopt or overwrite a companion."
-                ),
+                _taken_companion_reason(vault_root, folder, filename_safe, sidecar_path, raw_protection),
             )
         else:
             if text_clean:
@@ -1046,10 +1077,10 @@ def preserve(
         rel_artifact_for_summary = managed_relative(rel_artifact)
         activity_summary = (
             f"`{rel_artifact_for_summary}` (evidence, {folder.parent.name}/{folder.name}, "
-            f"mobile via exomem)"
+            f"mobile via evermatter)"
         )
         log_body = (
-            f"Mobile preserve via exomem. scope={folder.parent.name}, "
+            f"Mobile preserve via evermatter. scope={folder.parent.name}, "
             f"category={folder.name}, filename={filename_safe}."
         )
         if description and description.strip():
@@ -1098,20 +1129,15 @@ def preserve(
         # A store-mode log is a stored page that may have no file yet; the disk alone would call it missing.
         log_held = store_read.holds_file(vault_root, relative_posix(log_file, vault_root))
         if log_held and not raw_protection and effect_admitted(log_file):
-            current_log, _guard = read_guarded_text(vault_root, log_file)
+            current_log, live_guard = read_guarded_text(vault_root, log_file)
             new_log = _prepend_log_entry(
                 current_log,
                 date_iso=stamp_iso,
                 rel_path=rel_artifact,
                 body=log_body,
             )
-            writes.append(
-                PlannedWrite(
-                    path=log_file,
-                    content=new_log,
-                    expected_hash=content_hash(current_log),
-                )
-            )
+            # The log write carries its rotation, as every other log writer's does.
+            writes.extend(plan_log_content(vault_root, log_text=new_log, live_guard=live_guard).writes)
         elif not raw_protection and not log_held:
             warnings.append(f"{managed_join('log.md')} missing; skipped log entry")
 
@@ -1732,7 +1758,7 @@ def ensure_media_sidecar(
     `.md` sidecar, so `find()` can't surface them (a CLIP/text match maps to `<file>.md`,
     which doesn't exist). This writes a minimal stub (`media_type` + `evidence_file` pointer,
     `extracted_by: none`) and embeds it. Idempotent: returns (existing_sidecar, False) if one
-    already exists, else (new_sidecar, True). Used by `exomem backfill-media`.
+    already exists, else (new_sidecar, True). Used by `evermatter backfill-media`.
     """
     extract = _extract_module()
     media_type = extract.media_type_for(binary_path)

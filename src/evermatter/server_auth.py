@@ -25,10 +25,15 @@ from key_value.aio.stores.filetree import (
 )
 from key_value.aio.wrappers.encryption import FernetEncryptionWrapper
 
+from . import env_compat
 from .auth_sessions import SessionAuthority
 from .governance.principal import remote_owner_binding_state
-from .remote_oauth_storage import ReadThroughMirrorStorage, RemoteOAuthStorage
-from .session_oauth import OAUTH_AUTHORIZATION_SCOPES, ExomemSessionOAuthProxy
+from .remote_oauth_storage import (
+    ReadThroughMirrorStorage,
+    RemoteOAuthStorage,
+    configured_storage_url,
+)
+from .session_oauth import OAUTH_AUTHORIZATION_SCOPES, EvermatterSessionOAuthProxy
 from .session_validation_cache import SessionValidationCache
 from .writer_lease import LeaseConfig
 
@@ -181,16 +186,11 @@ def _required_signing_root() -> str:
 
 def _shared_storage_settings() -> tuple[str, str, str, float] | None:
     try:
-        lease = LeaseConfig.from_env()
+        LeaseConfig.from_env()  # A lease setting the service would refuse stops auth from choosing its storage.
     except ValueError as error:
         raise RuntimeError(str(error)) from None
-    storage_url = os.environ.get("EVERMATTER_OAUTH_STORAGE_URL", "").strip()
+    storage_url = configured_storage_url()
     if not storage_url:
-        if lease.enabled and lease.topology == "multi-host":
-            raise RuntimeError(
-                "EVERMATTER_OAUTH_STORAGE_URL is required when "
-                "EVERMATTER_WRITER_LEASE_URL enables HA coordination"
-            )
         return None
     namespace = (
         os.environ.get("EVERMATTER_OAUTH_STORAGE_NAMESPACE", "").strip()
@@ -274,7 +274,7 @@ def build_local_session_authority() -> SessionAuthority:
     """The local-ingress session authority: the same store, a separate audience.
 
     Same signing root, storage and allowed account as the public authority, so
-    `exomem auth sessions`, `revoke <id>` and `revoke --all` cover local
+    `evermatter auth sessions`, `revoke <id>` and `revoke --all` cover local
     sessions too. Only the issuer and audience differ, which is what makes each
     authority refuse the other's sessions.
     """
@@ -386,7 +386,7 @@ def build_oauth(
     # reports the broken coordinator boundary directly.
     if not signing_root:
         _required_signing_root()
-    if os.environ.get("EVERMATTER_OAUTH_STORAGE_URL", "").strip():
+    if configured_storage_url():
         _shared_storage_settings()
     missing = [
         key
@@ -402,7 +402,7 @@ def build_oauth(
     ]
     if missing:
         raise RuntimeError(
-            f"Missing required env vars for GitHub OAuth: {', '.join(missing)}. "
+            f"Missing required env vars for GitHub OAuth: {', '.join(env_compat.emitted_name(name) for name in missing)}. "
             "See README.md section Install for setup steps."
         )
 
@@ -433,7 +433,7 @@ def build_oauth(
         from .local_ingress import LocalCredentialVerifier
 
         local_verifier = LocalCredentialVerifier()
-    return ExomemSessionOAuthProxy(
+    return EvermatterSessionOAuthProxy(
         session_authority=authority,
         upstream_authorization_endpoint="https://github.com/login/oauth/authorize",
         upstream_token_endpoint="https://github.com/login/oauth/access_token",

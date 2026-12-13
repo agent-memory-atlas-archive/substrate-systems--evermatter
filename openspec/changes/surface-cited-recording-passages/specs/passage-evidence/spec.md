@@ -58,7 +58,7 @@ Search SHALL place at most one cited recording per call, never after a note in t
 
 #### Scenario: A note lists many recordings
 
-- **WHEN** a note in the first three compiled hits lists twenty recordings
+- **WHEN** a note in the first three compiled hits lists twenty recordings and chance can be measured
 - **THEN** search scores only their rows and builds a hit for at most one of them
 - **AND** the reply holds at most one of them after the note
 

@@ -8205,8 +8205,8 @@ def _find_semantic(
                         selected.append(row)
                         extra_paths.add(rel_path)
                 # finish() keeps only built speech pages; the lane's order stands for a score.
-                for rank, rel_path in enumerate(ranked):
-                    cited_scores[rel_path] = -float(rank)
+                for rel_path in ranked:
+                    cited_scores[rel_path] = -float(vector_rank_by_path[rel_path])
                     cited_by_rank.add(rel_path)
             for note in notes if listed_scores is not None else ():
                 # Each note is tested on its own recordings' rows: the fewer rows a best line is picked
@@ -8628,7 +8628,7 @@ def _find_semantic(
                 retrieval_trace.evidence_by_id[recording]["ordering_path"].append(
                     {"stage": _CITED_RECORDING_STAGE, "after": note}
                     | (
-                        {"vector_rank": int(-cited_scores[recording]) + 1}
+                        {"vector_rank": vector_rank_by_path[recording]}
                         if recording in cited_by_rank
                         else {"similarity": round(cited_scores[recording], 6)}
                     ),

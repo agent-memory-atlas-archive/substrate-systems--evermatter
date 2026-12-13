@@ -1411,20 +1411,6 @@ _LABEL_FIELDS = frozenset(
     {"label", "description", "aliases", "status", "replaced_by", "attributes"}
 )
 
-
-def registration_notice(introduction: TaxonomyIntroduction) -> str:
-    """The notice of one key a write registered on first use, shared by a capture and a reclassify.
-
-    It is an operator's diagnostic, never a warning: the write succeeded and registering the key
-    asks nothing of the person, so `registered` carries it apart from `warnings`.
-    """
-    return (
-        f"NEW_{introduction.axis.upper()}: registered {introduction.key!r} "
-        f"(files under Sources/{introduction.path_label}/). Edit "
-        f"_Schema/source-taxonomy.yaml to rename or relabel it."
-    )
-
-
 def deprecation_warning(resolution: Resolution) -> str:
     """The finding a writer reports when it skipped a deprecated key.
 

@@ -203,8 +203,6 @@ class ReclassifyResult:
     warnings: tuple[str, ...] = field(default_factory=tuple)
     # One line per source kind or domain this correction registered on first use.
     vocabulary_receipt: tuple[str, ...] = field(default_factory=tuple)
-    #: What the correction registered, as a diagnostic and no warning (see `AddResult`).
-    registered: tuple[str, ...] = field(default_factory=tuple)
     #: The pointer fields this correction set or restored.
     repointed: tuple[str, ...] = field(default_factory=tuple)
     #: The append-only pages, title and path, whose links to the source its relocation
@@ -227,8 +225,6 @@ class ReclassifyResult:
             value["warnings"] = list(self.warnings)
         if self.vocabulary_receipt:
             value["vocabulary_receipt"] = list(self.vocabulary_receipt)
-        if self.registered:
-            value["registered"] = list(self.registered)
         if self.repointed:
             value["repointed"] = list(self.repointed)
         if self.pointer_repointed:
@@ -598,17 +594,19 @@ def _refuse_unchosen_kind(target_kind: str | None) -> None:
         )
 
 
-def _introduction_notices(plan: source_taxonomy.TaxonomyPlan) -> tuple[str, ...]:
+def _introduction_warnings(plan: source_taxonomy.TaxonomyPlan) -> tuple[str, ...]:
     """Say so when a correction introduces vocabulary the vault had not seen.
 
-    Same wording as capture (`source_taxonomy.registration_notice`), because a correction
+    Same wording as capture (`add._vocabulary_warnings`), because a correction
     that quietly registers a mistyped kind is the same failure as a capture that
     does -- and the correction path is the one where a typo is *more* likely,
-    since the caller is naming a value it just decided on. It is a registration receipt, not a
-    warning, so it travels in `registered`.
+    since the caller is naming a value it just decided on.
     """
     return tuple(
-        source_taxonomy.registration_notice(introduction) for introduction in plan.introductions
+        f"NEW_{introduction.axis.upper()}: registered {introduction.key!r} "
+        f"(files under Sources/{introduction.path_label}/). Edit "
+        f"_Schema/source-taxonomy.yaml to rename or relabel it."
+        for introduction in plan.introductions
     )
 
 
@@ -1696,9 +1694,12 @@ def reclassify(
         references_updated=written.references_updated,
         path_mentions_updated=written.path_mentions_updated,
         pointer_repointed=written.pointer_repointed,
-        warnings=(*skipped_warnings, *written.warnings),
+        warnings=(
+            *(_introduction_warnings(plan) if plan else ()),
+            *skipped_warnings,
+            *written.warnings,
+        ),
         vocabulary_receipt=tuple(plan.receipt()) if plan else (),
-        registered=_introduction_notices(plan) if plan else (),
         repointed=tuple(pointer_changes),
     )
 

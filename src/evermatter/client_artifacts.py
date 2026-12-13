@@ -2419,10 +2419,6 @@ def _commit_staged_sources(
                     "content_type": artifact.content_type,
                     "warnings": [*transcript_warnings, *(payload.get("warnings") or [])],
                 }
-                if payload.get("registered"):
-                    # A registration is the write's own receipt, kept with the row for an operator and kept out of
-                    # `warnings`, which the agent repeats to the person.
-                    outcomes[index]["registered"] = list(payload["registered"])
                 if transcript:
                     outcomes[index]["transcription"] = {"state": "recorded", "page": payload["path"]}
                 _name_tables(vault_root, outcomes[index], artifact)

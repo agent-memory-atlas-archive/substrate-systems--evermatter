@@ -138,9 +138,6 @@ class AddResult:
     vocabulary_resolution: dict[str, str] | None = None
     # One line per source kind or domain this capture registered on first use.
     vocabulary_receipt: list[str] = field(default_factory=list)
-    # What the capture registered on first use, in operator wording: a diagnostic, never a warning, because
-    # registering a key asks nothing of the person and a warning is repeated to them.
-    registered: list[str] = field(default_factory=list)
     capture_outcome: source_capture.CaptureOutcome | None = None
     # A capture whose text an earlier Source already holds returns that Source: its path, ref, title, kind and URL.
     duplicate_of: dict[str, object] | None = None
@@ -174,8 +171,6 @@ class AddResult:
             out["vocabulary_resolution"] = self.vocabulary_resolution
         if self.vocabulary_receipt:
             out["vocabulary_receipt"] = list(self.vocabulary_receipt)
-        if self.registered:
-            out["registered"] = list(self.registered)
         if self.capture_outcome is not None:
             out["capture_outcome"] = self.capture_outcome
         if self.duplicate_of is not None:
@@ -1026,13 +1021,14 @@ def add(
         date_prefix=name_prefix,
     )
     warnings: list[str] = list(slug_warnings) + ([adjusted] if adjusted else []) + tag_warnings + identity_warnings
-    # A near miss and a deprecation are plain per-write warnings, not dismissible advisories: a dismissal
-    # must not hide a fact. A registration is no warning: it is the write's own receipt, so it goes to
-    # `registered` and the person is not asked to hear it.
-    warnings.extend(_vocabulary_warnings(kind, domain_resolution))
-    registered = _registration_notices(taxonomy_plan, project_plan)
+    # Vocabulary notices are plain per-write warnings, not dismissible advisories:
+    # "registered 'field-notebook'" reports what the write did, so routing it
+    # through the suppression channel would let a dismissal hide a fact.
+    warnings.extend(
+        _vocabulary_warnings(kind, domain_resolution, taxonomy_plan, project_plan)
+    )
     if form_plan.introduced:
-        registered.append(
+        warnings.append(
             f"NEW_DOCUMENT_FORM: registered {form_plan.key!r}. Edit _Schema/document-forms.yaml to relabel it."
         )
     if form_plan.skipped is not None:
@@ -1339,13 +1335,7 @@ def add(
         ) if not count_errors else None,
         adoption=adoption_receipt,
         vocabulary_resolution=domain_binding.as_dict() if domain_binding is not None else None,
-        vocabulary_receipt=[
-            *taxonomy_plan.receipt(),
-            *form_plan.receipt(),
-            # A project key has no registry version to revert to, so its receipt line is the plain notice.
-            *(f"project-keys: registered {key} on first use" for key in project_plan.introduced_keys),
-        ],
-        registered=registered,
+        vocabulary_receipt=[*taxonomy_plan.receipt(), *form_plan.receipt()],
         capture_outcome="created" if source_identity is not None else None,
         same_url=same_url,
         duplicate_check_unavailable=duplicate_unavailable,
@@ -1479,27 +1469,26 @@ def _same_url_advisory(found: duplicates.SameUrl | None) -> dict[str, object] | 
 _SUGGESTION_KIND = "source_classification_debt"
 
 
-def _registration_notices(
-    taxonomy_plan: source_taxonomy.TaxonomyPlan,
-    project_plan: project_keys.ProjectKeyPlan,
-) -> list[str]:
-    """Every vocabulary key the capture registered on first use.
-
-    Registration is deliberately silent-but-visible: it never blocks a capture,
-    and it always says so in `registered` and the vocabulary receipt, so an
-    unnoticed typo cannot quietly become a category.
-    """
-    notices = [source_taxonomy.registration_notice(item) for item in taxonomy_plan.introductions]
-    notices.extend(f"NEW_PROJECT_KEY: registered {key!r}" for key in project_plan.introduced_keys)
-    return notices
-
-
 def _vocabulary_warnings(
     kind: source_taxonomy.Resolution,
     domain: source_taxonomy.Resolution | None,
+    taxonomy_plan: source_taxonomy.TaxonomyPlan,
+    project_plan: project_keys.ProjectKeyPlan,
 ) -> list[str]:
-    """Surface every vocabulary the capture nearly mistyped or that is deprecated."""
+    """Surface every vocabulary the capture introduced or nearly mistyped.
+
+    Registration is deliberately silent-but-visible: it never blocks a capture,
+    and it always says so, so an unnoticed typo cannot quietly become a category.
+    """
     warnings: list[str] = []
+    for introduction in taxonomy_plan.introductions:
+        warnings.append(
+            f"NEW_{introduction.axis.upper()}: registered {introduction.key!r} "
+            f"(files under Sources/{introduction.path_label}/). Edit "
+            f"_Schema/source-taxonomy.yaml to rename or relabel it."
+        )
+    for key in project_plan.introduced_keys:
+        warnings.append(f"NEW_PROJECT_KEY: registered {key!r}")
     if domain is not None and domain.close_match:
         warnings.append(
             f"DOMAIN_NEAR_MISS: {domain.key!r} closely resembles existing domain "

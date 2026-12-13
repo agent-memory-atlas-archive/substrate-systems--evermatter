@@ -232,29 +232,13 @@ def test_a_near_miss_domain_warns_instead_of_refusing(
     assert any("health" in warning for warning in result.warnings)
 
 
-def test_registration_is_always_reported_but_never_as_a_warning(
+def test_registration_is_always_reported(
     vault: Path, source_schema: schema_module.SourceSchema
 ) -> None:
-    """A registration warning was repeated to the person, with advice to edit a schema file
-    they never asked about."""
     result = _capture(
         vault, source_schema, source_type="field-notebook", title="Quiet new kind"
     )
-    assert any("NEW_SOURCE_KIND" in notice for notice in result.registered)
-    assert not any("NEW_SOURCE_KIND" in warning for warning in result.warnings)
-    assert result.as_dict()["registered"] == result.registered
-
-
-def test_a_project_key_registered_on_first_use_is_in_the_receipt(
-    vault: Path, source_schema: schema_module.SourceSchema
-) -> None:
-    """The compact reply drops `registered`, so a key registered on first use must also be in the
-    receipt, or a mistyped project label becomes a category with no sign of it."""
-    result = _capture(
-        vault, source_schema, source_type="article", title="Hedgerow survey notes",
-        url="https://example.com/hedgerow", projects=["hedgerow-survey"],
-    )
-    assert any("hedgerow-survey" in line for line in result.vocabulary_receipt), result.vocabulary_receipt
+    assert any("NEW_SOURCE_KIND" in warning for warning in result.warnings)
 
 
 # ---------------------------------------------------------------------------

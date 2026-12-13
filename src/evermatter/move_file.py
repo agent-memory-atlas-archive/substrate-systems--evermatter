@@ -1925,6 +1925,10 @@ def _move_file_local(
             if kind_change is not None:
                 # The kind change's prior values join the lineage entry, so a move back can restore the page.
                 lineage_entry = {**dict(lineage_entry or {}), **kind_change.lineage()}
+            if paired_binary is not None and originals.is_note_path(paired_binary[0]) and not undo_lineage:
+                # A captured Markdown original keeps its bytes, so it records no lineage of its own. Its
+                # note's entry claims the path the original leaves, and links that still name it resolve.
+                lineage_entry = {**dict(lineage_entry or {}), page_lineage.ORIGINAL_PATH_KEY: paired_binary[0]}
             # The page's lineage changes last, so it records the move of the final bytes.
             lineage = (
                 None

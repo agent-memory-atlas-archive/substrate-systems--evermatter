@@ -179,7 +179,7 @@ def test_indexable_original_needs_room_for_its_search_rows(
     assert queued(writer, target) == [] and catalogued() == [(target,)]
 
 
-def test_public_move_of_a_pending_original_meters_its_lineage_rewrite(
+def test_public_move_of_a_pending_original_moves_its_note_and_meters_the_original(
     served, writer, projecting, tmp_path, monkeypatch,  # noqa: F811
 ):
     config = tmp_path / "media.json"
@@ -548,7 +548,7 @@ def test_a_second_move_needs_room_for_the_pages_that_link_to_its_first_path(
     served, writer, projecting, tmp_path, monkeypatch,  # noqa: F811
 ):
     """Catches a move that charges the pages linking to the path it leaves, but not the ones that
-    reach the original through its lineage and re-derive all the same."""
+    reach the capture through its note's lineage and re-derive all the same."""
     config = tmp_path / "media.json"
     floor = 1024**2
     config.write_text(json.dumps({"vaults": {str(served): {"store": "test", "upload_floor_bytes": floor}}}))
@@ -561,9 +561,9 @@ def test_a_second_move_needs_room_for_the_pages_that_link_to_its_first_path(
         with library_scope(), writer_lease.active_manager().mutation_guard(served, operation="test_preserve"):
             preserve.preserve(served, scope="Tests", category="Minutes", filename=f"{name}.md",
                               content="---\ntitle: Gauge log\n---\n\nRaw readings.\n")
-        # Moving the original moves its note, which records lineage in its frontmatter; the notes link
-        # the note's first stem, so they reach it through that lineage alone.
-        body = "".join(f"- [rule] Check gauge {index} against [[{name}-notes]].\n" for index in range(30))
+        # Moving the original moves its note, whose lineage claims the path the original left. The title
+        # differs from the first stem, so the notes reach the capture through that claim alone.
+        body = "".join(f"- [rule] Check gauge {index} against [[{name}]].\n" for index in range(30))
         write.commit(writer, write.StoreChange(write.Origin.GOVERNED, "linking notes", puts=tuple(
             write.PagePut(f"Knowledge Base/Notes/Readings/{name}-{note:03}.md", f"# Note {note}\n\n{body}".encode())
             for note in range(200))))
@@ -594,6 +594,6 @@ def test_a_second_move_needs_room_for_the_pages_that_link_to_its_first_path(
 
         free[0] = floor + written - media_capacity._allocation_unit(served)
         move("kept-south-readings", "archived-south-readings")
-        south = f"{folder}/archived-south-readings-notes.md"
+        south = f"{folder}/archived-south-readings.md"
         assert read.page_exists(served, south)
         assert queued(writer, south) == [(derivation.NO_ROOM,)]

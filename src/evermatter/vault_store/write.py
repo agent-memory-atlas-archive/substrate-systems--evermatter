@@ -487,19 +487,6 @@ def _marked_moves(tx: Connection, change: StoreChange) -> dict[str, PageMove]:
     return retained
 
 
-def _companion_moves(change: StoreChange, retained: Mapping[str, PageMove]) -> set[str]:
-    """The moves in ``change`` that take a retained original's note along with it."""
-    from ..preserve import _sidecar_name
-
-    notes = {
-        f"{folder}{_sidecar_name(name, protected=protected)}"
-        for src in retained
-        for folder, name in [(src[: src.rfind("/") + 1], src[src.rfind("/") + 1 :])]
-        for protected in (True, False)
-    }
-    return {move.src for move in change.moves if move.src in notes}
-
-
 def _original_inputs(
     tx: Connection, puts: tuple[PagePut, ...], moves: dict[str, PageMove], *, scrub: bool,
 ) -> Iterator[tuple[str, bytes, str | None, int, int]]:
@@ -1147,12 +1134,10 @@ def commit(
             rederive.record_overlay_change(tx, revision)
         _enqueue(tx, audit.intents, revision, now)
         _enqueue_folders(tx, change.vacated_folders, revision, now)
-        # An original's rows, and those of the path that a move of one vacates, draw on the floor. So do
-        # its note's: the note records the move's lineage, and the pages that reach it re-derive.
-        charged = {*retained_moves, *_companion_moves(change, retained_moves)}
+        # An original's rows, and those of the path that a move of one vacates, draw on the floor.
         metered = frozenset((
             *(put.rel for put in change.puts if put.media_allocation),
-            *(path for move in change.moves if move.src in charged for path in (move.src, move.dst)),
+            *(path for move in change.moves if move.src in retained_moves for path in (move.src, move.dst)),
         ))
         derivation.enqueue(
             tx, list(dict.fromkeys((*change.page_paths, *relationship_paths))),

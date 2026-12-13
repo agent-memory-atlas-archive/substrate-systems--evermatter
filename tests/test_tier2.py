@@ -402,6 +402,23 @@ def test_move_takes_a_markdown_capture_note_alone_when_its_original_is_gone(vaul
     assert not (vault / captured.path.replace("/logs/", "/orchard/")).exists()
 
 
+def test_a_kept_link_to_a_moved_markdown_original_resolves_to_its_capture(vault: Path) -> None:
+    """Defect: a move that kept links left a link to the original's old path resolving to nothing."""
+    captured = preserve_module.preserve(
+        vault, scope="garden", category="logs", filename="rain.md", content="# Rain\n", today=TODAY
+    )
+    referrer = vault / "Knowledge Base/Notes/Weather.md"
+    before = f"# Weather\n\n[[{captured.path[:-3]}]]\n"
+    referrer.write_text(before)
+    original = captured.path.replace("/logs/", "/orchard/")
+    move_module.move_file(vault, old_path=captured.path, new_path=original, update_wikilinks=False, today=TODAY)
+    assert _read(referrer) == before and (vault / original).read_bytes() == b"# Rain\n"
+    (link,) = vault_module.find_body_wikilinks(_read(referrer))
+    _, warning, physical = vault_module._normalize_wikilink(link.group(1), vault)
+    assert warning is None
+    assert physical.path == captured.sidecar_path.replace("/logs/", "/orchard/")
+
+
 def _field_log(vault: Path, suffix: str = ".md", *, legacy: bool = False) -> tuple[str, str]:
     import hashlib
 

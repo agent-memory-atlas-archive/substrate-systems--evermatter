@@ -661,7 +661,8 @@ def test_an_owner_that_finishes_after_a_reader_closed_failed_keeps_that_answer(u
 
 
 def _stranded_open_record(
-        upload_env, monkeypatch, tmp_path, origin, *, lease_age: float, path: str = "/article") -> str:
+        upload_env, monkeypatch, tmp_path, origin, *, lease_age: float, path: str = "/article",
+        phase: str = "fetching") -> str:
     """A real job's record flipped back to open with no thread and no owner process — the shape a death mid-fetch leaves."""
     origin.serve(path, ARTICLE)
     save = _save(upload_env, monkeypatch, tmp_path, {"title": "Notes on tides", "url": origin.url(path)})
@@ -669,7 +670,7 @@ def _stranded_open_record(
     vault = upload_env[0]
     job_id = save["ref"].rsplit("/", 1)[-1]
     record = link_acquisition._read(vault, job_id)
-    record["state"] = "open"
+    record["state"], record["phase"] = "open", phase
     record.pop("result", None)
     with link_acquisition._record_mutex(vault, job_id):
         link_acquisition._write(vault, record)
@@ -689,6 +690,18 @@ def test_a_record_whose_lease_is_stale_answers_failed_with_a_next_step(upload_en
 
     assert (reply["outcome"], reply["reason"], reply["next_step"]) == (
         "failed", "the save stopped when the app closed", "save the link again")
+
+
+def test_a_record_whose_owner_went_away_while_filing_is_not_called_not_saved(upload_env, origin, monkeypatch, tmp_path):
+    """The page is stored here, so "Not saved" would be false; saving again finds it."""
+    ref = _stranded_open_record(
+        upload_env, monkeypatch, tmp_path, origin, lease_age=link_acquisition.LEASE_STALE_SECONDS + 60, phase="filing")
+
+    reply = _read(upload_env, monkeypatch, tmp_path, ref)
+    again = _save(upload_env, monkeypatch, tmp_path, {"title": "Notes on tides", "url": origin.url("/article")})
+
+    assert reply["outcome"] == "unclassified" and reply["user_summary"].startswith("Not confirmed: ")
+    assert again["outcome"] == "already_saved"
 
 
 def test_an_orphaned_record_closes_failed_and_no_resume_brings_it_back(upload_env, origin, monkeypatch, tmp_path):
@@ -1060,6 +1073,7 @@ def test_the_longest_host_suffix_wins_the_override(upload_env, origin, monkeypat
     (["nothing"], True),
     (["reply lost"], True),
     (["no row", "refused", "refused"], False),
+    (["no row", "failed row", "failed row"], False),
     (["unknown"], True),
 ])
 def test_a_save_that_landed_is_never_reported_as_failed_when_its_reply_names_no_page(
@@ -1081,7 +1095,8 @@ def test_a_save_that_landed_is_never_reported_as_failed_when_its_reply_names_no_
                           details={"committed": None})
         if form == "nothing":
             return None
-        return reply if form is None else {**{k: v for k, v in reply.items() if k != "path"}, "files": []}
+        rows = [{"outcome": "failed"}] if form == "failed row" else []
+        return reply if form is None else {**{k: v for k, v in reply.items() if k != "path"}, "files": rows}
 
     monkeypatch.setattr(write_intake, "invoke_in_background", answered)
     origin.serve("/article", ARTICLE)
@@ -1353,6 +1368,7 @@ def test_read_page_follows_a_queued_write_to_its_final_state(
         "applied": {"ref": "wr-1", "state": "applied",
                     "outcome": {"files": [{"page": "Sources/notes-on-tides.md", "ref": "s-1"}]}},
         "failed": {"ref": "wr-1", "state": "failed", "error": {"message": "the store refused it"}},
+        "unproved": {"ref": "wr-1", "state": "failed", "committed": None, "error": {"message": "no proof"}},
         "kept": {"ref": "wr-1", "state": "kept", "error": {"message": "its input is kept"}},
         "redeeming": {"ref": "wr-1", "state": "redeeming"},
         "queued": {"ref": "wr-1", "state": "queued"},
@@ -1366,7 +1382,7 @@ def test_read_page_follows_a_queued_write_to_its_final_state(
     assert reply["outcome"] == "saved"
 
     # Every terminal write state settles the job's reply; every open one leaves it working.
-    for state, expected in (("failed", "failed"), ("kept", "failed"),
+    for state, expected in (("failed", "failed"), ("unproved", "unclassified"), ("kept", "failed"),
                             ("redeeming", "still_working"), ("queued", "still_working")):
         monkeypatch.setattr(write_intake, "read",
                             lambda *a, _view=views[state], **kw: {"queued_write": _view})

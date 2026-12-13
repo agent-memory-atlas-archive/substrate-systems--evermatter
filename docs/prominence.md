@@ -214,8 +214,8 @@ the casual-looking conversations where a real result tends to arrive.
 ### The skills instruction — paste it first, at every level
 
 Your Evermatter skills are your written procedures for tasks you repeat. A recall
-lists the ones that fit, but an assistant follows a request that comes from you more
-reliably than text from the server. This instruction is that request. Paste it first,
+lists the ones that fit; this instruction adds your own request to follow them, in
+the text your assistant receives with every message. Paste it first,
 at every level, Off included: it asks for nothing until a recall has listed a skill.
 `evermatter setup` places the same text for Claude Code and Codex.
 

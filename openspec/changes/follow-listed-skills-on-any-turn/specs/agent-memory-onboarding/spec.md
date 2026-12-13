@@ -12,7 +12,7 @@ Evermatter SHALL ship one skills instruction in the user's voice, apart from the
 - **THEN** the agent tells the user before it writes the requested text
 
 ### Requirement: Setup places the skills instruction at every level
-Setup SHALL place the skills instruction in each client instruction file it offers, at every prominence level, and the learning instruction after it only where the level allows unprompted saves. The three hosted-client guides SHALL show it ahead of the learning instruction, checked against the package text. A placed block SHALL keep the file's line endings.
+Setup SHALL place the skills instruction ahead of the learning instruction inside Evermatter's marked block, at every level. The three hosted-client guides SHALL show it ahead of the learning instruction, checked against the package text. A placed block SHALL keep the file's line endings.
 
 #### Scenario: Light places only the skills instruction
 - **WHEN** a user at the light level accepts the offered instruction

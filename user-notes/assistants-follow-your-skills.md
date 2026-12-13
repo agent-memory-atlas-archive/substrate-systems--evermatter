@@ -1,4 +1,4 @@
 ---
-title: Assistants follow your skills on every turn
+title: A request to follow your skills on every turn
 ---
-Your assistant now opens one of your skills when it fits what you ask, also later in a chat. Setup adds a short instruction for this, and the guides show it for ChatGPT and claude.ai.
+Setup now offers a short request asking your assistant to open your skills when they fit, also later in a chat. The guides show it for ChatGPT and claude.ai.

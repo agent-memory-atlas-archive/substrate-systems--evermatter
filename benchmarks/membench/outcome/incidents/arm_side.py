@@ -83,13 +83,15 @@ def seed(
     ``relation_disposition`` and ``relation_review_reason``, which go to the writer as given: the reviewed
     outcome for a page that has no truthful relation to the others.
     """
-    from evermatter import commands
+    from evermatter import commands, prominence
     from evermatter.client_config import place_learning_instruction
     from evermatter.governance.principal import owner_principal, request_scope
-    from evermatter.prominence import LEARNING_INSTRUCTION
 
     if instruction:
-        place_learning_instruction(work / "CLAUDE.md", LEARNING_INSTRUCTION)
+        # What setup places at the coding default; an arm older than user_instruction places its learning instruction.
+        place = getattr(prominence, "user_instruction", None)
+        text = place(prominence.default_for_context(prominence.CODING_CONTEXT)) if place else prominence.LEARNING_INSTRUCTION
+        place_learning_instruction(work / "CLAUDE.md", text)
     if notes is None:
         return None
     paths = []

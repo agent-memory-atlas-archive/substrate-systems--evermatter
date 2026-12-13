@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
+import re
 from pathlib import Path
 
 from starlette.requests import Request
@@ -17,6 +19,10 @@ DISCOVERY_PATH_ALIAS = "/.well-known/evermatter-cell"
 # Concurrent discovery reads take one store lock in turn, each in milliseconds. This wait
 # lets them queue; a store a capture holds longer reports an unknown recall space.
 RECALL_SPACE_WAIT_SECONDS = 0.5
+# The package's byte copy of infra/contracts/upgrade-barriers-v1.json; tests/test_upgrade_barriers.py keeps it equal.
+UPGRADE_BARRIERS = Path(__file__).parent / "_contracts" / "upgrade-barriers-v1.json"
+# The barrier schema fixes this version pattern; cellctl parses it the same way, but the cell does not install cellctl.
+_RELEASE_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 
 
 def software_identity(package_root: Path | None = None) -> dict:
@@ -67,14 +73,43 @@ def register_identity_route(mcp, *, cell_id: str, vault_root: Path,
                             surface: capabilities.ActiveSurfaceDescriptor) -> None:
     """Register the credential-free route only from Cloud composition."""
     software = software_identity()
+    barrier = upgrade_barrier_state()
 
     @mcp.custom_route(DISCOVERY_PATH, methods=["GET"])
     @mcp.custom_route(DISCOVERY_PATH_ALIAS, methods=["GET"])
     async def identity(request: Request) -> JSONResponse:  # noqa: ARG001
         space = await asyncio.to_thread(recall_space_state, vault_root)
         return JSONResponse({"protocol_version": 1, "cell_id": cell_id, "software": software,
-                             **service_contract(surface), "recall_space": space},
+                             **service_contract(surface), "upgrade_barrier": barrier,
+                             "recall_space": space},
                             headers={"Cache-Control": "no-store"})
+
+
+def upgrade_barrier_state(path: Path | None = None, version: str = __version__) -> dict:
+    """The barrier entries at or below the running release, read once at composition.
+
+    A missing or invalid copy, or a version that does not parse, is unknown: never no barrier.
+    """
+    unknown = {"state": "unknown", "entries": None}
+    running = _release(version)
+    if running is None:
+        return unknown
+    try:
+        barriers = json.loads((path or UPGRADE_BARRIERS).read_text(encoding="utf-8"))["barriers"]
+        entries = [{"id": entry["id"], "version": entry["version"], "scope": entry["scope"],
+                    "kind": entry["kind"]} for entry in barriers]
+    except (OSError, UnicodeError, ValueError, KeyError, TypeError):
+        return unknown
+    releases = [_release(entry["version"]) for entry in entries]
+    if None in releases or not all(isinstance(value, str) for entry in entries for value in entry.values()):
+        return unknown
+    return {"state": "observed",
+            "entries": [entry for entry, release in zip(entries, releases, strict=True) if release <= running]}
+
+
+def _release(version: object) -> tuple[int, int, int] | None:
+    match = _RELEASE_RE.fullmatch(version) if isinstance(version, str) else None
+    return (int(match[1]), int(match[2]), int(match[3])) if match else None
 
 
 def recall_space_state(vault_root: Path) -> dict:

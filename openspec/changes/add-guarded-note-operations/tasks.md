@@ -24,9 +24,9 @@
 
 ## 4. Discovery barrier
 
-- [ ] 4.1 Add the byte copy `src/evermatter/_contracts/upgrade-barriers-v1.json`. Extend `tests/test_upgrade_barriers.py` to keep it equal to the source. Verify: the test fails when the copy differs.
-- [ ] 4.2 Report `upgrade_barrier` in discovery from the copy, read once at composition (design D11). Verify: the five barrier scenarios, each on a temporary barrier file.
-- [ ] 4.3 Name the package copy in the barrier section of `CONTRIBUTING.md`. Verify: the section names both copies and the tests that keep them equal.
+- [x] 4.1 Add the byte copy `src/evermatter/_contracts/upgrade-barriers-v1.json`. Extend `tests/test_upgrade_barriers.py` to keep it equal to the source. Verify: the test fails when the copy differs. Evidence: `uv run python -m pytest tests/test_cell_identity.py tests/test_upgrade_barriers.py` passes 17 tests. `test_the_cell_package_copy_equals_the_barrier_file` failed when the copy differed by one byte and passed again once the copy was restored.
+- [x] 4.2 Report `upgrade_barrier` in discovery from the copy, read once at composition (design D11). Verify: the five barrier scenarios, each on a temporary barrier file. Evidence: `uv run python -m pytest tests/test_cell_identity.py tests/test_upgrade_barriers.py` passes 17 tests. Four tests cover the five scenarios: one release equals a listed barrier's version, and the missing-copy test reads discovery through its HTTP route. `register_identity_route` reads the copy once.
+- [x] 4.3 Name the package copy in the barrier section of `CONTRIBUTING.md`. Verify: the section names both copies and the tests that keep them equal. Evidence: the barrier section of `CONTRIBUTING.md` names the chart copy and its test `infra/cellctl/tests/test_platform_chart_headers.py`, and the package copy and its test `tests/test_upgrade_barriers.py`.
 
 ## 5. Delivery
 

@@ -417,6 +417,11 @@ def test_a_kept_link_to_a_moved_markdown_original_resolves_to_its_capture(vault:
     _, warning, physical = vault_module._normalize_wikilink(link.group(1), vault)
     assert warning is None
     assert physical.path == captured.sidecar_path.replace("/logs/", "/orchard/")
+    # Moved back, the original stands at its old path again, and its note no longer claims that path.
+    move_module.move_file(vault, old_path=original, new_path=captured.path, update_wikilinks=False, today=TODAY)
+    _, warning, physical = vault_module._normalize_wikilink(link.group(1), vault)
+    assert warning is None
+    assert physical.path == captured.path
 
 
 def _field_log(vault: Path, suffix: str = ".md", *, legacy: bool = False) -> tuple[str, str]:

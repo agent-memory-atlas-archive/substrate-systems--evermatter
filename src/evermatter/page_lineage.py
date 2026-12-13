@@ -89,17 +89,39 @@ def prior_paths(front: Mapping[str, Any], current: str) -> tuple[str, ...]:
     """Each path the page's lineage names except its current one, oldest first, once each.
 
     An entry names the path the page left and, for a capture's note, the path its Markdown
-    original left in the same move. An entry equal to the page's current path claims nothing:
-    an in-place correction records one, and a page that moved back stands at it again.
+    original left in the same move (`original_paths`). An entry equal to the page's current path
+    claims nothing: an in-place correction records one, and a page that moved back stands at it again.
     """
     current = _clean(current) or ""
+    held = _bound_original(front)
     seen: dict[str, None] = {}
     for entry in entries(front):
-        original = _clean(entry.get(ORIGINAL_PATH_KEY)) if isinstance(entry, Mapping) else None
-        for path in (entry_path(entry), original):
+        original = _original_path(entry)
+        for path in (entry_path(entry), None if original == held else original):
             if path is not None and path != current:
                 seen.setdefault(path, None)
     return tuple(seen)
+
+
+def original_paths(front: Mapping[str, Any]) -> tuple[str, ...]:
+    """Each path that a capture note's lineage says its Markdown original left, oldest first, once each.
+
+    The original's current path, which the note's binding names, claims nothing: an original that
+    moved back stands at it again, and its links resolve to it.
+    """
+    held = _bound_original(front)
+    found = (_original_path(entry) for entry in entries(front))
+    return tuple(dict.fromkeys(path for path in found if path is not None and path != held))
+
+
+def _original_path(entry: Any) -> str | None:
+    return _clean(entry.get(ORIGINAL_PATH_KEY)) if isinstance(entry, Mapping) else None
+
+
+def _bound_original(front: Mapping[str, Any]) -> str | None:
+    from . import originals
+
+    return _clean(originals.bound_path(dict(front)))
 
 
 def read_front(text: str) -> tuple[dict[str, Any], bool]:

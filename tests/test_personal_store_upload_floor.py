@@ -596,4 +596,5 @@ def test_a_second_move_needs_room_for_the_pages_that_link_to_its_first_path(
         move("kept-south-readings", "archived-south-readings")
         south = f"{folder}/archived-south-readings.md"
         assert read.page_exists(served, south)
+        derive_again(served, writer)  # a request's drain stops at its deadline; the store thread settles the rest
         assert queued(writer, south) == [(derivation.NO_ROOM,)]

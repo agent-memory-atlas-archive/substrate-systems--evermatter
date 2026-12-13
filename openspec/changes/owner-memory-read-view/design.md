@@ -21,9 +21,9 @@ The governance kernel already states the rule that this change extends (`openspe
 **Goals:**
 
 - A service caller selects an owner-memory view for one call.
-- Every read path ranks, counts, releases and points at admitted pages only.
+- The operations that accept the view rank, count, release and point at admitted pages only.
 - The owner's policy decides which pages are owner memory.
-- One registry-driven differential test proves the result for every read, present and future.
+- A differential test proves the result for each operation that accepts the view. An operation that accepts it without a sample fails the test.
 
 **Non-Goals:**
 
@@ -31,6 +31,7 @@ The governance kernel already states the rule that this change extends (`openspe
 - The public-knowledge view. Its eligibility must be positive, so a misfiled page never becomes public.
 - A view field on REST or on the service profile's typed operations. Stage 1 of `add-service-cell-contract` adds it there.
 - A tool schema change, a host setting, an index or a migration. The only new stored state is one optional state compatibility ID (D11).
+- The view on any operation that the owner-memory caller does not need now. This change declares it on two only (D1). The full read floor moves to the Stage 3 member-view change, where one missed path leaks: the audit of every owner fast path, shared derived items, walks and listings, pointers on other reads, continuation tokens, and the differential over every registered read.
 
 ## Decisions
 
@@ -42,12 +43,12 @@ An unknown kind, a reserved kind or a value that is not a non-empty string refus
 
 An operation accepts a view only when it declares the `read_views` feature (D8). The declaration is per door operation, not per grouped command. `inspect_memory` and `manage_memory` each carry many operations, named `<area>.<action>` (`public_surface.py:1-11, 38, 62-69`). The wrapper refuses the key on any other operation with `READ_VIEW_UNSUPPORTED`, before the leaf runs.
 
-- A read declares the feature when it has its D10 sample. This covers each typed read tool, `recall_context` and the `inspect_memory` operations.
-- A write declares the feature only when it applies both D6 checks and has its D10 write sample. Today `create_note`, `edit_note` and `supersede_note` qualify.
-- The guarded unit door operations of issue #3970 qualify under the same rule when they ship. They need no change to this design.
-- `govern_memory`, `maintain_memory` and `capture_source` change policy, maintain the vault or capture Sources, so no view check applies. They refuse under a view.
+This change declares the feature on the operations that the owner-memory caller needs now, and on no other:
 
-Every other operation refuses under a view until its author declares the feature, applies the checks and adds the sample.
+- The page search of `search_memory`. Its passage search refuses (D5). Under a view, it also refuses `more` and `deep` with `READ_VIEW_UNSUPPORTED`, because continuation binding and packed context belong to the full floor.
+- The guarded unit door operations of issue #3970, when they ship: the guarded read, create, supersede and status transition. Each write among them applies both D6 checks. Each operation has its D10 sample.
+
+Every other operation refuses under a view: each other typed read, `recall_context`, the `inspect_memory` operations, and the typed note writes. `govern_memory`, `maintain_memory` and `capture_source` change policy, maintain the vault or capture Sources, so no view check applies, and they never declare it. An operation joins the view in a later change only when its author declares the feature, applies the checks and adds the sample. The Stage 3 member-view change does that for the reads that the member view needs.
 
 Today only `mcp_idempotency_key` reads request metadata, and it reads only its own key (`command_surface.py:1398-1404`). A release before this change therefore ignores the view key and answers a full owner read. D8 gives the caller the means to detect that.
 
@@ -93,27 +94,25 @@ Three more readers test only whether a connector configuration exists: `state_mi
 
 In store mode, `release_basis` takes `filtering` from `restricted_release_filter` and `denied` from `admission_identity` (`governance/egress.py:9604-9668`). `scope_set_level` calls `permits_scopes` (`:9733-9741`). The admitted view fills `LEVEL_FULL` for a caller that does not filter (`governance/admitted_view.py:150-155`), and its kept cuts key on the view's values (`:71-76`). With the ceiling value above, a caller under a view filters, so the store path needs no separate branch. In file mode, `file_mode_restricted_caller` reads `unrestricted` and `unrestricted_content_access` (`governance/egress.py:9815-9831`), so it routes a view caller to the restricted path.
 
-The implementer audits every owner fast path that decides disclosure. At `da992393af`, `git grep` finds 36 references to `unrestricted_content_access` in 18 files, and 28 lines in 20 files that compare an audience with `OWNER_AUDIENCE`.
+That routing follows from step 3 and needs no separate work. New vaults start in file mode (`docs/deployment.md:1203`), so D10 runs the declared operations in both modes. The audit of every other owner fast path that decides disclosure moves to the Stage 3 member-view change. It covers the references to `unrestricted_content_access` and the comparisons of an audience with `OWNER_AUDIENCE`. Until then, every operation that could reach such a path refuses under a view (D1).
 
 A caller under a view is a filtering caller, the owner included. In store mode it therefore takes the effects that the kernel names for a filtering caller (`openspec/specs/governance-kernel/spec.md:1294`). Two matter to a service caller:
 
 - A page with a pending derivation is absent until the pass derives it (`:1322-1336`). A note that the caller has just written can be absent from its next search.
 - A whole-vault maintenance mode receives the owner-only refusal (`:1352`). D1 already refuses maintenance under a view.
 
-### D5. Enforcement on each read path
+### D5. Enforcement on the declared operations
 
-Owner memory alone would need only `find`'s `admit_path`, because the owner may read every page without a view. The floor still covers every path. It is built for the member and public-knowledge views that come next, where one missed path leaks.
+Owner memory alone would need only `find`'s `admit_path`, because the owner may read every page without a view. The view still applies through the ceiling (D4), so later views reuse the seam. This change applies it on the two declared operations:
 
-| Path | Where the view applies, before ranking or release |
+| Operation | Where the view applies, before ranking or release |
 |---|---|
-| `read_memory`: page, `unit_ref`, history, `follow_corrections` | Terminal release through `egress.content_permits` (`governance/egress.py:2306`). History entries pass `compiled_history._admitted_entry` (`compiled_history.py:468`). An outside page refuses as a missing page. |
-| `search_memory`, `ask_memory` | `caller_admission`, then `admitted_paths`, before the lanes and the corpus statistics (`find.py:765-786, 1677-1689`). The vector `_top_admitted` (`embedding_index.py:1137`), the unit lane (`:3880-3910`) and relation filters with `keep=admit_path` (`find.py:2269`). |
+| `search_memory` page search | `caller_admission`, then `admitted_paths`, before the lanes and the corpus statistics (`find.py:765-786, 1677-1689`). The vector `_top_admitted` (`embedding_index.py:1137`), the unit lane (`:3880-3910`) and relation filters with `keep=admit_path` (`find.py:2269`). Hit pointers, such as `superseded_by`, pass the reference gate (`governance/egress.py:9277`), which reads the ceiling. |
 | Passage search | Refuses under any view with `PASSAGE_AUTHORITY_REQUIRED`, because it requires whole-namespace authority (`passage_evidence.py:506-517`). |
-| `recall_context`, `activate_context` | `activation.py:82`, `context_views.py:315`, `context_pack.py:1367`. A shared derived item, such as a map, a profile, a brief or a `user_summary` count, is served only when every contributing page is admitted. |
-| Structured collection rows | `_scopes_decision` through `decide_scopes` (`collection_store/governance.py:1999-2012`). |
-| Walks: `browse_memory`, `viewer_map`, `connect_memory`, listings | `release_walk_filter` and the cut release filter (`governance/egress.py:9297`, `list_directory.py:194`, `overview.py:137, 454`). Counts cover the admitted walk only. |
-| Pointers | The reference gate (`governance/egress.py:9277`) strips links, relation targets, `superseded_by`, citations and sources that name outside pages. A rank feature that reads another page reads admitted pages only, or stays off under a view. |
-| Continuations | The token binds its view. The context-view binding digest includes it (`context_views.py:318`), and so do the encode and the check (`record_formats.py:4247-4376`). A token under another view, or under none, refuses as an invalid token. |
+| Guarded read of #3970 | Terminal release through `egress.content_permits` (`governance/egress.py:2306`). An outside page refuses as a missing page. Its history page passes `compiled_history._admitted_entry` (`compiled_history.py:468`). |
+| Guarded writes of #3970 | D6. |
+
+Every other read path keeps its floors and meets no view in this change, because its operation refuses under one (D1).
 
 ### D6. A view only narrows writes
 
@@ -137,6 +136,8 @@ The four codes go through the one status map (`cli_ops.http_status_for`, `cli_op
 
 Each successful reply under a view carries `io.exomem/read_view` in the result `_meta`. Result `_meta` keeps every tool output schema unchanged. The page budget reserves its bytes, as it reserves the SDK's server stamp (`record_page.py:60-72`).
 
+A refusal carries no page, so it carries no echo. The caller reads a refusal by its code.
+
 The service contract builds its features from command declarations (`cell_identity.py:45-59`, key at `capabilities.py:16`). The operations that D1 names declare the feature `read_views`. The contract adds a `read_views` list of the kinds that the release serves.
 
 A caller that needs a view requires the feature when it opens a session. It treats a reply without the matching echo as unconfirmed and does not use it. This guards against a release that ignores the key (D1).
@@ -149,17 +150,18 @@ Under a named bound of admitted pages, the vector lane reads only the admitted r
 
 ### D10. The proof is a differential test through the MCP door
 
-The test extends the store visibility parity harness. It reuses the registry inventory (`READ_INVOCATIONS` and `SAMPLES`, `tests/test_vault_store_read_surface.py:72-75, 349-395`) and the delete-and-compare step (`tests/test_vault_store_visibility_parity.py:306-352`). A new read without a sample therefore fails the run, as today.
+The test extends the store visibility parity harness and reuses its delete-and-compare step (`tests/test_vault_store_visibility_parity.py:306-352`). The view arm runs each operation that declares `read_views`, and takes that list from the declarations. An operation that declares the feature without a sample fails the run before any comparison. The run over every registered read moves to the Stage 3 member-view change.
 
-The view arm differs in three ways:
+The view arm differs from the existing arms in four ways:
 
 1. It calls a started server through an MCP client session, with the key in the request metadata. `tests/test_membench_tool_selection_canonical.py:467-509` shows the session pattern.
-2. Its fixture holds owner-memory notes, compiled notes, captured Sources with passages and structured collection rows. Some collection rows lie outside the view. Relations, supersession and links cross the view boundary. Each outside page and row carries a unique canary in its title, body, tags and slug.
-3. Its arguments are hostile. They include outside canaries as queries, outside paths, unit refs, `relation_of` values, anchors and tags of outside pages. They also include a continuation token minted without the view.
+2. Its fixture holds owner-memory notes, compiled notes and captured Sources with passages. Relations, supersession and links cross the view boundary. Each outside page carries a unique canary in its title, body, tags and slug.
+3. Its arguments are hostile. They include outside canaries as queries, outside paths, unit refs, `relation_of` values and tags of outside pages. They also include `more`, `deep` and a passage search, which must refuse.
+4. It runs in store mode and in file mode.
 
 Each write operation that declares `read_views` has a write sample in the same run. The sample sends the write under the view with an outside target and with a result outside the scope. It checks the D6 refusals, and that the outside-target refusal equals a missing target's refusal. A declared write without a sample fails the run, as a read does.
 
-Equality with the reduced vault proves that outside pages were never ranked. It fails when outside pages move corpus statistics, graph features or counts. As for any filtering caller, the only allowed differences are the kernel's named effects and exceptions (`openspec/specs/governance-kernel/spec.md:1294`).
+Equality with the reduced vault proves that outside pages were never ranked. It fails when outside pages move corpus statistics, graph features, counts or a kept `signals.vector_score` (D12). As for any filtering caller, the only allowed differences are the kernel's named effects and exceptions (`openspec/specs/governance-kernel/spec.md:1294`).
 
 ### D11. A declared view records a state floor
 
@@ -167,21 +169,38 @@ An older release does not know `serves_view`. Its policy compile refuses the fie
 
 1. The policy commit (`governance/tool.py:4971`) records the ID through `_record_optional` before it commits a policy with a `serves_view` scope (`state_migration.py:512-531`).
 2. The policy commit drops the ID after it commits a policy with no `serves_view` scope left.
-3. The ID joins the closed optional catalog and the runtime's supported list (`state_migration.py:62-66, 266-277`).
+3. The ID joins the closed optional catalog and the runtime's supported list (`state_migration.py:62-66, 267-279`).
+4. The commit calls `_record_optional` only when the ID's presence must change. A policy commit on a cell that already records the ID, and keeps a scope, does not reach the checks below.
+
+**Authority check.** `_record_optional` requires an `authority_check` and calls it under the migration lock, before and after it reads the manifest (`state_migration.py:366-379, 527-528`). The policy commit passes a check that the running release lists `read-views-v1` among `supported_state_compatibility_ids()` and that the process is not in service standby. `artifact_lifecycle.supports` makes the same check for its own ID, and passes it as `authority_check` (`artifact_lifecycle.py:41-46, 63-69`).
+
+`_record_optional` refuses with `StateMigrationOfflineRequired` while a governance rollback or a governance adoption is pending in the manifest, or while a physical state family is not ready (`state_migration.py:520-526`).
+
+- A commit that would add the first serving scope then refuses before it commits, with that reason. The owner declares the scope again after the rollback or adoption settles.
+- A commit that removes the last serving scope commits, and its drop refuses. The ID stays, which keeps the floor only, as after a crash. The next policy commit with no serving scope drops it.
 
 The order follows the vault-store activation (`state_migration.py:436-439`). A crash between the record and the commit leaves the ID without a scope. That keeps the floor only, and the next policy commit drops the ID. The commit runs in a serving process, so it passes a lock timeout, as the held-upload cancellation does (`state_migration.py:497-509`). A vault without complete state refuses the declaration, because `_record_optional` requires complete state (`:366-379`).
 
 An older release reads the ID as unknown. Its service start refuses the vault before any policy compile (`state_migration.py:292-312`, `service_manager.py:1793-1800`). So a withdrawal below this release fails readiness on a declaring cell. cellctl restores the cell from its restore point, and the rollout pauses (`docs/runbooks/cloud-platform-deploy.md:1085-1096`). Only a cell that declares a serving scope gets this floor. Every other cell withdraws as before, so the release needs no fleet barrier.
 
+### D12. A view search can rank by cosine
+
+Page search defaults to `mode: "hybrid"`: BM25 and vectors fused by reciprocal rank, a graph lane, and multipliers after fusion (`find.py:1808-1822`, `find_candidates.py:1405-1455`). A hit's `score` is that fused score. A service caller that places scores on its own similarity scale needs one vector lane and the cosine.
+
+`search_memory`'s `options` already pass `mode`, `graph`, `rerank`, `prefer_compiled`, `prefer_active` and `prefer_used` to the `ask_memory` leaf (`public_tools.py:346-348, 369-375`; `commands.py:7372-7380`). Two pieces are missing:
+
+1. `temporal`. A query that reads as temporal gains a recency lane and a recency boost (`find.py:1843-1846`, `find_candidates.py:1371-1379`). `find` takes `temporal` (`find.py:1735`), but `ask_memory` does not. `ask_memory` gains it and passes it to `find`. Its default stays true, so a call without it behaves as before.
+2. The cosine. A hit's cosine is `signals.vector_score`, the best chunk's similarity (`find_types.py:593-594`, `find_candidates.py:632-641`). `op_find` strips it, with the other pre-admission signals, for every caller that anything could be withheld from (`commands.py:2781-2790, 3439-3447`). A caller under a view is such a caller (D4). Under a view, in `mode: "vector"`, the reply keeps `vector_score`. The vector lane admits inside selection (`embedding_index.py:1137-1167`), so no outside page holds a candidate position. D10 compares the kept score with TWIN's. Every other pre-admission signal stays stripped.
+
 ## Risks / Trade-offs
 
-- An owner fast path or a cache that skips the ceiling serves outside material. → The D4 audit and the D10 test, which covers every registered read.
+- An owner fast path or a cache that skips the ceiling serves outside material. → Only the declared operations accept a view (D1), and D10 covers each in both modes. The audit of every owner fast path comes with the Stage 3 member-view change, before any other operation declares the feature.
 - With no connector configuration, `unrestricted` returns true today. → D4 makes the view independent of a connector snapshot.
 - A memory note filed outside the scope is invisible to the view: a miss, not a leak. → D6 keeps writes under the view inside the scope.
 - A release before this change ignores the key and answers a full read. → The caller requires the feature and checks the echo (D8).
 - The declared scope makes an empty policy non-empty for every caller. → Migration step 2 and the user note state the effects.
 - A release before this change cannot compile a policy that names `serves_view`. → The declaration records a state floor (D11). An older release refuses to start on that cell, and cellctl restores it.
-- Under a view, shared derived items with an outside contributor are withheld. A recall under a view can carry less context. → Accepted: a partial derived item would leak outside content.
+- The view serves two operations only, so a caller that needs recall or browsing under a view must wait for Stage 3. → Accepted: the owner-memory caller needs search and the guarded unit operations only.
 - Admission adds one membership test per page. → It is memoized per request and by policy fingerprint.
 
 ## Migration Plan

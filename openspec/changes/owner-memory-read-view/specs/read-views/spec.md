@@ -57,9 +57,9 @@ A read under a kind that no scope serves SHALL refuse with `READ_VIEW_UNDECLARED
 - **AND** a caller sends `search_memory` under `owner_memory`
 - **THEN** the service refuses with `READ_VIEW_UNDECLARED`
 
-### Requirement: An operation that does not accept a view refuses under one
+### Requirement: Only the declared operations accept a view
 
-Each door operation and typed tool SHALL declare `read_views` on its own, not through its grouped command. An operation SHALL accept the key only when it declares the feature. Under a view, any other operation SHALL refuse with `READ_VIEW_UNSUPPORTED`, before the leaf runs. A write SHALL declare it only when it applies both write checks and has a write sample in the differential run. `govern_memory`, `maintain_memory` and `capture_source` SHALL NOT declare it.
+Each door operation and typed tool SHALL declare `read_views` on its own, not through its grouped command. This capability SHALL declare it on the page search of `search_memory` and on the guarded unit operations of issue #3970. Under a view, any other operation SHALL refuse with `READ_VIEW_UNSUPPORTED`, before the leaf runs. Under a view, `search_memory` SHALL refuse `more` and `deep` the same way. An operation SHALL declare the feature only with its sample in the differential run.
 
 #### Scenario: A policy change under a view
 
@@ -67,16 +67,27 @@ Each door operation and typed tool SHALL declare `read_views` on its own, not th
 - **THEN** the service refuses with `READ_VIEW_UNSUPPORTED`
 - **AND** the policy does not change
 
-#### Scenario: Another write operation under a view
+#### Scenario: A typed note write under a view
 
-- **WHEN** a caller sends a `manage_memory` file move under `owner_memory`
+- **WHEN** a caller sends `create_note` or a `manage_memory` file move under `owner_memory`
 - **THEN** the service refuses with `READ_VIEW_UNSUPPORTED`
-- **AND** no file moves
+- **AND** nothing changes in the vault
 
-#### Scenario: A write declares the feature without its sample
+#### Scenario: A recall under a view
 
-- **WHEN** a write operation declares `read_views`
-- **AND** the differential run holds no write sample for it
+- **WHEN** a caller sends `recall_context` or a typed page read under `owner_memory`
+- **THEN** the service refuses with `READ_VIEW_UNSUPPORTED`
+- **AND** the leaf does not run
+
+#### Scenario: A continuation or packed context under a view
+
+- **WHEN** a caller sends `search_memory` with `more` or `deep` under `owner_memory`
+- **THEN** the service refuses with `READ_VIEW_UNSUPPORTED`
+
+#### Scenario: An operation declares the feature without its sample
+
+- **WHEN** an operation declares `read_views`
+- **AND** the differential run holds no sample for it
 - **THEN** the run fails before any comparison
 
 #### Scenario: Maintenance and capture under a view
@@ -87,7 +98,7 @@ Each door operation and typed tool SHALL declare `read_views` on its own, not th
 
 ### Requirement: A view narrows every caller, the owner included
 
-A view SHALL narrow every caller, the owner included. No owner fast path, unrestricted check, empty connector ceiling or missing connector configuration SHALL release, rank or count a page outside the view. Under a view, the admitted pages SHALL be the pages that both the view and the caller's other floors admit. Every reader that builds a connector ceiling SHALL build it through one accessor that carries the view.
+A view SHALL narrow every caller, the owner included. In an operation that accepts the view, no owner fast path, unrestricted check, empty connector ceiling or missing connector configuration SHALL release, rank or count a page outside the view. Under a view, the admitted pages SHALL be the pages that both the view and the caller's other floors admit. Every reader that builds a connector ceiling SHALL build it through one accessor that carries the view.
 
 #### Scenario: The owner with no connector configuration
 
@@ -97,15 +108,9 @@ A view SHALL narrow every caller, the owner included. No owner fast path, unrest
 
 #### Scenario: A connector restriction and a view combine
 
-- **WHEN** a caller whose connector entry denies a scope calls a read under `owner_memory`
+- **WHEN** a caller whose connector entry denies a scope searches under `owner_memory`
 - **AND** a page belongs to both the view scope and the denied scope
-- **THEN** the read does not admit that page
-
-#### Scenario: A structured collection row outside the view
-
-- **WHEN** the owner reads a structured collection under `owner_memory`
-- **AND** a row of the collection lies outside the view scope
-- **THEN** the reply holds no trace of that row
+- **THEN** the search does not admit that page
 
 ### Requirement: In store mode a caller under a view is a filtering caller
 
@@ -113,23 +118,38 @@ In store mode, a caller under a view SHALL be a filtering caller, the owner incl
 
 #### Scenario: A just-written note waits for its derivation
 
-- **WHEN** in store mode the owner creates a note in the view scope under `owner_memory`
+- **WHEN** in store mode the owner creates a unit in the view scope with a guarded create under `owner_memory`
 - **AND** the note's derivation is still pending
 - **THEN** a search under `owner_memory` does not return the note until the pass derives it
 
-### Requirement: Search and recall rank only admitted pages
+### Requirement: Page search ranks only admitted pages
 
-Under a view, `search_memory`, `ask_memory`, `recall_context` and `activate_context` SHALL build the admitted set before ranking. Lexical statistics, vector selection, unit selection, relation filters and every rank feature that reads another page SHALL read admitted pages only. A shared derived item is a map, a profile, a brief or a `user_summary` count. The service SHALL serve one only when every page that contributed to it is admitted.
+Under a view, the page search of `search_memory` SHALL build the admitted set before ranking. Lexical statistics, vector selection, unit selection, relation filters and every rank feature SHALL read admitted pages only. The reference gate SHALL strip each hit pointer, such as `superseded_by`, that names a page outside the view.
 
 #### Scenario: An outside page does not move a score
 
 - **WHEN** a caller searches under `owner_memory` for a term that outside pages hold many times
 - **THEN** the scores and the order of the hits equal those of the same search on the vault without the outside pages
 
-#### Scenario: A derived item with an outside contributor is withheld
+#### Scenario: A hit superseded by an outside page
 
-- **WHEN** a recall under `owner_memory` would serve a profile built from a memory note and an outside page
-- **THEN** the reply does not carry that profile
+- **WHEN** a memory note that an outside page supersedes is a hit under `owner_memory`
+- **THEN** the hit names no path, title or ref of the outside page
+
+### Requirement: A view search can rank by cosine alone
+
+`search_memory` SHALL accept `temporal` in its options and SHALL pass it to the search. A call without it SHALL behave as before. Under a view, a page search with `mode` set to `vector` SHALL keep each hit's `signals.vector_score`, the similarity of its best chunk. Every other pre-admission signal SHALL stay stripped. A caller without a view that the service filters SHALL still receive no `vector_score`.
+
+#### Scenario: A cosine-only search under a view
+
+- **WHEN** a caller searches under `owner_memory` with `mode` `vector`, `graph` false, `rerank` false and `temporal` false
+- **THEN** each hit carries `signals.vector_score`
+- **AND** the hits come in the order of that score
+
+#### Scenario: A fenced caller without a view
+
+- **WHEN** a connector with a restricted ceiling searches without a view
+- **THEN** no hit carries `signals.vector_score`
 
 ### Requirement: Passage search refuses under any view
 
@@ -140,42 +160,23 @@ Passage search requires whole-namespace authority. Under any view, the service S
 - **WHEN** a caller sends a passage search under `owner_memory`
 - **THEN** the service refuses with `PASSAGE_AUTHORITY_REQUIRED`
 
-### Requirement: A page read refuses an outside page as a missing page
+### Requirement: The guarded read refuses an outside page as a missing page
 
-Under a view, `read_memory` SHALL refuse a page outside the view with the same refusal as a missing page. This SHALL hold for a page path, a `unit_ref` and `follow_corrections`. A history read SHALL return only admitted history entries.
+Under a view, the guarded unit read SHALL refuse a page outside the view with the same refusal as a missing page. This SHALL hold for a page path and a `unit_ref`. A history read SHALL return only admitted history entries.
 
 #### Scenario: An outside path and a missing path
 
-- **WHEN** a caller reads an outside page under `owner_memory`
+- **WHEN** a caller sends a guarded read of an outside page under `owner_memory`
 - **AND** the same caller reads a path that does not exist
 - **THEN** both refusals carry the same code and the same message
 
-### Requirement: Walks, counts and pointers name admitted pages only
+### Requirement: Caches carry the view
 
-Under a view, `browse_memory`, `viewer_map`, `connect_memory` and every listing SHALL walk and count admitted pages only. The reference gate SHALL strip each link, relation target, `superseded_by` value, citation and source pointer that names a page outside the view.
-
-#### Scenario: A memory note links to an outside note
-
-- **WHEN** a memory note links to an outside note and a caller reads the memory note under `owner_memory`
-- **THEN** the reply names no path, title or ref of the outside note
-
-#### Scenario: A folder count under a view
-
-- **WHEN** a caller browses a folder that holds memory notes and outside pages under `owner_memory`
-- **THEN** the counts include the memory notes only
-
-### Requirement: Caches and continuation tokens carry the view
-
-Every verdict cache and result cache that keys on the caller's ceiling or admission identity SHALL include the view in its key. A continuation token SHALL bind its view. The service SHALL refuse a token under a different view, or under no view, as an invalid token.
-
-#### Scenario: A token minted without the view
-
-- **WHEN** a caller pages a read without a view, then sends the token under `owner_memory`
-- **THEN** the service refuses the token as invalid
+Every verdict cache and result cache that keys on the caller's ceiling or admission identity SHALL include the view in its key.
 
 #### Scenario: A full read does not serve a later view read from cache
 
-- **WHEN** the owner runs a read without a view and then the same read under `owner_memory`
+- **WHEN** the owner runs a search without a view and then the same search under `owner_memory`
 - **THEN** the second reply holds no outside page
 
 ### Requirement: Writes under a view stay inside the view scope
@@ -184,34 +185,39 @@ A view SHALL only narrow writes. Under a view, a write SHALL pass two checks. Th
 
 #### Scenario: A create inside the view scope
 
-- **WHEN** a caller creates a note in a folder that the view scope selects, under `owner_memory`
+- **WHEN** a caller sends a guarded create in a folder that the view scope selects, under `owner_memory`
 - **THEN** the note is created
 
 #### Scenario: A view does not widen a restricted writer
 
-- **WHEN** a non-owner connector, which creates only in a capture folder, creates a note in the view scope under `owner_memory`
+- **WHEN** a non-owner connector, which creates only in a capture folder, sends a guarded create in the view scope under `owner_memory`
 - **AND** the note's folder is not a capture folder
 - **THEN** the service refuses the create with the connector's existing refusal
 
-#### Scenario: An edit moves a page out of the view
+#### Scenario: A write whose result leaves the view
 
-- **WHEN** a caller edits a memory note under `owner_memory` so that the result leaves the view scope
+- **WHEN** a caller sends a guarded write under `owner_memory` whose resulting page leaves the view scope
 - **THEN** the service refuses with `READ_VIEW_WRITE_OUTSIDE`
-- **AND** the note does not change
+- **AND** the vault does not change
 
-#### Scenario: An edit of an outside page
+#### Scenario: A write to an outside page
 
-- **WHEN** a caller edits an outside page under `owner_memory`
+- **WHEN** a caller sends a guarded write to an outside page under `owner_memory`
 - **THEN** the refusal equals the refusal for a path that does not exist
 
 ### Requirement: Each reply confirms its view and discovery lists the served kinds
 
-Each successful reply to a call under a view SHALL carry the view kind in the result `_meta` under `io.exomem/read_view`. The service contract SHALL list the feature `read_views` and a `read_views` list of the kinds that the release serves. A caller that requires a view SHALL treat a reply without the matching echo as unconfirmed and SHALL NOT use it.
+Each successful reply to a call under a view SHALL carry the view kind in the result `_meta` under `io.exomem/read_view`. A refusal SHALL carry no echo. The service contract SHALL list the feature `read_views` and a `read_views` list of the kinds that the release serves. A caller that requires a view SHALL treat a successful reply without the matching echo as unconfirmed and SHALL NOT use it.
 
 #### Scenario: A reply under a view
 
 - **WHEN** a caller searches under `owner_memory`
 - **THEN** the result `_meta` carries `io.exomem/read_view` with `owner_memory`
+
+#### Scenario: A refusal under a view
+
+- **WHEN** a call under `owner_memory` refuses with `READ_VIEW_UNDECLARED`
+- **THEN** the reply carries the refusal code and no `io.exomem/read_view` echo
 
 #### Scenario: A release that predates the view
 
@@ -230,7 +236,7 @@ A named bound limits the size of a narrow admitted set. On a `service-v1` cell w
 
 ### Requirement: A declared view records a state floor
 
-A policy commit that leaves a `serves_view` scope SHALL record the optional state compatibility ID `read-views-v1` before it commits. A commit that leaves no such scope SHALL drop the ID after it commits. A vault that never declared a scope SHALL carry no ID.
+A policy commit that leaves a `serves_view` scope SHALL record the optional state compatibility ID `read-views-v1` before it commits. A commit that leaves no such scope SHALL drop the ID after it commits. A vault that never declared a scope SHALL carry no ID. The record and the drop SHALL pass an authority check: the running release supports the ID, and the process is not in service standby.
 
 #### Scenario: The first serving scope
 
@@ -243,27 +249,34 @@ A policy commit that leaves a `serves_view` scope SHALL record the optional stat
 - **WHEN** the owner commits a policy with no `serves_view` scope left
 - **THEN** the state manifest no longer records `read-views-v1`
 
-### Requirement: A view read equals the read of the vault without its outside pages
+#### Scenario: A declaration while a governance rollback is pending
 
-Every registered read-only command SHALL answer under a view as the same command answers on the same vault with every outside page and row removed. A run driven by the command registry, on a running server, through the MCP door, SHALL prove it. A new read-only command SHALL join the run without a change to the test.
+- **WHEN** the owner commits a policy with the first `serves_view` scope
+- **AND** a governance rollback or adoption is pending in the state manifest
+- **THEN** the service refuses the commit with `StateMigrationOfflineRequired`
+- **AND** the policy does not change
+
+#### Scenario: A removal while a governance rollback is pending
+
+- **WHEN** the owner removes the last `serves_view` scope while a governance rollback or adoption is pending
+- **THEN** the policy commits
+- **AND** the state manifest keeps `read-views-v1` until the next policy commit with no serving scope
+
+### Requirement: A view call equals the call on the vault without its outside pages
+
+Each operation that declares `read_views` SHALL answer under a view as the same operation answers on the same vault with every outside page removed. A run on a running server, through the MCP door, in store mode and in file mode, SHALL prove it. The run SHALL take its operations from the declarations.
 
 #### Scenario: The differential run
 
-- **WHEN** the run builds a FULL vault with owner-memory notes, compiled notes, captured Sources with passages and structured collection rows
+- **WHEN** the run builds a FULL vault with owner-memory notes, compiled notes and captured Sources with passages
 - **AND** relations, supersession and links in FULL cross the view boundary
 - **AND** each outside page carries a unique canary in its title, body, tags and slug
-- **AND** the run builds TWIN, which is FULL minus every outside page and collection row
-- **AND** the run calls each registered read-only command on FULL under `owner_memory`, through the MCP door
-- **AND** the arguments are hostile: outside canaries as queries, outside paths, unit refs, `relation_of` values, anchors and tags of outside pages
-- **AND** one argument set sends a continuation token minted without the view
+- **AND** the run builds TWIN, which is FULL minus every outside page
+- **AND** the run calls each operation that declares `read_views` on FULL under `owner_memory`, through the MCP door
+- **AND** the arguments are hostile: outside canaries as queries, outside paths, unit refs, `relation_of` values and tags of outside pages
 - **THEN** no outside canary, path, ref or hash appears in any serialized reply
 - **AND** each reply equals the same call's reply on TWIN under `owner_memory`, without call ids and timestamps
 - **AND** the only differences are the effects and exceptions that the kernel names for a filtering caller
-- **AND** the two replies hold the same items, order, scores, counts and pointers
+- **AND** the two replies hold the same items, order, scores, kept `vector_score` values, counts and pointers
 - **AND** each reply echoes `owner_memory`
 - **AND** the refusal for an outside path equals the refusal for a missing path
-
-#### Scenario: A new read joins the run
-
-- **WHEN** the command registry gains a read-only command that has no sample in the run
-- **THEN** the run fails before any comparison

@@ -2132,8 +2132,10 @@ class StoreServer:
     service's. As the in-process owner, it also advances building projections and rollups
     and publishes pending views, one bounded batch at a time. Between two requests it
     runs one tick, the one that has waited longest, once foreground work has been quiet for
-    ``FOREGROUND_GRACE_SECONDS``; a tick that has starved (``_starved``) runs regardless, so
-    continuous demand still leaves it a turn. A request it cannot take within the
+    ``FOREGROUND_GRACE_SECONDS``; a tick that has starved (``_starved``) runs regardless. When
+    requests leave no gap, a starved views tick, and a starved create tick while a create is
+    pending, still take a turn right after a request (``_starved_turn``); every other tick waits
+    for a gap. A request it cannot take within the
     mutation timeout refuses as retryable, so a running batch never holds an
     acknowledgement past that timeout. A vault it cannot open refuses store-routed
     requests with the reason and retries; file collections never wait on it.
@@ -3675,11 +3677,11 @@ class StoreServer:
                         self._ticks = {tick: min(due, served) for tick, due in self._ticks.items()}
                         # The wake's publication pass is views work until a tick starts it, even if no request ever pauses.
                         self._views_after, self._views_passes, self._views_owed = None, 0, True
-                    if self._starved("views", served) and not self._boundary_held_elsewhere(served):
-                        # Saved views get one bounded turn per starvation bound even when requests never stop.
+                    if (starved := self._starved_turn(served)) is not None:
+                        # A starved tick gets one bounded turn per starvation bound even when requests never stop.
                         self._held_elsewhere_since = None  # a started tick ends any wait; a later hold starts anew
-                        with self._maintaining("views"):
-                            self._ticks["views"] = time.monotonic() + self._views_tick()
+                        with self._maintaining(starved):
+                            self._ticks[starved] = time.monotonic() + getattr(self, f"_{starved}_tick")()
                 elif self._tick_may_start(name, time.monotonic()):
                     # One tick per turn, so a waiting request is taken between any two.
                     self._held_elsewhere_since = None
@@ -3998,14 +4000,37 @@ class StoreServer:
         starved = [name for name in self._ticks if self._starved(name, now)]
         return min(starved or self._ticks, key=self._ticks.get)
 
+    def _starved_turn(self, now):
+        """The tick that takes a turn right after a request, or None: the most overdue starved one that
+        ``_turn_after_request`` admits, unless another thread holds the vault boundary (``_boundary_held_elsewhere``).
+
+        A tick otherwise runs only when the queue is empty, which requests that never pause leave no time for.
+        """
+        starved = [name for name in self._ticks if self._turn_after_request(name) and self._starved(name, now)]
+        if not starved or self._boundary_held_elsewhere(now):
+            return None
+        return min(starved, key=self._ticks.get)
+
+    def _turn_after_request(self, name):
+        """Whether a starved ``name`` tick may take its turn right after a request.
+
+        The views tick always may. The create tick may while a create is pending, so its collection does not
+        wait for a gap in the queue. For a routine create that turn costs one head read until a copy covers it,
+        and takes the vault boundary only to cut over (design D4). Every tick but views waits out a lease handoff
+        here, as at the gate (``_tick_may_start``). Any other tick still waits for an empty queue.
+        """
+        if name == "views":
+            return True  # its turn here never asked about a handoff
+        return not self.manager._store_handoff and name == "create" and self.pending_create is not None
+
     def _tick_may_start(self, name, now):
         """Whether the gate admits a due tick: foreground work has been quiet, or the tick starved.
 
         It runs outside every checkout and boundary, and no foreground thread waits on it. Quiet follows
         ``foreground_priority.bulk_free_since``, so a thread that awaits bulk work opens it after the gap,
         and the gap also counts from the end of this thread's own last request. Here a lease handoff
-        holds back even a starved tick, so the handoff drains the store first. The starved views turn
-        after a request (``_run``) does not ask about a handoff, as the views turn there never did.
+        holds back even a starved tick, so the handoff drains the store first. The starved turn after a
+        request (``_starved_turn``) asks about a handoff too, except for views, whose turn there never did.
         Both also hold back while another thread holds the vault boundary (``_boundary_held_elsewhere``).
         """
         if now < self._ticks[name]:

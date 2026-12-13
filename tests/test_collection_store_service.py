@@ -1522,6 +1522,64 @@ def test_a_routine_create_holds_only_its_own_collection(service, monkeypatch):
     _until(lambda: all(view.exists() for view in views))
 
 
+def test_a_routine_create_cuts_over_while_requests_never_stop(service, monkeypatch):
+    """Defect: the store thread ran a pending create's tick only when no request was queued. While a job held
+    the thread back to back and saves kept arriving, the create's covering copy published, but the cutover
+    never ran, so its collection stayed pending."""
+    root = service.root
+    server = runtime._server(root)
+    monkeypatch.setattr(runtime, "PUBLISH_INTERVAL_SECONDS", 0.1)
+    monkeypatch.setattr(admission, "ATTEMPT_MARGIN_SECONDS", 4.5, raising=False)  # the request's attempt ends at once
+    copies = HeldCopies(monkeypatch)
+    assert operational(create_daily(root))["status"] == "committed"
+    create_txn = json.loads(store_meta(root)[authority.PENDING_CREATE])["txn_id"]
+    _until(lambda: copies.held() == 1)
+    stop, turns, saves = threading.Event(), [], []
+
+    def hold():
+        """One job turn on the store thread. It ends only once the other job's next turn is queued, so the
+        thread never finds its queue empty while the job runs."""
+        with server._condition:
+            server._condition.wait_for(lambda: stop.is_set() or any(queued.work is hold for queued in server._requests))
+        turns.append(None)
+
+    def job():
+        while not stop.is_set():
+            with suppress(OpError, CollectionStoreError):  # a turn that the queue refuses as busy is sent again
+                server.call(hold, wake_maintenance=False)
+
+    def saver():
+        while not stop.is_set():
+            try:
+                saves.append(append(root, CID, f"Save {len(saves)}")["outcome"])
+            except (OpError, CollectionStoreError) as error:
+                saves.append(error.code)
+
+    def covered():
+        with suppress(sqlite3.Error):  # the publisher may be swapping the installed replica
+            return create_txn in {txn_id for (txn_id,) in installed(root, "SELECT txn_id FROM txns")}
+        return False
+
+    load = [threading.Thread(target=work, daemon=True) for work in (job, job, saver)]
+    for thread in load:
+        thread.start()
+    try:
+        _until(lambda: len(turns) > 1 and "committed" in saves)
+        copies.release()
+        _until(covered, seconds=60)
+        # A starved tick waits out another thread's hold of the vault boundary for one mutation timeout at most;
+        # the bound leaves a loaded host room past that.
+        _until(lambda: DAILY in routed(root) and authority.PENDING_CREATE not in store_meta(root), seconds=60)
+        assert append(root, DAILY, "Daily row")["outcome"] == "committed"
+    finally:
+        stop.set()
+        with server._condition:
+            server._condition.notify_all()
+        for thread in load:
+            thread.join(60)
+    assert not any(thread.is_alive() for thread in load)
+
+
 def test_a_pending_collection_does_not_disclose_its_publication_to_a_denied_reader(service, monkeypatch):
     from test_collection_field_admission import GUEST
     from test_governance_egress import write_rule, write_scope

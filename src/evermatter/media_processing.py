@@ -1679,6 +1679,39 @@ def _queue_extraction(
     )
 
 
+def redetect_scenes(
+    vault_root: Path,
+    binary_path: str | Path,
+    *,
+    queue_guard: Callable[[], AbstractContextManager[object]] | None = None,
+) -> ReconcileResult:
+    """Queue the owner's re-detection of one stored video's scenes (keep-every-slide-change D6).
+
+    The request is recorded first, then a frame-vector job is queued. The worker runs re-detection on
+    the video's next frame-vector job while the request stands, and its start-up scan queues a job for
+    a request whose job was lost. The caller checks the vault-wide refusals first.
+    """
+    vault = Path(vault_root).resolve()
+    binary = Path(binary_path)
+    binary = Path(os.path.abspath(binary if binary.is_absolute() else vault / binary))
+    media_type = classify_media(binary)
+    if media_type != "video":
+        raise MediaProcessingError("UNSUPPORTED_MEDIA", "scene re-detection applies to videos only")
+    relative = _require_media_access(vault, binary)
+    sidecar = originals.sidecar_path(binary)
+    _confine_sidecar(vault, sidecar)
+    if _read_sidecar_text(vault, sidecar) is None:
+        raise MediaProcessingError("MEDIA_NOT_FOUND", "media artifact does not exist")
+    store = media_jobs.MediaJobStore(vault)
+    with queue_guard() if queue_guard is not None else nullcontext():
+        store.request_redetection(relative)
+        job_id = store.enqueue(_frame_vector_job(binary, sidecar, media_type))
+        job = store.get(job_id)
+    return ReconcileResult(
+        media_type, job.state if job is not None else media_jobs.PENDING, sidecar, job_id, requeued=1, attached=True
+    )
+
+
 def wants_frame_vectors(media_type: str) -> bool:
     """Whether a recording of this kind gets visual (frame-vector) indexing: a visual kind, unless the operator turned it off."""
     from . import embeddings  # numpy loads with it, which a caller that never reads frames need not pay for

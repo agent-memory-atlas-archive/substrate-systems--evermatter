@@ -178,7 +178,7 @@ _MAX_DERIVED_DIAGNOSTICS = 9
 
 #: Each media operation and the outcome its result reports.
 # nosemgrep: ep-word-set -- the media tool's closed operations, each implemented by the media command.
-MEDIA_OUTCOMES = {"process": "processed", "retry": "retried", "reprocess": "reprocessed"}
+MEDIA_OUTCOMES = {"process": "processed", "retry": "retried", "reprocess": "reprocessed", "redetect-scenes": "queued"}
 #: The speech-result fields of an attach or rename reply, which the agent reads as built.
 #: `speech_attach.reply` and `speaker_rename` bound each: the lists hold at most `MAX_NAMES` entries.
 _SPEECH_REPLY_FIELDS = (

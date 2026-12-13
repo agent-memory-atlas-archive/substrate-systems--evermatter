@@ -1,0 +1,704 @@
+"""A video's scene frames on a real media worker: bounded batches, rebuilds and owner re-detection.
+
+OpenSpec change keep-every-slide-change, D5 and D6. Detection, the exact frame read and the picture
+model are the seams a test sets; the worker, the frame commits, the trash and the job store are real.
+"""
+
+from __future__ import annotations
+
+import gc
+import threading
+import time
+import weakref
+from contextlib import contextmanager
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from evermatter import (
+    backfill,
+    commands,
+    embeddings,
+    media_jobs,
+    media_worker,
+    memory_refs,
+    move_file,
+    preserve,
+    scene_frames,
+    trash_metadata,
+    writer_lease,
+)
+from evermatter.cli_ops import OpError
+from evermatter.embeddings import Scene, SceneDetection
+
+Image = pytest.importorskip("PIL.Image")
+
+COMMIT = "background_media_scene_frame_commit"
+REMOVE = "background_media_scene_frame_remove"
+TRASH = "background_media_scene_frame_trash"
+
+
+class _FakeClip:
+    def encode(self, images, **_kwargs) -> np.ndarray:
+        return np.ones((len(images), embeddings.CLIP_DIM), dtype=np.float32)
+
+
+class _Video:
+    """One preserved video whose scenes a test sets.
+
+    Detection finds a scene at each of `times`. An exact read lands on the time it asks for, except
+    for a time in `misses`, which lands 5 s later as a raw container time would, and a time in
+    `unreadable`, whose decode fails.
+    """
+
+    def __init__(self, vault: Path, monkeypatch: pytest.MonkeyPatch, *, data: bytes = b"talk-v1") -> None:
+        monkeypatch.delenv("EVERMATTER_DISABLE_CLIP", raising=False)
+        monkeypatch.setenv("EVERMATTER_VIDEO_SCENE_FRAMES", "1")
+        self.vault = vault
+        saved = preserve.preserve_bytes(vault, scope="Rental", category="video", filename="talk.mp4", data=data, text="talk")
+        self.rel = saved.path
+        self.path = vault / saved.path
+        self.sidecar = vault / saved.sidecar_path
+        self.times: list[float] = []
+        self.misses: set[float] = set()
+        self.unreadable: set[float] = set()
+        self.detections = 0
+        self.decode_sizes: list[int] = []
+        self.alive_at_decode: list[int] = []
+        self._decoded: list[weakref.ref] = []
+        monkeypatch.setattr(embeddings, "get_clip_model", lambda: _FakeClip())
+        monkeypatch.setattr(embeddings, "detect_video_scenes", self._detect)
+        monkeypatch.setattr(embeddings, "_decode_frames_at", self._decode)
+
+    def _detect(self, path, *, capacity=None) -> SceneDetection:
+        self.detections += 1
+        return SceneDetection(path, [Scene(t, t, t, 0.0) for t in self.times])
+
+    def _decode(self, _path, ts_list, *, exact=False, landed_out=None, **_kwargs) -> list[object]:
+        gc.collect()
+        self.alive_at_decode.append(sum(ref() is not None for ref in self._decoded))
+        self.decode_sizes.append(len(ts_list))
+        images = []
+        for t in ts_list:
+            if t in self.unreadable:
+                images.append(None)
+                if landed_out is not None:
+                    landed_out.append(None)
+                continue
+            image = Image.new("RGB", (32, 18), (int(t) % 251, 40, 80))
+            self._decoded.append(weakref.ref(image))
+            images.append(image)
+            if landed_out is not None:
+                landed_out.append(t + 5.0 if t in self.misses else t)
+        return images
+
+    def process(self, worker: media_worker.MediaWorker | None = None) -> media_worker.MediaWorker:
+        worker = worker or media_worker.MediaWorker(self.vault, execution_mode="inline")
+        worker._process(
+            media_worker._Job(
+                binary_path=self.path, sidecar_path=self.sidecar, media_type="video", do_ocr=False, do_clip=True
+            )
+        )
+        return worker
+
+    def frames(self) -> list[scene_frames.StoredFrame]:
+        return scene_frames.stored_frames(self.vault, self.path)
+
+    def frame_ms(self) -> list[int]:
+        return [frame.ms for frame in self.frames()]
+
+    def vector_ms(self) -> list[int]:
+        return sorted(scene_frames.frame_timestamp_ms(t) for t in embeddings.ClipIndex(self.vault).frame_timestamps(self.rel))
+
+    def trashed(self) -> list[str]:
+        trash = self.vault / "Knowledge Base" / "_trash"
+        if not trash.is_dir():
+            return []
+        return sorted(p.name for p in trash.rglob("*scene-*") if not p.name.endswith(trash_metadata.METADATA_SUFFIX))
+
+    def unmark(self) -> None:
+        """Make every stored frame a frame written before the clock marker."""
+        for frame in self.frames():
+            text = frame.sidecar.read_text(encoding="utf-8")
+            frame.sidecar.write_text(text.replace(f"frame_clock: {scene_frames.FRAME_CLOCK}\n", ""), encoding="utf-8")
+
+    def unhash(self) -> None:
+        """Make every stored frame a frame written before frames recorded the video hash."""
+        for frame in self.frames():
+            text = frame.sidecar.read_text(encoding="utf-8")
+            assert frame.parent_sha256 is not None
+            frame.sidecar.write_text(text.replace(frame.parent_sha256, ""), encoding="utf-8")
+
+    def link_from_note(self, frame: scene_frames.StoredFrame) -> None:
+        note = self.vault / "Knowledge Base" / "Notes" / "Insights" / "slide-ref.md"
+        target = frame.jpg.relative_to(self.vault).as_posix()
+        note.write_text(
+            "---\ntype: insight\ncreated: 2026-05-23\nupdated: 2026-05-23\ntags: []\n---\n"
+            f"# Slide\n\nThe chart is in [[{target}]].\n",
+            encoding="utf-8",
+        )
+
+    def redetect(self) -> dict:
+        return commands.op_process_media(self.vault, path=self.rel, operation="redetect-scenes")
+
+    def scene_status(self) -> dict | None:
+        return media_jobs.tool_status(self.vault, path=self.rel).get("scene_frames")
+
+
+class _Holds:
+    """The real writer lease, recording each background hold: its operation and the frames on disk as it opens.
+
+    With `save_during_first_commit`, a foreground save starts waiting for the boundary while the
+    first commit holds it, and records itself when it gets in.
+    """
+
+    def __init__(self, video: _Video, *, save_during_first_commit: bool = False) -> None:
+        self.real = writer_lease.get_manager()
+        self.video = video
+        self.opened: list[tuple[str, int]] = []
+        self.saver: threading.Thread | None = None
+        self._save = save_during_first_commit
+
+    def __getattr__(self, name: str):
+        return getattr(self.real, name)
+
+    @contextmanager
+    def mutation_guard(self, vault, **metadata):
+        operation = str(metadata.get("operation"))
+        with self.real.mutation_guard(vault, **metadata):
+            self.opened.append((operation, len(self.video.frames())))
+            if self._save and operation == COMMIT and self.saver is None:
+                self.saver = threading.Thread(target=self._foreground_save, args=(vault,))
+                self.saver.start()
+                coordinator = self.real._mutation_coordinator_for(vault)  # noqa: SLF001
+                deadline = time.monotonic() + 15.0
+                while coordinator.waiter_count() == 0 and time.monotonic() < deadline:
+                    time.sleep(0.001)
+                assert coordinator.waiter_count() > 0
+            yield
+
+    def _foreground_save(self, vault) -> None:
+        with self.real.mutation_guard(vault, operation="foreground_save"):
+            self.opened.append(("foreground_save", len(self.video.frames())))
+
+    def of(self, operation: str) -> list[int]:
+        return [on_disk for opened, on_disk in self.opened if opened == operation]
+
+
+@pytest.fixture
+def holds(monkeypatch: pytest.MonkeyPatch):
+    def install(video: _Video, **options) -> _Holds:
+        recorder = _Holds(video, **options)
+        monkeypatch.setattr(media_worker, "get_manager", lambda: recorder)
+        return recorder
+
+    return install
+
+
+def _slides(count: int) -> list[float]:
+    return [10.0 * i for i in range(count)]
+
+
+# ---------------- D5: bounded batches ----------------
+
+
+def test_a_long_video_decodes_one_batch_at_a_time_and_commits_in_three_holds(vault, monkeypatch, holds) -> None:
+    """Catches a worker that decodes every frame before encoding (all 120 pictures in memory) or commits
+    the whole set in one hold, which blocks every foreground save for the length of the commit."""
+    monkeypatch.setenv("EVERMATTER_MAX_VIDEO_KEYFRAMES", "120")
+    video = _Video(vault, monkeypatch)
+    video.times = _slides(120)
+    recorder = holds(video, save_during_first_commit=True)
+    samples = _prepared_batches(monkeypatch)
+
+    video.process()
+    recorder.saver.join(15.0)
+
+    assert video.frame_ms() == [10_000 * i for i in range(120)]
+    assert video.vector_ms() == video.frame_ms()
+    assert max(video.decode_sizes) <= embeddings.SCENE_DECODE_BATCH
+    assert max(video.alive_at_decode) == 0  # each batch's pictures are gone before the next decode
+    # Each batch opens its own hold after the one before has committed, and a save that waited
+    # during the first hold gets the boundary before the second.
+    assert [op for op, _ in recorder.opened if op in {COMMIT, "foreground_save"}] == [
+        COMMIT, "foreground_save", COMMIT, COMMIT
+    ]
+    assert recorder.of(COMMIT) == [0, 40, 80]
+    # Outside exact-v4 a batch carries no picture samples: they would have to match the whole set.
+    assert samples == [(40, None)] * 3
+
+
+def _prepared_batches(monkeypatch: pytest.MonkeyPatch, *, refuse: bool = False) -> list[tuple[int, int | None]]:
+    """Record each prepared frame batch as (frames, picture samples); `refuse` stops at preparation."""
+    calls: list[tuple[int, int | None]] = []
+    real = scene_frames.prepare_scene_frames
+
+    def prepare(root, path, scenes, *, parent_clip_samples=None, **kwargs):
+        calls.append((len(scenes), None if parent_clip_samples is None else len(parent_clip_samples)))
+        return None if refuse else real(root, path, scenes, parent_clip_samples=parent_clip_samples, **kwargs)
+
+    monkeypatch.setattr(scene_frames, "prepare_scene_frames", prepare)
+    return calls
+
+
+def test_an_exact_v4_vault_prepares_the_whole_set_in_one_batch_with_its_picture_samples(vault, monkeypatch) -> None:
+    """Catches batching on exact-v4, where each batch's picture samples would have to match the whole
+    frame set and the catalog would refuse every batch."""
+    monkeypatch.setenv("EVERMATTER_MAX_VIDEO_KEYFRAMES", "120")
+    video = _Video(vault, monkeypatch)
+    video.times = _slides(50)
+    monkeypatch.setattr(scene_frames, "picture_sample_capacity", lambda _root: 60)
+    # This vault has no exact-v4 catalog to publish into, so the batch stops after preparation.
+    samples = _prepared_batches(monkeypatch, refuse=True)
+
+    video.process()
+
+    assert samples == [(50, 50)]
+
+
+def test_a_failed_later_batch_keeps_the_earlier_frames_and_a_rerun_completes_the_set(vault, monkeypatch) -> None:
+    """Catches a commit that clears the frames of the current bytes before writing, or that counts a
+    partial set as done, so the missing slides never get frames."""
+    monkeypatch.setenv("EVERMATTER_MAX_VIDEO_KEYFRAMES", "120")
+    video = _Video(vault, monkeypatch)
+    video.times = _slides(120)
+    real_write = scene_frames.batch_atomic_write
+    calls = {"n": 0}
+
+    def fail_second(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise OSError("disk full")
+        return real_write(*args, **kwargs)
+
+    monkeypatch.setattr(scene_frames, "batch_atomic_write", fail_second)
+    video.process()
+    assert video.frame_ms() == [10_000 * i for i in range(40)]
+    assert len(video.vector_ms()) == 120
+    assert not scene_frames.is_complete(
+        embeddings.ClipIndex(vault).frame_timestamps(video.rel), scene_frames.frame_set(vault, video.path)
+    )
+
+    first = {frame.jpg.name: frame.sidecar.read_text(encoding="utf-8") for frame in video.frames()}
+    detections = video.detections
+    video.process()
+
+    assert video.frame_ms() == [10_000 * i for i in range(120)]
+    assert video.detections == detections  # completed at the stored vector times, not detected again
+    assert all(video.frames()[i].sidecar.read_text(encoding="utf-8") == first[name] for i, name in enumerate(first))
+
+
+def test_a_frame_the_owner_moved_away_is_not_written_again_and_no_frame_is_removed(vault, monkeypatch) -> None:
+    """Catches a completion that gives a moved frame's old name to a new frame, which takes the moved
+    page's old links, or that removes the video's other frames when the commit skips one."""
+    video = _Video(vault, monkeypatch)
+    video.times = _slides(3)
+    video.process()
+    moved = video.frames()[1]
+    pages = {frame.jpg.name: frame.sidecar.read_text(encoding="utf-8") for frame in video.frames() if frame != moved}
+    memory_refs.ReferenceIndex(vault).rebuild_all()
+    destination = vault / "Knowledge Base" / "Evidence" / "Rental" / "kept"
+    destination.mkdir(parents=True)
+    move_file.move_file(
+        vault,
+        old_path=moved.sidecar.relative_to(vault).as_posix(),
+        new_path=(destination / moved.sidecar.name).relative_to(vault).as_posix(),
+        update_wikilinks=False,
+    )
+
+    video.process()
+
+    assert {frame.jpg.name: frame.sidecar.read_text(encoding="utf-8") for frame in video.frames()} == pages
+    assert (destination / moved.sidecar.name).is_file()
+    assert video.vector_ms() == [0, 10_000, 20_000]
+
+
+def test_a_changed_video_clears_its_old_frames_in_bounded_holds_before_the_first_new_batch(
+    vault, monkeypatch, holds
+) -> None:
+    """Catches a replacement that removes all 120 old frames in one hold, or writes new frames beside
+    the old ones, so hits attach pictures of bytes the video no longer has."""
+    monkeypatch.setenv("EVERMATTER_MAX_VIDEO_KEYFRAMES", "120")
+    video = _Video(vault, monkeypatch)
+    video.times = _slides(120)
+    video.process()
+    old = {frame.parent_sha256 for frame in video.frames()}
+
+    video.path.write_bytes(b"talk-v2, re-encoded")
+    video.times = [5.0 + t for t in _slides(120)]
+    recorder = holds(video)
+    video.process()
+
+    assert recorder.of(REMOVE) == [120, 80, 40]
+    assert recorder.of(COMMIT) == [0, 40, 80]
+    assert video.frame_ms() == [5_000 + 10_000 * i for i in range(120)]
+    assert {frame.parent_sha256 for frame in video.frames()}.isdisjoint(old)
+
+
+def test_lost_picture_vectors_are_rebuilt_at_the_stored_frame_times_without_detecting(vault, monkeypatch) -> None:
+    """Catches a startup scan that detects a framed video again: a changed setting would then add,
+    shift or drop slides the owner already has, without asking."""
+    video = _Video(vault, monkeypatch)
+    video.times = _slides(6)
+    video.process()
+    pages = {frame.jpg.name: frame.sidecar.read_text(encoding="utf-8") for frame in video.frames()}
+    embeddings.ClipIndex(vault).delete(video.rel)
+    video.times = _slides(9)  # a setting changed since
+
+    video.process()
+
+    assert video.detections == 1
+    assert video.vector_ms() == [10_000 * i for i in range(6)]
+    assert {frame.jpg.name: frame.sidecar.read_text(encoding="utf-8") for frame in video.frames()} == pages
+
+
+def test_a_rebuild_stores_no_vector_for_a_time_it_cannot_read_and_records_the_verdict(vault, monkeypatch) -> None:
+    """Catches a rebuild that stores the neighbouring keyframe's vector under a stored time, so a
+    search hit opens a frame that shows another slide."""
+    video = _Video(vault, monkeypatch)
+    video.times = _slides(4)
+    video.process()
+    pages = {frame.jpg.name: frame.sidecar.read_text(encoding="utf-8") for frame in video.frames()}
+    embeddings.ClipIndex(vault).delete(video.rel)
+    video.misses = {20.0}
+    video.unreadable = {30.0}
+
+    video.process()
+
+    assert video.vector_ms() == [0, 10_000]
+    assert {frame.jpg.name: frame.sidecar.read_text(encoding="utf-8") for frame in video.frames()} == pages
+    assert video.scene_status() == {"needs_redetection": True, "redetection": None}
+
+
+def test_the_scan_leaves_a_video_with_a_verdict_until_its_bytes_change_or_the_owner_redetects(
+    vault, monkeypatch
+) -> None:
+    """Catches a startup scan that queues the same failing rebuild at every start, and a verdict that
+    outlives new bytes or the owner's re-detection."""
+    video = _Video(vault, monkeypatch)
+    video.times = _slides(2)
+    video.process()
+    embeddings.ClipIndex(vault).delete(video.rel)
+    video.misses = {0.0, 10.0}
+    video.process()
+    assert video.vector_ms() == []
+
+    def scanned(mode: str) -> bool:
+        scan = media_worker.MediaWorker(vault, execution_mode=mode)
+        queued: list[Path] = []
+        monkeypatch.setattr(scan, "enqueue", lambda **job: queued.append(job["binary_path"]))
+        scan._scan_unindexed_images()
+        return video.path in queued
+
+    assert not scanned("inline") and not scanned("process")
+
+    page = video.sidecar.read_text(encoding="utf-8")
+    video.sidecar.write_text(page.replace("binary_sha256: ", "binary_sha256: 0"), encoding="utf-8")
+    assert scanned("inline")  # the page names other bytes now
+    video.sidecar.write_text(page, encoding="utf-8")
+    assert not scanned("inline")
+
+    video.redetect()
+    assert scanned("inline") and scanned("process")
+    video.misses = set()  # the owner's re-detection now lands where the frames are
+    video.process()
+    assert video.scene_status()["needs_redetection"] is False
+    # Frames that match but lost vectors are not `unchanged`: the vectors come back, nothing is added.
+    assert video.vector_ms() == [0, 10_000]
+    assert video.scene_status()["last_redetection"] == {
+        "outcome": "done", "kept": 2, "added": 0, "trashed": 0, "linked": []
+    }
+
+
+# ---------------- D5: old frame sets and partial sets ----------------
+
+
+def test_an_old_frame_set_without_video_hashes_is_kept_by_jobs_and_backfill(vault, monkeypatch) -> None:
+    """Catches a job that reads a frame without a hash as a frame of other bytes and deletes the
+    owner's slides on a touch, a move, a restart or a lost index, and a re-detection that trashes more
+    than the unmatched, unlinked frames."""
+    video = _Video(vault, monkeypatch)
+    video.times = _slides(3)
+    video.process()
+    video.unhash()
+    pages = {frame.jpg.name: frame.sidecar.read_text(encoding="utf-8") for frame in video.frames()}
+    embeddings.ClipIndex(vault).upsert_frames(
+        video.rel, [(t, np.ones(embeddings.CLIP_DIM, dtype=np.float32)) for t in _slides(4)], 1.0
+    )
+
+    video.process()  # a job for a touched file
+    backfill.backfill_media(vault, do_ocr=False, log_fn=lambda *_: None)
+    video.path.write_bytes(b"talk-v2")  # a replacement upload: no frame can tell
+    video.process()
+    embeddings.ClipIndex(vault).delete(video.rel)  # a lost picture index: the startup scan queues the video
+    scan = media_worker.MediaWorker(vault, execution_mode="inline")
+    scan._scan_unindexed_images()
+    queued = []
+    while not scan._q.empty():
+        job = scan._q.get_nowait()
+        if job.binary_path == video.path:
+            queued.append(job)
+    assert len(queued) == 1
+    scan._process(queued[0])
+
+    assert video.frame_ms() == [0, 10_000, 20_000, 30_000]
+    assert video.vector_ms() == video.frame_ms()
+    kept = {frame.jpg.name: frame.sidecar.read_text(encoding="utf-8") for frame in video.frames()}
+    assert {name: kept[name] for name in pages} == pages
+
+    # The owner's re-detection trashes only the frames no scene matches that no page links to.
+    linked = video.frames()[2]
+    video.link_from_note(linked)
+    video.times = [0.0, 10.0, 40.0]
+    video.redetect()
+    video.process()
+
+    assert video.frame_ms() == [0, 10_000, 20_000, 40_000]
+    assert [name for name in video.trashed() if name.endswith(".jpg")] == [
+        name for name in video.trashed() if "t30000ms" in name and name.endswith(".jpg")
+    ]
+    report = video.scene_status()["last_redetection"]
+    assert (report["kept"], report["added"], report["trashed"], report["linked"]) == (2, 1, 1, [linked.jpg.name])
+
+
+def test_backfill_completes_a_partial_set_at_the_vector_times_and_a_second_run_changes_nothing(
+    vault, monkeypatch
+) -> None:
+    """Catches a backfill that detects again with today's settings, which renames, drops or shifts
+    the stored slides instead of completing them."""
+    video = _Video(vault, monkeypatch)
+    video.times = _slides(5)
+    video.process()
+    for frame in video.frames()[2:]:
+        frame.jpg.unlink()
+        frame.sidecar.unlink()
+    first = {frame.jpg.name: frame.sidecar.read_text(encoding="utf-8") for frame in video.frames()}
+    vectors = video.vector_ms()
+    video.times = _slides(8)  # a detection setting changed
+
+    stats = backfill.backfill_media(vault, do_ocr=False, log_fn=lambda *_: None)
+    again = backfill.backfill_media(vault, do_ocr=False, log_fn=lambda *_: None)
+
+    assert stats.scene_frames_written == 3 and again.scene_frames_written == 0
+    assert video.frame_ms() == vectors == [10_000 * i for i in range(5)]
+    assert video.detections == 1
+    assert {name: page for name, page in first.items()} == {
+        frame.jpg.name: frame.sidecar.read_text(encoding="utf-8") for frame in video.frames()[:2]
+    }
+
+
+# ---------------- D6: owner re-detection ----------------
+
+
+def test_redetection_keeps_matching_frames_adds_new_slides_and_trashes_the_rest(vault, monkeypatch) -> None:
+    """Catches a re-detection that rewrites every frame (owner edits lost, OCR run again) or leaves
+    the frames of slides the new detection no longer keeps."""
+    video = _Video(vault, monkeypatch)
+    video.times = [0.0, 10.0, 20.0, 30.0]
+    video.process()
+    kept = {frame.ms: (frame.jpg.name, frame.sidecar.read_text(encoding="utf-8")) for frame in video.frames()}
+
+    video.times = [0.0, 5.0, 10.0, 15.0, 30.0]
+    queued = video.redetect()
+    assert queued["state"] == media_jobs.PENDING and queued["job_id"] is not None
+    assert video.scene_status()["redetection"] == "queued"
+    video.process()
+
+    assert video.frame_ms() == [0, 5_000, 10_000, 15_000, 30_000]
+    for ms in (0, 10_000, 30_000):
+        frame = next(f for f in video.frames() if f.ms == ms)
+        assert (frame.jpg.name, frame.sidecar.read_text(encoding="utf-8")) == kept[ms]
+    assert video.trashed() and all("t20000ms" in name for name in video.trashed())
+    assert video.scene_status() == {
+        "needs_redetection": False,
+        "redetection": "finished",
+        "last_redetection": {"outcome": "done", "kept": 3, "added": 2, "trashed": 1, "linked": []},
+    }
+
+
+def test_redetection_of_an_unchanged_video_writes_nothing(vault, monkeypatch) -> None:
+    """Catches a re-detection that re-encodes and rewrites a video whose frames already match."""
+    video = _Video(vault, monkeypatch)
+    video.times = _slides(3)
+    video.process()
+    before = {p: p.stat().st_mtime_ns for p in video.path.parent.rglob("*")}
+    decoded = len(video.decode_sizes)
+
+    video.redetect()
+    video.process()
+
+    assert {p: p.stat().st_mtime_ns for p in video.path.parent.rglob("*")} == before
+    assert len(video.decode_sizes) == decoded
+    assert video.scene_status()["last_redetection"]["outcome"] == "unchanged"
+
+
+def test_redetection_replaces_frames_without_the_clock_marker_under_higher_indices(vault, monkeypatch) -> None:
+    """Catches a re-detection that trusts a frame stored before the clock fix, which may hold a
+    neighbouring slide's picture and text, or that reuses its name for the new frame."""
+    video = _Video(vault, monkeypatch)
+    video.times = _slides(3)
+    video.process()
+    video.unmark()
+    old = video.frames()
+    video.link_from_note(old[1])
+
+    video.redetect()
+    video.process()
+
+    frames = video.frames()
+    new = [frame for frame in frames if frame.marked]
+    assert [frame.index for frame in new] == [3, 4, 5]
+    assert [frame.ms for frame in new] == [0, 10_000, 20_000]
+    # The linked old frame stays beside its replacement; the others go to the trash.
+    assert [frame.jpg.name for frame in frames if not frame.marked] == [old[1].jpg.name]
+    assert len(video.trashed()) == 4  # two frames, each a JPEG and its page
+    report = video.scene_status()["last_redetection"]
+    assert report["linked"] == [old[1].jpg.name] and report["added"] == 3 and report["trashed"] == 2
+    # A hit at the shared time attaches the new frame.
+    nearest = scene_frames.nearest_frame(vault, video.rel, 10.0)
+    assert nearest is not None and nearest[0].endswith(new[1].jpg.name)
+    # Lost vectors come back once per time, though two frames share one.
+    embeddings.ClipIndex(vault).delete(video.rel)
+    video.process()
+    assert video.vector_ms() == [0, 10_000, 20_000]
+
+
+def test_a_failed_redetection_batch_trashes_nothing_and_reports_the_failure(vault, monkeypatch) -> None:
+    """Catches a re-detection that trashes unmatched frames after its adds failed, leaving slides
+    with no frame at all."""
+    video = _Video(vault, monkeypatch)
+    video.times = [0.0, 10.0]
+    video.process()
+    video.times = [20.0, 30.0]
+    monkeypatch.setattr(scene_frames, "batch_atomic_write", lambda *a, **k: (_ for _ in ()).throw(OSError("full")))
+
+    video.redetect()
+    video.process()
+
+    assert video.frame_ms() == [0, 10_000]
+    assert video.trashed() == []
+    assert video.scene_status()["last_redetection"]["outcome"] == "failed"
+
+
+def test_a_busy_boundary_keeps_the_frames_and_the_request_until_a_later_run(vault, monkeypatch) -> None:
+    """Catches a re-detection that reports done, or drops its request, when it could not take the
+    boundary, so the unmatched frames are never trashed."""
+    video = _Video(vault, monkeypatch)
+    video.times = [0.0, 10.0]
+    video.process()
+    video.times = [0.0, 20.0]
+    video.redetect()
+    worker = media_worker.MediaWorker(vault, execution_mode="inline")
+    retries = []
+    monkeypatch.setattr(media_worker.threading, "Timer", lambda delay, fn: retries.append(fn) or _NoTimer())
+
+    with monkeypatch.context() as busy:
+        busy.setattr(worker, "_holding_boundary", lambda _operation, _unit: media_worker._BUSY)
+        video.process(worker)
+
+    assert video.frame_ms() == [0, 10_000]
+    assert video.scene_status()["redetection"] == "queued"
+    assert retries  # the inline worker tries again later
+    video.process(worker)
+    assert video.frame_ms() == [0, 20_000]
+    assert video.scene_status()["last_redetection"]["outcome"] == "done"
+
+
+class _NoTimer:
+    daemon = True
+
+    def start(self) -> None:
+        return None
+
+
+def test_an_interrupted_redetection_keeps_its_added_frames_and_finishes_on_the_next_run(vault, monkeypatch) -> None:
+    """Catches a restarted job that starts over, or trashes before every detected time has a frame."""
+    monkeypatch.setenv("EVERMATTER_MAX_VIDEO_KEYFRAMES", "120")
+    video = _Video(vault, monkeypatch)
+    video.times = [1.0, 2.0]
+    video.process()
+    video.times = _slides(60)
+    video.redetect()
+    real_write = scene_frames.batch_atomic_write
+    calls = {"n": 0}
+
+    def stop_after_first(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise KeyboardInterrupt  # the service stops mid-job
+        return real_write(*args, **kwargs)
+
+    monkeypatch.setattr(scene_frames, "batch_atomic_write", stop_after_first)
+    with pytest.raises(KeyboardInterrupt):
+        video.process()
+    assert len(video.frames()) == 42 and video.trashed() == []
+    assert video.scene_status()["redetection"] == "queued"
+
+    monkeypatch.setattr(scene_frames, "batch_atomic_write", real_write)
+    video.process()
+
+    assert video.frame_ms() == [10_000 * i for i in range(60)]
+    assert len(video.trashed()) == 4
+    assert video.scene_status()["last_redetection"]["added"] == 20
+
+
+def test_redetection_finishes_a_stopped_replacement_and_reports_it(vault, monkeypatch) -> None:
+    """Catches a re-detection that leaves frames of earlier bytes beside the new ones."""
+    video = _Video(vault, monkeypatch)
+    video.times = [0.0, 10.0]
+    video.process()
+    video.path.write_bytes(b"talk-v2")
+
+    video.redetect()
+    video.process()
+
+    assert video.frame_ms() == [0, 10_000]
+    assert {frame.parent_sha256 for frame in video.frames()} == {scene_frames.video_sha256(vault, video.path)}
+    report = video.scene_status()["last_redetection"]
+    assert report["replaced"] is True and report["added"] == 2 and report["trashed"] == 0
+
+
+def test_redetection_of_a_video_without_frames_detects_and_writes_them(vault, monkeypatch) -> None:
+    video = _Video(vault, monkeypatch)
+    video.times = _slides(2)
+
+    video.redetect()
+    video.process()
+
+    assert video.frame_ms() == [0, 10_000]
+    assert video.scene_status()["last_redetection"]["added"] == 2
+
+
+@pytest.mark.parametrize(
+    ("setting", "code"),
+    [
+        ({"EVERMATTER_VIDEO_SCENE_FRAMES": "0"}, "SCENE_FRAMES_OFF"),
+        ({"EVERMATTER_DISABLE_CLIP": "1"}, "PICTURE_SEARCH_OFF"),
+    ],
+)
+def test_redetection_refuses_and_queues_nothing_when_its_step_is_off(vault, monkeypatch, setting, code) -> None:
+    video = _Video(vault, monkeypatch)
+    for name, value in setting.items():
+        monkeypatch.setenv(name, value)
+
+    with pytest.raises(OpError) as refused:
+        video.redetect()
+
+    assert refused.value.code == code
+    assert video.scene_status() is None
+    assert media_jobs.MediaJobStore(vault).get_by_binary(video.path, media_type="video") is None
+
+
+def test_redetection_refuses_on_an_exact_v4_vault(vault, monkeypatch) -> None:
+    video = _Video(vault, monkeypatch)
+    video.times = _slides(2)
+    video.process()
+    monkeypatch.setattr(scene_frames, "picture_sample_capacity", lambda _root: 40)
+
+    with pytest.raises(OpError) as refused:
+        video.redetect()
+
+    assert refused.value.code == "SCENE_REDETECTION_UNSUPPORTED"
+    assert video.frame_ms() == [0, 10_000]
+    assert video.scene_status() is None

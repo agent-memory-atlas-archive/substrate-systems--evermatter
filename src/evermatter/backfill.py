@@ -46,7 +46,7 @@ from . import (
 from .kbdir import managed_root, managed_root_label, outside_managed_root
 from .vault import (
     FrontmatterError, MISSING_CONTENT_HASH, PathGuard, PathGuardError, PlannedWrite,
-    VAULT_SCAN_SKIP_DIRS, in_append_only_tree, post_commit_batch_fanout, read_frontmatter_header,
+    VAULT_SCAN_SKIP_DIRS, in_append_only_tree, parse_frontmatter, post_commit_batch_fanout, read_frontmatter_header,
     read_guarded_text,
 )
 
@@ -186,18 +186,59 @@ def _scene_frame_options(sidecar: Path) -> dict[str, bool]:
     return {"scene_frame": True} if _is_frame_child(sidecar) else {}
 
 
-def _scenes_done(video: Path) -> bool:
-    """True when the video already has at least one persisted scene frame + sidecar."""
-    d = scene_frames.frames_dir_for(video)
-    if not d.is_dir():
+def _scenes_done(vault_root: Path, video: Path, rel: str, clip_index) -> bool:
+    """True when the video has picture vectors and each vector time has a frame of its current bytes.
+
+    The bytes are those the video's page records, so the check reads stored values and never hashes
+    the video; processing the video hashes it before it removes a frame.
+    """
+    vector_times = clip_index.frame_timestamps(rel)
+    if not vector_times:
         return False
-    for f in d.glob("scene-*.jpg"):
-        if (
-            scene_frames.parse_frame_ts(f.name) is not None
-            and f.with_name(f.name + ".md").exists()
-        ):
-            return True
-    return False
+    try:
+        frames = scene_frames.frame_set(vault_root, video, digest=_recorded_sha256(video))
+    except (OSError, ValueError):
+        return False  # a video that cannot be read is not done; processing it reports why
+    return scene_frames.is_complete(vector_times, frames)
+
+
+def _recorded_sha256(video: Path) -> str | None:
+    """The `binary_sha256` that the video's page records, or None."""
+    try:
+        value = parse_frontmatter(_sidecar_for(video).read_text(encoding="utf-8"))[0].get("binary_sha256")
+    except Exception:  # noqa: BLE001 - an unreadable page records no hash
+        return None
+    return value if isinstance(value, str) and value else None
+
+
+def _commit_scene_work(vault_root: Path, video: Path, work) -> list[tuple[Path, Path]]:
+    """Commit a video's scene work by the worker's rules (keep-every-slide-change D5), file mode only.
+
+    Frames of other bytes go first, at most `FRAME_BATCH` at a time, then the added frames in batches
+    of at most `FRAME_BATCH`; a failed batch stops the rest. `backfill-media` never trashes a frame.
+    """
+    frames = scene_frames.frame_set(vault_root, video)
+    if frames.stale and not work.exact_v4:
+        for start in range(0, len(frames.stale), scene_frames.FRAME_BATCH):
+            scene_frames.remove_scene_frames(vault_root, video, frames.stale[start:start + scene_frames.FRAME_BATCH])
+        frames = scene_frames.frame_set(vault_root, video, digest=frames.video_sha256)
+    added = scene_frames.frames_to_add(work.candidates or [], frames)
+    # An exact-v4 catalog binds the picture samples to the whole set, so it commits one batch.
+    size = max(len(added) if work.exact_v4 else scene_frames.FRAME_BATCH, 1)
+    written: list[tuple[Path, Path]] = []
+    for start in range(0, len(added), size):
+        batch = added[start:start + size]
+        out = scene_frames.write_scene_frames(
+            vault_root,
+            video,
+            [(scene, jpeg) for scene, jpeg, _index in batch],
+            parent_clip_samples=work.clip_samples if work.exact_v4 else None,
+            indices=[index for _scene, _jpeg, index in batch],
+        )
+        if not out and any(jpeg is not None for _scene, jpeg, _index in batch):
+            break
+        written.extend(out)
+    return written
 
 
 @dataclass
@@ -450,7 +491,7 @@ def backfill_media(
         # vectors AND writes the representative JPEGs. Idempotent via _scenes_done.
         need_scenes = (
             do_clip and clip_index is not None and media_type == "video"
-            and scene_frames.scene_frames_enabled() and not _scenes_done(f)
+            and scene_frames.scene_frames_enabled() and not _scenes_done(vault_root, f, rel, clip_index)
         )
         # Re-diarize targets ONLY sidecars whose extraction is otherwise done (`not
         # need_ocr`): a pending/missing sidecar takes the normal OCR path, which
@@ -573,26 +614,33 @@ def backfill_media(
 
                 mtime = media_processing.held_path(vault_root, f).stat().st_mtime
                 if media_type == "video" and need_scenes:
+                    from . import scene_work
+
+                    # Detects only when no frame names the current bytes; otherwise it rebuilds lost
+                    # vectors or completes the frames at the stored vector times (D5).
                     with media_store.logical_view(vault_root, f) as view:
-                        vectors, pairs = embeddings.embed_video_scenes(
-                            view, capacity=scene_frames.picture_sample_capacity(vault_root)
+                        work = scene_work.plan(
+                            view,
+                            scene_frames.frame_set(vault_root, f),
+                            clip_index.frame_timestamps(rel),
+                            capacity=scene_frames.picture_sample_capacity(vault_root),
                         )
-                    parent_clip_samples = scene_frames.projection_clip_samples(vectors)
                     if not _is_automatic_media_candidate(vault_root, f):
                         _purge_suppressed_clip(clip_store, vault_root, f)
                         continue
-                    clip_index.upsert_frames(rel, vectors, mtime)
+                    if work.vectors is not None:
+                        clip_index.upsert_frames(rel, work.vectors, mtime)
+                        if need_clip:
+                            stats.clip_indexed += 1
+                    if work.missed:
+                        media_jobs.MediaJobStore(vault_root).record_scene_verdict(rel, _recorded_sha256(f))
+                    elif work.kind == scene_work.DETECT and media_jobs.job_store_path(vault_root).is_file():
+                        media_jobs.MediaJobStore(vault_root).clear_scene_verdict(rel)  # new frames for new bytes
+                        log_fn(f"  ! {rel}: {work.missed} stored frame time(s) are not in the video; it needs re-detection")
                     if not _is_automatic_media_candidate(vault_root, f):
                         _purge_suppressed_clip(clip_store, vault_root, f)
                         continue
-                    if need_clip:
-                        stats.clip_indexed += 1
-                    written = scene_frames.write_scene_frames(
-                        vault_root,
-                        f,
-                        pairs,
-                        parent_clip_samples=parent_clip_samples,
-                    )
+                    written = _commit_scene_work(vault_root, f, work)
                     stats.scene_frames_written += len(written)
                     if do_ocr and written:
                         do_ocr = _ocr_new_scene_frames(vault_root, written, stats, log_fn)

@@ -266,17 +266,16 @@ def test_scene_frame_writer_forwards_lazy_graph_replacement_provider(
     assert callable(captured["graph_replacement_provider"])
 
 
-def test_rewrite_clears_stale_frames(vault: Path) -> None:
+def test_a_later_commit_keeps_the_frames_already_stored(vault: Path) -> None:
+    """A second batch for the same bytes adds its frames; it never deletes the first batch's slides."""
     video = _video(vault)
     scene_frames.write_scene_frames(
         vault, video, [(_scene(t), _FakeImg()) for t in (5.0, 15.0, 25.0)]
     )
     d = scene_frames.frames_dir_for(video)
-    assert len(list(d.glob("scene-*.jpg"))) == 3
-    scene_frames.write_scene_frames(vault, video, [(_scene(40.0), _FakeImg())])
-    assert len(list(d.glob("scene-*.jpg"))) == 1
-    assert len(list(d.glob("scene-*.jpg.md"))) == 1
-    assert scene_frames.parse_frame_ts(next(d.glob("scene-*.jpg")).name) == 40.0
+    scene_frames.write_scene_frames(vault, video, [(_scene(40.0), _FakeImg())], indices=[3])
+    assert sorted(scene_frames.parse_frame_ts(p.name) for p in d.glob("scene-*.jpg")) == [5.0, 15.0, 25.0, 40.0]
+    assert len(list(d.glob("scene-*.jpg.md"))) == 4
 
 
 def test_a_frame_pair_moved_after_preparation_keeps_its_old_names_free(vault: Path) -> None:
@@ -286,9 +285,10 @@ def test_a_frame_pair_moved_after_preparation_keeps_its_old_names_free(vault: Pa
     """
     video = _video(vault)
     scenes = [(_scene(t), _FakeImg()) for t in (5.0, 15.0)]
-    (moved_jpg, moved_sidecar), (kept_jpg, kept_sidecar) = scene_frames.write_scene_frames(vault, video, scenes)
+    ((moved_jpg, moved_sidecar),) = scene_frames.write_scene_frames(vault, video, scenes[:1])
     memory_refs.ReferenceIndex(vault).rebuild_all()
     prepared = scene_frames.prepare_scene_frames(vault, video, scenes)
+    kept_jpg, kept_sidecar = prepared.written[1]
     assert prepared is not None
     destination = vault / "Knowledge Base/Evidence/Test/kept"
     destination.mkdir(parents=True)

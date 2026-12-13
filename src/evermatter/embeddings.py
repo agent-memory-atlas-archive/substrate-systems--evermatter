@@ -1042,14 +1042,92 @@ def _metrics_from_frames(frames: list[tuple[float, object]]) -> list[tuple[float
     return out
 
 
-def sample_video_scenes(path: Path, *, capacity: int | None = None) -> list[tuple[Scene, object]]:
-    """Scene-aware sampling → `[(Scene, full-res PIL representative frame)]`.
+#: How many representative frames a scene job decodes at once (keep-every-slide-change D5): each batch
+#: passes the picture-search encode, the face scan and the JPEG encode, and is then released.
+SCENE_DECODE_BATCH = 8
 
-    Cheap I-frame metrics pass → `detect_scenes` → decode only the winners. Falls
-    back to the uniform seek-sampler's frames (metrics computed from the already-
-    decoded images — no second decode) when the I-frame pass fails or yields fewer
-    than `MIN_VIDEO_KEYFRAMES` candidates (unknown duration, sparse-keyframe encodes).
-    The video's length sets how many scenes it keeps (`scene_budget`, bounded by `capacity`).
+
+def _landed(at: float | None, wanted: float) -> bool:
+    """Whether an exact read of ``wanted`` landed on it, within the slack of a time stored in whole ms."""
+    return at is not None and abs(at - wanted) <= _KEYFRAME_TIME_SLACK_SECS
+
+
+def read_frames_at(
+    path: Path | BinaryIO, times: Sequence[float], *, size: int = SCENE_DECODE_BATCH
+) -> Iterable[list[tuple[float, object]]]:
+    """Read each keyframe time exactly, `size` times per batch → `[(time, full-res image)]` per batch.
+
+    A time whose read lands more than 1 ms away, lands on a frame without a time, or raises is left
+    out: its picture would be a neighbour's. Rebuilding lost vectors and completing a partial frame
+    set read stored times this way, so a read by a stored time returns that frame's own picture.
+    """
+    for start in range(0, len(times), size):
+        wanted = list(times[start:start + size])
+        landed: list[float | None] = []
+        images = _decode_frames_at(path, wanted, exact=True, landed_out=landed)
+        batch = [
+            (float(t), image)
+            for t, image, at in zip(wanted, images, landed, strict=True)
+            if image is not None and _landed(at, t)
+        ]
+        # Released before the next decode, so a run holds one batch of decoded frames at a time.
+        del images
+        yield batch
+        del batch
+
+
+@dataclass
+class SceneDetection:
+    """A video's detected scenes, before their representative frames are decoded.
+
+    The I-frame path decodes each scene's frame later, in batches (`batches`). The uniform fallback
+    decoded its candidates to detect, so it keeps the representative ones in `decoded`.
+    """
+
+    path: Path | BinaryIO
+    scenes: list[Scene]
+    decoded: dict[float, object] | None = None
+
+    def batches(self, size: int = SCENE_DECODE_BATCH) -> Iterable[list[tuple[Scene, object]]]:
+        """Each batch of scenes with its decoded frame; a scene whose exact read missed is left out.
+
+        When no I-frame scene's read lands, the scenes become the uniform fallback's, as before batching.
+        """
+        if self.decoded is not None:
+            for start in range(0, len(self.scenes), size):
+                # Popped, so each batch is released once its caller is done with it.
+                yield [(scene, self.decoded.pop(scene.rep_ts)) for scene in self.scenes[start:start + size]]
+            return
+        by_time = {scene.rep_ts: scene for scene in self.scenes}
+        yielded = False
+        for batch in read_frames_at(self.path, [scene.rep_ts for scene in self.scenes], size=size):
+            if batch:
+                yielded = True
+                yield [(by_time[t], image) for t, image in batch]
+            del batch  # released before the next decode, as `read_frames_at` releases its own
+        if not yielded:
+            fallback = _uniform_detection(self.path)
+            self.scenes, self.decoded = fallback.scenes, fallback.decoded
+            yield from self.batches(size)
+
+
+def _uniform_detection(path: Path | BinaryIO) -> SceneDetection:
+    """Scenes from the uniform seek-sampler's frames, whose metrics come from the decoded images."""
+    frames = _sample_video_keyframes(path, timed_only=True)
+    if not frames:
+        return SceneDetection(path, [], {})
+    by_ts = dict(frames)
+    scenes = [s for s in detect_scenes(_metrics_from_frames(frames)) if s.rep_ts in by_ts]
+    return SceneDetection(path, scenes, {s.rep_ts: by_ts[s.rep_ts] for s in scenes})
+
+
+def detect_video_scenes(path: Path | BinaryIO, *, capacity: int | None = None) -> SceneDetection:
+    """Scene detection without decoding the representative frames: I-frame metrics → `detect_scenes`.
+
+    Falls back to the uniform seek-sampler's frames (metrics computed from the already-decoded
+    images, no second decode) when the I-frame pass fails or yields fewer than
+    `MIN_VIDEO_KEYFRAMES` candidates (unknown duration, sparse-keyframe encodes). The video's
+    length sets how many scenes it keeps (`scene_budget`, bounded by `capacity`).
     """
     candidates: list[tuple[float, int, np.ndarray]] = []
     duration: list[float] = []
@@ -1058,52 +1136,65 @@ def sample_video_scenes(path: Path, *, capacity: int | None = None) -> list[tupl
     except ClipUnavailable:
         raise
     except Exception as e:  # noqa: BLE001 — pass 1 is an optimisation; fall back
-        log.warning("I-frame metrics pass failed for %s: %s; falling back", path.name, e)
+        log.warning("I-frame metrics pass failed for %s: %s; falling back", getattr(path, "name", path), e)
         candidates = []
     if len(candidates) >= MIN_VIDEO_KEYFRAMES:
-        scenes = detect_scenes(candidates, max_scenes=scene_budget(duration[0] if duration else None, capacity=capacity))
-        landed: list[float | None] = []
-        images = _decode_frames_at(path, [s.rep_ts for s in scenes], exact=True, landed_out=landed)
-        # A frame names the time of its scene, so a read that landed elsewhere would store a neighbour's
-        # picture under that time: such a scene gets neither a vector nor a frame.
-        pairs = [
-            (s, img)
-            for s, img, at in zip(scenes, images, landed, strict=True)
-            if img is not None and at is not None and abs(at - s.rep_ts) <= _KEYFRAME_TIME_SLACK_SECS
-        ]
-        if pairs:
-            return pairs
-    frames = _sample_video_keyframes(path, timed_only=True)
-    if not frames:
+        budget = scene_budget(duration[0] if duration else None, capacity=capacity)
+        return SceneDetection(path, detect_scenes(candidates, max_scenes=budget))
+    return _uniform_detection(path)
+
+
+def sample_video_scenes(path: Path, *, capacity: int | None = None) -> list[tuple[Scene, object]]:
+    """Scene-aware sampling → `[(Scene, full-res PIL representative frame)]`, every batch held at once.
+
+    A scene whose exact read missed gets neither a vector nor a frame (`SceneDetection.batches`).
+    """
+    detection = detect_video_scenes(path, capacity=capacity)
+    return [pair for batch in detection.batches() for pair in batch]
+
+
+def encode_video_images(images: Sequence[object]) -> list[np.ndarray]:
+    """CLIP-encode decoded frames → one L2-normalized float32 vector each."""
+    if not images:
         return []
-    scenes = detect_scenes(_metrics_from_frames(frames))
-    by_ts = dict(frames)
-    return [(s, by_ts[s.rep_ts]) for s in scenes if s.rep_ts in by_ts]
+    model = _clip_image_tower()
+    with CLIP_GUARD.active(), runtime_resources.model_execution():
+        vecs = model.encode(list(images), convert_to_numpy=True, normalize_embeddings=True)
+    return [vecs[i].astype(np.float32, copy=False) for i in range(len(images))]
 
 
 def embed_video_scenes(
-    path: Path, *, capacity: int | None = None
+    path: Path,
+    *,
+    capacity: int | None = None,
+    detection: SceneDetection | None = None,
+    on_batch: Callable[[list[tuple[Scene, object]]], list[object]] | None = None,
 ) -> tuple[list[tuple[float, np.ndarray]], list[tuple[Scene, object]]]:
-    """Scene-aware variant of `embed_video_frames`: ONE decode pass yields both the
-    per-scene CLIP vectors (at representative timestamps) and the full-res
-    representative images for persistence. Raises ClipUnavailable like its sibling.
+    """Scene-aware variant of `embed_video_frames` → the per-scene CLIP vectors and each scene's frame.
+
+    Decodes, encodes and releases the representative frames in batches of `SCENE_DECODE_BATCH`.
+    `on_batch` sees each batch's decoded frames and returns what each scene keeps in place of its
+    image, such as its JPEG bytes; without it each scene keeps its image. Raises ClipUnavailable
+    like its sibling.
     """
     try:
         from PIL import Image  # noqa: F401 — decoded frames are PIL images
     except ImportError as e:
         raise ClipUnavailable(f"Pillow not installed: {e}") from e
-    model = _clip_image_tower()
-    pairs = sample_video_scenes(path, capacity=capacity)
+    _clip_image_tower()
+    found = detection if detection is not None else detect_video_scenes(path, capacity=capacity)
+    vectors: list[tuple[float, np.ndarray]] = []
+    pairs: list[tuple[Scene, object]] = []
+    for batch in found.batches():
+        if not batch:
+            continue
+        encoded = encode_video_images([image for _scene, image in batch])
+        vectors.extend((float(scene.rep_ts), vector) for (scene, _image), vector in zip(batch, encoded, strict=True))
+        kept = on_batch(batch) if on_batch is not None else [image for _scene, image in batch]
+        pairs.extend((scene, value) for (scene, _image), value in zip(batch, kept, strict=True))
+        del batch, encoded, kept
     if not pairs:
-        raise ClipUnavailable(f"no decodable video frames in {path.name}")
-    with CLIP_GUARD.active(), runtime_resources.model_execution():
-        vecs = model.encode(
-            [img for _, img in pairs], convert_to_numpy=True, normalize_embeddings=True
-        )
-    vectors = [
-        (float(s.rep_ts), vecs[i].astype(np.float32, copy=False))
-        for i, (s, _) in enumerate(pairs)
-    ]
+        raise ClipUnavailable(f"no decodable video frames in {getattr(path, 'name', path)}")
     return vectors, pairs
 
 

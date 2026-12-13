@@ -11438,7 +11438,7 @@ def op_transfer_artifact(
 
 
 ProcessMediaOperation = Literal[
-    "process", "status", "retry", "reprocess", "replicate", "attach-speech", "rename-speakers"
+    "process", "status", "retry", "reprocess", "replicate", "attach-speech", "rename-speakers", "redetect-scenes"
 ]
 
 
@@ -11475,6 +11475,8 @@ def op_process_media(
     changes the speaker labels of one recording to the names a person gave; it keeps no voice.
     Process or reprocess with `tracks` declares which audio streams or channels of one recording are
     separate microphones; the recording keeps the declaration, and each line of its transcript names its track.
+    Redetect-scenes queues a new scene detection of stored videos with the current settings: frames at
+    detected times stay, the other scenes gain frames, and unmatched frames that no page links to move to the trash.
 
     Args:
         path: Governed KB media path; omit for bounded all-media work. Attach-speech and rename-speakers take one recording.
@@ -11522,6 +11524,10 @@ def op_process_media(
         raise OpError("STORE_NOT_APPLICABLE", "store applies to replicate only")
     if operation == "reprocess" and path is None and paths is None:
         raise OpError("MEDIA_PATH_REQUIRED", "reprocess needs the path or paths of the media to extract again")
+    if operation == "redetect-scenes":
+        if path is None and paths is None:
+            raise OpError("MEDIA_PATH_REQUIRED", "redetect-scenes needs the path or paths of the videos to detect again")
+        _require_scene_redetection(vault_root)
     try:
         language, mode = media_processing.declared_language(language, multilingual)
     except media_processing.MediaProcessingError as error:
@@ -11555,6 +11561,31 @@ def op_process_media(
     # the commit gate inside the carrier keeps it silent — that is the contract,
     # not an omission.
     return _carrying_batch_advisories(vault_root, result)
+
+
+def _require_scene_redetection(vault_root: Path) -> None:
+    """Refuse re-detection, before anything is queued, where no job could run it (keep-every-slide-change D6)."""
+    from . import embeddings, scene_frames
+    from .cli_ops import OpError
+
+    if not scene_frames.scene_frames_enabled():
+        raise OpError(
+            "SCENE_FRAMES_OFF",
+            "scene frames are off, so no video has scenes to detect again; set EVERMATTER_VIDEO_SCENE_FRAMES=1 "
+            "and restart the service, then ask again",
+        )
+    if not embeddings.clip_enabled():
+        raise OpError(
+            "PICTURE_SEARCH_OFF",
+            "picture search is off, and re-detection runs in its step; unset EVERMATTER_DISABLE_CLIP and restart "
+            "the service, then ask again",
+        )
+    if scene_frames.picture_sample_capacity(vault_root) is not None:
+        raise OpError(
+            "SCENE_REDETECTION_UNSUPPORTED",
+            "this vault's catalog cannot remove a scene frame yet, so it cannot re-detect a video; "
+            "its stored frames are unchanged",
+        )
 
 
 def _declared_tracks(operation: str, path: str | None, tracks: object) -> tuple[Any, ...] | None:
@@ -11950,7 +11981,7 @@ def _run_media_operation(
 ):
     """Run one explicit media operation on one governed binary.
 
-    `queue_guard` (reprocess only) is the hold for queueing that commits no sidecar; see `reconcile_media`.
+    `queue_guard` (reprocess and redetect-scenes) is the hold for queueing that commits no sidecar; see `reconcile_media`.
     `tracks` is a declaration that `speech_tracks.declaration` has read; one the Source already records asks for nothing.
     """
     from . import document_containers, media_processing
@@ -11962,9 +11993,15 @@ def _run_media_operation(
             raise media_processing.MediaProcessingError(
                 "TRACKS_NOT_APPLICABLE", "a declaration of tracks applies to audio and video only"
             )
+        if operation == "redetect-scenes":
+            raise media_processing.MediaProcessingError("UNSUPPORTED_MEDIA", "scene re-detection applies to videos only")
         if language is not None or multilingual or operation == "reprocess":
             raise media_processing.MediaProcessingError("UNSUPPORTED_MEDIA", "process or retry the container; reprocess individual document payloads without a language option")
         return media_processing.process_container(vault_root, binary, retry=operation == "retry", commit_guard=commit_guard)
+    if operation == "redetect-scenes":
+        return media_processing.redetect_scenes(
+            vault_root, binary, queue_guard=queue_guard if queue_guard is not None else commit_guard
+        )
     tracks = media_processing.unapplied_tracks(vault_root, binary, tracks)
     if operation == "process" and (language is not None or multilingual or diarize is not None or tracks is not None):
         return media_processing.process_declared_media(
@@ -16995,7 +17032,8 @@ def validate_process_media_operation(operation: Any) -> None:
 
         raise OpError(
             "INVALID_MEDIA_OPERATION",
-            "process_media operation must be process, status, retry, reprocess, replicate, attach-speech, or rename-speakers",
+            "process_media operation must be process, status, retry, reprocess, replicate, attach-speech, "
+            "rename-speakers, or redetect-scenes",
         )
 
 

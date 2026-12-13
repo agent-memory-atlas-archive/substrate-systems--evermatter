@@ -58,14 +58,13 @@ def _claimed_video(stored, store_thread, monkeypatch):
     video = jobs.claim_next()
     assert video is not None and video.do_clip
     scene = _scene(12.0)
-    monkeypatch.setattr(
-        embeddings,
-        "embed_video_scenes",
-        lambda _path, **_: (
-            [(scene.rep_ts, np.ones(embeddings.CLIP_DIM, dtype=np.float32))],
-            [(scene, _FakeImg())],
-        ),
-    )
+
+    def embed(_path, *, on_batch=None, **_):
+        batch = [(scene, _FakeImg())]
+        kept = on_batch(batch) if on_batch is not None else [image for _scene, image in batch]
+        return [(scene.rep_ts, np.ones(embeddings.CLIP_DIM, dtype=np.float32))], [(scene, kept[0])]
+
+    monkeypatch.setattr(embeddings, "embed_video_scenes", embed)
     return jobs, video
 
 

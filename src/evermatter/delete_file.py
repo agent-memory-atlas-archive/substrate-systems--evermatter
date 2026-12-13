@@ -130,6 +130,15 @@ def free_trash_path(planned: Path, taken: Callable[[Path], bool]) -> Path:
     return candidate
 
 
+def _is_scene_frame_path(rel_path: str) -> bool:
+    """Whether ``rel_path`` names a scene frame's JPEG or page in its video's frames folder."""
+    from . import scene_frames
+
+    path = Path(rel_path)
+    name = path.name[:-3] if path.name.lower().endswith(".md") else path.name
+    return path.parent.name.endswith(scene_frames.FRAMES_DIR_SUFFIX) and scene_frames.parse_frame_ts(name) is not None
+
+
 def _digest_addressed_filing(
     vault_root: Path, rel_path: str, named_original: originals.OriginalSnapshot | None
 ) -> originals.OriginalSnapshot | None:
@@ -159,10 +168,11 @@ def delete_file(
     validate_only: bool = False,
     expected_hash: str | None = None,
     _fold: Placement | None = None,
+    _scene_frame: bool = False,
 ) -> DeleteFileResult | DeleteFileValidation:
     with ExitStack() as originals_context:
         try:
-            return _delete_file_local(vault_root, path=path, confirm=confirm, force_orphan=force_orphan, force_superseded=force_superseded, allow_curated=allow_curated, expected_dead_inbound=expected_dead_inbound, today=today, now=now, validate_only=validate_only, expected_hash=expected_hash, originals_context=originals_context, _fold=_fold)
+            return _delete_file_local(vault_root, path=path, confirm=confirm, force_orphan=force_orphan, force_superseded=force_superseded, allow_curated=allow_curated, expected_dead_inbound=expected_dead_inbound, today=today, now=now, validate_only=validate_only, expected_hash=expected_hash, originals_context=originals_context, _fold=_fold, _scene_frame=_scene_frame)
         except originals.RetirementUnconfirmed as error:
             raise DeleteFileError(code=error.code, reason=error.reason) from error
 
@@ -182,6 +192,7 @@ def _delete_file_local(
     expected_hash: str | None = None,
     originals_context: ExitStack,
     _fold: Placement | None = None,
+    _scene_frame: bool = False,
 ) -> DeleteFileResult | DeleteFileValidation:
     if not confirm:
         raise DeleteFileError(
@@ -292,8 +303,9 @@ def _delete_file_local(
     if (held := source_custody.erase_refusal_at(vault_root, rel_path)) is not None:
         raise DeleteFileError(*held)
     append_only = in_append_only_tree(rel_path)
-    # A fold is the only caller past this refusal: it proves identical bytes remain held elsewhere.
-    if append_only and _fold is None:
+    # A fold proves identical bytes remain held elsewhere. Re-detection trashes a scene frame, which
+    # its video derives and which re-detection at the earlier settings makes again (D6).
+    if append_only and _fold is None and not (_scene_frame and _is_scene_frame_path(rel_path)):
         raise DeleteFileError(
             code="APPEND_ONLY",
             reason=(

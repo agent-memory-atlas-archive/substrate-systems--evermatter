@@ -134,6 +134,12 @@ _PREVIEW_SETTLEMENT = "preview_settlement"
 _PREVIEW_SETTLEMENT_ATTEMPTS = 3
 # A hydration failure that returns the job to the queue with no attempt spent (D3, M4).
 _RETURNED = "returned"
+#: What `MediaWorker._run_clip` reports of a video's scene frames: handed to the parent, which commits
+#: them, or waiting for a vault boundary that stayed busy.
+_SCENES_HANDED_OFF = "scenes_handed_off"
+_SCENES_BUSY = "scenes_busy"
+#: How long an inline worker waits before it runs again a re-detection that met a busy boundary.
+_INLINE_SCENE_RETRY_SECONDS = 30.0
 _RENDERER_ACTION = "check the timestamp renderer, then retry"
 _FAILED_ACTION = "repair or replace the media artifact, then retry"
 _TRACKS_ACTION = "reprocess the recording with its tracks"
@@ -1006,11 +1012,38 @@ class MediaWorker:
             # A handed-off result ends the claim, so a claim whose extraction came out blocked or stale
             # keeps the CLIP vectors and gives up the frames, which only add to them.
             frames_end_the_claim = outcome.state == _COMPLETE or not self._hands_work_to_parent()
-            if self._run_clip(job) if frames_end_the_claim else self._run_clip(job, hand_off_frames=False):
+            scenes = self._run_clip(job) if frames_end_the_claim else self._run_clip(job, hand_off_frames=False)
+            if scenes == _SCENES_HANDED_OFF:
                 return _ProcessOutcome(_HANDOFF)  # the parent completes the CLIP stage's frames; the other stages queue
+            if scenes == _SCENES_BUSY:
+                busy = self._retry_scene_work(job, outcome)
+                if busy is not None:
+                    return busy
         if job.do_reembed:
             self._run_reembed(job)
         return outcome
+
+    def _retry_scene_work(self, job: _Job, outcome: _ProcessOutcome) -> _ProcessOutcome | None:
+        """Run a re-detection again later when the vault boundary stayed busy (D6); the outcome that does, or None.
+
+        A claim with only its picture stage returns to the queue. An inline worker queues the job again
+        after a wait. Any other claim keeps its other stages' outcome; the request stays, and the scan
+        at the next start queues the video (`_scan_unindexed_images`).
+        """
+        if self._store is not None:
+            if outcome.state == _COMPLETE and not (job.do_ocr or job.do_reembed or job.do_match or job.do_offload):
+                return _ProcessOutcome(_RETURNED, "the vault boundary stayed busy for the scene frames")
+            return None
+        timer = threading.Timer(
+            _INLINE_SCENE_RETRY_SECONDS,
+            lambda: self.enqueue(
+                binary_path=job.binary_path, sidecar_path=job.sidecar_path, media_type=job.media_type,
+                do_ocr=False, do_clip=True,
+            ),
+        )
+        timer.daemon = True
+        timer.start()
+        return None
 
     def _run_match(self, job: _Job) -> _ProcessOutcome:
         """Compare the text just published on this job's page with the pages it may belong to (D3 step 2).
@@ -2394,151 +2427,289 @@ class MediaWorker:
                 )
         return False
 
-    def _run_clip(self, job: _Job, *, hand_off_frames: bool = True) -> bool:
+    def _run_clip(self, job: _Job, *, hand_off_frames: bool = True) -> str | None:
         """CLIP-embed an image (one vector) or a video (per-keyframe vectors) so it's
         findable by visual content — video at the specific moment, not as one blur.
 
-        True when a video's scene frames went to the parent, which commits them (`_persist_scene_frames`).
+        `_SCENES_HANDED_OFF` when a video's scene frames went to the parent, which commits them;
+        `_SCENES_BUSY` when a re-detection could not take the vault boundary; else None.
         """
         if not embeddings.clip_enabled():
             # A job queued before CLIP was turned off skips it, as the scan does.
-            return False
+            return None
         if not self._is_recall_admitted_media_sidecar(job.sidecar_path):
-            return False
-        from . import face_scan, face_store, media_processing, media_store
+            return None
+        from . import face_scan, face_store, media_processing, media_store, scene_work
 
         is_video = job.media_type == "video"
-        scene_pairs: list | None = None
-        parent_clip_samples: tuple[projected_retrieval.ProjectionClipSample, ...] | None = None
+        work: scene_work.SceneWork | None = None
+        frames: list | None = None
         # The face step reads the pictures this step decodes: each video keyframe it embeds, or the image.
         faces_on = face_store.active(self._vault_root)
         keyframes: list[tuple[float, object]] | None = [] if faces_on and is_video else None
         faces = None
+        scan_faces = faces_on
         expected_binary = self._identity(job)
         if expected_binary is None:
             log.warning("CLIP skip %s: media identity unavailable", job.binary_path.name)
-            return False
+            return None
+        try:
+            rel = job.binary_path.resolve().relative_to(self._vault_root.resolve()).as_posix()
+        except (ValueError, OSError) as e:
+            log.warning("CLIP skip %s: %s", job.binary_path.name, e)
+            return None
         try:
             with media_store.logical_view(self._vault_root, job.binary_path) as view:
                 if is_video and scene_frames.scene_frames_enabled():
-                    # One decode pass yields both the per-scene vectors AND the full-res
-                    # representative images to persist (EVERMATTER_VIDEO_SCENE_FRAMES).
-                    frames, scene_pairs = embeddings.embed_video_scenes(
-                        view, capacity=scene_frames.picture_sample_capacity(self._vault_root)
-                    )
-                    parent_clip_samples = scene_frames.projection_clip_samples(frames)
-                    if keyframes is not None:
-                        keyframes.extend((float(scene.rep_ts), image) for scene, image in scene_pairs)
+                    work = self._plan_scene_work(job, rel, view, faces_on=faces_on)
+                    frames = work.vectors
+                    faces, scan_faces = work.faces, work.faces_scanned
                 elif is_video and keyframes is not None:
                     frames = embeddings.embed_video_frames(view, keyframes_out=keyframes)
                 elif is_video:
                     frames = embeddings.embed_video_frames(view)
                 else:
                     vec = embeddings.embed_image(view)
-                if faces_on:
+                if faces_on and work is None:
                     # Never raises: a face failure leaves the CLIP result as it is.
                     faces = face_scan.detect(self._vault_root, view, keyframes)
                     keyframes = None
         except embeddings.ClipUnavailable as e:
             log.warning("CLIP unavailable for %s: %s", job.binary_path.name, e)
-            return False
+            return None
         except runtime_resources.ModelBusyError:
             raise
         except Exception:  # noqa: BLE001 — a bad image must not kill the worker
             log.exception("CLIP embedding failed for %s", job.binary_path.name)
-            return False
+            return None
         # The CLIP commit writes only the CLIP index, which no semantic input or canonical
         # page reads, so it must not advance the commit generation and stale the stamps of
         # concurrent writes. Scene frames take their own mutation_guard, after this one is released.
         clip_guard = get_manager().projection_guard(
             self._vault_root, operation="background_media_clip_commit"
         )
-        persist_scene_frames = False
         face_page: tuple[str, float] | None = None
         with clip_guard:
             if not self._is_recall_admitted_media_sidecar(job.sidecar_path):
-                return False
+                return None
             if self._identity(job) != expected_binary:
                 log.warning(
                     "CLIP result stale for %s; changed media was not indexed",
                     job.binary_path.name,
                 )
-                return False
+                return None
             try:
-                rel = job.binary_path.resolve().relative_to(self._vault_root.resolve()).as_posix()
                 mtime = media_processing.held_path(self._vault_root, job.binary_path).stat().st_mtime
-            except (ValueError, OSError) as e:
+            except OSError as e:
                 log.warning("CLIP skip %s: %s", job.binary_path.name, e)
-                return False
-            if is_video:
+                return None
+            if is_video and frames is not None:
                 self._clip_index.upsert_frames(rel, frames, mtime)
                 log.info("CLIP-indexed %s (%d keyframes)", job.binary_path.name, len(frames))
-                persist_scene_frames = bool(scene_pairs)
-            else:
+            elif not is_video:
                 self._clip_index.upsert(rel, vec, mtime)
                 log.info("CLIP-indexed %s", job.binary_path.name)
-            face_page = (rel, mtime)
+            if scan_faces:
+                face_page = (rel, mtime)
         # The faces commit after the guard is released, so a foreground write never waits for grouping. They
         # carry the scanned bytes' mtime; a change since then has its own CLIP job, which scans them again.
         # Without faces the commit only drops faces of changed bytes, by mtime, so it needs no identity check.
         if face_page is not None and (faces is None or self._identity(job) == expected_binary):
             face_scan.commit(self._vault_root, face_page[0], faces, mtime=face_page[1])
-        if persist_scene_frames:
-            # The frames take their own hold once the projection guard is released: encoding them
-            # runs with no boundary held, and only the commit of their files holds it.
-            assert parent_clip_samples is not None and scene_pairs is not None
-            return self._persist_scene_frames(
-                job,
-                scene_pairs,
-                parent_clip_samples=parent_clip_samples,
-                expected_binary=expected_binary,
-                hand_off=hand_off_frames,
-            )
-        return False
+        if work is None:
+            return None
+        # The frames take their own holds once the projection guard is released: encoding them
+        # ran with no boundary held, and only the commit of their files holds it.
+        return self._persist_scene_work(job, rel, work, expected_binary=expected_binary, hand_off=hand_off_frames)
 
-    def _persist_scene_frames(
+    def _scene_store(self) -> MediaJobStore:
+        """The store of the video's scene state (verdict, re-detection); an inline worker opens it too."""
+        return self._store if self._store is not None else MediaJobStore(self._vault_root)
+
+    def _plan_scene_work(self, job: _Job, rel: str, view: Any, *, faces_on: bool) -> Any:
+        """Read the video's stored frames and vectors, then decode and encode this job's scene work."""
+        from . import face_scan, scene_work
+
+        frames = scene_frames.frame_set(self._vault_root, job.binary_path)
+        state = self._scene_store().scene_state(rel)
+
+        def scan(keyframes: list[tuple[float, object]]) -> list | None:
+            return face_scan.detect(self._vault_root, view, keyframes)
+
+        return scene_work.plan(
+            view,
+            frames,
+            self._clip_index.frame_timestamps(rel),
+            capacity=scene_frames.picture_sample_capacity(self._vault_root),
+            redetect=state is not None and state["requested"],
+            scan_faces=scan if faces_on else None,
+        )
+
+    def _persist_scene_work(
         self,
         job: _Job,
-        pairs: list,
+        rel: str,
+        work: Any,
         *,
-        parent_clip_samples: tuple[projected_retrieval.ProjectionClipSample, ...],
-        expected_binary: tuple[tuple[int, int, int, int, int], str | None] | None = None,
+        expected_binary: tuple[tuple[int, int, int, int, int], str | None],
         hand_off: bool = True,
-    ) -> bool:
-        """Write scene JPEGs + pending sidecars, then queue each frame for OCR only.
+    ) -> str | None:
+        """Record what the job's scene work found, then commit its frames here or hand them to the parent.
 
-        Soft-fails entirely: the video's vectors are already upserted, so a frame
-        persistence failure only costs the viewable frames, never the search index.
-        OCR jobs go through the normal queue (`do_clip=False` — frame children never
-        get their own ClipIndex rows; the parent video's vectors own visual search).
-
-        True when the frames went to the parent: a store-mode vault commits them only on the
-        store thread, which the media child does not have (`_hand_scene_frames_to_parent`).
+        Soft-fails entirely: the video's vectors are already upserted, so a frame persistence failure
+        only costs the viewable frames, never the search index. A store-mode vault commits frames only
+        on the store thread, which the media child does not have (`_hand_scene_work_to_parent`).
         """
+        from . import scene_work
+
+        store = self._scene_store()
+        if work.kind == scene_work.REBUILD:
+            if work.missed:
+                # A stored time the video does not show: the scan skips the video until it is re-detected (D5).
+                store.record_scene_verdict(rel, _page_binary_sha256(self._vault_root, job.sidecar_path))
+                log.warning(
+                    "scene frames: %d stored frame time(s) of %s are not in the video; it needs re-detection",
+                    work.missed, job.binary_path.name,
+                )
+        elif work.kind in {scene_work.DETECT, scene_work.REDETECT}:
+            store.clear_scene_verdict(rel)
+        if work.kind == scene_work.UNCHANGED:
+            store.finish_redetection(rel, {"outcome": "unchanged", "kept": len(work.detected_ms or ()),
+                                           "added": 0, "trashed": 0, "linked": []})
+            log.info("scene re-detection: %s is unchanged", job.binary_path.name)
+            return None
+        if not work.writes_frames():
+            return None
         if self._hands_work_to_parent():
             if not hand_off:
                 log.info("scene frames for %s dropped: this claim has another outcome to settle", job.binary_path.name)
-                return False
-            return self._hand_scene_frames_to_parent(
-                job, pairs, parent_clip_samples=parent_clip_samples, expected_binary=expected_binary
-            )
-        # Encoding the JPEGs and rendering their sidecars needs no vault state, so it runs before
-        # the boundary is taken; the hold below only publishes the prepared files.
-        if not self._scene_frames_hold(job, expected_binary):
-            return False
+                return None
+            return _SCENES_HANDED_OFF if self._hand_scene_work_to_parent(job, work, expected_binary) else None
+        status = self._commit_scene_work(job, rel, work, expected_binary)
+        return _SCENES_BUSY if status is _BUSY else None
+
+    def _commit_scene_work(
+        self,
+        job: _Job,
+        rel: str,
+        work: Any,
+        expected_binary: tuple[tuple[int, int, int, int, int], str | None] | None,
+    ) -> object:
+        """Commit a video's scene work in bounded holds; `_BUSY` when the vault boundary stayed busy.
+
+        Outside exact-v4, frames of other bytes go first, at most `FRAME_BATCH` per hold, then the
+        added frames in batches of at most `FRAME_BATCH`, each in its own hold (D5). A re-detection
+        then trashes the frames that no scene matches and records its report (D6). A failed batch
+        or changed media stops the work before anything is trashed.
+        """
+        from . import scene_work
+
+        root, video = self._vault_root, job.binary_path
+        redetect = work.kind == scene_work.REDETECT
         try:
-            prepared = scene_frames.prepare_scene_frames(
-                self._vault_root,
-                job.binary_path,
-                pairs,
-                parent_clip_samples=parent_clip_samples,
+            frames = scene_frames.frame_set(root, video)
+        except (OSError, ValueError) as error:
+            log.warning("scene frames for %s skipped: %s", video.name, error)
+            return None
+        digest = frames.video_sha256
+        replaced = False
+        if frames.stale and not work.exact_v4:
+            for start in range(0, len(frames.stale), scene_frames.FRAME_BATCH):
+                chunk = frames.stale[start:start + scene_frames.FRAME_BATCH]
+
+                def remove(chunk=chunk) -> bool:
+                    if not self._scene_frames_hold(job, expected_binary):
+                        return False
+                    scene_frames.remove_scene_frames(root, video, chunk)
+                    return True
+
+                removed = self._holding_boundary("background_media_scene_frame_remove", remove)
+                if removed is _BUSY:
+                    log.info("scene frames for %s wait: the vault boundary stayed busy", video.name)
+                    return _BUSY
+                if not removed:
+                    return None
+            replaced = True
+            frames = scene_frames.frame_set(root, video, digest=digest)
+        kept = len(frames.matched_times() & set(work.detected_ms or ())) if redetect else 0
+        added = scene_frames.frames_to_add(work.candidates or [], frames, redetect=redetect)
+        # An exact-v4 catalog binds the picture samples to the whole set, so it commits one batch (D5).
+        size = len(added) if work.exact_v4 else scene_frames.FRAME_BATCH
+        written = 0
+        trashed = 0
+        try:
+            for start in range(0, len(added), max(size, 1)):
+                batch = added[start:start + size]
+                try:
+                    prepared = scene_frames.prepare_scene_frames(
+                        root,
+                        video,
+                        [(scene, jpeg) for scene, jpeg, _index in batch],
+                        parent_clip_samples=work.clip_samples if work.exact_v4 else None,
+                        indices=[index for _scene, _jpeg, index in batch],
+                    )
+                except Exception:  # noqa: BLE001 — persistence is strictly additive
+                    log.exception("scene frame persistence failed for %s", video.name)
+                    prepared = None
+                outcome = self._commit_prepared_scene_frames(job, prepared, expected_binary) if prepared else None
+                if outcome is _BUSY:
+                    return _BUSY
+                if not isinstance(outcome, list):
+                    # A failed batch removes no stored frame; frames of earlier batches stay (D5, D6).
+                    if redetect:
+                        self._finish_redetection(rel, "failed", kept=kept, added=written, replaced=replaced)
+                    return None
+                written += len(outcome)
+            if not redetect:
+                return None
+            # The holds above proved the bytes unchanged, so the hash taken first still names them.
+            frames = scene_frames.frame_set(root, video, digest=digest)
+            victims = scene_frames.frames_to_trash(frames, work.detected_ms or ())
+            linked = scene_frames.linked_frames(root, victims)
+            movable = [frame for frame in victims if frame.jpg.name not in linked]
+            for start in range(0, len(movable), scene_frames.FRAME_BATCH):
+                chunk = movable[start:start + scene_frames.FRAME_BATCH]
+
+                def trash(chunk=chunk) -> list[str] | None:
+                    if not self._scene_frames_hold(job, expected_binary):
+                        return None
+                    # A link made since the check above keeps its frame, as `delete_file` refuses it.
+                    return [frame.jpg.name for frame in chunk if not scene_frames.trash_scene_frame(root, frame)]
+
+                refused = self._holding_boundary("background_media_scene_frame_trash", trash)
+                if refused is _BUSY:
+                    log.info("scene re-detection of %s waits: the vault boundary stayed busy", video.name)
+                    return _BUSY
+                if refused is None:
+                    return None
+                linked |= set(refused)
+                trashed += len(chunk) - len(refused)
+            self._finish_redetection(
+                rel, "done", kept=kept, added=written, replaced=replaced, trashed=trashed, linked=sorted(linked)
             )
-        except Exception:  # noqa: BLE001 — persistence is strictly additive
-            log.exception("scene frame persistence failed for %s", job.binary_path.name)
-            return False
-        if prepared is not None:
-            self._commit_prepared_scene_frames(job, prepared, expected_binary)
-        return False
+            log.info(
+                "scene re-detection of %s: kept %d, added %d, trashed %d, kept %d linked frame(s)",
+                video.name, kept, written, trashed, len(linked),
+            )
+            return None
+        finally:
+            if (written or trashed) and semantic_segments.semantic_segments_enabled():
+                # One re-embed of the video's page, queued after every added frame's OCR (FIFO), so
+                # semantic segmentation sees the visual and OCR boundary events, also after a failed batch.
+                self.enqueue(
+                    binary_path=video, sidecar_path=job.sidecar_path, media_type=job.media_type,
+                    do_ocr=False, do_clip=False, do_reembed=True,
+                )
+
+    def _finish_redetection(
+        self, rel: str, outcome: str, *, kept: int, added: int, replaced: bool,
+        trashed: int = 0, linked: list[str] | None = None,
+    ) -> None:
+        report: dict[str, object] = {"outcome": outcome, "kept": kept, "added": added, "trashed": trashed,
+                                     "linked": linked or []}
+        if replaced:
+            report["replaced"] = True
+        self._scene_store().finish_redetection(rel, report)
 
     def _scene_frames_hold(
         self,
@@ -2556,35 +2727,38 @@ class MediaWorker:
             return False
         return True
 
-    def _hand_scene_frames_to_parent(
+    def _hand_scene_work_to_parent(
         self,
         job: _Job,
-        pairs: list,
-        *,
-        parent_clip_samples: tuple[projected_retrieval.ProjectionClipSample, ...],
-        expected_binary: tuple[tuple[int, int, int, int, int], str | None] | None,
+        work: Any,
+        expected_binary: tuple[tuple[int, int, int, int, int], str | None],
     ) -> bool:
-        """Record the encoded frames and their CLIP vectors for the parent to commit; True once recorded.
+        """Record the encoded frames for the parent to commit; True once recorded.
 
         Soft-fails like the commit does: a frame set that cannot be recorded costs only the viewable frames.
         """
-        if expected_binary is None or not self._scene_frames_hold(job, expected_binary):
+        from . import scene_work
+
+        if not self._scene_frames_hold(job, expected_binary):
             return False
         try:
             content, _guard = read_guarded_text(self._vault_root, job.sidecar_path)
-            payload = {
+            payload: dict[str, object] = {
                 "frames": [
                     {
                         "rep_ts": float(scene.rep_ts),
                         "jpeg": None if jpeg is None else base64.b64encode(jpeg).decode("ascii"),
+                        "place": place,
                     }
-                    for scene, jpeg in scene_frames.encode_jpegs(pairs)
+                    for scene, jpeg, place in work.candidates or []
                 ],
                 "clip_samples": [
                     {"ms": sample.frame_timestamp_ms, "vector": list(sample.vector)}
-                    for sample in parent_clip_samples
+                    for sample in work.clip_samples or ()
                 ],
             }
+            if work.kind == scene_work.REDETECT:
+                payload["detected_ms"] = list(work.detected_ms or ())
             recorded = self._store.record_result(
                 job,
                 kind="scene_frames",
@@ -2604,10 +2778,12 @@ class MediaWorker:
         job: _Job,
         prepared: scene_frames.PreparedSceneFrames,
         expected_binary: tuple[tuple[int, int, int, int, int], str | None] | None,
-    ) -> bool:
+    ) -> object:
         """Publish prepared frames under one hold, fan them out, and queue each for OCR; closes ``prepared``.
 
-        False when the vault boundary stayed busy, so the caller may try again.
+        The committed `[(jpg, sidecar)]`, empty when a moved page claims every name; `_BUSY` when the
+        vault boundary stayed busy, so the caller may try again; None when the batch failed or the
+        media changed.
         """
         publication_intents: list[object] = []
 
@@ -2616,6 +2792,8 @@ class MediaWorker:
                 return None
             # Dropped here as well as in the commit, so no receipt names a frame that a moved page reserves.
             prepared.drop_reserved()
+            if not prepared.written:
+                return []
             # A full-index receipt per frame sidecar is durable before the files exist, so a crash
             # between the commit and the fan-out leaves the replay that finishes it.
             receipts = deferred_index.add_full_receipts(
@@ -2635,7 +2813,7 @@ class MediaWorker:
                 return None
             if handoff is None or not frames:
                 deferred_index.clear_full_receipts(self._vault_root, receipts)
-                return None
+                return [] if not prepared.written else None
             return frames, handoff, receipts, self._publish_epoch_in_hold(handoff)
 
         try:
@@ -2644,11 +2822,11 @@ class MediaWorker:
             prepared.close()
         if committed is _BUSY:
             log.info(
-                "scene frames for %s skipped: the vault boundary stayed busy", job.binary_path.name
+                "scene frames for %s wait: the vault boundary stayed busy", job.binary_path.name
             )
-            return False
-        if committed is None:
-            return True
+            return _BUSY
+        if committed is None or isinstance(committed, list):
+            return committed
         written, handoff, receipts, epoch_published = committed
         # The frames are committed. Their index fan-out runs with no boundary held.
         self._complete_deferred_graph_completion(
@@ -2665,23 +2843,12 @@ class MediaWorker:
                 do_ocr=True,
                 do_clip=False,
             )
-        if written and semantic_segments.semantic_segments_enabled():
-            # Trailing re-embed of the PARENT sidecar: the FIFO queue guarantees it
-            # runs after every frame OCR above, so semantic segmentation sees the
-            # visual + OCR boundary events.
-            self.enqueue(
-                binary_path=job.binary_path,
-                sidecar_path=job.sidecar_path,
-                media_type=job.media_type,
-                do_ocr=False,
-                do_clip=False,
-                do_reembed=True,
-            )
+        # The caller queues the page's re-embed once, after its last batch (`_commit_scene_work`).
         if written:
             log.info(
                 "scene frames: wrote %d frame(s) for %s", len(written), job.binary_path.name
             )
-        return True
+        return list(written)
 
     def _layout_unreadable(self) -> bool:
         """Whether a child would refuse this vault's layout, which it binds before it claims a job.
@@ -3241,33 +3408,42 @@ class MediaWorker:
             self._store.discard_result(result)  # the claim moved on; a result that nothing settles would repeat
 
     def _complete_scene_frames_handoff(self, result: media_jobs.MediaJobResult) -> None:
-        """Commit the scene frames that the child encoded, then settle the CLIP stage as the child would.
+        """Commit the scene work that the child encoded, then settle the CLIP stage as the child would.
 
         Scene frames are additive: the video's CLIP vectors are already stored, so a frame set that is
-        stale or cannot be committed is dropped and the stage still ends.
+        stale or cannot be committed is dropped and the stage still ends. A busy boundary leaves the
+        result for the next pass, which commits what is still missing.
         """
+        from . import scene_work
+
         assert self._store is not None
         job = result.job
         current = self._identity(job)
         if current is not None and _result_binary_identity(current) == result.binary_identity:
             try:
-                frames = result.payload["frames"]
-                pairs = [
-                    (
-                        embeddings.Scene(frame["rep_ts"], frame["rep_ts"], frame["rep_ts"], 0.0),
-                        None if frame["jpeg"] is None else base64.b64decode(frame["jpeg"]),
-                    )
-                    for frame in frames
-                ]
+                rel = self._rel(job.binary_path)
+                payload = result.payload
+                detected = payload.get("detected_ms")
                 samples = tuple(
                     projected_retrieval.ProjectionClipSample(sample["ms"], tuple(sample["vector"]))
-                    for sample in result.payload["clip_samples"]
+                    for sample in payload["clip_samples"]
                 )
-                prepared = scene_frames.prepare_scene_frames(
-                    self._vault_root, job.binary_path, pairs, parent_clip_samples=samples
+                work = scene_work.SceneWork(
+                    scene_work.REDETECT if detected is not None else scene_work.DETECT,
+                    scene_frames.picture_sample_capacity(self._vault_root) is not None,
+                    candidates=[
+                        (
+                            embeddings.Scene(frame["rep_ts"], frame["rep_ts"], frame["rep_ts"], 0.0),
+                            None if frame["jpeg"] is None else base64.b64decode(frame["jpeg"]),
+                            frame["place"],
+                        )
+                        for frame in payload["frames"]
+                    ],
+                    clip_samples=samples or None,
+                    detected_ms=None if detected is None else tuple(detected),
                 )
-                if prepared is not None and not self._commit_prepared_scene_frames(job, prepared, current):
-                    return  # the boundary stayed busy; the recorded result waits for the next pass
+                if self._commit_scene_work(job, rel, work, current) is _BUSY:
+                    return  # the recorded result waits for the next pass
             except Exception:  # noqa: BLE001 - persistence is strictly additive
                 log.exception("scene frame persistence failed for %s", job.binary_path.name)
         else:
@@ -3880,6 +4056,16 @@ class MediaWorker:
         from . import media_processing
 
         unplaced = (item.path for item in media_processing.unplaced_originals(self._vault_root))
+        verdicts: dict[str, str] = {}
+        requested: set[str] = set()
+        if clip_enabled and scene_frames.scene_frames_enabled():
+            try:
+                store = self._scene_store()
+                verdicts = store.scene_verdicts()
+                # A request that no job carries any more (an inline queue, a claim that ended busy) runs again.
+                requested = set(store.requested_redetections())
+            except sqlite3.Error:
+                log.warning("media worker: the scene re-detection state could not be read", exc_info=True)
         for f in chain(iter_kb_files(kb), unplaced):
             mt = extract.media_type_for(f)
             if mt not in media_types.VISUAL_KINDS:
@@ -3897,14 +4083,19 @@ class MediaWorker:
                 continue
             # Video keys on per-keyframe rows so a legacy single-vector video
             # (frame_ts NULL) is re-queued for per-keyframe indexing; image = any row.
-            if (self._clip_index.has_frames(rel) if mt == "video" else self._clip_index.has(rel)):
+            indexed = self._clip_index.has_frames(rel) if mt == "video" else self._clip_index.has(rel)
+            if indexed and rel not in requested:
                 continue
             # Scene-frame children (sidecar carries `parent_media:`) never get their own
             # ClipIndex rows — the parent video's per-scene vectors own visual search.
             try:
-                if _PARENT_MEDIA_MARKER in sidecar.read_text(encoding="utf-8")[:800]:
-                    continue
+                head = sidecar.read_text(encoding="utf-8")[:800]
             except OSError:
+                continue
+            if _PARENT_MEDIA_MARKER in head:
+                continue
+            if rel in verdicts and rel not in requested and verdicts[rel] == (_page_binary_sha256(self._vault_root, sidecar) or ""):
+                # A rebuild met a stored time the video does not show: only re-detection or new bytes change it (D5).
                 continue
             self.enqueue(
                 binary_path=f,
@@ -3917,6 +4108,18 @@ class MediaWorker:
         if n:
             log.info("media worker: CLIP-queued %d un-indexed image(s)/video(s)", n)
         return n
+
+
+def _page_binary_sha256(vault_root: Path, sidecar: Path) -> str | None:
+    """The `binary_sha256` that a media page records, or None."""
+    from .vault import parse_frontmatter
+
+    try:
+        content, _guard = read_guarded_text(vault_root, sidecar)
+        value = parse_frontmatter(content)[0].get("binary_sha256")
+    except Exception:  # noqa: BLE001 - an unreadable page records no hash
+        return None
+    return value if isinstance(value, str) and value else None
 
 
 def _queues_match(vault_root: Path, result: media_jobs.MediaJobResult) -> bool:

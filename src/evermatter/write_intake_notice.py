@@ -8,7 +8,7 @@ Where the caller's current access shows stored save details, the notice also nam
 those saves, newest first, with the reason each one ended and how it clears. A caller that cannot
 see stored details gets the counts alone, so the counts need no disclosure check. The notice records
 no delivery: a save stays named on every reply until it is dismissed, settled or redeemed, or until
-its own call lands. A later applied save to the same target supersedes a kept row, but only marks a
+its own call lands, or until `RETIRE_SECONDS` after it failed, when the notice stops announcing it and its row stays. A later applied save to the same target supersedes a kept row, but only marks a
 queued failure, which stays named until its own call lands. Error codes and references stay in a
 marked diagnostics line.
 
@@ -63,6 +63,10 @@ _RETRY_FIRST_SECONDS, _RETRY_MOST_SECONDS, _UNKNOWN_AFTER_SECONDS = 1.0, 30.0, 6
 _CACHED_CALLERS = 1024
 #: A notice names at most this many saves; its counts still cover every one.
 NAMED_LIMIT = 5
+#: A failed or kept save stops being announced this long after it failed. Only the announcement ends: its row, its
+#: kept input and its review entry stay until the save lands, a later save supersedes it or the owner dismisses it.
+#: A save whose outcome is unknown is never retired: it may be unsaved, and its line is how the person learns to check.
+RETIRE_SECONDS = 7 * 24 * 3600.0
 #: A read looks for names in this many scopes of the registration: the ones that hold its newest saves.
 _NAMED_SCOPES = 8
 #: A read ranks this many scopes of the registration, besides the caller's own, by their newest save; each costs up
@@ -109,6 +113,13 @@ class Named:
     #: An unknown save whose target may have changed after it, read from the stored mark: its line asks the person.
     #: A row that an earlier release left is unmarked and counts as read-first until the sweep classifies it.
     read_first: bool = True
+    #: When the save failed, as the stored row records it; None when the row records no time.
+    failed_at: float | None = None
+
+    def retired(self, now: float) -> bool:
+        """Whether the save failed long enough ago that the notice stops announcing it."""
+        return (self.outcome != NOT_CONFIRMED and self.failed_at is not None
+                and self.failed_at < now - RETIRE_SECONDS)
 
 
 @dataclass(frozen=True, slots=True)
@@ -213,6 +224,14 @@ class _Read:
     named: tuple[Named, ...] = ()
     #: When the read gave up on its names at the time bound; None when they finished.
     names_dropped_at: float | None = None
+    #: Failed and kept saves of the registration that were already past `RETIRE_SECONDS` when the read ran.
+    retired: int = 0
+    #: When the oldest save that the read still announces passes `RETIRE_SECONDS`; None when it announces none.
+    retire_at: float | None = None
+
+    def retires(self, now: float) -> bool:
+        """Whether a save that this read announces has passed `RETIRE_SECONDS` since it ran."""
+        return self.retire_at is not None and now >= self.retire_at
 
     def retry_names(self, now: float) -> bool:
         """Whether this read went without its names and enough time has passed to try them again."""
@@ -223,9 +242,10 @@ class _Read:
 
         in_grace = sum(1 for told_at in self.told if told_at > now - GRACE_SECONDS)
         named = tuple(save for save in self.named
-                      if save.told_at is None or save.told_at <= now - GRACE_SECONDS)[:NAMED_LIMIT]
-        return Counts(failed=self.failed + self.open_kept - in_grace, unconfirmed=self.unconfirmed,
-                      full=self.full, named=named)
+                      if (save.told_at is None or save.told_at <= now - GRACE_SECONDS)
+                      and not save.retired(now))[:NAMED_LIMIT]
+        return Counts(failed=max(0, self.failed + self.open_kept - in_grace - self.retired),
+                      unconfirmed=self.unconfirmed, full=self.full, named=named)
 
 
 class _Ask:
@@ -378,7 +398,8 @@ class _Counter:
         try:
             version = bounded.execute("PRAGMA data_version").fetchone()[0]
             names_only = hit is not None and hit[0] == version
-            if names_only and not hit[1].retry_names(time.monotonic()):
+            if (names_only and not hit[1].retry_names(time.monotonic())
+                    and not hit[1].retires(time.time())):
                 return hit
             try:
                 bounded.execute("BEGIN")
@@ -515,8 +536,14 @@ def _read(conn: sqlite3.Connection, scopes: tuple[str, ...], deadline: float | N
             )]
     if deadline is not None and time.monotonic() >= deadline:
         raise TimeoutError("save notice refresh timed out")
+    holding, candidates, retired, retire_at = {}, [], 0, None
+    if failed_rows + open_kept > 0:
+        holding, candidates = _holding(conn, scopes)
+        retired, retire_at = _aged(conn, holding, candidates, time.time())
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("save notice refresh timed out")
     try:
-        named = _names(conn, scopes, len(told)) if failed_rows + open_kept > 0 else ()
+        named = _names(conn, holding, candidates, len(told)) if failed_rows + open_kept > 0 else ()
         if deadline is not None and time.monotonic() >= deadline:
             raise sqlite3.OperationalError("interrupted: the names ran past the read bound")
         dropped_at = None
@@ -525,16 +552,16 @@ def _read(conn: sqlite3.Connection, scopes: tuple[str, ...], deadline: float | N
         log.warning("the save notice went without its names: the read ran past its bound", exc_info=True)
         named, dropped_at = (), time.monotonic()
     return _Read(failed=max(0, failed_rows - unconfirmed), unconfirmed=unconfirmed, open_kept=open_kept,
-                 told=tuple(told), full=full, named=named, names_dropped_at=dropped_at)
+                 told=tuple(told), full=full, named=named, names_dropped_at=dropped_at,
+                 retired=retired, retire_at=retire_at)
 
 
-def _names(conn: sqlite3.Connection, scopes: tuple[str, ...], in_grace: int) -> tuple[Named, ...]:
-    """The newest failed and kept saves of the registration, from the `_NAMED_SCOPES` scopes that hold the newest.
+def _holding(conn: sqlite3.Connection, scopes: tuple[str, ...]) -> tuple[dict[str, set[str]], list[str]]:
+    """The scopes of the registration that hold failed or kept saves, and the candidates among them.
 
     The scopes come from bounded reads of the count rows that hold a failed or kept save, the caller's own
-    first, then at most `_CANDIDATE_SCOPES` further ones in sort order. Each candidate is ranked by its newest save
-    with up to two indexed seeks, so a recent failure is named whatever its scope sorts like. A save in a scope beyond the candidates is counted,
-    never named.
+    first, then at most `_CANDIDATE_SCOPES` further ones in sort order. A save in a scope beyond the candidates is
+    counted, never named and never retired.
     """
     from . import write_intake, write_intake_kept
 
@@ -548,16 +575,63 @@ def _names(conn: sqlite3.Connection, scopes: tuple[str, ...], in_grace: int) -> 
         ):
             holding.setdefault(scope, set()).add(state)
     own = [scope for scope in scopes if scope in holding]
-    candidates = own + [scope for scope in holding if scope not in own][:_CANDIDATE_SCOPES]
+    return holding, own + [scope for scope in holding if scope not in own][:_CANDIDATE_SCOPES]
+
+
+def _names(conn: sqlite3.Connection, holding: dict[str, set[str]], candidates: list[str], in_grace: int,
+           ) -> tuple[Named, ...]:
+    """The newest failed and kept saves of the registration, from the `_NAMED_SCOPES` scopes that hold the newest.
+
+    Each candidate is ranked by its newest save with up to two indexed seeks, so a recent failure is named
+    whatever its scope sorts like.
+    """
+    from . import write_intake, write_intake_kept
+
     if len(candidates) > _NAMED_SCOPES:
         # Not needed while every holding scope is read anyway, which keeps the usual notice to its two seeks a scope.
-        candidates.sort(key=lambda scope: -_newest_seq(conn, scope, holding[scope]))
+        candidates = sorted(candidates, key=lambda scope: -_newest_seq(conn, scope, holding[scope]))
     named: list[Named] = []
     for scope in candidates[:_NAMED_SCOPES]:
         named += _named(conn, scope, failed=write_intake.FAILED in holding[scope],
                         kept=write_intake_kept.KEPT in holding[scope], in_grace=in_grace)
     named.sort(key=lambda save: -save.seq)
     return tuple(named[:NAMED_LIMIT + in_grace])
+
+
+#: When a save failed. A row that records no finish time failed at its last update.
+_FAILED_AT = "COALESCE(intake.finished_at, intake.updated_at)"
+
+
+def _aged(conn: sqlite3.Connection, holding: dict[str, set[str]], candidates: list[str], now: float,
+          ) -> tuple[int, float | None]:
+    """How many announced failed or kept saves of the candidates are past `RETIRE_SECONDS`, and when the next one is.
+
+    A failed save whose outcome is unknown is left out: it is never retired. Each candidate costs at most two
+    indexed seeks over its own failed and kept rows, which the kept caps and the owner's dismissals bound.
+    """
+    from . import write_intake, write_intake_access, write_intake_kept
+
+    cutoff = now - RETIRE_SECONDS
+    aggregate = (f"SELECT COALESCE(SUM({_FAILED_AT} < ?1), 0), "
+                 f"MIN(CASE WHEN {_FAILED_AT} >= ?1 THEN {_FAILED_AT} END) ")
+    aged, oldest = 0, None
+    for scope in candidates:
+        rows = []
+        if write_intake.FAILED in holding[scope]:
+            rows.append(conn.execute(
+                aggregate + "FROM intake_scoped_receipts AS scope_row INDEXED BY intake_receipt_scope "
+                "JOIN intake USING (seq) WHERE scope_row.receipt_scope = ?2 AND scope_row.state = ?3 "
+                f"AND NOT {write_intake_access.unresolved_effect_sql('intake')}",
+                (cutoff, scope, write_intake.FAILED)).fetchone())
+        if write_intake_kept.KEPT in holding[scope]:
+            rows.append(conn.execute(
+                aggregate + "FROM intake INDEXED BY intake_kept_grace WHERE intake.scope = ?2 "
+                "AND intake.state = 'kept' AND intake.superseded_at IS NULL", (cutoff, scope)).fetchone())
+        for count, newest_young in rows:
+            aged += count
+            if newest_young is not None and (oldest is None or newest_young < oldest):
+                oldest = newest_young
+    return aged, None if oldest is None else oldest + RETIRE_SECONDS
 
 
 def _newest_seq(conn: sqlite3.Connection, scope: str, states: set[str]) -> int:
@@ -598,6 +672,7 @@ def _named(conn: sqlite3.Connection, scope: str, *, failed: bool, kept: bool, in
                + ("intake.later_save_at IS NOT NULL AS later, " if marked else "0 AS later, ")
                + f"{write_intake_access.unresolved_effect_sql('intake')} AS unresolved, "
                + write_intake_kept.unknown_columns(conn)
+               + f"{_FAILED_AT} AS failed_at, "
                + f"{'title_row.title' if titled else 'NULL'} AS title{reason}")
     rows = []
     if failed:
@@ -621,6 +696,7 @@ def _named(conn: sqlite3.Connection, scope: str, *, failed: bool, kept: bool, in
         # A kept row with no recorded telling is past its grace, as the counts read it.
         told_at=row["told_at"] if row["state"] == write_intake_kept.KEPT and row["told_at"] else None,
         queued=not row["holds_input"], later=bool(row["later"]), read_first=bool(row["read_first"]),
+        failed_at=row["failed_at"],
     ) for row in rows]
 
 

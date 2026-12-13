@@ -232,8 +232,33 @@ An owner command's reply object from the serving process SHALL carry `save_notic
 
 #### Scenario: Failed rows from an earlier release count
 
-- **WHEN** a scope holds three failed rows written by an earlier release
-- **THEN** each eligible owner reply carries "3 saves failed; see review." until the owner dismisses them
+- **WHEN** a scope holds three failed rows written by an earlier release, each failed within seven days
+- **THEN** each eligible owner reply carries "3 saves failed; see review." until the owner dismisses them or they pass seven days
+
+### Requirement: A failure stops being announced a week after it failed
+
+The save notice SHALL stop counting and naming a failed save, or a kept save, once seven days have passed since it failed. Only the announcement ends. The save's row, its kept input and its review entry SHALL stay until it lands, a later save supersedes it or the owner dismisses it. A save whose outcome is unknown SHALL stay in the notice until it is settled.
+
+#### Scenario: A failure a week old is no longer announced
+
+- **WHEN** a login's save failed eight days ago and another failed two days ago
+- **THEN** the login's next owner reply counts and names only the newer one
+
+#### Scenario: A retired failure stays in review
+
+- **WHEN** the notice has stopped announcing a failed save
+- **THEN** the save is still listed in review with its input kept
+- **AND** the owner can redeem or dismiss it
+
+#### Scenario: A failure leaves the notice without a store change
+
+- **WHEN** a failed save turns seven days old while no save is written
+- **THEN** the next owner reply no longer counts or names it
+
+#### Scenario: An unconfirmed save is never retired
+
+- **WHEN** a save whose outcome is unknown failed thirty days ago
+- **THEN** the notice still counts it as not confirmed
 
 ### Requirement: A failed save is named on its sender's next owner reply
 

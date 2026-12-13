@@ -1334,3 +1334,76 @@ def test_an_identical_records_edit_closes_its_not_confirmed_row_with_no_second_c
     rows = test_write_intake._send(record, vault, {"action": "query", "collection": collection})["rows"]
     assert [row["status"] for row in rows] == ["published"], reply
     assert _not_confirmed(vault, sender) == []
+
+
+def _fail_long_ago(vault: Path, ref: str, days: float) -> None:
+    """Move a save's failure back in time, as a week of waiting would."""
+    then = time.time() - days * 86400
+    conn = sqlite3.connect(write_intake.store_path(vault))
+    try:
+        conn.execute("UPDATE intake SET finished_at = ?, updated_at = ? WHERE id = ?",
+                     (then, then, ref.rsplit("/", 1)[1]))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _stored_state(vault: Path, ref: str) -> str | None:
+    conn = sqlite3.connect(write_intake.store_path(vault))
+    try:
+        row = conn.execute("SELECT state FROM intake WHERE id = ?", (ref.rsplit("/", 1)[1],)).fetchone()
+    finally:
+        conn.close()
+    return None if row is None else row[0]
+
+
+def test_a_save_that_failed_over_a_week_ago_is_no_longer_announced_but_stays_in_review(
+    vault: Path, managers, drainer, signed_logins,
+) -> None:
+    """Defect: every failure was announced on every reply until the owner dismissed it, so a backlog nobody could
+    clear in one sitting taxed every reply for ever. The owner chose to stop announcing a failure a week old;
+    the data must not go with it, so the kept input and its review entry stay."""
+    sender = _login("login-a")
+    old = _keep_as(vault, sender, "Old notes")
+    young = _keep_as(vault, sender, "Young notes")
+    _end_every_grace(vault)
+    _fail_long_ago(vault, old, 8)
+    _fail_long_ago(vault, young, 6)
+
+    notice = _notice_for(vault, sender)
+
+    assert _counts(notice) == "1 save failed; see review."
+    assert "Young notes" in notice and "Old notes" not in notice
+    # The row is still kept, so the owner can redeem or dismiss it; dismissing is never needed to quiet it.
+    assert _stored_state(vault, old) == kept.KEPT
+    write_intake.dismiss(vault, old)
+    assert _stored_state(vault, old) is None
+
+
+def test_a_save_passes_its_week_without_any_store_change_and_leaves_the_notice(
+    vault: Path, managers, drainer, signed_logins, monkeypatch,
+) -> None:
+    """Defect: the counts are cached until a commit, so a failure that turned a week old with no commit after it
+    would be announced until the next write."""
+    sender = _login("login-a")
+    ref = _keep_as(vault, sender, "Notes about to age")
+    _end_every_grace(vault)
+    _fail_long_ago(vault, ref, 7 - 5 / 86400)
+    assert _counts(_notice_for(vault, sender)) == "1 save failed; see review."
+
+    real = time.time
+    monkeypatch.setattr(write_intake_notice, "time", types.SimpleNamespace(
+        time=lambda: real() + 10, monotonic=time.monotonic, sleep=time.sleep))
+
+    assert _notice_for(vault, sender) is None
+
+
+def test_a_save_whose_outcome_is_unknown_is_never_retired_by_age(
+    vault: Path, managers, drainer, signed_logins,
+) -> None:
+    """Defect: retiring an unconfirmed save would hide the one failure that may have lost the person's data."""
+    sender = _login("login-a")
+    ref = _keep_as(vault, sender, "Maybe lost notes", unknown=True)
+    _fail_long_ago(vault, ref, 30)
+
+    assert _counts(_notice_for(vault, sender)) == "1 save not confirmed; see review."

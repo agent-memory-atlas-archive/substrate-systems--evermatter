@@ -8172,7 +8172,9 @@ def _find_semantic(
             wanted = {path for paths in listed.values() for path in paths if admissible(path)}
             listed_scores = None
             uncalibrated = False
-            if wanted and bundle.score_listed is not None:
+            # The `python` lexical backend has no catalogue to read kinds from; like the disk profile, it
+            # keeps the shipped rank rule, and that is a configuration, not a failed read.
+            if wanted and bundle.score_listed is not None and lexstore._catalog_usable():  # noqa: SLF001
                 if request_budget.skipped_at_deadline(_CITED_RECORDING_STAGE):
                     cited_recording_skipped = True
                 else:

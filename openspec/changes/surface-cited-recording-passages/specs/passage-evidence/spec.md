@@ -111,7 +111,7 @@ When the step may run, the final ordering of the retrieval explanation SHALL nam
 
 - **WHEN** reading the listed pages' stored rows or scoring their rows raises an error
 - **THEN** search places a listed recording only when the vector lane ranks it within the call's limit
-- **AND** when it places none, the explanation names the outcome `read_failed`, not `cited_not_retrieved`
+- **AND** when that rule finds no qualifying recording, the explanation names the outcome `read_failed`, not `cited_not_retrieved`
 
 #### Scenario: The deadline is spent
 

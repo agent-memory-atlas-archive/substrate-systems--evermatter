@@ -9213,7 +9213,7 @@ def is_markdown_name(name: str) -> bool:
 def _vault_walk_name(folder, name: str, directory: bool) -> bool:
     """`walk_vault_md`'s name rule: a folder that no scan skips, or a Markdown file that is no sync conflict copy."""
     if directory:
-        return not in_excluded_scan_dir(folder.child_rel(name))
+        return not in_excluded_scan_dir(folder.below + name)
     # Markdown extensions and Obsidian sync-conflict names are scanner protocol.
     return is_markdown_name(name) and ".sync-conflict-" not in name
 

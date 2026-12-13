@@ -3257,7 +3257,7 @@ def _disk_page_census(root: Path) -> frozenset[_FileEntry] | None:
     def strict_name(folder: find_corpus.WalkFolder, name: str, directory: bool) -> bool:
         # Mirror of _build_identity_census: every canonical entry under KB,
         # alias-free. Closed runtime namespaces are never knowledge inputs.
-        if owned is not None and owned(folder.child_rel(name)):
+        if owned is not None and owned(folder.below + name):
             return False
         if _prune_identity_census_name(name, at_kb_root=folder.top):
             return False
@@ -3287,7 +3287,7 @@ def _disk_page_census(root: Path) -> frozenset[_FileEntry] | None:
 
     def loose_name(folder: find_corpus.WalkFolder, name: str, directory: bool) -> bool:
         # Mirror of vault.walk_vault_md: skip dirs and sync-conflict copies.
-        rel = folder.child_rel(name)
+        rel = folder.below + name
         if owned is not None and owned(rel):
             return False
         if directory:
@@ -6319,7 +6319,7 @@ def _build_identity_census(
         if _prune_identity_census_name(entry_name, at_kb_root=folder.top):
             return False
         # The store holds this path's pages; their files are projections it reads below.
-        if owned is not None and owned(folder.child_rel(entry_name)):
+        if owned is not None and owned(folder.below + entry_name):
             return False
         # Filter a file BEFORE the stat. The managed root also holds
         # SQLite's transient sidecars (`.embeddings.sqlite-shm`, `-wal`),

@@ -736,16 +736,15 @@ class WalkFolder(NamedTuple):
     """A folder that `walk_tree` lists, as an entry rule's name test sees it. The walk builds one per folder, so an
     entry that the name test or `skip` refuses costs no object."""
 
-    #: The folder's path as the walk spells it.
-    path: str
-    #: Its path below the anchor, with "/" between its parts; it starts with the walk's `prefix`.
-    rel: str
+    #: What each entry's `rel` starts with: the folder's path below the anchor and a "/", or nothing in an anchor
+    #: listed with no `prefix`. An entry's `rel` is `below + name`; a name test pays no call for it.
+    below: str
     #: Whether the folder is the walk's anchor.
     top: bool
 
-    def child_rel(self, name: str) -> str:
-        """The `rel` of the folder's entry `name`."""
-        return f"{self.rel}/{name}" if self.rel else name
+
+def _walk_folder(rel: str, top: bool) -> WalkFolder:
+    return WalkFolder(f"{rel}/" if rel else "", top)
 
 
 class WalkEntry(NamedTuple):
@@ -812,19 +811,6 @@ def walk_md_rule(reserved_paths) -> EntryRule:
     return EntryRule(_walk_md_name, walk_kind, reserved_test(reserved_paths))
 
 
-def _listed_folder(item: os.DirEntry) -> bool:
-    """`WalkEntry.folder` for a listed entry. The listing says it with no stat, except on a filesystem that leaves
-    an entry's type out of its listing.
-
-    A file that is a reparse point but no link, such as a cloud placeholder, is a file: a walk stats it only when
-    its name rule admits it, and a census refuses only a Markdown one, as before.
-    """
-    try:
-        return item.is_dir(follow_symlinks=False) or item.is_symlink()
-    except OSError:
-        return True
-
-
 def judge_entry(
     rule: EntryRule,
     entry: WalkEntry,
@@ -836,7 +822,7 @@ def judge_entry(
     `on_stat_error` hears of an entry that the walk could not stat; it returns to leave the entry out or raises to
     stop the walk.
     """
-    folder = WalkFolder(os.path.dirname(entry.path), entry.rel.rpartition("/")[0], entry.top)
+    folder = _walk_folder(entry.rel.rpartition("/")[0], entry.top)
     as_page = rule.name(folder, entry.name, False)
     as_folder = entry.folder and rule.name(folder, entry.name, True)
     if not (as_page or as_folder):
@@ -912,7 +898,8 @@ def walk_tree(
             return
         if sort_key is not None:
             items.sort(key=sort_key)
-        folder = WalkFolder(directory, base, top)
+        folder = _walk_folder(base, top)
+        below = folder.below
         for item in items:
             if checkpoint is not None:
                 checkpoint()
@@ -921,11 +908,17 @@ def walk_tree(
             # In store mode most listed entries are pages that `skip` drops, so `skip` hears a string, not a Path.
             if as_page and skip is not None and skip(item.path):
                 continue
-            listed_folder = _listed_folder(item)
+            # `WalkEntry.folder`, inline because a call per listed entry costs as much as the test. The listing says
+            # it with no stat, unless the filesystem leaves the entry's type out. A file that is a reparse point but
+            # no link, such as a cloud placeholder, is a file: it is statted only when the name rule admits it.
+            try:
+                listed_folder = item.is_dir(follow_symlinks=False) or item.is_symlink()
+            except OSError:
+                listed_folder = True
             as_folder = listed_folder and name_test(folder, name, True)
             if not (as_page or as_folder):
                 continue
-            entry = WalkEntry(item.path, name, f"{base}/{name}" if base else name, top, listed_folder)
+            entry = WalkEntry(item.path, name, below + name, top, listed_folder)
             kind, info = _judge_admitted(rule, folder, entry, as_page, as_folder, on_stat_error)
             if kind is not None:
                 yield entry, kind, info

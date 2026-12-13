@@ -39,7 +39,7 @@ A row without classes SHALL omit the report. A result SHALL NOT report a restric
 
 ### Requirement: Only the owner removes a class label under a class policy
 
-Under a policy that holds a class scope, only the unrestricted owner SHALL remove an own class from a stored page, a Records row or a collection's class floor. An owner connector whose deny list withholds a class from it is restricted, and the store SHALL treat it as any other caller. The write boundary SHALL compare the stored own classes with the proposed bytes and SHALL refuse a removal by any other caller, naming the class and the owner. With no class scope in the policy, any writer MAY remove a label.
+Under a class policy, only the unrestricted owner SHALL remove an own class from a stored page, a Records row or a collection's class floor; an owner connector whose deny list withholds a class counts as any other caller. The write boundary SHALL compare the stored own classes with the proposed bytes and SHALL refuse any other caller's removal, naming the class and the owner. With no class scope, any writer MAY remove a label.
 
 #### Scenario: A connector cannot declassify a page
 

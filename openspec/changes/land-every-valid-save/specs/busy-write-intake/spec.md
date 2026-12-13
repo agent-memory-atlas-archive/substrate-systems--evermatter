@@ -141,7 +141,7 @@ The save notice SHALL stop counting and naming a failed or kept save seven days 
 
 ### Requirement: The unsettled list leaves out what the notice retires
 
-A save or recall reply's `unsettled_writes` block SHALL leave out of its saves, counts and summary each failed or kept save that the save notice retires for the caller's registration, unless the login holds receipts under an older access identifier outside the scope index. When it leaves saves out beside ones it names, its summary SHALL end "Only failures of the last 7 days are listed here; older ones are in review." A block that leaves nothing out is unchanged.
+A save or recall reply's `unsettled_writes` block SHALL leave out of its saves, counts and summary each failed or kept save that the save notice retires for the caller's registration, unless the login holds receipts under an older access identifier outside the scope index. When it leaves saves out beside ones it names, its summary SHALL end "Older failed saves are left out of this list; they stay in review." A block that leaves nothing out is unchanged.
 
 #### Scenario: An old failure leaves the list
 

@@ -70,7 +70,7 @@ NAMED_LIMIT = 5
 #: A save whose outcome is unknown is never retired: it may be unsaved, and its line is how the person learns to check.
 RETIRE_SECONDS = 7 * 24 * 3600.0
 #: What a reply that leaves retired saves out of its own list of saves says about them.
-OLDER_IN_REVIEW = "Only failures of the last 7 days are listed here; older ones are in review."
+OLDER_IN_REVIEW = "Older failed saves are left out of this list; they stay in review."
 #: A read looks for names in this many scopes of the registration: the ones that hold its newest saves.
 _NAMED_SCOPES = 8
 #: A read ranks this many scopes of the registration, besides the caller's own, by their newest save; each costs up
@@ -706,8 +706,7 @@ def _aged(conn: sqlite3.Connection, holding: dict[str, set[str]], candidates: li
 
     cutoff = now - RETIRE_SECONDS
     # A store that no target-keyed failure has touched yet has no `later_save_at` column.
-    marked = conn.execute("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?",
-                          (write_intake_kept.LATER_COUNTS,)).fetchone() is not None
+    marked = write_intake._has_table(conn, write_intake_kept.LATER_COUNTS)
     # The limit applies before the unresolved filter, so the scan bounds every row it reads.
     aggregate = ("SELECT COUNT(*), COALESCE(SUM(failed_at < ?1 AND NOT unresolved), 0), "
                  "COALESCE(SUM(failed_at < ?1 AND NOT unresolved AND later), 0), "
@@ -773,8 +772,7 @@ def _named(conn: sqlite3.Connection, scope: str, *, failed: bool, kept: bool, in
                      f"AS {field}" for field, path in (("code", "code"), ("message", "message"),
                                                         ("remediation", "remediation"), ("held", "held.held_id")))
     # A store that no target-keyed failure has touched yet has no `later_save_at` column.
-    marked = conn.execute("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?",
-                          (write_intake_kept.LATER_COUNTS,)).fetchone() is not None
+    marked = write_intake._has_table(conn, write_intake_kept.LATER_COUNTS)
     columns = ("intake.id, intake.seq, intake.command, intake.state, intake.error_code, intake.told_at, "
                "intake.kept_custody AS holds_input, "
                + ("intake.later_save_at IS NOT NULL AS later, " if marked else "0 AS later, ")

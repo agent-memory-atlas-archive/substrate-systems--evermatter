@@ -355,8 +355,14 @@ and the checks of this section pass.
 
 If step 6 returns the server to `wireguard` and then stops at an agent, fix the
 cause that the run names, then run step 6 again for the whole fleet. If it keeps
-failing there, remove that agent: `remove-agent.yml` does not check the backend
-of the agent that it removes, only of the nodes that stay.
+failing there, read every node's backend with step 9 of
+[Switch the flannel backend](#switch-the-flannel-backend):
+
+- If every other node prints `wireguard`, remove that agent. `remove-agent.yml`
+  checks the backend only of the nodes that stay.
+- If another agent still prints `vxlan`, the removal refuses. Roll the backend
+  back, which converges the server first and so reconnects those agents. If the
+  rollback run stops at the same agent, remove that agent then.
 
 If the run cannot return the server to `wireguard`, roll the backend back.
 
@@ -498,8 +504,8 @@ that cellctl set for a new reason during the operation.
 Roll back in an operator window when the switch fails its checks. After the
 switch, roll back in two cases of
 [Check an agent's join after the switch](#check-an-agents-join-after-the-switch):
-a run cannot return a reverted server to WireGuard, or pod traffic between nodes
-still fails after you remove a newly joined agent.
+a run cannot return a reverted server and every later agent to WireGuard, or pod
+traffic between nodes still fails after you remove a newly joined agent.
 Open the rollback PR and get its review and CI before the switch window. The
 repository merges by squash only, so stack the PR on the switch PR's final
 head, as one commit: its diff is then the rollback alone. If the switch PR's

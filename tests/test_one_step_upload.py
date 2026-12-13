@@ -44,6 +44,7 @@ from evermatter import (
     held_uploads,
     public_tools,
     server_transfer,
+    source_imports,
     upload_handoff,
     upload_sessions,
     writer_lease,
@@ -82,16 +83,24 @@ def _status(upload_env, name):  # noqa: F811
 def _released_status(upload_env, name):  # noqa: F811
     """The status once a read releases its saved receipt.
 
-    A read that cannot prove the release within its read budget, as on a loaded host, withholds the receipt and names
-    no page; the record keeps the receipt whole, so a later read releases it. A receipt never released still fails.
+    A read withholds a saved receipt and its title when it cannot prove the release within its read budget or the
+    vault changes during the read. The record keeps the receipt whole, so a later read releases it. A receipt never
+    released still fails.
     """
-    for _ in range(100):
-        status = _status(upload_env, name)
-        receipt = status.get("receipt")
-        if status.get("state") != "saved" or not isinstance(receipt, dict) or "page" in receipt:
-            return status
-        time.sleep(0.1)
-    return status
+    # These tests check what a read releases, not how fast: a loaded host can exhaust the product's budget on every
+    # read, and then no number of rereads converges. The deadline keeps the wait inside the per-test timeout.
+    budget, source_imports._RECEIPT_READ_SECONDS = source_imports._RECEIPT_READ_SECONDS, 10.0
+    deadline = time.monotonic() + 10
+    try:
+        while True:
+            status = _status(upload_env, name)
+            receipt = status.get("receipt")
+            if (status.get("state") != "saved" or not isinstance(receipt, dict) or time.monotonic() > deadline
+                    or receipt != upload_handoff._withheld_receipt(receipt)):
+                return status
+            time.sleep(0.1)
+    finally:
+        source_imports._RECEIPT_READ_SECONDS = budget
 
 
 def _ticket(reply: dict) -> str:
@@ -498,7 +507,7 @@ def test_the_served_line_saves_a_small_file(
     assert sentence == first_line, output
     # The diagnostics line names what the agent cites next; the hash and size stay in the status read.
     named = json.loads(diagnostics.removeprefix("diagnostics: "))
-    status = _status(upload_env, reply["diagnostics"]["status"])
+    status = _released_status(upload_env, reply["diagnostics"]["status"])
     assert status["state"] == "saved"
     assert named["status"] == reply["diagnostics"]["status"] and named[cited] == status["receipt"][cited], named
     assert not {"hash", "size", "warnings"} & set(named) and status["receipt"]["hash"] not in output, output
@@ -983,7 +992,7 @@ def test_a_saved_parts_receipt_checks_current_disclosure_without_reading_the_ori
             else:
                 pytest.fail(f"The session did not finish: {get.text}")
             assert get.json()["outcome"] != "Saved the file."
-            saved = _status(upload_env, status_name)["receipt"]
+            saved = _released_status(upload_env, status_name)["receipt"]
             page = saved["page"] if lane == "source" else saved["sidecar_path"]
             original = saved["stored_path"]
             attribution = "page" if lane == "source" else "cite"
@@ -1196,7 +1205,7 @@ def test_a_refused_send_cannot_overwrite_the_status_of_its_successful_retry(
         monkeypatch.setattr(upload_sessions, "create", session_refused)
         refused = _open_session(upload_env, token, len(payload), payload=payload)
     assert refused.status_code != 201, refused.text
-    status = _status(upload_env, reply["diagnostics"]["status"])
+    status = _released_status(upload_env, reply["diagnostics"]["status"])
     assert status["state"] == "saved", status
     assert status["receipt"]["hash"] == hashlib.sha256(payload).hexdigest(), status
 
@@ -1218,7 +1227,7 @@ def test_a_committed_save_whose_reply_was_withheld_answers_saved_and_the_status_
 
     assert sent.status_code == 201, sent.text
     assert sent.json()["outcome"] == "Saved Held recording."
-    status = _status(upload_env, reply["diagnostics"]["status"])
+    status = _released_status(upload_env, reply["diagnostics"]["status"])
     assert status["state"] == "saved", status
     assert status["receipt"]["hash"] == hashlib.sha256(b"the withheld bytes").hexdigest(), status
 
@@ -1231,7 +1240,7 @@ def test_a_saved_upload_is_readable_when_arrival_cannot_publish_its_reply(
     reply = _save_source(upload_env, source_schema, upload={"path": "/data/recording.bin"})
     assert _send(upload_env, _ticket(reply), payload).status_code == 201
 
-    status = _status(upload_env, reply["diagnostics"]["status"])
+    status = _released_status(upload_env, reply["diagnostics"]["status"])
     assert status["state"] == "saved", status
     assert status["receipt"]["hash"] == hashlib.sha256(payload).hexdigest(), status
 
@@ -1330,7 +1339,7 @@ def test_an_uncertain_save_that_committed_nothing_reads_held_and_its_redeem_read
 
     redeemed = _save_source(upload_env, source_schema, files=[status["file"]])
     assert redeemed["files"][0]["outcome"] == "stored", redeemed
-    status = _status(upload_env, name)
+    status = _released_status(upload_env, name)
     assert status["state"] == "saved" and status["receipt"]["ref"] == redeemed["files"][0]["ref"], status
     # A saved status names no file and no step left to save it with.
     assert not {"next", "file", "kept_as"} & status.keys(), status
@@ -1583,7 +1592,7 @@ def test_an_over_cap_rerun_does_not_contradict_its_earlier_save(upload_env, monk
         "Not kept this time: the file is 65 bytes, over Evermatter's limit of 64 bytes.",
         upload_handoff._READ_STATUS,
     ]
-    status = _status(upload_env, reply["diagnostics"]["status"])
+    status = _released_status(upload_env, reply["diagnostics"]["status"])
     assert status["state"] == "saved", status
     assert (upload_env[0] / status["receipt"]["path"]).read_bytes() == original
 
@@ -1633,7 +1642,7 @@ def test_an_upgraded_sender_points_a_repeat_to_its_confirmed_save(upload_env, tm
     assert again != 0 and output.splitlines() == [
         REFUSED, "diagnostics: curl exit 0", upload_handoff._READ_STATUS], output
     # The status read that the line names settles the earlier attempt in the person's terms.
-    status = _status(upload_env, reply["diagnostics"]["status"])
+    status = _released_status(upload_env, reply["diagnostics"]["status"])
     assert status["state"] == "saved" and status["outcome"] == "Kept as Held recording.", status
     assert len(_stored(upload_env[0], payload)) == 1
 
@@ -1832,7 +1841,7 @@ def test_two_same_named_evidence_uploads_keep_both_files(upload_env):  # noqa: F
         reply = _save_evidence(upload_env, upload={"path": "/photos/image.jpg"})
         sent = _send(upload_env, _ticket(reply), payload, "image.jpg")
         assert sent.status_code == 201, sent.text
-        receipts.append(_status(upload_env, reply["diagnostics"]["status"])["receipt"])
+        receipts.append(_released_status(upload_env, reply["diagnostics"]["status"])["receipt"])
     first, second = receipts
     assert first["stored_path"].endswith("image.jpg"), first
     assert "image-" in Path(second["stored_path"]).name and second["stored_path"].endswith(".jpg"), second

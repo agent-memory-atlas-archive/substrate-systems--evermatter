@@ -504,6 +504,9 @@ def block_bytes(found: Mapping[str, Any]) -> int:
 
 # --------------------------------------------------------------------------- the refusal
 
+# The skills' `## Memory connectors` block states rules 1 to 3 for an agent; these texts and the refusal below
+# word them for the server's reader, and tests/test_serving_vault.py keeps their shared phrases in step.
+
 #: Rule 2: every failed-write message ends with it, so it arrives when it applies. A read-only refusal
 #: carries rule 1 instead, and a refusal whose change was saved carries none. The fix that the refusal
 #: names still runs here.

@@ -412,14 +412,21 @@ def test_every_workflow_carries_the_same_preamble() -> None:
     assert len(set(preambles.values())) == 1, preambles
 
 
-def test_every_workflow_carries_the_same_memory_connectors_block() -> None:
-    """The nine workflows repeat the multi-connector write rules, since a workflow read alone must still
-    obey them. No packager injects the block, so this keeps the copies in step: an edit must reach all."""
-    root = Path(__file__).resolve().parents[1] / "src" / "evermatter" / "_scaffold" / "_Schema" / "workflow-skills"
-    blocks = {}
-    for skill in sorted(root.glob("*/SKILL.md")):
-        body = skill.read_text(encoding="utf-8")
-        assert "\n## Memory connectors\n" in body, skill.parent.name
-        blocks[skill.parent.name] = body.split("\n## Memory connectors\n", 1)[1].split("\n## ", 1)[0].strip()
-    assert len(blocks) == 9
+SCHEMA_ROOT = Path(__file__).resolve().parents[1] / "src" / "evermatter" / "_scaffold" / "_Schema"
+
+
+def memory_connectors_block(skill: Path) -> str:
+    """The text of a skill's `## Memory connectors` section: the multi-connector write rules."""
+    body = skill.read_text(encoding="utf-8")
+    assert "\n## Memory connectors\n" in body, skill.parent.name
+    return body.split("\n## Memory connectors\n", 1)[1].split("\n## ", 1)[0].strip()
+
+
+def test_every_skill_carries_the_same_memory_connectors_block() -> None:
+    """The core skill and the nine workflows repeat the multi-connector write rules, since a workflow read alone
+    must still obey them. Skills cannot import and no packager injects the block, so this keeps the ten copies
+    in step: an edit must reach all. `test_serving_vault` keeps the server's own wording of the rules in step."""
+    skills = [SCHEMA_ROOT / "SKILL.md", *sorted((SCHEMA_ROOT / "workflow-skills").glob("*/SKILL.md"))]
+    blocks = {skill.parent.name: memory_connectors_block(skill) for skill in skills}
+    assert len(blocks) == 10
     assert len(set(blocks.values())) == 1, blocks

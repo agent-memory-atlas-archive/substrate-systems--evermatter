@@ -15,6 +15,7 @@ import time
 from pathlib import Path
 
 import pytest
+from test_package_skills import SCHEMA_ROOT, memory_connectors_block
 from test_write_intake import _Hold, _remember_kwargs, _send, _wait_for_state
 from test_write_intake import (
     _short_intake_wait as _short_intake_wait,  # noqa: F401 - the autouse fixture
@@ -118,6 +119,39 @@ def test_rule_2_ends_every_failed_write_message(code: str, committed: bool | Non
     )
 
     assert reply["error"]["message"].endswith(serving_vault.FAILED_WRITE_RULE) is carries
+
+
+#: The decision points that the skills' `## Memory connectors` block and each server carrier of the same rule both
+#: word verbatim. The server words each rule for its own reader (the refusal names the primary's vault id, the
+#: bootstrap rule stays compact for the core's byte ceiling), so a carrier cannot be the block's sentence itself.
+SHARED_RULE_PHRASES = {
+    "rule 1, the read-only refusal": (
+        "call once", "store.vault_id", "store.read_only is absent or false", "Never guess by name.",
+        "If none matches", "write nothing elsewhere",
+    ),
+    "rule 2, every other failed write": ("through another memory connector",),
+    "rule 3, the bootstrap core": (
+        "default connector first, even if", "read-only", "VAULT_READ_ONLY", "redirect", "store.vault_id values",
+    ),
+}
+
+
+def test_the_server_and_the_skills_state_the_same_routing_rules(monkeypatch) -> None:
+    """Defect this prevents: an edit to the skills' routing rules, or to the server's, reaches one side only, so an
+    agent with the skill and an agent with only the server's refusal and bootstrap route the same save differently."""
+    _read_only_with_primary(monkeypatch)
+    carriers = {
+        "rule 1, the read-only refusal": serving_vault.refusal(None).message,
+        "rule 2, every other failed write": serving_vault.FAILED_WRITE_RULE,
+        "rule 3, the bootstrap core": serving_vault.WRITABLE_SERVERS_RULE,
+    }
+    # The block marks names as code; the server's plain text does not.
+    block = " ".join(memory_connectors_block(SCHEMA_ROOT / "SKILL.md").replace("`", "").split())
+
+    for rule, phrases in SHARED_RULE_PHRASES.items():
+        for phrase in phrases:
+            assert phrase in block, f"the skills' block no longer says {phrase!r}; reword {rule} with it"
+            assert phrase in carriers[rule], f"{rule} no longer says {phrase!r}; reword the skills' block with it"
 
 
 def test_without_a_valid_primary_the_refusal_says_to_tell_the_person(vault: Path, monkeypatch, caplog) -> None:

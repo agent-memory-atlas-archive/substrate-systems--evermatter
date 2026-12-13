@@ -288,6 +288,39 @@ def test_a_link_whose_issuer_lost_access_is_refused(vault, monkeypatch, tmp_path
 
 
 @codecs
+def test_access_withdrawn_during_the_last_session_check_sends_no_audio(vault, monkeypatch, tmp_path) -> None:
+    """Defect: the fetch checking release, then awaiting the session check, then sending, so a release withdrawn
+    during that await still gets the audio."""
+    from test_governance_egress import _external, _reset_governance_caches, write_rule, write_scope
+
+    from evermatter import auth_sessions
+
+    client = _served(vault, monkeypatch)
+    path = _upload(client, tmp_path)
+    write_scope(vault, paths=path.removeprefix("Knowledge Base/"))
+    write_rule(vault, ceiling=6)
+    _reset_governance_caches()
+    with request_scope(_external()):
+        url = commands.op_read_media(vault, media="audio", path=path).structured_content["excerpt"]["url"]
+    checks = []
+    actual = auth_sessions.origin_session_active
+
+    async def withdrawn_on_the_last_check(who):
+        checks.append(who)
+        if len(checks) == 2:  # the check after the range decoded
+            write_rule(vault, ceiling=5)
+            _reset_governance_caches()
+        return await actual(who)
+
+    monkeypatch.setattr(auth_sessions, "origin_session_active", withdrawn_on_the_last_check)
+
+    fetched = client.get(url)
+
+    assert len(checks) >= 2
+    assert fetched.status_code == 404 and fetched.json()["code"] == "ORIGINAL_UNAVAILABLE"
+
+
+@codecs
 def test_a_link_whose_issuer_lost_access_starts_no_restore_of_an_evicted_recording(vault, selected_store, monkeypatch,
                                                                                   tmp_path) -> None:
     """Defect: a link whose holder lost access still setting a restore of the evicted original going."""

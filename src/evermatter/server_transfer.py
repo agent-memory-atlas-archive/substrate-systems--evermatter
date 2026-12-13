@@ -1227,7 +1227,8 @@ _RESTORING_RETRY_SECONDS = 30
 def _encode_excerpt(held: reserved_paths.GenericFileCopy, start: float, end: float, deadline: float) -> bytes:
     from . import audio_read
 
-    decoded = audio_read.decode_range(_HeldReader(held), start, end, deadline=deadline, path=held.relative_path)
+    # No path in the reasons: a link holder learns no vault path from a failed decode, as from a whole-file link.
+    decoded = audio_read.decode_range(_HeldReader(held), start, end, deadline=deadline)
     return audio_read.encode_flac(decoded, deadline=deadline)
 
 
@@ -1268,11 +1269,13 @@ async def _send_excerpt(vault_root: Path, capability: str, found: tuple, scope, 
         ) as (held, _, proofs):
             body = await run_in_threadpool(_encode_excerpt, held, start, end, deadline)
             # Authority is live: the grant can expire, the session end or the release change while the range decodes.
+            # The session check awaits, so it runs first: nothing may await between the last release and grant
+            # checks and the send, or a release withdrawn meanwhile would still be served.
+            if not await auth_sessions.origin_session_active(who):
+                raise artifact_recovery.RecoveryUnavailable
             await run_in_threadpool(artifact_recovery.require_current, vault_root, held, who, byte_proofs=proofs,
                                     additional_release=frames)
             artifact_recovery.excerpt_claim(vault_root, capability)
-            if not await auth_sessions.origin_session_active(who):
-                raise artifact_recovery.RecoveryUnavailable
     except media_restore.MediaRestoring as restoring:
         estimate = restoring.estimate_seconds
         response = refusal(503, {
@@ -1301,7 +1304,8 @@ async def _send_excerpt(vault_root: Path, capability: str, found: tuple, scope, 
     else:
         name = artifact_recovery.excerpt_file_name(descriptor["file_name"], start, end)
         response = Response(body, media_type="audio/flac", headers={
-            **_RECOVERY_HEADERS, "content-disposition": "attachment; filename*=utf-8''" + quote(name, safe="")})
+            # Inline: a phone or browser plays the server-encoded FLAC instead of only saving it.
+            **_RECOVERY_HEADERS, "content-disposition": "inline; filename*=utf-8''" + quote(name, safe="")})
     await response(scope, receive, send)
 
 

@@ -1757,6 +1757,42 @@ def test_a_create_on_a_small_store_finishes_in_its_request(service):
     assert append(root, DAILY, "Daily row")["outcome"] == "committed"
 
 
+@pytest.mark.parametrize("turn", [1, 2], ids=["before its commit", "after its commit"])
+def test_a_create_waits_for_a_read_that_borrows_the_store(service, monkeypatch, turn):
+    """Defect: a create retired the store's writer without waiting, so a read that borrowed the store at that
+    instant refused it as busy, and steady reads kept it from ever committing."""
+    manager, original, retires = service.manager, admission._ProducerSession.runtime, []
+
+    def runtime_beside_a_read(self, *, retire=True, **kwargs):
+        retires.extend([None] if retire else [])
+        if not retire or len(retires) != turn:
+            return original(self, retire=retire, **kwargs)
+        borrowed, leave = threading.Event(), threading.Event()
+
+        def read():
+            with manager._collection_store_checkout():
+                borrowed.set()
+                leave.wait(10)
+
+        reader = threading.Thread(target=read)
+        reader.start()
+        assert borrowed.wait(5)
+        # The read is out when the create retires the writer, and returns while the create may still wait.
+        threading.Timer(0.2, leave.set).start()
+        try:
+            return original(self, retire=retire, **kwargs)
+        finally:
+            leave.set()
+            reader.join(10)
+
+    monkeypatch.setattr(admission._ProducerSession, "runtime", runtime_beside_a_read)
+
+    created = create_daily(service.root)
+
+    assert len(retires) >= turn
+    assert operational(created)["status"] == "committed"
+
+
 def test_a_late_attempt_is_skipped(service, monkeypatch):
     """Defect: a create request that had already held the vault boundary for the whole mutation timeout began
     a publication attempt anyway, so every write of the vault waited longer still."""

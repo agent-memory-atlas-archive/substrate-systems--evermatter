@@ -106,13 +106,20 @@ A later process SHALL honour a mismatch record: neither a passing probe nor a wh
 
 ### Requirement: A served read has today's freshness and every other read walks
 
-A corpus read SHALL serve from the listing cache only when the probe passed on the vault's own device in its process and a whole comparison that found no mismatch completed within the last reconcile interval. Every other corpus read SHALL list every owned folder as today. A read that lists as today and reaches every owned folder SHALL count as a whole comparison.
+A corpus read SHALL serve from the listing cache only when the probe passed on the vault's own device in its process and a whole comparison that found no mismatch completed within the last reconcile interval. Even then it SHALL serve a folder only when the device in that folder's key equals the probed device, and SHALL list any other folder. Every other corpus read SHALL list every owned folder as today. A read that lists as today and reaches every owned folder SHALL count as a whole comparison.
 
 #### Scenario: A vault on a network or FUSE mount never serves
 
 - **WHEN** the vault's machine-local state folder lies on another volume, and a change made on another machine adds an entry to an owned folder without moving its times
 - **THEN** every corpus read lists every owned folder as today
 - **AND** the next corpus read returns the new entry
+
+#### Scenario: A folder on another mounted filesystem is listed on every read
+
+- **WHEN** the cache is `on` and an owned folder is the mount point of another filesystem whose device differs from the probed device
+- **AND** a change on that filesystem adds an entry without moving the folder's times
+- **THEN** the next corpus read lists that folder and returns the new entry
+- **AND** the read serves the other owned folders from the cache
 
 #### Scenario: The first read after an idle gap walks
 

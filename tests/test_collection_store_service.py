@@ -1282,6 +1282,35 @@ def test_a_served_create_that_misses_its_publication_deadline_recovers_without_a
     service.stop()  # the handoff publishes; a pending create would refuse it as FLUSH_PENDING
 
 
+def test_a_create_that_is_not_routine_answers_committed_when_its_publication_must_retry(
+        service, monkeypatch, quick_retry):
+    """Defect: a create that is not routine and whose publication must retry raised after its commit, so its
+    caller heard an uncertain outcome for a saved collection and the store thread never set the back-off."""
+    root = service.root
+    monkeypatch.setattr(capability, "RELEASED", ON)
+    with monkeypatch.context() as fault:
+        fault.setattr(authority, "routine_create", lambda intent: False)
+        fault.setattr(admission, "_publish_current_epoch", lambda *args, **kwargs: replica.PublicationResult(
+            "retry_pending", reason="publication interrupted", stopped=True))
+        created = call(root, "record_memory", action="create", manifest_path=DAILY_PATH, manifest_text=DAILY_TEXT,
+                       why="summary", idempotency_key="daily-create", response_detail="full")
+        assert operational(created)["status"] == "committed"
+        assert created["warnings"][0].startswith("collection_publication_pending")
+        refused(lambda: call(root, "record_memory", action="append", collection=DAILY,
+                             item={"title": "Daily row"}, why="summary write"), "COLLECTION_STORE_BUSY")
+
+    def written():
+        try:
+            return call(root, "record_memory", action="append", collection=DAILY, item={"title": "Daily row"},
+                        why="summary write")["outcome"] == "committed"
+        except (OpError, CollectionStoreError) as error:
+            assert error.code == "COLLECTION_STORE_BUSY", error
+            return False
+
+    _until(written, seconds=30)  # once the fault is gone, the store thread finishes the create
+    assert titles(root, DAILY) == ["Daily row"]
+
+
 def test_a_served_create_refuses_before_it_writes_while_kept_entries_hold_publication(service, monkeypatch):
     """Defect: a create commits its intent although the held publication can never carry it, and that intent
     then turns every read and save of the vault into a busy refusal until the owner deletes the entries."""

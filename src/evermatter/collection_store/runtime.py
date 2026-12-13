@@ -1723,7 +1723,7 @@ def served_create(vault_root, arguments, facade_profile=None):
     """
     from .. import mutation_terminal, writer_lease
     from .. import structured_collections as collections
-    from . import admission, capability
+    from . import admission, authority, capability
 
     root = Path(vault_root).resolve()
     if not summary_create(root, arguments):
@@ -1780,9 +1780,15 @@ def served_create(vault_root, arguments, facade_profile=None):
                     "service can finish its publication only once the owner deletes those leftover staging "
                     f"entries; until then reads go on and collection writes refuse as {replica.HELD_CODE}")
             elif result.get("publication") == "retry_pending":
+                # The tick keys its back-off on the intent it reads from the head, so read it the same way. This
+                # runs after the commit, so a server without a runtime answers too; its tick then has nothing to hold.
+                intent = None
+                if server.runtime is not None:
+                    with connection.head_reader(server.runtime.path, server.runtime.reader_pool()) as reader:
+                        intent = authority.pending_create(reader)
                 warning = (
                     f"collection_publication_pending ({reason}): the collection is created and the service "
-                    f"retries its publication in {server.create_failed():g} s; until then reads go on and "
+                    f"retries its publication in {server.create_failed(intent):g} s; until then reads go on and "
                     "collection writes refuse as COLLECTION_STORE_BUSY")
             else:
                 warning = (

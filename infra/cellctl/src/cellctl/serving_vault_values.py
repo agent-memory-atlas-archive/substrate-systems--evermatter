@@ -16,8 +16,9 @@ from keycustodian.cells import CELL_ID_RE
 
 LABEL_MAX_CHARACTERS = 40
 ADDRESS_MAX_BYTES = 200
-#: Characters that end a line or control a terminal; a label is one printable line.
-_LINE_BREAKING_CATEGORIES = frozenset({"Cc", "Zl", "Zp"})
+#: Characters that end a line, control a terminal, or change how text shows without showing (bidi controls,
+#: zero-width): a label is one printable line, so it cannot display as another vault's name.
+_UNPRINTABLE_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
 
 
 def label_ok(value: object) -> bool:
@@ -25,7 +26,7 @@ def label_ok(value: object) -> bool:
         return False
     label = value.strip()
     return 1 <= len(label) <= LABEL_MAX_CHARACTERS and not any(
-        unicodedata.category(character) in _LINE_BREAKING_CATEGORIES for character in label)
+        unicodedata.category(character) in _UNPRINTABLE_CATEGORIES for character in label)
 
 
 def address_ok(value: object) -> bool:

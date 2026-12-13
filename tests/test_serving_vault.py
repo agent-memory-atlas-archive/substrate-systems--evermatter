@@ -613,6 +613,18 @@ def test_an_invalid_label_is_left_out_and_the_vault_still_serves(vault: Path, mo
     assert "label" not in reply["store"]
 
 
+@pytest.mark.parametrize("raw", ["\u202eseton emoH", "Home\u200bnotes"], ids=["bidi-override", "zero-width-space"])
+def test_a_label_with_an_invisible_format_character_is_ignored_with_a_warning(monkeypatch, caplog, raw: str) -> None:
+    """Defect this prevents: a label that displays as another vault's name, so a person or an agent reads one vault
+    as the other and confirms a save in the wrong place."""
+    monkeypatch.setenv("EVERMATTER_VAULT_LABEL", raw)
+
+    with caplog.at_level(logging.WARNING, logger="evermatter.serving_vault"):
+        assert serving_vault.label() is None
+
+    assert "EVERMATTER_VAULT_LABEL is not one line" in caplog.text
+
+
 def test_the_vault_id_appears_once_the_store_exists_and_is_never_invented(vault: Path, monkeypatch) -> None:
     """A guessed id would let rule 1 send a write to the wrong vault."""
     from evermatter.collection_store import connection
@@ -669,6 +681,7 @@ def test_a_write_summary_names_the_vault_by_its_label(vault: Path, monkeypatch) 
 
 @pytest.mark.parametrize("value", [
     "Home notes", "", " ", "x" * 40, "x" * 41, "two\nlines", "tab\tinside", " ", "\U0001F5C2" * 40,
+    "\u202eseton emoH", "Home\u200bnotes",
     "https://memory.example.org/mcp", "http://localhost:8765/mcp", "ftp://example.org", "memory.example.org/mcp",
     "https://example.org/a b", 'https://example.org/"', "https://" + "a" * 200,
     PRIMARY_ID, PRIMARY_ID.upper(), "abcdefghijklmnop", "ABCDEFGHIJKLMNOP", "not-an-id",

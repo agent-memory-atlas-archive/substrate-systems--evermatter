@@ -69,7 +69,7 @@ On Cloud, `vault_id` SHALL be the cell id. On a personal or hosted install, it S
 
 ### Requirement: The label comes from operator configuration only
 
-Every deployment kind SHALL read the label from the `EVERMATTER_VAULT_LABEL` setting. A valid label SHALL be one line of 1 to 40 characters with no control character. No MCP call, `memory_settings` key, request header or vault file SHALL set the label. The service SHALL omit an invalid label, start, and log one warning that names the setting.
+Every deployment kind SHALL read the label from the `EVERMATTER_VAULT_LABEL` setting. A valid label SHALL be one line of 1 to 40 characters with no control character and no format character, such as a bidirectional control or a zero-width character. No MCP call, `memory_settings` key, request header or vault file SHALL set the label. The service SHALL omit an invalid label, start, and log one warning that names the setting.
 
 #### Scenario: An operator labels a vault
 
@@ -79,6 +79,11 @@ Every deployment kind SHALL read the label from the `EVERMATTER_VAULT_LABEL` set
 #### Scenario: An invalid label does not stop the service
 
 - **WHEN** the operator sets a 60-character label
+- **THEN** the service starts, the results carry no `store.label`, and the log names `EVERMATTER_VAULT_LABEL`
+
+#### Scenario: A label cannot hide a character
+
+- **WHEN** the operator sets a label that holds a right-to-left override or a zero-width space
 - **THEN** the service starts, the results carry no `store.label`, and the log names `EVERMATTER_VAULT_LABEL`
 
 #### Scenario: An agent cannot set the label

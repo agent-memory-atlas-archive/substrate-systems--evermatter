@@ -52,8 +52,9 @@ BLOCK_MAX_BYTES = 400
 #: A boolean setting's spellings: a closed protocol set, not a reading of free text.
 _ON = frozenset({"1", "true", "yes", "on"})  # nosemgrep: ep-word-set -- a boolean setting's fixed spellings.
 _OFF = frozenset({"0", "false", "no", "off", ""})  # nosemgrep: ep-word-set -- a boolean setting's fixed spellings.
-#: Characters that end a line or control a terminal; a label is one printable line.
-_LINE_BREAKING_CATEGORIES = frozenset({"Cc", "Zl", "Zp"})  # nosemgrep: ep-word-set -- Unicode category codes.
+#: Characters that end a line, control a terminal, or change how text shows without showing (bidi controls,
+#: zero-width): a label is one printable line, so it cannot display as another vault's name.
+_UNPRINTABLE_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})  # nosemgrep: ep-word-set -- Unicode category codes.
 _ADDRESS_SCHEMES = frozenset({"http", "https"})  # nosemgrep: ep-word-set -- the URL schemes an MCP address uses.
 #: The address rule refuses every character that JSON escapes, so the size bound holds for every valid address.
 _ADDRESS_REFUSED = frozenset('"\\')
@@ -79,13 +80,13 @@ def _warn_once(setting: str, raw: str, message: str) -> None:
 
 
 def valid_label(raw: str | None) -> str | None:
-    """The label when `raw` is one line of 1 to 40 characters with no control character, else None."""
+    """The label when `raw` is one line of 1 to 40 characters with no control or format character, else None."""
     if raw is None:
         return None
     label = raw.strip()
     if not 1 <= len(label) <= LABEL_MAX_CHARACTERS:
         return None
-    if any(unicodedata.category(character) in _LINE_BREAKING_CATEGORIES for character in label):
+    if any(unicodedata.category(character) in _UNPRINTABLE_CATEGORIES for character in label):
         return None
     return label
 
@@ -213,7 +214,7 @@ def label(vault_root: Path | str | None = None) -> str | None:
         return None
     found = valid_label(raw)
     if found is None:
-        _warn_once(LABEL_ENV, raw, f"{LABEL_ENV} is not one line of 1 to {LABEL_MAX_CHARACTERS} characters; it is ignored")
+        _warn_once(LABEL_ENV, raw, f"{LABEL_ENV} is not one line of 1 to {LABEL_MAX_CHARACTERS} printable characters; it is ignored")
     return found
 
 

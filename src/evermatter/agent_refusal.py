@@ -456,11 +456,9 @@ def reply(
         body["retry"] = retry
     if candidates := _candidates(refusal) or list(relations):
         body["candidates"] = candidates[:MAX_CANDIDATES]
-    if code in serving_vault.READ_ONLY_CODES:
-        # Rule 1 of the read-only refusal needs both: the vault that takes writes, and the kept call to send there.
-        for name in ("primary", "call"):
-            if isinstance(value := refusal.get(name), Mapping):
-                body[name] = dict(value)
+    if code in serving_vault.READ_ONLY_CODES and isinstance(primary := refusal.get("primary"), Mapping):
+        # Rule 1 of the read-only refusal needs the vault that takes writes; the agent resends its own call.
+        body["primary"] = dict(primary)
     result: dict[str, Any] = {"error": body}
     if full:
         result["diagnostics"] = dict(envelope)

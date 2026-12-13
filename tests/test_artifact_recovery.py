@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import os
 import tempfile
@@ -94,6 +95,8 @@ def test_browser_recovers_preserved_original_after_external_removal(vault, monke
     downloaded = client.get(url)
     assert downloaded.status_code == 200, downloaded.text
     assert downloaded.content == original
+    # A client checks what it received against the original's recorded SHA-256 (RFC 9530).
+    assert downloaded.headers["repr-digest"] == f"sha-256=:{base64.b64encode(hashlib.sha256(original).digest()).decode()}:"
     assert "attachment;" in downloaded.headers["content-disposition"]
     assert downloaded.headers["cache-control"] == "no-store"
     assert downloaded.headers["referrer-policy"] == "no-referrer"

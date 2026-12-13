@@ -108,6 +108,13 @@ def test_stance_whole_lines_and_withheld_prose_do_not_count(stance_vault):
         ({"map": {}, "turn_slice": {"state": "ready", "items": [{"match": "related"}]}}, None),
         ({"map": {}, "turn_slice": {"state": "ready", "items": [{"match": "partial"}]},
           "task_context": {"candidates": [{"title": "Broader lead", "ref": "broad.md"}]}}, "task_then_search"),
+        # A title the turn names is a named page.
+        ({"map": {}, "turn_slice": {"state": "ready", "items": [{"match": "named"}]}}, "slice_read"),
+        # A slice that was never checked claims nothing: beside task leads, the plain task read.
+        ({"map": {}, "turn_slice": {"state": "skipped", "items": []},
+          "task_context": {"candidates": [{"ref": "broad.md"}]}}, "task_read"),
+        ({"map": {}, "turn_slice": {"state": "unavailable", "items": []},
+          "task_context": {"candidates": [{"ref": "broad.md"}]}}, "task_read"),
     ],
 )
 def test_moves_follow_protocol_states(packet, state):

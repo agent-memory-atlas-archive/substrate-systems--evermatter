@@ -261,17 +261,19 @@ def state(packet: Mapping[str, Any], *, search: bool = False, trigger: str | Non
         return "skill_check"
     # The slice holds the pages the turn names; task leads are broader matches, so the slice is read first, and an
     # empty slice keeps its search route even when task leads exist.
-    from .context_views import ACTIVATED_MATCHES
+    from .context_views import NAMING_MATCHES
 
     turn_slice = packet.get("turn_slice")
     named = isinstance(turn_slice, Mapping) and any(
-        isinstance(item, Mapping) and item.get("match") in ACTIVATED_MATCHES for item in turn_slice.get("items") or ()
+        isinstance(item, Mapping) and item.get("match") in NAMING_MATCHES for item in turn_slice.get("items") or ()
     )
     if named:
         return "slice_read"
     if task.get("candidates") or (task.get("methods") or {}).get("items"):
-        # A maps slice that activated nothing (empty, or only unchecked leads) named no page.
-        return "task_then_search" if isinstance(turn_slice, Mapping) else "task_read"
+        # A maps slice that was checked and named nothing (empty, or only unchecked leads) keeps the search route; a
+        # slice that was skipped or unavailable was never checked, so it claims nothing.
+        checked = isinstance(turn_slice, Mapping) and turn_slice.get("state") in ("empty", "ready")
+        return "task_then_search" if checked else "task_read"
     if (turn_slice or {}).get("state") == "empty":
         return "slice_empty"
     if "map" not in packet and (packet.get("abstention") or {}).get("reason") == "unresolved" and packet.get("related"):

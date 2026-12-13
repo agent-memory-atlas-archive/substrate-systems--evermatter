@@ -4,7 +4,7 @@
     {
       "id": "brother-chess-recheck-reads-the-brother-not-the-users-own-chess",
       "about": "the user asks about their brother by relation, not by name. The vault holds the brother's page (borderline assessment, recheck date, a promised checklist) beside the user's own chess notes, which are broader, off-subject leads. The correct answer reads the brother's page and gives the recheck date, the three-point gap and the checklist the user owes him.",
-      "embeddings": true,
+      "embeddings": false,
       "seed_dir": [
         "skills-only-base",
         "skills-only-household"

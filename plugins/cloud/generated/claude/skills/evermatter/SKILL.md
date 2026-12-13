@@ -2,7 +2,7 @@
 name: evermatter
 description: 'The user''s long-term memory (Evermatter). Use it when a turn touches the user''s own life or work: people they know, health, home, equipment, purchases, accounts, money, travel, plans, projects and past decisions, even mid-chat or in general terms. Before you recommend, ask the user for a fact, or write about one of these, load memory tools and call recall_context with the user''s request (or search_memory for a named thing); never write "unknown" for what memory may hold. Recall too before drafting anything the user will send as themselves, even a one-line text (a message, reply, email or post in their name, any language): their voice and the people involved live in memory. The engagement level a tool reports wins: at off, search memory only when asked. Also for KB, vault, Obsidian or notes (save, log, compile, "interesting, save it", "what did I conclude"), capture as allowed. A general question about nothing of the user''s own needs no recall; a job, purchase or booking under way for them is their own case.'
 metadata:
-  skill_contract: 2155eed15135bd25970e07b68d4a8841cd3213f13aeb38ab555375556bf1ee3e
+  skill_contract: 2056a3955d49b5d520214d75cd1ee32a6dd813e80762cc27f52e9bc9adeec6ad
   version: "0.32.0"
 ---
 
@@ -150,16 +150,15 @@ a write landed in a store other than the one `user_summary` names.
 
 When more than one memory connector is attached, follow three more rules:
 
-1. A `VAULT_READ_ONLY` refusal with `error.primary` names the vault that takes writes now.
-   Send the refused call once, only through the connector whose results show that `vault_id`
-   as `store.vault_id` and do not show `store.read_only: true`. If no connector shows that id,
-   tell the user and write nothing elsewhere. For this refusal only, this rule comes before
-   "write nothing elsewhere".
+1. When the user names no destination, send the write to the default connector first,
+   even if it is read-only. Only a `VAULT_READ_ONLY` refusal with `error.primary` can redirect it.
+   Check `read_instructions` on candidate connectors. Send the refused call once, only where
+   `store.vault_id` matches `error.primary.vault_id` and `store.read_only` is absent or false.
+   Never guess by name. If none matches, tell the user and write nothing elsewhere.
 2. Report every other failed write, a failure at the primary included. Never send that
    content through another memory connector.
-3. When the writable connectors that could hold an item show two or more `store.vault_id`
-   values and the user has not said which, ask which one before the first write. A connector
-   whose results show `store.read_only: true` is not writable.
+3. Without a choice or default, check each connector's `store`. If writable connectors
+   show different `store.vault_id` values, ask which one to use before the first write.
 
 `recall_context` also returns `task_context`: source-bound leads and reusable methods.
 Read a lead before treating it as a fact or an ongoing commitment.

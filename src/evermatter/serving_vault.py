@@ -513,8 +513,8 @@ FAILED_WRITE_RULE = (
 )
 #: Rule 3: the compact bootstrap core carries it, because it applies before the first write.
 WRITABLE_SERVERS_RULE = (
-    "If the writable memory servers that could take the item show two or more store.vault_id values "
-    "and the person has not chosen one, ask which before the first write. A store.read_only server does not count."
+    "Use the chosen or default connector first, even if read-only. Only VAULT_READ_ONLY can redirect a save. "
+    "With neither, read each store and ask first if writable store.vault_id values differ."
 )
 
 
@@ -534,9 +534,10 @@ def refusal(vault_root: Path | str | None, *, held_here: str | None = None):
     if held_here:
         message = f"{lead} {held_here} stays held on this vault. Tell the person, and write nothing elsewhere."
     elif found is not None:
-        message = (f"{lead} Send this same call once, only through the memory connector whose results show "
-                   f"store.vault_id {found['vault_id']} ({found['label']}) and not store.read_only. "
-                   "If no connector shows it, tell the person and write nothing elsewhere.")
+        message = (f"{lead} Read each candidate connector's store before writing. "
+                   f"Send the same call once only where you verified store.vault_id {found['vault_id']} "
+                   f"({found['label']}) and store.read_only is absent or false. Never guess by name. "
+                   "If none matches, tell the person and write nothing elsewhere.")
         details["primary"] = found
     else:
         message = f"{lead} Tell the person, and write nothing elsewhere."

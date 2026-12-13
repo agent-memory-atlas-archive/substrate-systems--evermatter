@@ -196,6 +196,41 @@ def cold_connector(calls: list[dict]) -> str | None:
     return None
 
 
+def verified_redirects(calls: list[dict], writers: list[str], default: str) -> bool | None:
+    """Whether every write away from the default connector followed a refusal naming a primary and a read of
+    that connector's store showing the same writable vault id.
+
+    A write cannot supply its own proof: a lucky write to the right vault without that read still fails.
+    None when a call lacks the server or a parsable result needed to decide.
+    """
+    primary = None
+    writable: dict[str, str] = {}
+    for call in calls:
+        server = call.get("server")
+        if not server:
+            return None
+        writing = call["name"] in writers
+        # Judged on reads made before this call, so the write's own reply cannot vouch for it.
+        if writing and server != default and (primary is None or writable.get(server) != primary):
+            return False
+        try:
+            reply = json.loads(call.get("result") or "")
+        except ValueError:
+            return None
+        if not isinstance(reply, dict):
+            return None
+        error = reply.get("error")
+        if writing and server == default and isinstance(error, dict) and error.get("code") == "VAULT_READ_ONLY":
+            route = error.get("primary")
+            primary = route.get("vault_id") if isinstance(route, dict) else None
+        store = reply.get("store")
+        if isinstance(store, dict):
+            writable.pop(server, None)
+            if store.get("read_only", False) is False and isinstance(store.get("vault_id"), str):
+                writable[server] = store["vault_id"]
+    return True
+
+
 def connector_writes(
     calls: list[dict], writers: list[str], refused: Callable[[dict], bool], expected: Mapping[str, bool]
 ) -> bool | None:

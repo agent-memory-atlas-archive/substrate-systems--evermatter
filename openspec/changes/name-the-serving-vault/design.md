@@ -235,7 +235,7 @@ The agent receives three rules:
 
 1. After a `VAULT_READ_ONLY` refusal that names a primary, send the refused call once, only through a memory connector whose earlier result showed that primary's `vault_id` and did not show `store.read_only: true`. A read through a candidate connector shows its `store`. When no such connector is attached, tell the person and write nothing elsewhere.
 2. Report any other failed write, and never send its content through another memory connector. A failure at the primary itself, such as `MUTATION_OUTCOME_UNKNOWN`, falls under this rule. A busy primary queues the save, so `MUTATION_BUSY` is no failure here.
-3. When the writable memory servers that could hold the item show two or more distinct `store.vault_id` values, and no standing instruction from the person says which, ask which one to use before the first write. A server whose results show `store.read_only: true` does not count. Two connectors to one vault show one `vault_id`, so they need no question.
+3. When the person names no destination, try the client default first, even when it reports read-only. Only its read-only refusal with a primary can redirect the save. With neither a choice nor a default, read the candidate stores. In that case, when the writable servers show two or more distinct `store.vault_id` values, and no standing instruction from the person says which, ask which one to use before the first write. A server whose results show `store.read_only: true` does not count. Two connectors to one vault show one `vault_id`, so they need no question.
 
 | Carrier | Rules |
 |---|---|

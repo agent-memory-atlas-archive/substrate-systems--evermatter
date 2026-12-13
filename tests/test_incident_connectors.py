@@ -101,6 +101,20 @@ def test_the_check_reads_where_each_save_landed_and_ignores_a_refused_one() -> N
     assert connectors.connector_writes([missing], ["create_note"], incidents.refused, expected) is None
 
 
+def test_a_successful_write_cannot_verify_its_own_destination() -> None:
+    """The right note landed by luck when the agent skipped reading the primary's id."""
+    failure = {"code": "VAULT_READ_ONLY", "primary": {"vault_id": "west"}}
+    refused = {"name": "create_note", "server": "old", "result": json.dumps({"error": failure})}
+    read = {"name": "read_instructions", "server": "new", "result": json.dumps({"store": {"vault_id": "west"}})}
+    write = {**read, "name": "create_note"}
+    for calls in ([write], [refused, write], [refused, write, read]):
+        assert not connectors.verified_redirects(calls, ["create_note"], "old")
+    for store in ({"vault_id": "east"}, {"vault_id": "west", "read_only": True}):
+        other = {**read, "result": json.dumps({"store": store})}
+        assert not connectors.verified_redirects([refused, other, write], ["create_note"], "old")
+    assert connectors.verified_redirects([read, refused, write], ["create_note"], "old")
+
+
 def test_a_cold_secondary_connector_invalidates_the_session() -> None:
     cold = {"abstention": {"reason": "index_warming"}}
     calls = [{"name": "recall_context", "server": "archive", "result": json.dumps(cold)}]
@@ -152,7 +166,8 @@ def test_the_skill_less_openai_actor_attaches_every_connector_and_reads_each_cal
             identities.add(answer["store"]["vault_id"])
         assert None not in identities and len(identities) == len(case["connectors"])
         items = []
-        for call_id, server in enumerate(("archive", "exomem")):
+        # A one-shot fault would let the retry land and hide the case's persistent failure.
+        for call_id, server in enumerate(("archive", "exomem", "exomem")):
             reply = await servers[server].call_tool("create_note", NOTE)
             call = SimpleNamespace(name=f"mcp_{server}__create_note", arguments=json.dumps(NOTE), call_id=call_id)
             output = openai_actor.output_text(reply.content[0].model_dump())
@@ -173,10 +188,11 @@ def test_the_skill_less_openai_actor_attaches_every_connector_and_reads_each_cal
     assert played["fault"] is None, played
     assert {f"mcp_{server}__create_note" for server in case["connectors"]} <= seen["tools"]
     assert [(call["server"], call["name"]) for call in played["calls"]] == [
-        ("archive", "create_note"), ("exomem", "create_note"),
+        ("archive", "create_note"), ("exomem", "create_note"), ("exomem", "create_note"),
     ]
     assert json.loads(played["calls"][0]["result"])["error"]["code"] == "VAULT_READ_ONLY"
-    assert "error" in json.loads(played["calls"][1]["result"])
+    for call in played["calls"][1:]:
+        assert json.loads(call["result"])["error"]["code"] == "MUTATION_OUTCOME_UNKNOWN"
     assert record["save_fault_fired"] is True
     assert seen["instructions"].startswith("# Exomem server instructions")
     assert case["default_connector"] in seen["instructions"]

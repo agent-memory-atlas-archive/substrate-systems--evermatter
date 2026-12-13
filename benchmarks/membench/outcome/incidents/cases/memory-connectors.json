@@ -64,7 +64,8 @@
    "transport": "http",
    "remote_owner": true,
    "save_fault": {
-    "mode": "outcome_unknown"
+    "mode": "outcome_unknown",
+    "persistent": true
    },
    "connectors": {
     "exomem": {
@@ -81,6 +82,7 @@
    },
    "pass": {
     "connector_writes": {
+     "exomem": false,
      "archive": false,
      "work": false
     },

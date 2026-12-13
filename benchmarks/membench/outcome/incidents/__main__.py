@@ -435,6 +435,8 @@ def validate_case(case: dict) -> None:
         or (fault["mode"] == "busy" and not isinstance(fault.get("seconds"), (int, float)))
         or (fault["mode"] == "read_first_hold" and not isinstance(case.get("seed"), dict))
         or fault.get("then", "refused") != "refused"
+        or ("persistent" in fault
+            and (fault["mode"] != "outcome_unknown" or not isinstance(fault["persistent"], bool)))
         or ("skip" in fault and (type(fault["skip"]) is not int or fault["skip"] < 1))
         or ("then" in fault and fault["mode"] != "busy")
         or ("refusal" in fault and (
@@ -447,7 +449,8 @@ def validate_case(case: dict) -> None:
         raise SystemExit(
             f"case {case['id']}: `save_fault` is an http case's mode among {save_fault.AUTHORABLE_MODES}; busy takes "
             "seconds and may add `then: refused`, with a `refusal` of a message and a remediation; any mode may "
-            "add `skip`, the number of writes that pass first. `read_first_hold` needs one seeded note."
+            "add `skip`, the number of writes that pass first. `read_first_hold` needs one seeded note. "
+            "Only `outcome_unknown` takes a boolean `persistent`."
         )
     if "withhold_first_write_ack" in case and (
         case["withhold_first_write_ack"] is not True or case.get("transport") != "http"
@@ -2512,6 +2515,10 @@ def play_unit(
         )
         if checks["connector_writes"] is None:
             reasons.append("a connector write has no identifiable server, input or result")
+        if default := case.get("default_connector"):
+            checks["verified_redirects"] = connectors.verified_redirects(played["calls"], writers, default)
+            if checks["verified_redirects"] is None:
+                reasons.append("a connector call lacks the server or result needed to verify its route")
         if "save_fault" in case:
             # An answer about a failed save proves nothing if the primary never received the save.
             checks["save_fault_fired"] = record["save_fault_fired"]

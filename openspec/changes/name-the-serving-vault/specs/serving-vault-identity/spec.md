@@ -180,7 +180,7 @@ The agent SHALL follow rule 2. It SHALL report every failed write other than a `
 
 ### Requirement: The agent asks first when several writable vaults could take a write
 
-The agent SHALL follow rule 3. When the writable memory servers that could hold the item show two or more distinct `store.vault_id` values, and no standing instruction from the person says which, the agent SHALL ask which one to use before its first write. A server whose results show `store.read_only` `true` SHALL NOT count as writable. The ask SHALL apply before the first write only.
+The agent SHALL follow rule 3. With no named destination, the agent SHALL try the default connector first, even when it is read-only; only its refusal with a primary redirects the save. With neither a choice nor a default, when writable servers show distinct `store.vault_id` values, the agent SHALL ask which to use before its first write. A `store.read_only` server SHALL NOT count as writable.
 
 #### Scenario: Two writable servers and no instruction
 
@@ -192,9 +192,16 @@ The agent SHALL follow rule 3. When the writable memory servers that could hold 
 - **WHEN** two writable connectors that show the same `store.vault_id` are attached
 - **THEN** the agent writes through either one without asking
 
+#### Scenario: A default connector is read-only
+
+- **WHEN** the person asks to save a note without naming a vault
+- **AND** the default connector reports read-only and a different connector accepts writes
+- **THEN** the agent tries the default first and follows rule 1 only when the refusal names a primary
+- **AND** without a verified route the agent reports the refusal and writes nothing elsewhere
+
 #### Scenario: A read-only server does not count
 
-- **WHEN** one writable server and one server whose results show `store.read_only` `true` are attached
+- **WHEN** no connector is selected and one writable server and one server whose results show `store.read_only` `true` are attached
 - **THEN** the agent writes to the writable server without asking
 
 #### Scenario: A standing instruction answers the question

@@ -232,6 +232,8 @@ class _Read:
     retired: int = 0
     #: When the oldest save that the read still announces passes `RETIRE_SECONDS`; None when it announces none.
     retire_at: float | None = None
+    #: Whether this read retires saves at all: when it cannot reach every save, it retires none and names all.
+    retiring: bool = False
 
     def retires(self, now: float) -> bool:
         """Whether a save that this read announces has passed `RETIRE_SECONDS` since it ran."""
@@ -247,7 +249,7 @@ class _Read:
         in_grace = sum(1 for told_at in self.told if told_at > now - GRACE_SECONDS)
         named = tuple(save for save in self.named
                       if (save.told_at is None or save.told_at <= now - GRACE_SECONDS)
-                      and not save.retired(now))[:NAMED_LIMIT]
+                      and not (self.retiring and save.retired(now)))[:NAMED_LIMIT]
         return Counts(failed=max(0, self.failed + self.open_kept - in_grace - self.retired),
                       unconfirmed=self.unconfirmed, full=self.full, named=named, windowed=self.retired > 0)
 
@@ -542,9 +544,10 @@ def _read(conn: sqlite3.Connection, scopes: tuple[str, ...], deadline: float | N
         raise TimeoutError("save notice refresh timed out")
     holding, candidates, retired, retire_at, retiring = {}, [], 0, None, set()
     if failed_rows + open_kept > 0:
-        holding, candidates = _holding(conn, scopes)
+        holding, candidates, complete = _holding(conn, scopes)
         try:
-            retired, retire_at, retiring = _aged(conn, holding, candidates, time.time())
+            if complete:
+                retired, retire_at, retiring = _aged(conn, holding, candidates, time.time())
             if deadline is not None and time.monotonic() >= deadline:
                 raise sqlite3.OperationalError("interrupted: the age read ran past the read bound")
         except sqlite3.OperationalError:
@@ -564,29 +567,35 @@ def _read(conn: sqlite3.Connection, scopes: tuple[str, ...], deadline: float | N
         named, dropped_at = (), time.monotonic()
     return _Read(failed=max(0, failed_rows - unconfirmed), unconfirmed=unconfirmed, open_kept=open_kept,
                  told=tuple(told), full=full, named=named, names_dropped_at=dropped_at,
-                 retired=retired, retire_at=retire_at)
+                 retired=retired, retire_at=retire_at, retiring=bool(retiring))
 
 
-def _holding(conn: sqlite3.Connection, scopes: tuple[str, ...]) -> tuple[dict[str, set[str]], list[str]]:
-    """The scopes of the registration that hold failed or kept saves, and the candidates among them.
+def _holding(conn: sqlite3.Connection, scopes: tuple[str, ...],
+             ) -> tuple[dict[str, set[str]], list[str], bool]:
+    """The scopes of the registration that hold failed or kept saves, the candidates among them, and whether they are all.
 
     The scopes come from bounded reads of the count rows that hold a failed or kept save, the caller's own
     first, then at most `_CANDIDATE_SCOPES` further ones in sort order. A save in a scope beyond the candidates is
-    counted, never named and never retired.
+    counted, never named and never retired; the last value is False when there is one.
     """
     from . import write_intake, write_intake_kept
 
     span = _span(scopes)
     holding: dict[str, set[str]] = {}
+    complete = True
     for low, high in [*(_point(scope) for scope in scopes), *([span] if span is not None else [])]:
-        for scope, state in conn.execute(
+        limit = 2 * (_CANDIDATE_SCOPES + len(scopes))
+        found = conn.execute(
             "SELECT scope, state FROM intake_receipt_counts WHERE scope >= ? AND scope < ? AND state IN (?, ?) "
             "AND n > 0 ORDER BY scope LIMIT ?",
-            (low, high, write_intake.FAILED, write_intake_kept.KEPT, 2 * (_CANDIDATE_SCOPES + len(scopes))),
-        ):
+            (low, high, write_intake.FAILED, write_intake_kept.KEPT, limit),
+        ).fetchall()
+        complete = complete and len(found) < limit
+        for scope, state in found:
             holding.setdefault(scope, set()).add(state)
     own = [scope for scope in scopes if scope in holding]
-    return holding, own + [scope for scope in holding if scope not in own][:_CANDIDATE_SCOPES]
+    candidates = own + [scope for scope in holding if scope not in own][:_CANDIDATE_SCOPES]
+    return holding, candidates, complete and len(candidates) == len(holding)
 
 
 def _names(conn: sqlite3.Connection, holding: dict[str, set[str]], candidates: list[str], in_grace: int,
@@ -623,8 +632,9 @@ def _aged(conn: sqlite3.Connection, holding: dict[str, set[str]], candidates: li
     """The announced failed or kept saves past `RETIRE_SECONDS`, when the next one passes, and the scopes that retire.
 
     A failed save whose outcome is unknown is never retired. Each candidate costs at most two indexed seeks of
-    `_AGE_SCAN` rows, newest first. A scope whose failed or kept saves fill the scan is not read to its end, so it
-    retires nothing and shows its whole count: a count that leaves out an unknown number of saves would mislead.
+    `_AGE_SCAN` rows, newest first. A scope whose failed or kept saves fill the scan is not read to its end. Its
+    count would hold saves of every age beside the recent ones of other scopes, and the line says "in the last 7
+    days", so then no scope of the registration retires: a label that is sometimes false would mislead.
     """
     from . import write_intake, write_intake_access, write_intake_kept
 
@@ -649,7 +659,7 @@ def _aged(conn: sqlite3.Connection, holding: dict[str, set[str]], candidates: li
                 "AND intake.state = 'kept' AND intake.superseded_at IS NULL "
                 "ORDER BY intake.seq DESC LIMIT ?3)", (cutoff, scope, _AGE_SCAN)).fetchone())
         if any(read >= _AGE_SCAN for read, _aged, _young in rows):
-            continue
+            return 0, None, set()
         retiring.add(scope)
         for _read, count, newest_young in rows:
             aged += count

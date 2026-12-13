@@ -1450,3 +1450,19 @@ def test_old_failures_do_not_push_a_recent_one_out_of_the_names(
     assert _counts(notice) == "1 save failed in the last 7 days; see review."
     assert "Recent notes" in notice and "Old notes" not in notice
     assert recent
+
+
+def test_a_scope_the_read_cannot_finish_keeps_the_whole_registrations_count_unlabelled(
+    vault: Path, managers, drainer, signed_logins, monkeypatch,
+) -> None:
+    """Defect: one sign-in's full scan kept its whole count while another's old save retired, so the line said
+    "in the last 7 days" over a count that held saves of every age."""
+    monkeypatch.setattr(write_intake_notice, "_AGE_SCAN", 3)
+    first, second = _login("login-a"), _login("login-b")
+    refs = [_keep_as(vault, first, f"Old notes {number}") for number in range(4)]
+    refs += [_keep_as(vault, second, "Older notes"), _keep_as(vault, second, "Recent notes")]
+    _end_every_grace(vault)
+    for ref in refs[:5]:
+        _fail_long_ago(vault, ref, 30)
+
+    assert _counts(_notice_for(vault, first)) == "6 saves failed; see review."

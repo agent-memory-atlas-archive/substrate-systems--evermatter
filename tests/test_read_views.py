@@ -254,6 +254,8 @@ def test_a_search_under_the_view_echoes_it_and_returns_no_outside_page(vault):
     ("recall_context", {"turn": "What do I know about retries?"}),
     ("read_page", {"page": INSIDE}),
     ("create_note", {"title": "Typed write under a view", "content": TEXT, "type": "insight"}),
+    # The public tool that `capture_source` serves; a capture would file a Source outside any view scope.
+    ("save_source", {"title": "Harbour tide report", "content": "The tide table shifts by an hour in spring."}),
     ("manage_memory", {"operation": "files.move", "arguments": {"old_path": INSIDE, "new_path": "Notes/moved.md"}}),
     ("search_memory", {"query": "retries", "more": "x"}),
     ("search_memory", {"query": "retries", "deep": True}),

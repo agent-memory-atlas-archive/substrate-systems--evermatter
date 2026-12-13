@@ -74,7 +74,7 @@ _HOLD_MARGIN_SECONDS = 120
 
 _SAVE_TEXT = "save the text with content and keep url"
 _LINK_ONLY_FIX = f"keep the item itself on your device: save its file with files, or {_SAVE_TEXT}"
-_STILL_WORKING_STEP = "answer the person now; read this ref once when they next ask, never again in this turn"
+_STILL_WORKING_STEP = "answer the person now; call read_page with `ref` once, when they next ask"
 #: How often the call re-asks the earlier-save check while the index is unready, inside its answer window.
 _EARLIER_SAVE_POLL_SECONDS = 0.25
 #: How long a job waits for an unready check before it fetches: a cold index is a first-seconds
@@ -787,7 +787,7 @@ def _settled_write(
 def _reply_for(record: dict[str, Any] | None, result: dict[str, Any] | None, *, title: str) -> dict[str, Any]:
     """The reply a caller reads: the outcome leads, with its reason and next step, and diagnostics apart."""
     if result is None:
-        result = (record or {}).get("result") or {"outcome": STILL_WORKING, "fix": _STILL_WORKING_STEP}
+        result = (record or {}).get("result") or {"outcome": STILL_WORKING}
     outcome = result["outcome"]
     reply: dict[str, Any] = {"outcome": outcome}
     if record is not None:
@@ -800,6 +800,9 @@ def _reply_for(record: dict[str, Any] | None, result: dict[str, Any] | None, *, 
     for key in ("reason", "fix", "retry_after_ms", "episodes", "queued_write"):
         if result.get(key) is not None:
             reply[key if key != "fix" else "next_step"] = result[key]
+    if outcome == STILL_WORKING:
+        # `ref` follows the fetch and its queued save to the end; the `queued_write` ref never names the fetch's outcome.
+        reply["next_step"] = _STILL_WORKING_STEP
     reply["user_summary"] = _summary(outcome, result, title)
     if result.get("diagnostics"):
         reply["diagnostics"] = result["diagnostics"]
@@ -818,6 +821,10 @@ def _summary(outcome: str, result: Mapping[str, Any], title: str) -> str:
         return f"Already saved: {(result.get('source') or {}).get('path')} holds this link's content."
     if outcome == STILL_WORKING:
         if result.get("queued_write"):
+            pending = result.get("pending") or {}
+            if pending.get("outcome") == SAVED_LINK_ONLY:
+                return (f"Only the link to {title} will be kept, and its save is queued behind another write: "
+                        f"{_sentence(pending.get('reason'))}")
             return f"The fetch of {title} finished and its save is queued behind another write."
         return f"Still fetching {title}; the fetch continues on its own."
     return f"Not saved: {_sentence(result.get('reason'))}"
@@ -1231,7 +1238,6 @@ class _Job:
         outcome = self._capture(principal, arguments)
         if outcome.get("queued_write") is not None:
             return {"outcome": STILL_WORKING, "queued_write": outcome["queued_write"],
-                    "fix": "read the save again with its queued_write ref",
                     "pending": {"outcome": SAVED, "text": filing["text"]}}
         return {"outcome": SAVED, "text": filing["text"], "source": outcome["source"]}
 
@@ -1259,7 +1265,6 @@ class _Job:
         outcome = self._capture(principal, arguments)
         if outcome.get("queued_write") is not None:
             return {"outcome": STILL_WORKING, "queued_write": outcome["queued_write"],
-                    "fix": "read the save again with its queued_write ref",
                     "pending": {"outcome": SAVED_LINK_ONLY, "reason": reason, "fix": _LINK_ONLY_FIX}}
         return {"outcome": SAVED_LINK_ONLY, "reason": reason, "fix": _LINK_ONLY_FIX, "source": outcome["source"]}
 

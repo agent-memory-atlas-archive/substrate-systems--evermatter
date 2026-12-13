@@ -1306,4 +1306,6 @@ def test_read_page_follows_a_queued_write_to_its_final_state(
                             lambda *a, _view=views[state], **kw: {"queued_write": _view})
         follow = _read(upload_env, monkeypatch, tmp_path, first["ref"])
         assert follow["outcome"] == expected, state
+    # The queued write's own ref never names the fetch's outcome, so this reply sends the agent to the same ref.
+    assert follow["next_step"] == first["next_step"]
     assert reply["source"]["path"] == "Sources/notes-on-tides.md"

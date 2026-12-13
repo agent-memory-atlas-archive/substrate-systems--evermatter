@@ -65,12 +65,11 @@ outcome() {
 # and the status read. The server fills the arms from the table that the inline Cloud line also reads. A status
 # that refuses the ticket or the file is the gateway's only on a request that carries them, which passes a
 # second word.
+# The fill is a whole command, so a shell linter can parse this template.
+answer() { @@GATEWAY_ANSWERS@@; }
 gateway() {
   [ -n "$CLOUD" ] || return 1
-  case $1/$2 in
-    @@GATEWAY_ANSWERS@@
-    *) return 1 ;;
-  esac
+  answer "$1" "$2" || return 1
   say "$READ_STATUS"
 }
 # Cloud only: whether the gateway's own refusal ends this upload, given its status and its headers' file. The

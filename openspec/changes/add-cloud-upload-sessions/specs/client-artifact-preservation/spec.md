@@ -49,6 +49,11 @@ Before a resumable ticket is spent, a Cloud cell SHALL require room for the comm
 - **THEN** the open is refused before the ticket is spent and before any byte moves
 - **AND** the refusal names the largest file the cell can take now, and the ticket stays usable
 
+#### Scenario: The same save after a stranded send
+
+- **WHEN** a Cloud session for the same login, file digest and target is still receiving and the same save opens a new one
+- **THEN** the cell retires the older session and counts its room as free before it checks room for the new one
+
 ### Requirement: A cell keeps the broker's cap for pulls
 
 Hosted and Cloud cells SHALL keep the per-file and per-call cap that the artifact broker's grants carry, and fixed deadlines, for every pull through the broker. A Cloud cell with upload sessions on SHALL redeem a held file handle up to the session maximum, because its bytes are already on the cell. A call that carries an adoption key SHALL keep that cell cap on every server, with the server's own deadlines, because replaying it re-verifies the stored artifact in memory.
@@ -117,11 +122,6 @@ A Cloud client SHALL discard its kept files and open no session only when the ga
 
 - **WHEN** the Cloud sender's check of its kept session gets a status that HTTP does not define as "try later", such as 403
 - **THEN** the sender keeps its kept files, sends no create, gives the `status` read and names the same save once more
-
-#### Scenario: The same save after a stranded send
-
-- **WHEN** a Cloud session for the same login, file digest and target is still receiving and the same save opens a new one
-- **THEN** the cell retires the older session and counts its room as free before it checks room for the new one
 
 #### Scenario: A cell without session routes
 

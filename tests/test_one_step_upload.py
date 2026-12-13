@@ -89,9 +89,9 @@ def _released_status(upload_env, name):  # noqa: F811
     """
     # These tests check what a read releases, not how fast: a loaded host can exhaust the product's budget on every
     # read, and then no number of rereads converges. The deadline keeps the wait inside the per-test timeout.
-    budget, source_imports._RECEIPT_READ_SECONDS = source_imports._RECEIPT_READ_SECONDS, 10.0
     deadline = time.monotonic() + 10
-    try:
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(source_imports, "_RECEIPT_READ_SECONDS", 10.0)
         while True:
             status = _status(upload_env, name)
             receipt = status.get("receipt")
@@ -99,8 +99,6 @@ def _released_status(upload_env, name):  # noqa: F811
                     or receipt != upload_handoff._withheld_receipt(receipt)):
                 return status
             time.sleep(0.1)
-    finally:
-        source_imports._RECEIPT_READ_SECONDS = budget
 
 
 def _ticket(reply: dict) -> str:

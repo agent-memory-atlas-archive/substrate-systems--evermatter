@@ -900,8 +900,10 @@ def render_sender(*, cloud: bool = False) -> str:
         "STATE_KEPT": _sh(upload_sessions.STATE_KEPT), "CLOUD_SAVED": _sh(_CLOUD_SAVED),
         "CLOUD_ALREADY_SAVED": _sh(_CLOUD_ALREADY_SAVED), "CLOUD_RETAINED": _sh(_CLOUD_RETAINED),
         "CLOUD_ENDED": _sh(_CLOUD_ENDED), "NO_RERUN": _sh(_NO_RERUN),
-        "GATEWAY_ANSWERS": _gateway_arms(lambda status, answer: f"{status}/{'?*' if answer.carried else '*'}",
-                                         lambda answer: f" say {_sh(answer.sentence)} ", "\n    "),
+        "GATEWAY_ANSWERS": 'case $1/$2 in '
+        + _gateway_arms(lambda status, answer: f"{status}/{'?*' if answer.carried else '*'}",
+                        lambda answer: f" say {_sh(answer.sentence)} ", " ")
+        + " *) return 1 ;; esac",
         "ENDED": _ended_test('header {} "$2"', "$1"),
         # A bare 401, 404 or 410 may be the gateway's for the moment, as may a "try later" status.
         "RERUN_STATUSES": "|".join(map(str, _TERMINAL_REFUSALS)) + "|" + _RETRY_STATUSES,

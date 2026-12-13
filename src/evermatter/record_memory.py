@@ -17,6 +17,7 @@ from . import (
     memory_refs,
     operation_entries,
     query_data,
+    record_currency,
     record_governance,
     record_history,
     record_page,
@@ -448,12 +449,15 @@ def record_memory(
                     manifest,
                     authorize_path=record_governance.full_release_filter(vault_root),
                 )
-            return collection_refs.mark_rows(record_governance.project_query_result(
+            reply = collection_refs.mark_rows(record_governance.project_query_result(
                 result,
                 manifest,
                 output_format=_query_output_format(output_format),
                 agent_history=history,
             ), profile="records")
+            # A file collection keeps no commit time, and a file's modification time is not the row's.
+            record_currency.mark_unknown(reply.get("rows") or (), manifest.schema.fields)
+            return reply
         if action == "history":
             assert collection is not None
             return record_history.read(

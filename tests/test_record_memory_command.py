@@ -328,13 +328,20 @@ def test_record_memory_preserves_explicit_false_and_routes_append(
     }
 
 
+def _resolved_records_manifest() -> SimpleNamespace:
+    """A stand-in for a resolved Records manifest: every parsed manifest carries a schema, which a query reads."""
+    from evermatter.structured_collections import ItemSchema
+
+    return SimpleNamespace(semantic_profile="records", schema=ItemSchema(version=1, fields={}))
+
+
 def test_record_memory_applies_the_query_limit_before_saved_view_execution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from evermatter import query_data
     from evermatter import record_memory as subject
 
-    manifest = SimpleNamespace(semantic_profile="records")
+    manifest = _resolved_records_manifest()
     received: dict[str, object] = {}
     monkeypatch.setattr(subject.record_governance, "resolve_collection", lambda *_: manifest)
 
@@ -362,7 +369,7 @@ def test_record_memory_keeps_explicit_false_action_options(
 
     create_received: dict[str, object] = {}
     query_received: dict[str, object] = {}
-    manifest = SimpleNamespace(semantic_profile="records")
+    manifest = _resolved_records_manifest()
     monkeypatch.setattr(
         subject.records,
         "create_collection",

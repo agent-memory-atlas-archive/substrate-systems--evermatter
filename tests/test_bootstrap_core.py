@@ -33,7 +33,8 @@ from evermatter import (
 
 #: Core ceiling at maximal on the worst-case surface. Ruled 15,000; measured
 #: 14,407 (claude-code, maximal) when set, i.e. about 590 bytes of margin.
-CORE_BYTE_CEILING = 15_000
+#: Raised by exactly the 132 bytes of the stale-Records-row clause (2026-12-13).
+CORE_BYTE_CEILING = 15_132
 CORE_HEADROOM_WARNING_BYTES = 512
 
 #: Per-section ceilings: the measured size on the largest surface plus about 10%, on a

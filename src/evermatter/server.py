@@ -216,6 +216,28 @@ class PublicCommandNameMiddleware(Middleware):
             return await call_next(context.copy(message=message))
 
 
+class ReadViewEchoMiddleware(Middleware):
+    """Put the read view that served a call in its result `_meta`, which leaves every output schema unchanged.
+
+    A caller that requires a view uses a reply only with this echo: a release that ignores the view key
+    answers a full read without it. A refusal carries no echo.
+    """
+
+    async def on_call_tool(self, context, call_next):
+        from fastmcp.tools import ToolResult
+
+        from .command_surface import read_view_served_scope
+        from .governance import read_view
+
+        with read_view_served_scope() as served:
+            result = await call_next(context)
+        view = served.get("view")
+        if view is None or not isinstance(result, ToolResult) or result.is_error:
+            return result
+        return ToolResult(content=result.content, structured_content=result.structured_content,
+                          meta={**(result.meta or {}), read_view.META_KEY: view})
+
+
 class RenderedRefusalMiddleware(Middleware):
     """Answer a refused rendered call with the grouped command's own refusal envelope.
 
@@ -1447,6 +1469,7 @@ def build_server(
     ))
     mcp.add_middleware(SaveNoticeMiddleware(runtime.vault_root))
     mcp.add_middleware(RenderedRefusalMiddleware(runtime.vault_root))
+    mcp.add_middleware(ReadViewEchoMiddleware())
     available = {command.name for command in product_commands}
     discovery = PreferredToolDiscovery(frozenset(
         public for command, public in PASSTHROUGH_COMMANDS.items() if command in available

@@ -2294,6 +2294,10 @@ def _preflight_existing(
     # phantom casing. Everything below is built from `root / path`, so a
     # re-spell stays self-consistent, and a canonical input is a no-op.
     path = vault.canonical_vault_rel(root, path)
+    from .governance import connector_boundary
+
+    # Under a read view the resulting page must stay in the view's scope (read views design D6).
+    connector_boundary.require_in_view(root, path, content=after_source.encode("utf-8"))
     with mutation_timing_span(timings, "preflight.entry_identity"):
         entry_generation = _entry_commit_generation(root)
         entry_identity = semantic_contract.entry_store_identity(root)
@@ -5956,6 +5960,10 @@ def _preflight_creation(
         vault.parse_frontmatter(source, strict=True)
     except vault.FrontmatterError as error:
         raise SemanticWriteError(error.code, "draft frontmatter is invalid") from error
+    from .governance import connector_boundary
+
+    # Under a read view the new page must lie in the view's scope (read views design D6).
+    connector_boundary.require_in_view(root, path, content=source.encode("utf-8"))
     lineage_change = page_lineage.changed_field(None, source)
     if lineage_change is not None:
         raise SemanticWriteError(

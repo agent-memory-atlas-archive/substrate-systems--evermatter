@@ -122,7 +122,7 @@ def test_discovery_follows_the_filtered_command_registry():
         product_commands=(search.preferred_name,), contributing_commands=(search,),
     )
     contract = cell_identity.service_contract(surface)
-    assert contract["operations"] == ["passage_results"]
+    assert contract["operations"] == ["passage_results", "read_views"]
     assert contract["limits"] == {"passage_results": passage_evidence.MAX_RESULTS}
 
     from dataclasses import replace

@@ -70,7 +70,8 @@ class Snapshot:
 
         return layout.read_selectors(self.capture_paths)
 
-    def denied_scopes(self, who: RequestPrincipal) -> frozenset[str]:
+    def _denied_scopes(self, who: RequestPrincipal) -> frozenset[str]:
+        # Private to `ceiling`: a reader that built a ceiling from this alone would drop the caller's read view.
         if who.administrative_ingress:
             return frozenset()
         if who.resolved and who.client_binding is not None and who.origin_session is not None:
@@ -299,8 +300,60 @@ def _read_snapshot(
         raise BoundaryUnavailable() from error
 
 
+class ReadViewUndeclared(BoundaryUnavailable):
+    """A call selected a read view that no scope of the active policy serves; every floor withholds."""
+
+
+@dataclass(frozen=True, slots=True)
+class Ceiling:
+    """What the connector ceiling withholds from one caller: the scopes it denies, and under a read view the
+    scope that a page must belong to. Built only by `ceiling`, so no reader can leave the view out."""
+
+    denied: frozenset[str] = frozenset()
+    #: The id of the scope that serves the caller's read view, or None without a view.
+    view: str | None = None
+
+    @property
+    def restricts(self) -> bool:
+        """Whether the ceiling can withhold anything; an empty ceiling with no view admits every page."""
+        return bool(self.denied) or self.view is not None
+
+    def admits(self, scopes: frozenset[str]) -> bool:
+        return not self.denied.intersection(scopes) and (self.view is None or self.view in scopes)
+
+    def key(self) -> tuple:
+        """A stable, serializable key: the sorted denied scopes alone without a view, as before views existed."""
+        denied = tuple(sorted(self.denied))
+        return denied if self.view is None else (*denied, ("read_view", self.view))
+
+
+_UNREAD = object()
+
+
+def ceiling(root: Path, who: RequestPrincipal, compiled: policy.Policy | None = None, *,
+            current: Snapshot | None | object = _UNREAD, view: bool = True) -> Ceiling:
+    """The connector ceiling of `who`: the one way to read what it withholds. Raises `BoundaryUnavailable`.
+
+    `view=False` reads it without the caller's read view, for the first write check of a view call
+    (`write_ceiling`). `current` passes a snapshot the caller already read.
+    """
+    if current is _UNREAD:
+        current = snapshot(root, compiled)
+    denied = current._denied_scopes(who) if isinstance(current, Snapshot) else frozenset()
+    if not view or who.read_view is None:
+        return Ceiling(denied)
+    from . import read_view
+
+    active = compiled if compiled is not None else policy.load(Path(root))
+    scope_id = None if active.blocked else read_view.serving_scope(active, who.read_view)
+    if scope_id is None:
+        raise ReadViewUndeclared()
+    return Ceiling(denied, scope_id)
+
+
 def _principal_identity(who: RequestPrincipal, current: Snapshot | None) -> tuple:
-    return (who.client_binding, who.origin_session, who.administrative_ingress,
+    # The read view sits before the revision, which readers take as the last element.
+    return (who.client_binding, who.origin_session, who.administrative_ingress, who.read_view,
             current.revision if current is not None else None)
 
 
@@ -311,43 +364,45 @@ def cache_identity(root: Path, who: RequestPrincipal, compiled: policy.Policy | 
 def release_view(root: Path, who: RequestPrincipal) -> tuple[tuple, bool]:
     """Read the connector revision and access decision from one host snapshot."""
     current = snapshot(root)
-    return _principal_identity(who, current), current is None or not current.denied_scopes(who)
+    try:
+        open_ceiling = not ceiling(root, who, current=current).restricts
+    except ReadViewUndeclared:
+        open_ceiling = False
+    return _principal_identity(who, current), open_ceiling
 
 
-def ceiling_identity(root: Path, who: RequestPrincipal) -> tuple[str, ...] | None:
-    """The scopes the host ceiling denies `who`, sorted; None when the ceiling cannot be read.
+def ceiling_identity(root: Path, who: RequestPrincipal) -> tuple | None:
+    """The ceiling's key (`Ceiling.key`); None when the ceiling cannot be read.
 
-    Callers denied the same scopes see the same pages through the ceiling, whichever client or login they come by,
-    so a value kept per reader that must follow what the reader sees can key on this and outlive a login.
+    Callers denied the same scopes under the same view see the same pages through the ceiling, whichever client or
+    login they come by, so a value kept per reader that must follow what the reader sees can key on this and outlive
+    a login.
     """
     try:
-        current = snapshot(root)
+        return ceiling(root, who).key()
     except BoundaryUnavailable:
         return None
-    return () if current is None else tuple(sorted(current.denied_scopes(who)))
 
 
 def admission_identity(root: Path, who: RequestPrincipal, compiled: policy.Policy | None = None) -> tuple:
-    """Name the denied scopes, configuration revision and registry assignment.
+    """Name the ceiling, configuration revision and registry assignment.
 
     `cache_identity` closes over the whole principal, one value per login. The
-    floors read the principal only through `Snapshot.denied_scopes`, so callers
-    denied the same scopes share verdicts under the same assignment.
+    floors read the principal only through `ceiling`, so callers with the same
+    ceiling share verdicts under the same assignment.
     """
     current = snapshot(root, compiled)
     requirement = read_requirement(root)
     # Registry assignments can move an unchanged page into a different scope.
     assignment = json.dumps((requirement or {}).get("vocabulary"), sort_keys=True,
                             separators=(",", ":"), ensure_ascii=False)
-    if current is None:
-        return (frozenset(), None, assignment)
-    return (current.denied_scopes(who), current.revision, assignment)
+    return (ceiling(root, who, compiled, current=current), current.revision if current is not None else None,
+            assignment)
 
 
 def unrestricted(root: Path, who: RequestPrincipal, *, report_unreadable: bool = False) -> bool:
     try:
-        current = snapshot(root)
-        return current is None or not current.denied_scopes(who)
+        return not ceiling(root, who).restricts
     except BoundaryUnavailable:
         if report_unreadable:
             raise
@@ -378,11 +433,10 @@ def decide_scopes(root: Path, who: RequestPrincipal, scope_ids, *, compiled: pol
     """
     try:
         scope_ids = frozenset(scope_ids)
-        current = snapshot(root, compiled)
-        denied = current.denied_scopes(who) if current is not None else frozenset()
+        bound = ceiling(root, who, compiled)
         if mutation and (ceiling_refuses(root, who, scope_ids) or capture_refuses(scope_ids, capture)):
             return Decision(policy.DISCLOSURE_MIN)
-        return Decision(policy.DISCLOSURE_MIN if denied.intersection(scope_ids) else policy.DISCLOSURE_MAX)
+        return Decision(policy.DISCLOSURE_MAX if bound.admits(scope_ids) else policy.DISCLOSURE_MIN)
     except UNDECIDED:
         if strict:
             raise
@@ -424,14 +478,13 @@ def permits(root: Path, path: str, who: RequestPrincipal, *, content: bytes | No
     """Admit a named file through the shared membership kernel before disclosure."""
     try:
         root = Path(root)
-        current = snapshot(root)
-        denied = current.denied_scopes(who) if current is not None else frozenset()
-        if denied and not resolve_bytes and content is None:
+        bound = ceiling(root, who)
+        if bound.restricts and not resolve_bytes and content is None:
             if root / path == activation_manifest.manifest_path(root):
                 return False
             scopes = membership.evaluate_path_only(root, path, policy.load(root), resolve_bytes=False)
-            return permits_scopes(denied, scopes.require_classified())
-        return _permits_denied(root, path, denied, who, content=content, artifact_copy=artifact_copy)
+            return permits_scopes(bound, scopes.require_classified())
+        return _permits_denied(root, path, bound, who, content=content, artifact_copy=artifact_copy)
     except _ADMISSION_REFUSALS:
         return False
 
@@ -450,27 +503,26 @@ def permits_filter(root: Path, who: RequestPrincipal) -> Callable[[str], bool]:
     if scope is None:
         return lambda path: permits(root, path, who)
     try:
-        current = snapshot(root)
-        denied: frozenset[str] | None = current.denied_scopes(who) if current is not None else frozenset()
+        bound: Ceiling | None = ceiling(root, who)
     except _ADMISSION_REFUSALS:
-        denied = None
+        bound = None
 
     def admit(path: str) -> bool:
         if state_paths.request_memo_scope() is not scope:
             return permits(root, path, who)
-        if denied is None:
+        if bound is None:
             return False
         try:
-            return _permits_denied(root, path, denied, who)
+            return _permits_denied(root, path, bound, who)
         except _ADMISSION_REFUSALS:
             return False
 
     return admit
 
 
-def _ceiling_gate(root: Path, path: str, denied: frozenset[str]) -> bool | None:
-    """The ceiling's fast answers: an empty ceiling admits, the activation manifest refuses."""
-    if not denied:
+def _ceiling_gate(root: Path, path: str, bound: Ceiling) -> bool | None:
+    """The ceiling's fast answers: an empty ceiling without a view admits, the activation manifest refuses."""
+    if not bound.restricts:
         return True
     if root / path == activation_manifest.manifest_path(root):
         return False
@@ -496,27 +548,26 @@ def _scope_sets_filter(root: Path, who: RequestPrincipal) -> Callable[[str, tupl
     """The one rule behind `permits_scope_sets` and `scopes_filter`; it reads the ceiling once."""
     root = Path(root)
     try:
-        current = snapshot(root)
-        denied = current.denied_scopes(who) if current is not None else frozenset()
+        bound = ceiling(root, who)
     except _ADMISSION_REFUSALS:
         return lambda _path, _scope_sets: False
 
     def admit(path: str, scope_sets: tuple[frozenset[str], ...]) -> bool:
-        gated = _ceiling_gate(root, path, denied)
+        gated = _ceiling_gate(root, path, bound)
         if gated is not None:
             return gated
-        return bool(scope_sets) and all(permits_scopes(denied, scopes) for scopes in scope_sets)
+        return bool(scope_sets) and all(permits_scopes(bound, scopes) for scopes in scope_sets)
 
     return admit
 
 
-def _permits_denied(root: Path, path: str, denied: frozenset[str], who: RequestPrincipal,
+def _permits_denied(root: Path, path: str, bound: Ceiling, who: RequestPrincipal,
                     *, content: bytes | None = None, artifact_copy: reserved_paths.GenericFileCopy | None = None) -> bool:
-    gated = _ceiling_gate(root, path, denied)
+    gated = _ceiling_gate(root, path, bound)
     if gated is not None:
         return gated
     compiled = policy.load(root)
-    return _permits_membership(root, path, denied, compiled, content=content, who=who, artifact_copy=artifact_copy)
+    return _permits_membership(root, path, bound, compiled, content=content, who=who, artifact_copy=artifact_copy)
 
 
 def _membership_sets(root: Path, path: str, compiled: policy.Policy,
@@ -554,7 +605,7 @@ def _membership_sets(root: Path, path: str, compiled: policy.Policy,
                                           artifact_copy=artifact_copy).require_classified(),)
 
 
-def _permits_membership(root: Path, path: str, denied: frozenset[str], compiled: policy.Policy,
+def _permits_membership(root: Path, path: str, bound: Ceiling, compiled: policy.Policy,
                         *, content: bytes | None = None, who: RequestPrincipal | None = None,
                         proposed_companion: companions.BoundCompanion | None = None,
                         artifact_copy: reserved_paths.GenericFileCopy | None = None) -> bool:
@@ -562,13 +613,16 @@ def _permits_membership(root: Path, path: str, denied: frozenset[str], compiled:
         sets = _membership_sets(root, path, compiled, content=content, who=who,
                                 proposed_companion=proposed_companion, artifact_copy=artifact_copy)
     except _ADMISSION_REFUSALS:
-        return False
-    return bool(sets) and all(permits_scopes(denied, scopes) for scopes in sets)
+        # Under a view alone, a name that no page holds withholds no page, such as a create preview's own
+        # destination; the same caller sees every name without the view. Denied scopes keep the refusal.
+        return (bound.view is not None and not bound.denied and content is None and proposed_companion is None
+                and artifact_copy is None and path.lower().endswith(".md") and _page_absent(root, path))
+    return bool(sets) and all(permits_scopes(bound, scopes) for scopes in sets)
 
 
-def permits_scopes(denied: frozenset[str], scopes: frozenset[str]) -> bool:
+def permits_scopes(bound: Ceiling, scopes: frozenset[str]) -> bool:
     """Apply the connector ceiling to an already established scope set."""
-    return not denied.intersection(scopes)
+    return bound.admits(scopes)
 
 
 def _unwritten_capture_slot(root: Path, path: str, who: RequestPrincipal | None) -> bool:
@@ -577,13 +631,17 @@ def _unwritten_capture_slot(root: Path, path: str, who: RequestPrincipal | None)
     # passes here, and the ceiling and inbox checks re-read host state on each call.
     if who is None:
         return False
-    from ..vault_store import read
-
-    exists = read.page_exists(root, path) if read.serves(root, path) else os.path.lexists(Path(root) / path)
-    if exists:
+    if not _page_absent(root, path):
         return False
     ceiling = write_ceiling(root, who)
     return ceiling is not None and _in_inbox(root, path, ceiling)
+
+
+def _page_absent(root: Path, path: str) -> bool:
+    """Whether no page holds `path`: no stored page where the store serves it, else no file. Raises ``OSError``."""
+    from ..vault_store import read
+
+    return not (read.page_exists(root, path) if read.serves(root, path) else os.path.lexists(Path(root) / path))
 
 
 def _capture_destination(current: Snapshot, path: str) -> str | None:
@@ -621,7 +679,8 @@ def write_ceiling(root: Path, who: RequestPrincipal) -> WriteCeiling | None:
     if current is None and not non_owner:
         return None
     compiled = policy.load(root)
-    fenced = current is not None and bool(current.denied_scopes(who))
+    # The caller's own ceiling without its read view: a view only narrows a write, by a second check after this one.
+    fenced = bool(ceiling(root, who, compiled, current=current, view=False).denied)
     if not fenced and (compiled.empty or not non_owner):
         return None
     from . import egress
@@ -632,6 +691,29 @@ def write_ceiling(root: Path, who: RequestPrincipal) -> WriteCeiling | None:
         raise BoundaryUnavailable() from error
     return WriteCeiling(who, current.writable_scopes(who) if current is not None else frozenset(), current, compiled,
                         purpose=purpose)
+
+
+def require_in_view(root: Path, path: str, *, content: bytes) -> None:
+    """The second write check of a call under a read view: the proposed page belongs to the view's scope.
+
+    The first check is the caller's write ceiling without the view (`write_ceiling`), so a view never
+    admits a write that the caller could not make without it. This one is decided from the proposed
+    page alone: its path and its bytes. Raises `READ_VIEW_WRITE_OUTSIDE`; a call without a view passes.
+    """
+    from . import read_view
+    from .principal import effective_principal
+
+    who = effective_principal()
+    if who.read_view is None:
+        return
+    compiled = policy.load(Path(root))
+    try:
+        bound = ceiling(root, who, compiled)
+        sets = _membership_sets(Path(root), path, compiled, who=who, content=content)
+    except _ADMISSION_REFUSALS:
+        sets = ()
+    if not sets or not all(bound.view in scopes for scopes in sets):
+        raise read_view.write_outside(path)
 
 
 def _writable(ceiling: WriteCeiling, scopes: frozenset[str]) -> bool:

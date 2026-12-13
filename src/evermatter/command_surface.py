@@ -1147,6 +1147,17 @@ def bind_vault(
         principal = principal_module.current_principal()
         if principal is None:
             raise authorization_request.AuthorizationContextUnavailable
+        view_refusal: BaseException | None = None
+        if command is not None:
+            from . import cli_ops
+
+            try:
+                view = mcp_read_view()
+                if view is not None:
+                    _admit_read_view(command, view, injected[0] if injected else None)
+                    principal = principal.with_read_view(view)
+            except cli_ops.OpError as error:
+                view_refusal = error
 
         context = (
             capabilities.active_surface(surface_descriptor)
@@ -1160,6 +1171,32 @@ def bind_vault(
         with context, principal_module.request_scope(principal), principal_module.invocation_scope():
             if command is None:
                 return leaf(*injected, **kwargs)
+            if view_refusal is not None:
+                # Before the call ledger, the writer lease and the leaf: a view this call cannot take reads nothing.
+                from .commands import invocation_is_read_only
+                from .governance.egress import SelectorCoverageError
+
+                try:
+                    view_write = not invocation_is_read_only(command, kwargs)
+                except SelectorCoverageError:
+                    view_write = True
+                refusal = cli_ops.public_refusal(view_refusal)
+                _log_tool_failure(
+                    tool=command.name,
+                    request_id=mcp_request_id(),
+                    code=str(refusal["code"]),
+                    duration_ms=0.0,
+                    message=str(refusal["message"]),
+                )
+                return agent_refusal_result(
+                    refusal,
+                    view_refusal,
+                    command.name,
+                    set_arguments(kwargs),
+                    (p.name for p in visible),
+                    write=view_write,
+                    default_detail=getattr(command, "response_detail", None),
+                )
             if command.executor == "control_plane":
                 # The gateway answers these before the cell sees them. A call that
                 # arrives anyway is refused here, ahead of the call ledger, the
@@ -1337,6 +1374,14 @@ def bind_vault(
                     from . import write_intake
 
                     return write_intake.prepare_reference_result(result)
+                if (
+                    principal.read_view is not None
+                    and (served := _READ_VIEW_SERVED.get()) is not None
+                    and not (isinstance(result, dict) and isinstance(result.get("error"), dict))
+                ):
+                    # The echo confirms the view to its caller; a release that ignored the key sends none,
+                    # and neither does a leaf that answers with a refusal envelope.
+                    served["view"] = principal.read_view
                 return result
             except Exception as error:
                 from . import cli_ops
@@ -1409,19 +1454,67 @@ def _request_dependencies() -> types.ModuleType | None:
     return dependencies
 
 
-def mcp_idempotency_key() -> str | None:
-    """Consume an explicit key without enlarging advertised tool schemas."""
+_ABSENT = object()
+
+
+def _mcp_request_meta(key: str) -> object:
+    """One request metadata value of the current MCP call, or `_ABSENT`."""
     dependencies = _request_dependencies()
     if dependencies is None:
-        return None
+        return _ABSENT
     try:
         request_context = dependencies.get_context().request_context
     except (LookupError, RuntimeError):
-        return None
+        return _ABSENT
     metadata = request_context.meta if request_context is not None else None
-    if metadata is None or MCP_IDEMPOTENCY_META_KEY not in metadata:
+    if metadata is None or key not in metadata:
+        return _ABSENT
+    return metadata[key]
+
+
+def mcp_read_view() -> str | None:
+    """The read view that the call selects in its request metadata, or None. Raises `READ_VIEW_UNKNOWN`."""
+    from .governance import read_view
+
+    value = _mcp_request_meta(read_view.META_KEY)
+    return None if value is _ABSENT else read_view.parse(value)
+
+
+def _admit_read_view(command: Command, view: str, vault_root: object) -> None:
+    """Refuse a view that `command` does not declare, then a view that no scope of the active policy serves.
+
+    Each operation that accepts a view is its own command in this release, so its command declares the
+    feature; a command that also carries other operations refuses the view on them itself.
+    """
+    from .governance import policy, read_view
+
+    if read_view.FEATURE not in command.mcp_meta.get(capabilities.SERVICE_CAPABILITIES_META_KEY, ()):
+        raise read_view.unsupported(current_rendering() or command.name)
+    if not isinstance(vault_root, Path) or read_view.serving_scope(policy.load(vault_root), view) is None:
+        raise read_view.undeclared(view)
+
+
+#: The view that served the current MCP call, which its wrapper records. A holder rather than a value: the
+#: wrapper runs in a worker thread, whose context changes never reach the middleware that echoes the view.
+_READ_VIEW_SERVED: ContextVar[dict[str, str] | None] = ContextVar("exomem_read_view_served", default=None)
+
+
+@contextmanager
+def read_view_served_scope():
+    """Collect the view that served this call; the holder stays empty for a refusal or a call without a view."""
+    served: dict[str, str] = {}
+    reset = _READ_VIEW_SERVED.set(served)
+    try:
+        yield served
+    finally:
+        _READ_VIEW_SERVED.reset(reset)
+
+
+def mcp_idempotency_key() -> str | None:
+    """Consume an explicit key without enlarging advertised tool schemas."""
+    key = _mcp_request_meta(MCP_IDEMPOTENCY_META_KEY)
+    if key is _ABSENT:
         return None
-    key = metadata[MCP_IDEMPOTENCY_META_KEY]
     if not isinstance(key, str) or not key:
         raise ValueError("INVALID_IDEMPOTENCY_KEY: MCP metadata requires a nonempty string")
     return key

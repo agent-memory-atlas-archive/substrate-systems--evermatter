@@ -154,6 +154,9 @@ class RequestPrincipal:
     client_binding: ClientBinding | None = None
     origin_session: OriginSessionBinding | None = None
     administrative_ingress: bool = False
+    #: The read view that this call selected (`read_view.SERVED`), or None. It only narrows: the
+    #: connector ceiling then admits a page only inside the scope that serves the view.
+    read_view: str | None = None
 
     @property
     def principal_kind(self) -> str:
@@ -172,6 +175,12 @@ class RequestPrincipal:
         if purpose is None:
             return self
         return replace(self, purpose=purpose)
+
+    def with_read_view(self, kind: str | None) -> RequestPrincipal:
+        """Layer a per-call read view on without mutating the binding."""
+        if kind is None:
+            return self
+        return replace(self, read_view=kind)
 
     def with_authorization_session(self, handle: str | None) -> RequestPrincipal:
         """Bind the explicit client-conversation authorization identity."""

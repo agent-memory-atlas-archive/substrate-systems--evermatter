@@ -467,6 +467,27 @@ def _note_fields(values: Mapping[str, Any]) -> dict[str, Any]:
     return {("content" if name == "text" else name): value for name, value in values.items() if name != "validate_only"}
 
 
+def admit_create_target(vault_root: Path, kwargs: Mapping[str, Any]) -> None:
+    """Under a read view, refuse a create whose committed note the view withholds (`Command.admit_before_replay`).
+
+    A key replay would otherwise answer with a note outside the view. A fresh create has no note yet: the
+    view's write check decides its proposed page in the leaf.
+    """
+    from . import semantic_writes
+    from .cli_ops import target_unavailable
+    from .governance import egress, principal
+
+    token = kwargs.get("draft_token")
+    if principal.effective_principal().read_view is None or not isinstance(token, str):
+        return
+    try:
+        destination = semantic_writes.DraftToken.decode(token).destination
+    except semantic_writes.SemanticWriteError:
+        return  # the leaf refuses the token
+    if egress.write_target_withheld(vault_root, destination):
+        raise target_unavailable()
+
+
 def admit_supersede_target(vault_root: Path, kwargs: Mapping[str, Any]) -> None:
     """Admit a supersede's predecessor before a key replay can answer for it (`Command.admit_before_replay`)."""
     from . import page_names as page_names_module

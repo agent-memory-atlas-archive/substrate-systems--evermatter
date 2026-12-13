@@ -2715,7 +2715,7 @@ def _stored_admission_many(
     recording = record_outcomes and collector is not None and not collector.sink
     scope_sets = {} if named is None else page_admission.scopes_many(root, paths, policy)
     classes = memo.setdefault(("scope-admission", named, content_only, minimum_level), {})
-    denied = connector_boundary.admission_identity(root, who, policy)[0] if scope_sets else frozenset()
+    bound = connector_boundary.admission_identity(root, who, policy)[0] if scope_sets else connector_boundary.Ceiling()
     check_tombstones = bool(tombstones) and not content_only
     answers = {}
     for path in paths:
@@ -2724,7 +2724,7 @@ def _stored_admission_many(
             answers[path] = scalar(path, publish)
             continue
         if scopes not in classes:
-            permitted = connector_boundary.permits_scopes(denied, scopes)
+            permitted = connector_boundary.permits_scopes(bound, scopes)
             decision = None
             if permitted and not content_only:
                 decision = _decision_from_scopes(
@@ -3201,11 +3201,11 @@ def pending_identity_candidates(
         # File membership cannot prove a canonical projection hidden.
         return candidates
     declared_purpose = _declared_purpose(root, who, purpose)
+    bound: connector_boundary.Ceiling | None
     try:
-        boundary = connector_boundary.snapshot(root, policy)
-        denied_scopes = boundary.denied_scopes(who) if boundary is not None else frozenset()
+        bound = connector_boundary.ceiling(root, who, policy)
     except connector_boundary.BoundaryUnavailable:
-        denied_scopes = None
+        bound = None
     # File release approvals cannot raise the policy ceiling; session grants can.
     possible_grants: set[str] = set()
     if who.verified_authorization_session is not None:
@@ -3251,7 +3251,7 @@ def pending_identity_candidates(
             retained.append(path)
             continue
         # Connector ceilings are independent of every possible widening grant.
-        if denied_scopes is not None and denied_scopes.intersection(scope_ids):
+        if bound is not None and not bound.admits(scope_ids):
             continue
         if (
             path in possible_grants
@@ -4577,6 +4577,9 @@ class _HeldRead:
 
 
 def _freeze_identity_value(value: Any) -> Any:
+    if isinstance(value, connector_boundary.Ceiling):
+        # Without a view this is the sorted denied scopes, the form that held reports already stored.
+        return _freeze_identity_value(value.key())
     if isinstance(value, (frozenset, set)):
         return sorted(_freeze_identity_value(item) for item in value)
     if isinstance(value, (tuple, list)):
@@ -10185,7 +10188,7 @@ class ReleaseBasis:
     policy: Policy
     who: RequestPrincipal
     purpose: str | None
-    denied: frozenset[str]
+    ceiling: connector_boundary.Ceiling
     tombstones: frozenset[str]
     grants_hash: str
 
@@ -10199,17 +10202,17 @@ def release_basis(vault_root: Path, *, purpose: str | None = None) -> ReleaseBas
     filtering = restricted_release_filter(root, purpose=purpose) is not None
     withheld = compiled.blocked or not who.resolved
     declared_purpose: str | None = None
-    denied: frozenset[str] = frozenset()
+    bound = connector_boundary.Ceiling()
     if not withheld:
         try:
             declared_purpose = _declared_purpose(root, who, purpose)
-            denied = connector_boundary.admission_identity(root, who, compiled)[0]
+            bound = connector_boundary.admission_identity(root, who, compiled)[0]
         except (AuthorizationSessionDecisionUnavailable, connector_boundary.BoundaryUnavailable):
             withheld = True
     # `_decide_path` under a bound writer refuses another caller's operation, which a class decision would skip.
     withheld = withheld or not _bound_operation_decides_as(root, compiled, who, declared_purpose)
     return ReleaseBasis(
-        filtering, withheld, compiled, who, declared_purpose, denied, tombstones,
+        filtering, withheld, compiled, who, declared_purpose, bound, tombstones,
         "" if withheld else _grants_hash(compiled),
     )
 
@@ -10236,7 +10239,7 @@ def browse_path_concealment(vault_root: Path) -> Callable[[str, bool], bool]:
                 ).scope_ids
         except membership_module.MembershipUnresolved:
             return False
-        return bool(basis.denied.intersection(scopes)) or decide(
+        return not basis.ceiling.admits(scopes) or decide(
             scopes, audience=basis.who.audience_id, purpose=basis.purpose, policy=basis.policy,
         ).level < RELEASE_FLOOR
 
@@ -10351,7 +10354,7 @@ def _session_grant_index(
 
 def scope_set_level(basis: ReleaseBasis, scopes: frozenset[str]) -> int:
     """The release level of a plain page whose scope set is `scopes`, decided as `_stored_admission_many` decides a class."""
-    if not connector_boundary.permits_scopes(basis.denied, scopes):
+    if not connector_boundary.permits_scopes(basis.ceiling, scopes):
         return DISCLOSURE_MIN
     return _decision_from_scopes(
         scopes, policy=basis.policy, audience=basis.who.audience_id, purpose=basis.purpose,
@@ -10965,7 +10968,7 @@ def preview_may_materialize(vault_root: Path, path: str, who: RequestPrincipal) 
     if policy.blocked:
         return False
     try:
-        boundary = connector_boundary.snapshot(vault_root, policy)
+        bound = connector_boundary.ceiling(vault_root, who, policy)
     except connector_boundary.BoundaryUnavailable:
         return False
     if policy.empty or bound_writer(vault_root) is not None:
@@ -10975,7 +10978,7 @@ def preview_may_materialize(vault_root: Path, path: str, who: RequestPrincipal) 
         scopes = membership_module.evaluate_path_only(vault_root, path, policy, resolve_bytes=False).scope_ids
     except membership_module.MembershipUnresolved:
         return False
-    if boundary is not None and boundary.denied_scopes(who).intersection(scopes):
+    if not bound.admits(scopes):
         return False
     decision = decide(
         scopes, audience=who.audience_id, purpose=_declared_purpose(vault_root, who, None), policy=policy,

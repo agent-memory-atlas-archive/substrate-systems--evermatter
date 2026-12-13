@@ -1222,9 +1222,8 @@ def test_a_served_create_that_misses_its_publication_deadline_recovers_without_a
     the service stop until an owner resumes the create, which nothing lets the owner do."""
     root = service.root
     monkeypatch.setattr(capability, "RELEASED", ON)
-    # The service backs off between failed resumes; these keep the test's waits short.
+    # A failed cutover retries after this interval; it keeps the test's waits short.
     monkeypatch.setattr(runtime, "IMPORT_RETRY_SECONDS", 0.1)
-    monkeypatch.setattr(runtime, "CREATE_RETRY_CAP_SECONDS", 0.5)
     late = [True]  # every publication deadline has already passed when it starts, until reset
     monkeypatch.setattr(admission, "time", SimpleNamespace(
         monotonic=lambda: time.monotonic() - (31 if late[0] else 0), time=time.time, sleep=time.sleep))
@@ -1566,10 +1565,11 @@ def test_a_routine_create_cuts_over_while_requests_never_stop(service, monkeypat
     try:
         _until(lambda: len(turns) > 1 and "committed" in saves)
         copies.release()
-        _until(covered, seconds=60)
+        # Each bound stays well below the per-test timeout, so a regression fails here and names its wait.
+        _until(covered, seconds=15)
         # A starved tick waits out another thread's hold of the vault boundary for one mutation timeout at most;
         # the bound leaves a loaded host room past that.
-        _until(lambda: DAILY in routed(root) and authority.PENDING_CREATE not in store_meta(root), seconds=60)
+        _until(lambda: DAILY in routed(root) and authority.PENDING_CREATE not in store_meta(root), seconds=15)
         assert append(root, DAILY, "Daily row")["outcome"] == "committed"
     finally:
         stop.set()
@@ -1578,6 +1578,62 @@ def test_a_routine_create_cuts_over_while_requests_never_stop(service, monkeypat
         for thread in load:
             thread.join(60)
     assert not any(thread.is_alive() for thread in load)
+
+
+def test_a_routine_create_whose_cutover_fails_retries_at_its_fixed_interval_even_under_requests(
+        service, monkeypatch):
+    """Defect: a routine create's failed cutover backs off as a non-routine resume does (``create_failed``), its
+    wait doubling, or a request's wake retries it at every gap, each retry taking the vault boundary again. And a
+    cutover refused as busy, because a read held the store just then, must not wait that retry interval."""
+    root = service.root
+    server = runtime._server(root)
+    late = [True]
+    monkeypatch.setattr(admission, "time", late_clock(late))  # the request's own attempt misses its deadline
+    monkeypatch.setattr(runtime, "IMPORT_RETRY_SECONDS", 0.25)
+    attempts, backed_off, waits = [], [], []
+    cut_over, create_failed, create_tick = (
+        admission.cut_over_local, runtime.StoreServer.create_failed, runtime.StoreServer._create_tick)
+
+    def failing(*args, **kwargs):
+        attempts.append(time.monotonic())
+        raise CollectionStoreError("COLLECTION_STORE_MARKER_CONFLICT", "an injected cutover failure")
+
+    def tick(self, **kwargs):
+        tried = len(attempts)
+        wait = create_tick(self, **kwargs)
+        if len(attempts) > tried:
+            waits.append(wait)  # the wait that this failed attempt scheduled
+        return wait
+
+    monkeypatch.setattr(admission, "cut_over_local", failing)
+    monkeypatch.setattr(runtime.StoreServer, "create_failed", lambda self: backed_off.append(self) or create_failed(self))
+    monkeypatch.setattr(runtime.StoreServer, "_create_tick", tick)
+    assert operational(create_daily(root))["status"] == "committed"
+    late[0] = False
+    _until(lambda: len(waits) >= 4)
+    assert max(waits) <= runtime.IMPORT_RETRY_SECONDS and not backed_off and server.create_retry is None
+
+    retry = 5.0
+    monkeypatch.setattr(runtime, "IMPORT_RETRY_SECONDS", retry)
+    seen = len(attempts)
+    _until(lambda: len(attempts) > seen)  # this failure's retry waits the longer interval
+    first = len(attempts) - 1
+    for number in range(8):  # each request moves every tick's due time to now, and a quiet gap follows it
+        assert append(root, CID, f"Wake {number}")["outcome"] == "committed"
+        time.sleep(0.2)
+    busy = []
+
+    def borrowed(*args, **kwargs):
+        busy.append(time.monotonic())
+        raise CollectionStoreError("COLLECTION_STORE_BUSY", "an injected borrower")
+
+    monkeypatch.setattr(admission, "cut_over_local", borrowed)
+    _until(lambda: len(busy) >= 3, seconds=20)
+    monkeypatch.setattr(admission, "cut_over_local", cut_over)
+    _until(lambda: DAILY in routed(root) and authority.PENDING_CREATE not in store_meta(root), seconds=20)
+    failed = attempts[first:]
+    assert all(later - earlier >= retry for earlier, later in zip(failed, failed[1:], strict=False)), failed
+    assert all(later - earlier < retry for earlier, later in zip(busy, busy[1:], strict=False)), busy
 
 
 def test_a_pending_collection_does_not_disclose_its_publication_to_a_denied_reader(service, monkeypatch):
@@ -4590,7 +4646,7 @@ def test_pending_create_cannot_publish_over_an_arriving_file_declaration(service
         if arrival == "interrupted":
             deadline.setattr(admission, "time", SimpleNamespace(
                 monotonic=lambda: time.monotonic() - 31, time=time.time, sleep=time.sleep))
-            # The create's missed copy deadline sets one short back-off; the conflict refusals after it stay brief.
+            # The cutover that the conflict fails retries after this interval, so the refusals after it stay brief.
             deadline.setattr(runtime, "IMPORT_RETRY_SECONDS", 0.1)
         else:
             # The create's own attempt must publish before the file arrives; a loaded host can take past the usual timeout.

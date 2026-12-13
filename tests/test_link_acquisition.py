@@ -949,7 +949,8 @@ def test_a_link_only_reply_says_plainly_only_the_link_was_kept_and_names_the_nex
     assert reply["outcome"] == "saved_link_only"
     assert reply["user_summary"].startswith("Only the link to Members post was kept")
     assert "not stored" in reply["user_summary"]
-    assert reply["next_step"]
+    # The agent repeats the summary to the person as it is, so the agent's own step stays out of it.
+    assert reply["next_step"].lower() not in reply["user_summary"].lower()
 
 
 def _job_check(monkeypatch, misses: int) -> None:

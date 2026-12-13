@@ -72,7 +72,7 @@ from test_collection_store_service import (
 from test_collection_store_service import service as service  # noqa: F401  (the pytest fixture)
 from test_records_read_routes_agree import LINKED, a_collection_with_a_link
 from test_records_reads_last_commit import a_collection_with_title_lookup
-from test_served_write_load import prepare_seed, script, warm_half
+from test_served_write_load import prepare_seed, reply_code, script, warm_half
 from test_served_write_load import save as served_save
 
 from evermatter import __main__ as cli
@@ -857,7 +857,7 @@ class Cell:
             try:
                 reply = call(self.root, "record_memory", action="append", collection=LINKED, why="drill save",
                              item={"title": f"Drill save {id(self)}-{number}"})
-                code = reply["outcome"]
+                code = reply.get("outcome") or reply_code(reply) or "reply without outcome"
             except Exception as error:  # noqa: BLE001 - every outcome is a measurement
                 code = outcome(error)
             finished = time.monotonic()

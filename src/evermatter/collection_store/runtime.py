@@ -3494,9 +3494,12 @@ class StoreServer:
             while pending:
                 left = until - time.monotonic()
                 if left <= 0:
+                    # A connection is the login (`_request_connection`): the save may be another chat's or a queued
+                    # save being replayed, so the text names the login and never says this chat sent it.
                     raise connection.readers_busy(
-                        "a save sent over this connection is still running on this store, so this "
-                        "read waited for it; send the same read again shortly to see it")
+                        "a save from this login, which may be another chat's or a queued save being replayed, "
+                        "is still running on this store, so this read waited for it; "
+                        "send the same read again shortly to see it")
                 pending[0].done.wait(min(left, _OWN_WRITE_LOOK_SECONDS))
                 pending = self._own_writes(via, client, collection)
 

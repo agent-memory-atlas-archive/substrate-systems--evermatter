@@ -166,6 +166,11 @@ def _save(upload_env, monkeypatch, tmp_path, arguments: dict) -> dict:
     return _call(upload_env, monkeypatch, tmp_path, "save_source", arguments)
 
 
+def _source_page(reply: dict) -> str:
+    """The page a reply's `source` names. The id's tail is the page's version, which background work after a save can advance."""
+    return reply["source"]["id"].partition(".")[0]
+
+
 def _pages(vault: Path, suffix: str = ".html.md") -> list[Path]:
     """The Source pages that a fetch filed, by the file kind they sit beside; the fixture vault's own pages are others."""
     return sorted((vault / "Knowledge Base" / "Sources").rglob(f"*{suffix}"))
@@ -196,7 +201,7 @@ def test_a_second_call_for_a_saved_page_fetches_nothing(upload_env, origin, monk
 
     second = _save(upload_env, monkeypatch, tmp_path, {"title": "Notes on tides", "url": origin.url("/article")})
 
-    assert second["outcome"] == "already_saved" and second["source"] == first["source"]
+    assert second["outcome"] == "already_saved" and _source_page(second) == _source_page(first)
     assert len(origin.requests) == requests
 
 
@@ -267,7 +272,7 @@ def test_a_repeat_that_is_still_link_only_returns_the_source_that_is_there(uploa
 
     second = _save(upload_env, monkeypatch, tmp_path, {"title": "Members post", "url": origin.url("/members")})
 
-    assert second["outcome"] == "saved_link_only" and second["source"] == first["source"]
+    assert second["outcome"] == "saved_link_only" and _source_page(second) == _source_page(first)
     assert len(_holding(upload_env[0], origin.url("/members"))) == 1
 
 
@@ -720,12 +725,14 @@ def test_resume_adopts_a_stale_lease_but_leaves_a_live_one(upload_env, origin, m
         upload_env, monkeypatch, tmp_path, origin, lease_age=link_acquisition.LEASE_STALE_SECONDS + 60)
     live_ref = _stranded_open_record(upload_env, monkeypatch, tmp_path, origin, lease_age=0, path="/other")
     stale, live = stale_ref.rsplit("/", 1)[-1], live_ref.rsplit("/", 1)[-1]
+    origin.hold = threading.Event()  # an adopted job that finishes leaves `_open` before this test can look
     acquirer = link_acquisition._acquirer(vault)[0]
     try:
         acquirer.resume()
 
         assert stale in acquirer._open and live not in acquirer._open
     finally:
+        origin.hold.set()
         acquirer.stop(timeout=1)
 
 
@@ -936,7 +943,7 @@ def test_a_job_that_deferred_the_earlier_save_check_still_answers_already_saved(
     done = _poll(upload_env, monkeypatch, tmp_path, reply["ref"])
 
     assert reply["outcome"] == "still_working"
-    assert (done["outcome"], done["source"]) == ("already_saved", first["source"])
+    assert (done["outcome"], _source_page(done)) == ("already_saved", _source_page(first))
     assert len(origin.requests) == requests
 
 
@@ -984,7 +991,7 @@ def test_a_job_waits_for_an_unready_earlier_save_check_before_it_fetches(
     done = _poll(upload_env, monkeypatch, tmp_path, reply["ref"])
 
     assert reply["outcome"] == "still_working"
-    assert (done["outcome"], done["source"]) == ("already_saved", first["source"])
+    assert (done["outcome"], _source_page(done)) == ("already_saved", _source_page(first))
     assert len(origin.requests) == requests
 
 

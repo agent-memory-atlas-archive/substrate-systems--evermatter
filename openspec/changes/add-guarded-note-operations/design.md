@@ -115,7 +115,7 @@ The service command checks the target status before it calls the edit leaf. The 
 
 It refuses a status whose lifecycle class is `superseded` (`lifecycle_statuses.py:18`) with `INVALID_NOTE`. Supersession needs links on both notes, which only `notes.supersede` writes. A note that is already superseded refuses with `ALREADY_SUPERSEDED` (`edit.py:706-719`).
 
-A restore moves a retired or draft note back to a live status. It can need a relation review, as a create can. The caller sends the review fields with the transition, and the leaf's rule decides (`set_frontmatter_field.py:260-273`). A transition has no preview, so it sends `relation_disposition` and `relation_review_reason` without `relation_review_hash`. The leaf accepts that pair in one call (`relation_review.py:265-272`).
+A restore moves a retired or draft note back to a live status. It can need a relation review, as a create can. The caller sends the review fields with the transition, and the leaf's rule decides (`set_frontmatter_field.py:260-273`). A transition has no preview, so it sends `relation_disposition` and `relation_review_reason` without `relation_review_hash`. The leaf accepts that pair in one call (`semantic_writes.py:2496-2511`).
 
 ### D7. Check order
 
@@ -128,11 +128,11 @@ A write runs its checks in this order:
 5. For `notes.set_status`, the equal-status no-op: a status equal to the current one writes nothing and returns the current `content_hash`.
 6. The leaf's own checks and the write.
 
-Target admission comes before replay, so a replay never returns a result about a note that the caller may not write or see. A key replay runs in the dispatcher today, before the leaf (`writer_lease.py:6224-6252`). The service command therefore runs its target admission before the dispatcher's key replay.
+Target admission comes before replay, so a replay never returns a result about a note that the caller may not write or see. A key replay runs in the dispatcher today, before the leaf (`writer_lease.py:6224-6252`). The service command therefore runs its target admission before the dispatcher's key replay. The route declares `bypass_generic_replay` (`writer_lease.py:6239`), and the command replays the key itself after admission.
 
 ### D8. Each write reply carries the hash for the next write
 
-A commit reply and a draft replay reply of `notes.create` or `notes.supersede` carry `content_hash`: the hash of the draft's own output. The service command computes it from the frozen draft bytes (`semantic_writes.py:819-823`). A commit of one draft always writes these bytes, so the hash equals that of the file that the commit wrote.
+A commit reply and a draft replay reply of `notes.create` or `notes.supersede` carry `content_hash`: the hash of the draft's own output. A commit of one draft always writes the same bytes (`semantic_writes.py:819-823`), so the hash equals that of the file that the commit wrote. The commit records that hash in the draft's receipt. A replay reads it from the receipt and does not render the draft again: preparation refuses a committed draft (`relation_review.py:4045`), and the written bytes also depend on the receipt's `provenance_server_at`.
 
 A replay also carries `current_content_hash` when the note's current hash differs. A caller that binds its next write to `content_hash` meets another writer's edit as `STALE_EDIT`, and never adopts that edit as its own.
 

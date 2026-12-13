@@ -244,6 +244,35 @@ def test_a_custom_instructions_case_lays_the_arms_user_instruction_first(monkeyp
     assert record["custom_instructions_sha256"] is None
 
 
+def test_client_memory_follows_the_server_section_and_a_hidden_server_section_is_left_out(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A unit that put the memory before the server text, or kept the server text when the case hides it, would replay the wrong chat client."""
+    memory = "The user's dog is called Rex."
+    case = {"id": "c", "prompt": "turn", "pass": {}, "client": "openai-mcp", "client_memory": memory}
+    laid, record = _lay_instructions(monkeypatch, tmp_path, case)
+    heading = "# Saved memories (from the client's own memory feature)\n\n"
+    assert laid.endswith(heading + memory)
+    assert laid.index("# Exomem server instructions") < laid.index(heading)
+    assert record["server_instructions"] is True and record["client_memory_sha256"]
+
+    hidden, record = _lay_instructions(monkeypatch, tmp_path, {**case, "server_instructions": False})
+    assert hidden == heading + memory
+    assert record["server_instructions"] is False
+
+
+def test_a_read_by_canonical_memory_ref_opens_the_page_with_that_id() -> None:
+    """An agent that reads a page by the ref the tools hand back must count as having opened it, or `opened` never passes."""
+    memory_id = "00000000-0000-4000-8000-000000000001"
+    refs = {"pages": [{"path": "Notes/a.md", "memory_id": memory_id}]}
+    classes = {"tools": {"read_page": {"read_only": True}}}
+    entry = [{"page": "Notes/a.md", "by": 1}]
+    call = {"name": "read_page", "turn": 1, "input": {"ref": f"evermatter://memory/{memory_id}"}}
+    assert incidents.opened([call], refs, classes, entry, {})
+    other = {"name": "read_page", "turn": 1, "input": {"ref": "evermatter://memory/00000000-0000-4000-8000-000000000002"}}
+    assert not incidents.opened([other], refs, classes, entry, {})
+
+
 def _line(kind: str, **extra) -> dict:
     line = {
         "case": "c",

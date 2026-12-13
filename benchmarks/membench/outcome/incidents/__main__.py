@@ -115,6 +115,11 @@ helper, the server, the ``exomem`` command and the hooks, and the manifest recor
 session gets its own vault, state and hook home under a neutral unit id; the arms run interleaved in
 one window, and the arm of a unit is recorded only in ``results.jsonl``.
 
+An ``openai-mcp`` case may carry ``client_memory``, a string laid last in the agent's instructions under "Saved memories
+(from the client's own memory feature)", as a chat client lays its own memory; the unit records its SHA-256. Such a case may also
+set ``"server_instructions": false`` (true by default), which leaves the server's instructions out of the agent's
+instructions, as a chat client that does not show MCP server instructions does; the unit records the flag.
+
 ``--actor openai`` replaces Claude Code with an OpenAI Agents SDK agent on the same stdio server and no
 hooks: the client class of a chat client that has MCP tools and the skill text but no hook surface (see
 ``openai_actor.py``). Its unit records token usage and the spend receipt of ``harness openai-credits``.
@@ -356,6 +361,8 @@ CASE_KEYS = {
     "embeddings",
     "semantic_segments",
     "custom_instructions",
+    "client_memory",
+    "server_instructions",
 }
 
 
@@ -509,6 +516,22 @@ def validate_case(case: dict) -> None:
     ):
         raise SystemExit(
             f"case {case['id']}: `custom_instructions` is `true` on an `openai-mcp` case only; "
+            f"remove it, or set `client` to `openai-mcp` (this case's client is {client})"
+        )
+    if "client_memory" in case and (
+        not isinstance(case["client_memory"], str)
+        or not case["client_memory"].strip()
+        or client != "openai-mcp"
+    ):
+        raise SystemExit(
+            f"case {case['id']}: `client_memory` is a non-empty string on an `openai-mcp` case only; "
+            f"remove it, or set `client` to `openai-mcp` (this case's client is {client})"
+        )
+    if "server_instructions" in case and (
+        not isinstance(case["server_instructions"], bool) or client != "openai-mcp"
+    ):
+        raise SystemExit(
+            f"case {case['id']}: `server_instructions` is a boolean on an `openai-mcp` case only; "
             f"remove it, or set `client` to `openai-mcp` (this case's client is {client})"
         )
     if "embeddings" in case and not isinstance(case["embeddings"], bool):
@@ -1311,14 +1334,19 @@ def argument_strings(value: object) -> list[str]:
     return []
 
 
+#: The canonical form of a memory id in a tool's arguments and results (a protocol token, not vocabulary).
+MEMORY_REF_PREFIX = "evermatter://memory/"
+
+
 def read_target(value: str) -> str:
     """A page name as an argument spells it, reduced to how ``surfaced_refs`` names it, without ``.md``.
 
     The vault's own wiki-link reader drops brackets, an alias and an anchor; the knowledge base folder
     prefix and the ``.md`` suffix are the path format's, so ``[[Knowledge Base/Notes/a.md#Top]]`` is ``Notes/a``.
+    A canonical ``evermatter://memory/<id>`` ref, as the tools return and accept it, is the bare memory id.
     """
     page, _anchor = product_vault.split_wikilink_target(value.strip())
-    return page.removeprefix(f"{kb_dirname()}/").removesuffix(".md")
+    return page.removeprefix(MEMORY_REF_PREFIX).removeprefix(f"{kb_dirname()}/").removesuffix(".md")
 
 
 def opened(

@@ -315,8 +315,12 @@ def play(
     own server, so neither can drift from what the arm's users have. ``skills=False`` leaves the skill files out:
     the instructions are ``server_instructions`` as the server sends them. ``custom_instructions`` (the arm's
     learning instruction, for a case that sets ``custom_instructions``) goes first, as ChatGPT puts a user's
-    custom instructions into every conversation.
+    custom instructions into every conversation. A ``client_memory`` case lays the text last, under its own heading, as
+    a chat client's memory feature does; ``server_instructions: false`` leaves the server's section out, as a chat
+    client that does not show MCP server instructions does.
     """
+    shown = case.get("server_instructions", True)
+    memory = case.get("client_memory")
     if skills:
         # The repository's own skill reader, so this actor and the import-guidance suites show the same text.
         from import_guidance.runner import skill_text
@@ -325,18 +329,25 @@ def play(
         instructions = (
             f"{skill_text(arm, REPLAY_SUITE)}\n\n# Exomem server instructions\n\n{server_instructions}"
         )
+    elif custom_instructions is None and memory is None:
+        instructions = server_instructions if shown else ""
     else:
-        instructions = server_instructions
-    if custom_instructions is not None:
-        instructions = (
-            f"# The user's custom instructions\n\n{custom_instructions}\n\n"
-            f"# Exomem server instructions\n\n{server_instructions}"
-        )
+        # Headed sections, so the client's own memory cannot read as part of the server's text.
+        sections = []
+        if custom_instructions is not None:
+            sections.append(f"# The user's custom instructions\n\n{custom_instructions}")
+        if shown:
+            sections.append(f"# Exomem server instructions\n\n{server_instructions}")
+        if memory is not None:
+            sections.append(f"# Saved memories (from the client's own memory feature)\n\n{memory}")
+        instructions = "\n\n".join(sections)
     record["instructions_chars"] = len(instructions)
     # The hash of the custom-instructions text alone, so a unit shows which text its arm laid.
     record["custom_instructions_sha256"] = (
         hashlib.sha256(custom_instructions.encode()).hexdigest() if custom_instructions is not None else None
     )
+    record["client_memory_sha256"] = hashlib.sha256(memory.encode()).hexdigest() if memory is not None else None
+    record["server_instructions"] = shown
     record["skill_text"] = skills
     http = case.get("transport", "stdio") == "http"
     record["transport"] = "http" if http else "stdio"

@@ -1986,10 +1986,13 @@ def _require_review_hash(review_hash: str | None, transition_token: str | None, 
         )
 
 
-def _contract_blocked(result: semantic_contract.SemanticContractResult) -> SemanticWriteError:
-    """The refusal of a write whose contract result blocks, the same for its preview and its commit."""
+def _contract_blocked(
+    result: semantic_contract.SemanticContractResult,
+    prefix: str = "semantic contract has blocking findings",
+) -> SemanticWriteError:
+    """The refusal of a write whose contract result blocks, the same for a public preview and its commit."""
     return SemanticWriteError(
-        "SEMANTIC_CONTRACT_BLOCKED", _blocking_reason(result), result.blocking_findings
+        "SEMANTIC_CONTRACT_BLOCKED", _blocking_reason(result, prefix), result.blocking_findings
     )
 
 
@@ -2213,7 +2216,7 @@ def preflight_existing(
         _write_phase("preview" if validate_only else None),
         _write_metric("evermatter_write_preflight_ms", str(operation)),
     ):
-        return _preflight_existing(
+        preflight = _preflight_existing(
             vault_root,
             path=path,
             after_source=after_source,
@@ -2231,6 +2234,11 @@ def preflight_existing(
             retire_units=retire_units,
             accepted_relation=accepted_relation,
         )
+    if validate_only and preflight.contract_result.should_block and semantic_contract.spells_unlinked_reason():
+        # A typed tool's preview refuses what its commit refuses, naming the tool's own retry arguments, so it never
+        # reads as a success. Leaf validation keeps reporting the findings: curation sets some aside for a later step.
+        raise _contract_blocked(preflight.contract_result)
+    return preflight
 
 
 def _check_unit_names(
@@ -2628,11 +2636,6 @@ def _preflight_existing(
                 # A retry of a transition whose slot already names this decision (pending after
                 # a crash, or committed) keeps it, so the rebuilt slot equals the stored one.
                 requested_decision = None
-    profile = _is_profile(root, before.page_type, after.page_type)
-    if validate_only and result.should_block and _review_next_action(profile, verdict.weak) is not None:
-        # A preview that hands out a `review_token` says its commit can land, so it refuses what that commit
-        # would refuse. A preview without one keeps reporting its findings, for a caller still deciding.
-        raise _contract_blocked(result)
     with mutation_timing_span(timings, "preflight.validity_token"):
         census_token = _capture_validity_stamp(
             root,
@@ -2673,7 +2676,7 @@ def _preflight_existing(
         closure_plan,
         origin_inputs,
         provenance_server_at=provenance_server_at,
-        profile=profile,
+        profile=_is_profile(root, before.page_type, after.page_type),
         ignored_review_fields=ignored_review_fields,
         relationship_plan=relationship_plan,
         retire_units=retire_units,
@@ -3811,11 +3814,7 @@ def _commit_existing(
                 root, preflight, status_basis=status_basis, timings=timings
             )
         if preflight.contract_result.should_block:
-            raise SemanticWriteError(
-                "SEMANTIC_CONTRACT_BLOCKED",
-                _blocking_reason(preflight.contract_result),
-                preflight.contract_result.blocking_findings,
-            )
+            raise _contract_blocked(preflight.contract_result)
     with _timed_boundary(
         timings,
         active_manager().mutation_guard(
@@ -3859,11 +3858,7 @@ def _commit_existing(
                     root, preflight, status_basis=status_basis, timings=timings
                 )
             if preflight.contract_result.should_block:
-                raise SemanticWriteError(
-                    "SEMANTIC_CONTRACT_BLOCKED",
-                    _blocking_reason(preflight.contract_result),
-                    preflight.contract_result.blocking_findings,
-                )
+                raise _contract_blocked(preflight.contract_result)
         elif timings is not None and not revalidated_early:
             timings.skipped("commit.revalidate")
 
@@ -3892,13 +3887,8 @@ def _commit_existing(
                     preflight, manifest=winner, status_basis=status_basis
                 )
                 if result.should_block:
-                    raise SemanticWriteError(
-                        "SEMANTIC_CONTRACT_BLOCKED",
-                        _blocking_reason(
-                            result,
-                            "semantic contract blocked against the activation boundary winner",
-                        ),
-                        result.blocking_findings,
+                    raise _contract_blocked(
+                        result, "semantic contract blocked against the activation boundary winner"
                     )
 
         if preflight.resolver_freshness is not None:

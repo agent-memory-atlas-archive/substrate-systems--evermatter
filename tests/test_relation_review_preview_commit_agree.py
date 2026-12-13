@@ -14,11 +14,13 @@ from pathlib import Path
 
 import pytest
 
-from evermatter import activation_manifest, commands, relation_review, server
+from evermatter import activation_manifest, commands, curation, relation_review, server
+from evermatter.vault import content_hash
 
 KB = "Knowledge Base"
 PROFILE = f"{KB}/Notes/Profiles/games.md"
 PROFILE_ID = "00000000-0000-4000-8000-000000000091"
+PLAIN = f"{KB}/Notes/Insights/plain.md"
 SOURCE = f"{KB}/Sources/Articles/2026-05-04-rulebook.md"
 REASON = "A personal goal that no other page covers."
 CITED = f"\n## Relations\n- derived_from [[{SOURCE.removesuffix('.md')}]]\n"
@@ -44,6 +46,19 @@ def _write_profile(vault: Path, relations: str = "") -> None:
         )
     (vault / PROFILE).parent.mkdir(parents=True, exist_ok=True)
     (vault / PROFILE).write_text(_profile(relations), encoding="utf-8")
+
+
+def _write_plain(vault: Path) -> None:
+    # A page that is not a profile, past the activation boundary, so its preview hands out no `review_token`.
+    (vault / KB / "Notes").mkdir(parents=True, exist_ok=True)
+    activation_manifest.ensure_manifest(vault)
+    (vault / PLAIN).parent.mkdir(parents=True, exist_ok=True)
+    (vault / PLAIN).write_text(
+        "---\ntitle: Plain\ntype: insight\nstatus: active\ntopics: [games]\n"
+        "exomem_id: 00000000-0000-4000-8000-000000000092\nupdated: 2026-07-15\n---\n\n"
+        "# Plain\n\n- [finding] Cooperative play wins. ^coop\n",
+        encoding="utf-8",
+    )
 
 
 @pytest.fixture
@@ -76,12 +91,18 @@ def _stored_reasons(vault: Path) -> list[str]:
     return [json.loads(path.read_text(encoding="utf-8"))["reason"] for path in decisions]
 
 
-@pytest.mark.parametrize("tool", CHANGES)
-def test_a_preview_without_a_decision_is_refused_and_names_unlinked_reason(vault: Path, mcp, tool: str) -> None:
-    """Catches a preview that hands out a `review_token` whose commit can only be refused."""
-    _write_profile(vault)
+@pytest.mark.parametrize(
+    ("tool", "page"),
+    [("add_observation", PROFILE), ("edit_note", PROFILE), ("add_observation", PLAIN)],
+    ids=["add_observation", "edit_note", "plain-page"],
+)
+def test_a_preview_without_a_decision_is_refused_and_names_unlinked_reason(
+    vault: Path, mcp, tool: str, page: str
+) -> None:
+    """Catches a preview that reads as a success while its commit can only be refused."""
+    (_write_profile if page == PROFILE else _write_plain)(vault)
 
-    refused = _call(mcp, tool, **CHANGES[tool], preview=True)
+    refused = _call(mcp, tool, **{**CHANGES[tool], "note": page}, preview=True)
 
     assert refused["error"]["code"] == "RELATION_DISPOSITION_MISSING", refused
     assert "unlinked_reason" in refused["error"]["retry"]["arguments"]
@@ -145,3 +166,31 @@ def test_a_leaf_commit_drops_a_decision_its_page_does_not_need(vault: Path, owne
 
     assert LANDED["add_observation"] in (vault / PROFILE).read_text(encoding="utf-8")
     assert _stored_reasons(vault) == []
+
+
+def test_curation_links_a_profile_page_to_a_page_an_earlier_step_creates(vault: Path, owner_scope: None) -> None:
+    """Catches leaf validation that refuses a relation finding curation defers to the step that creates the target."""
+    _write_profile(vault)
+    old = "- [rule] Tactical cooperative play only. ^coop"
+    steps = [
+        {"step_id": "home", "kind": "create-note", "args": {
+            "title": "Curation home", "slug": "curation-home",
+            "content": "## Observations\n\n- [finding] The home keeps the record. ^home\n",
+            "relation_disposition": "reviewed_none",
+            "relation_review_reason": "The first page has nothing to link to yet."}},
+        {"step_id": "link", "kind": "edit", "args": {
+            "path": PROFILE, "why": "Link the new home.",
+            "operation": {
+                "kind": "replace_string", "old_string": old,
+                "new_string": f"{old}\n\n## Connections\n\n- [[{KB}/Notes/Insights/curation-home]]",
+                "expected_hash": content_hash((vault / PROFILE).read_text(encoding="utf-8")),
+            }}},
+    ]
+
+    plan = curation.propose(vault, {"version": 1, "title": "Link", "steps": steps})
+    curation.apply(
+        vault, run_id=plan["run_id"], plan_id=plan["plan_id"],
+        expected_plan_fingerprint=plan["plan_fingerprint"], why="Approved exact plan.",
+    )
+
+    assert "curation-home" in (vault / PROFILE).read_text(encoding="utf-8")

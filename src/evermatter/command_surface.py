@@ -487,6 +487,10 @@ class Command:
     #: The reply is exactly the leaf's own fields, a closed service contract. The writer keeps its graph and advice
     #: state in the stored terminal, not in the reply, and the caller chooses no detail level.
     leaf_reply: bool = False
+    #: Rebuild a `leaf_reply` reply from the vault, `(vault_root, kwargs)`, for a commit whose writer kept only its
+    #: portable receipt, which holds no leaf content. It writes nothing. None, or a failure, leaves the reply
+    #: lost, and the caller hears that the save is stored.
+    recover_reply: Callable[..., Mapping[str, typing.Any] | None] | None = field(default=None, compare=False, hash=False)
 
     def __post_init__(self) -> None:
         if self.renderings and self.argument_rules is None:

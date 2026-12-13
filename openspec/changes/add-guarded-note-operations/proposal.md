@@ -42,7 +42,7 @@ Not in this change:
 ## Impact
 
 - `guarded_notes.py`, registered in `commands.py`: four service commands. They call `op_get` with `compiled_history.read`, `op_remember`, the typed supersede's predecessor check, `replace.replace` and `op_edit_memory`. They check the declared statuses, compute each reply's hash and answer an exact draft replay with the note that the draft made.
-- `command_surface.py` and `writer_lease.py`: a command can admit its target before the dispatcher's key replay (`Command.admit_before_replay`), and can reply with exactly its leaf's fields (`Command.leaf_reply`).
+- `command_surface.py` and `writer_lease.py`: a command can admit its target before the dispatcher's key replay (`Command.admit_before_replay`), can reply with exactly its leaf's fields (`Command.leaf_reply`), and can rebuild that reply when only the commit's portable receipt survived (`Command.recover_reply`).
 - `relation_review.py`: a resend of a committed draft carries the hash of the bytes that the draft wrote, proved from its receipt.
 - `replace.py`: an optional predecessor `expected_hash` on `replace.replace`. `op_replace_memory` and its schema do not change.
 - `public_surface.py` and `operation_entries.py`: the `notes` area and its four door operations.

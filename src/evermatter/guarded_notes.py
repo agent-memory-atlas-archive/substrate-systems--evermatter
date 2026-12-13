@@ -8,6 +8,7 @@ answers a resend of its own landed write with that write. The four leaves are se
 from __future__ import annotations
 
 import hashlib
+import inspect
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Annotated, Any
@@ -372,6 +373,98 @@ def op_set_guarded_note_status(
         "status": status,
         "warnings": list(result.get("warnings") or ()),
     }
+
+
+def recover_create_reply(vault_root: Path, kwargs: Mapping[str, Any]) -> dict | None:
+    """The reply of a create commit whose writer kept only its portable receipt (`Command.recover_reply`).
+
+    The receipt holds no leaf content. A preview bound to the draft's token renders the bytes that the commit
+    wrote and writes nothing; the draft's receipt proves them, so the reply is a resend's reply. None when no
+    receipt proves them.
+    """
+    from .commands import op_remember
+
+    values = _leaf_values(op_create_guarded_note, vault_root, kwargs)
+    if values is None or not all(values[name] for name in _DRAFT_FIELDS):
+        return None
+    try:
+        op_remember(vault_root, **_note_fields(values), validate_only=True)
+    except ValueError as error:
+        return _draft_replay(
+            vault_root, error, draft_id=str(values["draft_id"]), draft_token=str(values["draft_token"])
+        )
+    return None
+
+
+def recover_supersede_reply(vault_root: Path, kwargs: Mapping[str, Any]) -> dict | None:
+    """The reply of a supersede commit whose writer kept only its portable receipt (`Command.recover_reply`).
+
+    As `recover_create_reply`: a preview of the committed draft proves the bytes that its commit wrote.
+    """
+    from . import page_names as page_names_module
+    from . import replace as replace_module
+
+    values = _leaf_values(op_supersede_guarded_note, vault_root, kwargs)
+    if values is None or not all(values[name] for name in _DRAFT_FIELDS):
+        return None
+    old_path = page_names_module.resolve_page(
+        vault_root, values["path"], prefer=page_names_module.prefer_editable, field="path"
+    )
+    fields = {name: value for name, value in _note_fields(values).items() if name != "path"}
+    result = replace_module.replace(vault_root, old_path=old_path, **fields, validate_only=True)
+    if not isinstance(result, replace_module.ReplaceResult) or result.committed_content_hash is None:
+        return None
+    return _replayed(
+        vault_root, path=result.new_path, ref=result.new_ref, content_hash=result.committed_content_hash,
+    ) | {"old_path": result.old_path, "old_ref": result.old_ref}
+
+
+def recover_status_reply(vault_root: Path, kwargs: Mapping[str, Any]) -> dict | None:
+    """The reply of a status commit whose writer kept only its portable receipt (`Command.recover_reply`).
+
+    The semantic writer keeps one history entry with each edit, so the one entry from the version the caller
+    held names the hash that the commit wrote. None when the newest history page holds no such entry, or more
+    than one, or is truncated.
+    """
+    from . import compiled_history, memory_refs, page_ids
+    from . import page_names as page_names_module
+
+    values = _leaf_values(op_set_guarded_note_status, vault_root, kwargs)
+    if values is None:
+        return None
+    rel = admit_status_target(
+        vault_root,
+        page_names_module.resolve_page(vault_root, values["path"], prefer=page_names_module.prefer_editable, field="path"),
+    )
+    history = compiled_history.read(vault_root, path=rel, limit=MAX_HISTORY_PAGE)
+    written = [
+        revision["after_hash"] for revision in history["revisions"]
+        if page_ids.guard_matches(values["expected_hash"], revision["before_hash"])
+    ]
+    if history["truncated"] or len(written) != 1:
+        return None
+    return {
+        "path": rel,
+        "ref": memory_refs.ReferenceIndex(vault_root).ref_for_path(rel),
+        "content_hash": written[0],
+        "status": values["status"],
+        "warnings": [],
+    }
+
+
+def _leaf_values(leaf: Any, vault_root: Path, kwargs: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The leaf's arguments for `kwargs`, its defaults included, or None when they do not bind to it."""
+    try:
+        bound = inspect.signature(leaf).bind(vault_root, **kwargs)
+    except TypeError:
+        return None
+    bound.apply_defaults()
+    return {name: value for name, value in bound.arguments.items() if name != "vault_root"}
+
+
+def _note_fields(values: Mapping[str, Any]) -> dict[str, Any]:
+    """A create or supersede leaf's arguments as the note writer takes them, without `validate_only`."""
+    return {("content" if name == "text" else name): value for name, value in values.items() if name != "validate_only"}
 
 
 def admit_supersede_target(vault_root: Path, kwargs: Mapping[str, Any]) -> None:

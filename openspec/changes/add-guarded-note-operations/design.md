@@ -140,6 +140,13 @@ A commit reply and a draft replay reply of `notes.create` or `notes.supersede` c
 
 A resend of a committed draft proves the hash from the receipt instead. The relation review refuses the resend with `DRAFT_ALREADY_COMMITTED` or `DRAFT_ID_IN_USE`. When the draft's receipt carries this draft's token hash, operation, destination, predecessor and content fingerprint, the review adds the hash of the draft source to that refusal. The fingerprint covers the whole draft source, so that hash is the hash of the bytes the commit wrote, whatever the page holds now. `relation_review.committed_output` reads it through the writer's cause chain, and the service command returns it. A refusal that no receipt proves carries no hash, and the resend refuses as before.
 
+The writer can lose a commit's reply after the commit, and then keep only the commit's portable receipt, which holds no leaf content. A resend under the same key then rebuilds the reply through `Command.recover_reply`, which writes nothing:
+
+- `notes.create` and `notes.supersede` preview the committed draft with its token. The relation review proves the hash as for a resend, so the reply is a resend's reply.
+- `notes.set_status` takes the hash from the one history entry that the semantic writer kept for the edit from `expected_hash`.
+
+When the vault no longer proves the reply, the resend refuses with `MUTATION_COMMITTED_ACKNOWLEDGEMENT_UNCERTAIN`. It says that the save is stored and only its reply was lost, and that the caller reads the note.
+
 A replay also carries `current_content_hash` when the note's current hash differs. A caller that binds its next write to `content_hash` meets another writer's edit as `STALE_EDIT`, and never adopts that edit as its own.
 
 A supersede reply carries the successor's hash only. A superseded note refuses every later write with `ALREADY_SUPERSEDED`, so a caller never needs the predecessor's hash. `notes.set_status` returns the hash of the file that its edit wrote, read inside the same writer lease. Its key replay returns the first reply.

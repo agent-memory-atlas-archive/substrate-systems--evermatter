@@ -18731,7 +18731,8 @@ _PRODUCT_SPEC: tuple[tuple, ...] = (
         guarded_notes_module.op_create_guarded_note,
         1, True, False, None, _MCRC, (),
         {"public_title": "Create a note from a previewed draft", "surface": "service", "actions": ("save",), "first_run_safe": False,
-         "mcp_meta": {capabilities_module.SERVICE_CAPABILITIES_META_KEY: (guarded_notes_module.FEATURE,)}, "leaf_reply": True},
+         "mcp_meta": {capabilities_module.SERVICE_CAPABILITIES_META_KEY: (guarded_notes_module.FEATURE,)}, "leaf_reply": True,
+         "recover_reply": guarded_notes_module.recover_create_reply},
     ),
     (
         "supersede_guarded_note",
@@ -18739,7 +18740,8 @@ _PRODUCT_SPEC: tuple[tuple, ...] = (
         1, True, False, None, _MCRC, (),
         {"public_title": "Supersede the note version you read", "surface": "service", "actions": ("update",), "first_run_safe": False,
          "mcp_meta": {capabilities_module.SERVICE_CAPABILITIES_META_KEY: (guarded_notes_module.FEATURE,)}, "leaf_reply": True,
-         "admit_before_replay": guarded_notes_module.admit_supersede_target},
+         "admit_before_replay": guarded_notes_module.admit_supersede_target,
+         "recover_reply": guarded_notes_module.recover_supersede_reply},
     ),
     (
         "set_guarded_note_status",
@@ -18747,7 +18749,8 @@ _PRODUCT_SPEC: tuple[tuple, ...] = (
         1, True, False, None, _MCRC, (),
         {"public_title": "Set the status of the note version you read", "surface": "service", "actions": ("update",), "first_run_safe": False,
          "mcp_meta": {capabilities_module.SERVICE_CAPABILITIES_META_KEY: (guarded_notes_module.FEATURE,)}, "leaf_reply": True,
-         "admit_before_replay": guarded_notes_module.admit_status_change},
+         "admit_before_replay": guarded_notes_module.admit_status_change,
+         "recover_reply": guarded_notes_module.recover_status_reply},
     ),
     (
         "reserve_source_capture",
@@ -19380,6 +19383,7 @@ def _build_product_commands() -> tuple[Command, ...]:
                 prepare_arguments=meta.get("prepare_arguments"),
                 admit_before_replay=meta.get("admit_before_replay"),
                 leaf_reply=fixed_reply,
+                recover_reply=meta.get("recover_reply"),
             )
         )
     return tuple(cmds)

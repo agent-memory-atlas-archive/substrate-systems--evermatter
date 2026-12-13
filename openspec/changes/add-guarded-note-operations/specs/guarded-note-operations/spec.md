@@ -33,13 +33,19 @@ Each operation SHALL take only its closed list of request fields and SHALL retur
 
 ### Requirement: A write reply holds only its fields on every door
 
-A write reply SHALL hold exactly its closed reply fields on MCP, REST and CLI. It SHALL NOT carry the writer's derived-graph or advice state.
+A write reply SHALL hold exactly its closed reply fields on MCP, REST and CLI. It SHALL NOT carry the writer's derived-graph or advice state. When the writer lost a commit's reply and kept only its portable receipt, a resend under the same key SHALL rebuild the reply with its fields and the hash of the file written, or SHALL refuse and say that the save is stored.
 
 #### Scenario: A write reply on each door
 
 - **WHEN** a caller commits `notes.create` and then `notes.set_status` through MCP, REST or CLI
 - **THEN** the create reply holds exactly `path`, `ref`, `content_hash`, `already_committed` and `warnings`
 - **AND** the status reply holds exactly `path`, `ref`, `content_hash`, `status` and `warnings`
+
+#### Scenario: A resend after a lost reply
+
+- **WHEN** a create, supersede or status commit lands, the writer loses its reply, and the caller resends it under the same key
+- **THEN** the reply holds exactly its fields
+- **AND** its `content_hash` is the hash of the file that the commit wrote
 
 ### Requirement: The guarded read returns the state of one note
 

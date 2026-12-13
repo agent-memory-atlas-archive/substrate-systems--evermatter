@@ -396,6 +396,88 @@ def test_a_status_change_resent_with_its_key_returns_the_first_reply(vault):
     assert again == first
 
 
+def _lose_the_next_terminal(monkeypatch) -> None:
+    """The next commit lands, but the writer cannot record its reply, so only its portable receipt survives."""
+    original = writer_lease.IdempotencyStore._persist_canonically_committed
+    lost = []
+
+    def fail_once(self, *args, **kwargs):
+        if not lost:
+            lost.append(True)
+            raise sqlite3.OperationalError("the reply store failed after the commit")
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(writer_lease.IdempotencyStore, "_persist_canonically_committed", fail_once)
+
+
+def test_a_reply_that_only_the_receipt_kept_carries_its_fields_and_the_hash_of_the_file_written(vault, monkeypatch):
+    """A resend after a lost reply that answers with no path or hash, so the caller cannot bind its next write."""
+
+    async def scenario(call, client):
+        replies = {}
+        preview = await call("notes.create", {"title": "Harbour tides", "text": TEXT, "validate_only": True})
+        create = {"title": "Harbour tides", "text": TEXT,
+                  **{name: preview[name] for name in ("draft_id", "draft_hash", "draft_token")},
+                  "relation_disposition": "reviewed_none", "relation_review_hash": preview["relation_review_hash"],
+                  "relation_review_reason": REVIEW_REASON}
+        _lose_the_next_terminal(monkeypatch)
+        replies["create_lost"] = await call("notes.create", create, key="k-create")
+        replies["create"] = await call("notes.create", create, key="k-create")
+        replies["create_written"] = _hash(vault, replies["create"]["path"])
+
+        status = {"path": replies["create"]["path"], "expected_hash": replies["create"]["content_hash"],
+                  "status": "draft", "why": "Park it."}
+        _lose_the_next_terminal(monkeypatch)
+        replies["status_lost"] = await call("notes.set_status", status, key="k-status")
+        replies["status"] = await call("notes.set_status", status, key="k-status")
+        replies["status_written"] = _hash(vault, status["path"])
+
+        supersede = {"path": LINKED, "expected_hash": _hash(vault, LINKED), "note_type": "insight",
+                     "title": "Rank fusion revisited", "text": TEXT}
+        preview = await call("notes.supersede", {**supersede, "validate_only": True})
+        supersede |= {**{name: preview[name] for name in ("draft_id", "draft_hash", "draft_token")},
+                      "relation_disposition": "reviewed_none",
+                      "relation_review_hash": preview["relation_review_hash"], "relation_review_reason": REVIEW_REASON}
+        _lose_the_next_terminal(monkeypatch)
+        replies["supersede_lost"] = await call("notes.supersede", supersede, key="k-supersede")
+        replies["supersede"] = await call("notes.supersede", supersede, key="k-supersede")
+        replies["supersede_written"] = _hash(vault, replies["supersede"]["path"])
+        replies["supersede_again"] = await call("notes.supersede", supersede, key="k-supersede")
+        return replies
+
+    replies = _serve(scenario)
+    for name in ("create_lost", "status_lost", "supersede_lost"):
+        assert _code(replies[name]) == "MUTATION_COMMITTED_ACKNOWLEDGEMENT_UNCERTAIN", replies[name]
+    assert set(replies["create"]) == CREATE_REPLY, replies["create"]
+    assert replies["create"]["content_hash"] == replies["create_written"]
+    assert set(replies["status"]) == STATUS_REPLY, replies["status"]
+    assert replies["status"]["content_hash"] == replies["status_written"] != replies["create_written"]
+    assert replies["status"]["status"] == "draft"
+    assert set(replies["supersede"]) == SUPERSEDE_REPLY, replies["supersede"]
+    assert replies["supersede"]["content_hash"] == replies["supersede_written"]
+    assert replies["supersede_again"] == replies["supersede"]
+    assert len(_notes_named(vault, "Harbour tides")) == len(_notes_named(vault, "Rank fusion revisited")) == 1
+
+
+def test_a_lost_reply_that_the_vault_no_longer_proves_says_the_save_is_stored(vault, monkeypatch):
+    """A resend after a lost reply that answers with no fields as if it were the whole reply."""
+
+    async def scenario(call, client):
+        _, committed = await _create(call, "Harbour tides")
+        status = {"path": committed["path"], "expected_hash": committed["content_hash"], "status": "draft",
+                  "why": "Park it."}
+        _lose_the_next_terminal(monkeypatch)
+        await call("notes.set_status", status, key="k-status")
+        # The owner's editor drops the history entry that proves the written hash.
+        for entry in (vault / "Knowledge Base/_Compiled/history").rglob("*.json"):
+            entry.unlink()
+        return await call("notes.set_status", status, key="k-status")
+
+    again = _serve(scenario)
+    assert _code(again) == "MUTATION_COMMITTED_ACKNOWLEDGEMENT_UNCERTAIN", again
+    assert "only its reply was lost" in json.dumps(again), again
+
+
 def test_rest_and_cli_write_replies_carry_only_their_contract_fields(vault, monkeypatch, capsys):
     """A door that adds its own state to a write reply, so an integrator's closed reply parser breaks there."""
     client = _client(vault, monkeypatch, EVERMATTER_REST_API_KEY="test-key")

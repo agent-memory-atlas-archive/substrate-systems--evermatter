@@ -26,7 +26,7 @@ Evermatter service restart** can stall minutes in the gateway's MCP-session
 re-establishment while fresh sessions connect instantly — the server log shows
 `Created new transport with session ID` when the delayed call finally lands, and the
 request then executes in normal time; (2) Cloudflare's edge caps a single request at
-~100 s when a Cloudflare Tunnel is the ingress. **Diagnose from the access log before
+~100 s when a Cloudflare Tunnel is the ingress, as it is for `exomem.substratesystems.io`. **Diagnose from the access log before
 touching the server** (claude.ai gateway IPs `160.79.104.0/21` still appear through a
 tunnel); don't restart the service reflexively — restarts CAUSE pattern (1) for live
 sessions.

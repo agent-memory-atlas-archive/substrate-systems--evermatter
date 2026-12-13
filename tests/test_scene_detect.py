@@ -196,6 +196,11 @@ def _fake_pil(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, "PIL", types.SimpleNamespace(Image=object))
 
 
+def _scene_frames(path: Path, *, capacity: int | None = None) -> list[tuple[embeddings.Scene, object]]:
+    """Each scene that the picture step embeds, with its frame, as a job reads them batch by batch."""
+    return [pair for batch in embeddings.detect_video_scenes(path, capacity=capacity).batches() for pair in batch]
+
+
 def _decode_landing_on_each_time(path, ts_list, *, landed_out=None, **_):
     """A fake exact read: each read lands on the time it asked for."""
     if landed_out is not None:
@@ -213,8 +218,8 @@ def test_gate_off_uses_uniform_sampler(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     monkeypatch.setattr(
         embeddings,
-        "sample_video_scenes",
-        lambda p: (_ for _ in ()).throw(AssertionError("scene path used with gate off")),
+        "detect_video_scenes",
+        lambda p, **_: (_ for _ in ()).throw(AssertionError("scene path used with gate off")),
     )
     monkeypatch.setattr(embeddings, "get_clip_model", lambda: _FakeClip())
     out = embeddings.embed_video_frames(Path("v.mp4"))
@@ -247,7 +252,7 @@ def test_scene_sampling_falls_back_when_pass1_fails(monkeypatch: pytest.MonkeyPa
     )
     frames = [(float(t), _FakeImg(_GRAD)) for t in range(0, 40, 8)]
     monkeypatch.setattr(embeddings, "_sample_video_keyframes", lambda p, **_: frames)
-    pairs = embeddings.sample_video_scenes(Path("v.mp4"))
+    pairs = _scene_frames(Path("v.mp4"))
     assert len(pairs) == 1  # identical frames → one scene
     assert pairs[0][0].rep_ts in {ts for ts, _ in frames}
 
@@ -263,7 +268,7 @@ def test_scene_sampling_falls_back_on_too_few_candidates(
     monkeypatch.setattr(
         embeddings, "_sample_video_keyframes", lambda p, **_: called.setdefault("uniform", frames)
     )
-    pairs = embeddings.sample_video_scenes(Path("v.mp4"))
+    pairs = _scene_frames(Path("v.mp4"))
     assert "uniform" in called
     assert len(pairs) == 1
 
@@ -432,7 +437,7 @@ def test_real_two_scene_video_end_to_end(tmp_path: Path) -> None:
     scenes = detect_scenes(metrics)
     assert len(scenes) == 2
     assert 4.0 <= scenes[1].start_ts <= 8.0  # boundary near the 6s switch
-    pairs = embeddings.sample_video_scenes(path)
+    pairs = _scene_frames(path)
     assert len(pairs) == 2
     assert all(img is not None for _, img in pairs)
 
@@ -448,7 +453,7 @@ def test_a_scene_whose_read_lands_elsewhere_gets_no_vector_or_frame(monkeypatch:
         return [_FakeImg(_GRAY) for _ in ts_list]
 
     monkeypatch.setattr(embeddings, "_decode_frames_at", decode)
-    pairs = embeddings.sample_video_scenes(Path("v.mp4"))
+    pairs = _scene_frames(Path("v.mp4"))
     assert [scene.rep_ts for scene, _ in pairs] == [44.0]
 
 
@@ -461,7 +466,7 @@ def test_a_read_without_a_time_counts_as_a_miss(monkeypatch: pytest.MonkeyPatch)
         return [_FakeImg(_GRAY) for _ in ts_list]
 
     monkeypatch.setattr(embeddings, "_decode_frames_at", decode)
-    assert [scene.rep_ts for scene, _ in embeddings.sample_video_scenes(Path("v.mp4"))] == [44.0]
+    assert [scene.rep_ts for scene, _ in _scene_frames(Path("v.mp4"))] == [44.0]
 
 
 # --- Scene budget (keep-every-slide-change D4) --------------------------------
@@ -490,6 +495,8 @@ def budget_settings(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
         (90, {}, None, 40),  # a default install keeps the keyframe cap
         (10, {"max_video_keyframes": "300"}, None, 300),  # an override above the limit keeps its budget
         (600, {"video_scene_max_frames": "500"}, None, 120),  # a ceiling above the limit reads as the limit
+        # frames per minute above the range read as the default of 2
+        (30, {"video_scene_max_frames": "120", "video_scene_frames_per_minute": "600"}, None, 60),
         (600, {"video_scene_max_frames": "120"}, 40, 40),  # exact-v4 keeps the catalog's capacity
         (None, {"video_scene_max_frames": "120"}, None, 40),  # an unknown length keeps the keyframe cap
     ],
@@ -512,8 +519,8 @@ def test_a_long_presentation_keeps_a_scene_per_slide(budget_settings, monkeypatc
 
     monkeypatch.setattr(embeddings, "_iter_iframe_metrics", metrics)
     monkeypatch.setattr(embeddings, "_decode_frames_at", _decode_landing_on_each_time)
-    assert len(embeddings.sample_video_scenes(Path("talk.mp4"))) == 80
-    assert len(embeddings.sample_video_scenes(Path("talk.mp4"), capacity=40)) == 40
+    assert len(_scene_frames(Path("talk.mp4"))) == 80
+    assert len(_scene_frames(Path("talk.mp4"), capacity=40)) == 40
 
 
 @pytest.mark.parametrize(

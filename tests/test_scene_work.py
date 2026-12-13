@@ -15,10 +15,13 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from test_speech_attach_door import _call, _session
+from test_speech_attach_door import build as build  # noqa: F401 - the fixture, by name
 
 from evermatter import (
     backfill,
     commands,
+    delete_file,
     embeddings,
     media_jobs,
     media_worker,
@@ -26,6 +29,7 @@ from evermatter import (
     move_file,
     preserve,
     scene_frames,
+    source_custody,
     trash_metadata,
     writer_lease,
 )
@@ -149,16 +153,16 @@ class _Video:
 class _Holds:
     """The real writer lease, recording each background hold: its operation and the frames on disk as it opens.
 
-    With `save_during_first_commit`, a foreground save starts waiting for the boundary while the
-    first commit holds it, and records itself when it gets in.
+    With `save_during`, a foreground save starts waiting for the boundary while the first hold of that
+    operation is open, and records itself when it gets in.
     """
 
-    def __init__(self, video: _Video, *, save_during_first_commit: bool = False) -> None:
+    def __init__(self, video: _Video, *, save_during: str | None = None) -> None:
         self.real = writer_lease.get_manager()
         self.video = video
         self.opened: list[tuple[str, int]] = []
         self.saver: threading.Thread | None = None
-        self._save = save_during_first_commit
+        self._save = save_during
 
     def __getattr__(self, name: str):
         return getattr(self.real, name)
@@ -168,7 +172,7 @@ class _Holds:
         operation = str(metadata.get("operation"))
         with self.real.mutation_guard(vault, **metadata):
             self.opened.append((operation, len(self.video.frames())))
-            if self._save and operation == COMMIT and self.saver is None:
+            if operation == self._save and self.saver is None:
                 self.saver = threading.Thread(target=self._foreground_save, args=(vault,))
                 self.saver.start()
                 coordinator = self.real._mutation_coordinator_for(vault)  # noqa: SLF001
@@ -200,6 +204,15 @@ def _slides(count: int) -> list[float]:
     return [10.0 * i for i in range(count)]
 
 
+def _scan_queues(video: _Video, monkeypatch: pytest.MonkeyPatch, mode: str = "inline") -> bool:
+    """Whether a worker's startup scan queues a job for the video."""
+    scan = media_worker.MediaWorker(video.vault, execution_mode=mode)
+    queued: list[Path] = []
+    monkeypatch.setattr(scan, "enqueue", lambda **job: queued.append(job["binary_path"]))
+    scan._scan_unindexed_images()
+    return video.path in queued
+
+
 # ---------------- D5: bounded batches ----------------
 
 
@@ -209,7 +222,7 @@ def test_a_long_video_decodes_one_batch_at_a_time_and_commits_in_three_holds(vau
     monkeypatch.setenv("EVERMATTER_MAX_VIDEO_KEYFRAMES", "120")
     video = _Video(vault, monkeypatch)
     video.times = _slides(120)
-    recorder = holds(video, save_during_first_commit=True)
+    recorder = holds(video, save_during=COMMIT)
     samples = _prepared_batches(monkeypatch)
 
     video.process()
@@ -385,11 +398,7 @@ def test_the_scan_leaves_a_video_with_a_verdict_until_its_bytes_change_or_the_ow
     assert video.vector_ms() == []
 
     def scanned(mode: str) -> bool:
-        scan = media_worker.MediaWorker(vault, execution_mode=mode)
-        queued: list[Path] = []
-        monkeypatch.setattr(scan, "enqueue", lambda **job: queued.append(job["binary_path"]))
-        scan._scan_unindexed_images()
-        return video.path in queued
+        return _scan_queues(video, monkeypatch, mode)
 
     assert not scanned("inline") and not scanned("process")
 
@@ -409,6 +418,30 @@ def test_the_scan_leaves_a_video_with_a_verdict_until_its_bytes_change_or_the_ow
     assert video.scene_status()["last_redetection"] == {
         "outcome": "done", "kept": 2, "added": 0, "trashed": 0, "linked": []
     }
+
+
+def test_new_bytes_end_the_verdict_of_a_video_whose_frames_name_no_hash(vault, monkeypatch) -> None:
+    """Catches a verdict that outlives new bytes when the stored frames predate the video hash: such frames
+    always count as current, so no detection clears it and the video stays "needs re-detection"."""
+    video = _Video(vault, monkeypatch)
+    video.times = [0.0, 10.0]
+    video.process()
+    video.unhash()
+    embeddings.ClipIndex(vault).delete(video.rel)
+    video.misses = {10.0}
+    video.process()
+    assert video.scene_status()["needs_redetection"] is True
+
+    old = scene_frames.recorded_video_sha256(vault, video.sidecar)
+    video.path.write_bytes(b"talk-v2")
+    page = video.sidecar.read_text(encoding="utf-8")
+    video.sidecar.write_text(page.replace(old, scene_frames.video_sha256(vault, video.path)), encoding="utf-8")
+    video.misses = set()
+    embeddings.ClipIndex(vault).delete(video.rel)
+    video.process()
+
+    assert video.scene_status()["needs_redetection"] is False
+    assert video.vector_ms() == [0, 10_000]
 
 
 # ---------------- D5: old frame sets and partial sets ----------------
@@ -578,7 +611,105 @@ def test_a_failed_redetection_batch_trashes_nothing_and_reports_the_failure(vaul
 
     assert video.frame_ms() == [0, 10_000]
     assert video.trashed() == []
-    assert video.scene_status()["last_redetection"]["outcome"] == "failed"
+    status = video.scene_status()
+    assert status["redetection"] == "failed" and status["last_redetection"]["reason"]
+
+
+def test_a_redetection_that_cannot_read_the_video_fails_with_its_reason_until_asked_again(vault, monkeypatch) -> None:
+    """Catches a request that no job can finish: `status` reports it queued forever and every start queues it again."""
+    video = _Video(vault, monkeypatch)
+    video.times = _slides(2)
+    video.process()
+    video.times = []  # no picture of the video decodes any more
+    monkeypatch.setattr(embeddings, "_sample_video_keyframes", lambda *_args, **_kwargs: [])
+
+    video.redetect()
+    video.process()
+
+    status = video.scene_status()
+    assert status["redetection"] == "failed" and status["last_redetection"]["reason"]
+    assert video.frame_ms() == [0, 10_000]
+    assert not _scan_queues(video, monkeypatch, "inline") and not _scan_queues(video, monkeypatch, "process")
+    video.redetect()
+    assert video.scene_status()["redetection"] == "queued"
+
+
+def test_a_frame_the_vault_will_not_trash_stays_and_the_others_still_move(vault, monkeypatch) -> None:
+    """Catches a trash refusal that stops the job with an error: the other unmatched frames stay, and the
+    request waits forever with no reason."""
+    video = _Video(vault, monkeypatch)
+    video.times = [0.0, 10.0, 20.0]
+    video.process()
+    held = next(frame for frame in video.frames() if frame.ms == 10_000)
+    refused = {held.jpg.relative_to(vault).as_posix(), held.sidecar.relative_to(vault).as_posix()}
+    real = source_custody.erase_refusal_at
+    monkeypatch.setattr(
+        source_custody, "erase_refusal_at",
+        lambda root, rel: ("SOURCE_HELD", "the source is held") if rel in refused else real(root, rel),
+    )
+    video.times = [0.0]
+
+    video.redetect()
+    video.process()
+
+    assert video.frame_ms() == [0, 10_000]
+    status = video.scene_status()
+    assert status["redetection"] == "failed" and status["last_redetection"]["reason"]
+    assert status["last_redetection"]["stayed"] == [held.jpg.name]
+    assert status["last_redetection"]["trashed"] == 1
+
+
+def test_a_save_during_the_trash_step_waits_for_one_frame_at_most(vault, monkeypatch, holds) -> None:
+    """Catches a trash step that moves many frames in one hold: each move reads every page's links, so a
+    save waiting behind the hold runs past its deadline and fails as busy."""
+    video = _Video(vault, monkeypatch)
+    video.times = _slides(3)
+    video.process()
+    video.unmark()  # each frame gets a replacement, so all three old frames go to the trash
+    recorder = holds(video, save_during=TRASH)
+
+    video.redetect()
+    video.process()
+    recorder.saver.join(15.0)
+
+    assert recorder.of(TRASH) == [6, 5, 4]  # one frame per hold
+    assert [op for op, _ in recorder.opened if op in {TRASH, "foreground_save"}] == [
+        TRASH, "foreground_save", TRASH, TRASH
+    ]
+    assert video.scene_status()["last_redetection"]["trashed"] == 3
+
+
+def test_an_agent_that_asks_for_redetection_reads_a_sentence_naming_the_video(build, vault, monkeypatch) -> None:
+    """Catches a reply that hands the agent the raw job record, sync fields included, with no outcome to repeat."""
+    video = _Video(vault, monkeypatch)
+    video.times = _slides(2)
+    video.process()
+
+    async def ask(client):
+        return await _call(
+            client, "manage_memory", {"operation": "media.redetect_scenes", "arguments": {"path": video.rel}}
+        )
+
+    reply = _session(build(), ask)
+
+    assert reply["user_summary"].startswith(f"Queued scene re-detection -> {video.rel}")
+    assert "graph_sync" not in reply
+    assert video.scene_status()["redetection"] == "queued"
+
+
+def test_a_deleted_video_takes_its_waiting_request_with_it(vault, monkeypatch) -> None:
+    """Catches a request kept for a video that left its path: no job can run it, so `status` counts it queued forever."""
+    monkeypatch.delenv("EVERMATTER_DISABLE_CLIP", raising=False)
+    monkeypatch.setenv("EVERMATTER_VIDEO_SCENE_FRAMES", "1")
+    rel = "Knowledge Base/Notes/Insights/clip.mp4"
+    (vault / rel).write_bytes(b"clip-bytes")
+    commands.op_process_media(vault, path=rel, operation="process")
+    commands.op_process_media(vault, path=rel, operation="redetect-scenes")
+    assert media_jobs.tool_status(vault)["scene_frames"]["redetection_queued_count"] == 1
+
+    delete_file.delete_file(vault, path=rel, confirm=True)
+
+    assert media_jobs.tool_status(vault).get("scene_frames") is None
 
 
 def test_a_busy_boundary_keeps_the_frames_and_the_request_until_a_later_run(vault, monkeypatch) -> None:

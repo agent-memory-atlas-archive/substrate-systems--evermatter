@@ -46,7 +46,7 @@ from . import (
 from .kbdir import managed_root, managed_root_label, outside_managed_root
 from .vault import (
     FrontmatterError, MISSING_CONTENT_HASH, PathGuard, PathGuardError, PlannedWrite,
-    VAULT_SCAN_SKIP_DIRS, in_append_only_tree, parse_frontmatter, post_commit_batch_fanout, read_frontmatter_header,
+    VAULT_SCAN_SKIP_DIRS, in_append_only_tree, post_commit_batch_fanout, read_frontmatter_header,
     read_guarded_text,
 )
 
@@ -196,49 +196,38 @@ def _scenes_done(vault_root: Path, video: Path, rel: str, clip_index) -> bool:
     if not vector_times:
         return False
     try:
-        frames = scene_frames.frame_set(vault_root, video, digest=_recorded_sha256(video))
+        frames = scene_frames.frame_set(
+            vault_root, video, digest=scene_frames.recorded_video_sha256(vault_root, _sidecar_for(video))
+        )
     except (OSError, ValueError):
         return False  # a video that cannot be read is not done; processing it reports why
     return scene_frames.is_complete(vector_times, frames)
 
 
-def _recorded_sha256(video: Path) -> str | None:
-    """The `binary_sha256` that the video's page records, or None."""
-    try:
-        value = parse_frontmatter(_sidecar_for(video).read_text(encoding="utf-8"))[0].get("binary_sha256")
-    except Exception:  # noqa: BLE001 - an unreadable page records no hash
-        return None
-    return value if isinstance(value, str) and value else None
-
-
 def _commit_scene_work(vault_root: Path, video: Path, work) -> list[tuple[Path, Path]]:
-    """Commit a video's scene work by the worker's rules (keep-every-slide-change D5), file mode only.
+    """Commit a video's scene work by the worker's rules (`scene_work.commit`, D5), file mode only.
 
-    Frames of other bytes go first, at most `FRAME_BATCH` at a time, then the added frames in batches
-    of at most `FRAME_BATCH`; a failed batch stops the rest. `backfill-media` never trashes a frame.
+    A failed batch stops the rest. `backfill-media` never trashes a frame.
     """
-    frames = scene_frames.frame_set(vault_root, video)
-    if frames.stale and not work.exact_v4:
-        for start in range(0, len(frames.stale), scene_frames.FRAME_BATCH):
-            scene_frames.remove_scene_frames(vault_root, video, frames.stale[start:start + scene_frames.FRAME_BATCH])
-        frames = scene_frames.frame_set(vault_root, video, digest=frames.video_sha256)
-    added = scene_frames.frames_to_add(work.candidates or [], frames)
-    # An exact-v4 catalog binds the picture samples to the whole set, so it commits one batch.
-    size = max(len(added) if work.exact_v4 else scene_frames.FRAME_BATCH, 1)
-    written: list[tuple[Path, Path]] = []
-    for start in range(0, len(added), size):
-        batch = added[start:start + size]
+    from . import scene_work
+
+    def remove(chunk: list) -> bool:
+        scene_frames.remove_scene_frames(vault_root, video, chunk)
+        return True
+
+    def add(batch: list, digest: str | None) -> list[tuple[Path, Path]] | None:
         out = scene_frames.write_scene_frames(
             vault_root,
             video,
             [(scene, jpeg) for scene, jpeg, _index in batch],
             parent_clip_samples=work.clip_samples if work.exact_v4 else None,
             indices=[index for _scene, _jpeg, index in batch],
+            video_sha256=digest,
         )
-        if not out and any(jpeg is not None for _scene, jpeg, _index in batch):
-            break
-        written.extend(out)
-    return written
+        # A batch of frames that could not be encoded writes nothing and is no failure.
+        return out if out or all(jpeg is None for _scene, jpeg, _index in batch) else None
+
+    return scene_work.commit(vault_root, video, work, remove=remove, add=add).written
 
 
 @dataclass
@@ -618,6 +607,12 @@ def backfill_media(
 
                     # Detects only when no frame names the current bytes; otherwise it rebuilds lost
                     # vectors or completes the frames at the stored vector times (D5).
+                    page_sha256 = scene_frames.recorded_video_sha256(vault_root, sidecar)
+                    scene_store = (
+                        media_jobs.MediaJobStore(vault_root) if media_jobs.job_store_path(vault_root).is_file() else None
+                    )
+                    if scene_store is not None:
+                        scene_store.settle_scene_state(rel, page_sha256)  # new bytes end an old verdict (D5)
                     with media_store.logical_view(vault_root, f) as view:
                         work = scene_work.plan(
                             view,
@@ -633,10 +628,10 @@ def backfill_media(
                         if need_clip:
                             stats.clip_indexed += 1
                     if work.missed:
-                        media_jobs.MediaJobStore(vault_root).record_scene_verdict(rel, _recorded_sha256(f))
-                    elif work.kind == scene_work.DETECT and media_jobs.job_store_path(vault_root).is_file():
-                        media_jobs.MediaJobStore(vault_root).clear_scene_verdict(rel)  # new frames for new bytes
+                        (scene_store or media_jobs.MediaJobStore(vault_root)).record_scene_verdict(rel, page_sha256)
                         log_fn(f"  ! {rel}: {work.missed} stored frame time(s) are not in the video; it needs re-detection")
+                    elif work.kind == scene_work.DETECT and scene_store is not None:
+                        scene_store.clear_scene_verdict(rel)  # new frames for new bytes
                     if not _is_automatic_media_candidate(vault_root, f):
                         _purge_suppressed_clip(clip_store, vault_root, f)
                         continue

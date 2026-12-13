@@ -11952,6 +11952,8 @@ def _process_media(
         result = _run_media_operation(
             vault_root, binary, operation, language, multilingual, _commit_guard, diarize=diarize,
             tracks=tracks,
+            # Re-detection only queues a job, as in the multi-path call; other single paths keep their commit hold.
+            queue_guard=_queue_guard if operation in mutation_terminal_module.MEDIA_QUEUE_ONLY_OPERATIONS else None,
         )
     except media_processing.MediaProcessingError as exc:
         raise OpError(exc.code, exc.reason) from exc

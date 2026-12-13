@@ -188,6 +188,10 @@ _SPEECH_REPLY_FIELDS = (
 )
 #: The media operations whose result reports how many jobs they requeued.
 MEDIA_REQUEUE_OPERATIONS = frozenset({"retry", "reprocess"})
+#: The media operations that only queue a job, so a single path settles as a batch does, each with the
+#: head of the sentence that its reply leads with.
+# nosemgrep: ep-word-set -- the media tool's closed operations, each implemented by the media command.
+MEDIA_QUEUE_ONLY_OPERATIONS = {"redetect-scenes": "Queued scene re-detection"}
 
 #: How an agent tells the user about a write. One sentence, carried by the bootstrap
 #: `canonical_loop` and by the shipped SKILL.md; `tests/test_plain_write_outcomes.py`
@@ -2607,6 +2611,8 @@ def _user_summary(
             return partial
     elif result.get("status") == "replayed":
         head = f"Already {verb}"
+    elif result.get("status") == "settled":
+        return _queued_media_summary(result, batch)
     else:
         return None
     names = written_paths(result)
@@ -2625,6 +2631,26 @@ def _user_summary(
         # A replacement stores `paths` as [old, new]. The person now has the new page, so it leads.
         return f"{head} -> {names[1]}, was {names[0]}"
     return _lead(head, names) + _capture_clauses(result, head, verb)
+
+
+def _queued_media_summary(result: Mapping[str, Any], batch: Sequence[tuple[str, str]]) -> str | None:
+    """The sentence of a settled media call that only queued jobs (`MEDIA_QUEUE_ONLY_OPERATIONS`), else None.
+
+    A single path has no rows, so its stored `path` is the file queued; a batch counts its rows.
+    """
+    leaf = result.get("leaf_result")
+    head = MEDIA_QUEUE_ONLY_OPERATIONS.get(leaf.get("operation")) if isinstance(leaf, Mapping) else None
+    if head is None:
+        return None
+    queued = [path for state, path in batch if state == "stored"] if batch else written_paths(result)
+    failed = sum(state == "failed" for state, _ in batch)
+    lost = f"{failed} {'file' if failed == 1 else 'files'} could not be queued"
+    if not queued:
+        return f"Nothing queued; {lost}" if failed else None
+    if len(queued) == 1 and not failed:
+        return _lead(head, queued)
+    lead = _lead(f"{head} for", queued, of=len(queued) + failed if failed else None)
+    return f"{lead}; {lost}" if failed else lead
 
 
 def written_paths(result: Mapping[str, Any]) -> list[str]:

@@ -610,8 +610,8 @@ The server reads environment variables or a `.env` file. The main ones are:
 | `EVERMATTER_VIDEO_SCENE_THRESHOLD` | Scene-boundary hash threshold in bits, 1 to 64 (default 10). Config file key: `video_scene_threshold`. |
 | `EVERMATTER_VIDEO_SCENE_HIST_THRESHOLD` | Scene-boundary brightness-histogram threshold, 0 to 2 (default 0.35). Config file key: `video_scene_hist_threshold`. |
 | `EVERMATTER_VIDEO_SCENE_MIN_SECS` | Minimum scene duration in seconds; closer boundaries merge (default 4). Config file key: `video_scene_min_secs`. |
-| `EVERMATTER_VIDEO_SCENE_MAX_FRAMES` | The most scenes a long video keeps; a value above the built-in limit reads as the limit (default: the keyframe cap, 40). Config file key: `video_scene_max_frames`. |
-| `EVERMATTER_VIDEO_SCENE_FRAMES_PER_MINUTE` | Scenes a video keeps per minute of its length, up to the ceiling (default 2). Config file key: `video_scene_frames_per_minute`. |
+| `EVERMATTER_VIDEO_SCENE_MAX_FRAMES` | The most scenes a long video keeps (default: the keyframe cap, 40). It cannot pass the built-in limit, which is 40 today; a larger value reads as the limit. Config file key: `video_scene_max_frames`. |
+| `EVERMATTER_VIDEO_SCENE_FRAMES_PER_MINUTE` | Scenes a video keeps per minute of its length, up to the ceiling: a number from 0 to 60 (default 2). A value outside that range reads as the default. Config file key: `video_scene_frames_per_minute`. |
 | `EVERMATTER_SEMANTIC_SEGMENTS` | Set to enable timed transcripts + semantic segment retrieval for audio/video (default off). |
 | `EVERMATTER_WHISPER_MODEL` | faster-whisper model size for ASR, such as `base` or `small`. |
 | `EVERMATTER_ASR_BACKEND` | ASR engine: `mlx` (Apple Silicon Metal GPU, needs the `media-mlx` extra) or `faster-whisper` (CUDA/CPU). Default auto-selects MLX on Apple Silicon, else faster-whisper. |

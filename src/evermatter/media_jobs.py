@@ -1142,11 +1142,12 @@ class MediaJobStore:
                 self._migrate_match_stage(conn)
                 # A video's scene-frame state that outlives its jobs (keep-every-slide-change D5, D6): the
                 # "needs re-detection" verdict for the page hash a rebuild missed on, an owner's request
-                # to re-detect, and the last re-detection's report. The scan compares stored values only.
+                # to re-detect, the last re-detection's report, and the page hash a failed one ran on.
+                # The scan compares stored values only.
                 conn.execute(
                     "CREATE TABLE IF NOT EXISTS scene_redetection ("
                     "binary_rel TEXT PRIMARY KEY, verdict_sha256 TEXT, "
-                    "requested INTEGER NOT NULL DEFAULT 0, report TEXT, updated_at REAL NOT NULL)"
+                    "requested INTEGER NOT NULL DEFAULT 0, report TEXT, failed_sha256 TEXT, updated_at REAL NOT NULL)"
                 )
                 conn.execute(
                     """
@@ -3024,11 +3025,14 @@ class MediaJobStore:
             conn.close()
 
     def request_redetection(self, binary_rel: str) -> None:
-        """Record an owner's request to re-detect the video's scenes; its next picture job runs it."""
+        """Record an owner's request to re-detect the video's scenes; its next picture job runs it.
+
+        A new request ends the failed state of an earlier one.
+        """
         conn = self._connect()
         try:
             with conn:
-                self._scene_row(conn, binary_rel, requested=1)
+                self._scene_row(conn, binary_rel, requested=1, failed_sha256=None)
         finally:
             conn.close()
 
@@ -3038,18 +3042,82 @@ class MediaJobStore:
         try:
             with conn:
                 self._scene_row(
-                    conn, binary_rel, requested=0, verdict_sha256=None,
+                    conn, binary_rel, requested=0, verdict_sha256=None, failed_sha256=None,
                     report=json.dumps(report, ensure_ascii=False, sort_keys=True),
                 )
         finally:
             conn.close()
 
+    def fail_redetection(self, binary_rel: str, report: dict[str, Any], page_sha256: str | None) -> bool:
+        """End a waiting re-detection that its job could not finish; False when none waited.
+
+        `status` reports it failed, with the report's reason, until a new request or new bytes
+        (`settle_scene_state`); the startup scan does not queue it again. The verdict stays, since
+        the failed run settled nothing.
+        """
+        conn = self._connect()
+        try:
+            with conn:
+                cursor = conn.execute(
+                    "UPDATE scene_redetection SET requested = 0, failed_sha256 = ?, report = ?, updated_at = ? "
+                    "WHERE binary_rel = ? AND requested = 1",
+                    (
+                        page_sha256 or "",
+                        json.dumps(report, ensure_ascii=False, sort_keys=True),
+                        time.time(),
+                        binary_rel,
+                    ),
+                )
+        finally:
+            conn.close()
+        return cursor.rowcount > 0
+
+    def settle_scene_state(self, binary_rel: str, page_sha256: str | None) -> dict[str, Any] | None:
+        """The video's scene state once a verdict or a failed re-detection of other bytes is dropped.
+
+        Each names the hash that the video's page recorded when it was stored; a page that records
+        other bytes now has new bytes, which neither describes (D5, D6). Writes only when one is dropped.
+        """
+        state = self.scene_state(binary_rel)
+        current = page_sha256 or ""
+        if state is None or all(value in (None, current) for value in (state["verdict_sha256"], state["failed_sha256"])):
+            return state
+        conn = self._connect()
+        try:
+            with conn:
+                # SQLite reads every right-hand side before it assigns, so `report` sees the old failure hash.
+                conn.execute(
+                    "UPDATE scene_redetection SET "
+                    "verdict_sha256 = CASE WHEN verdict_sha256 = ? THEN verdict_sha256 END, "
+                    "report = CASE WHEN failed_sha256 IS NULL OR failed_sha256 = ? THEN report END, "
+                    "failed_sha256 = CASE WHEN failed_sha256 = ? THEN failed_sha256 END, "
+                    "updated_at = ? WHERE binary_rel = ?",
+                    (current, current, current, time.time(), binary_rel),
+                )
+        finally:
+            conn.close()
+        return self.scene_state(binary_rel)
+
+    def drop_scene_state(self, binary_rels: Sequence[str]) -> None:
+        """Forget the scene state of videos that left these paths: no job can run a request for them."""
+        if not binary_rels:
+            return
+        conn = self._connect()
+        try:
+            with conn:
+                conn.executemany(
+                    "DELETE FROM scene_redetection WHERE binary_rel = ?", [(rel,) for rel in binary_rels]
+                )
+        finally:
+            conn.close()
+
     def scene_state(self, binary_rel: str) -> dict[str, Any] | None:
-        """The video's verdict hash, whether a re-detection waits, and its last report; None when none."""
+        """The video's verdict hash, whether a re-detection waits, its last report and the page hash a
+        failed one ran on; None when none."""
         conn = self._connect(readonly=True)
         try:
             row = conn.execute(
-                "SELECT verdict_sha256, requested, report FROM scene_redetection WHERE binary_rel = ?",
+                "SELECT verdict_sha256, requested, report, failed_sha256 FROM scene_redetection WHERE binary_rel = ?",
                 (binary_rel,),
             ).fetchone()
         except sqlite3.OperationalError:
@@ -3062,25 +3130,30 @@ class MediaJobStore:
             "verdict_sha256": row["verdict_sha256"],
             "requested": bool(row["requested"]),
             "report": json.loads(row["report"]) if row["report"] else None,
+            "failed_sha256": row["failed_sha256"],
         }
 
     def scene_summary(self) -> dict[str, int] | None:
-        """How many videos need re-detection and how many re-detections wait; None when neither.
+        """How many videos need re-detection, how many re-detections wait and how many failed; None when none.
 
         Counts only: the paths are exact-path facts, which `status` reports per video.
         """
         conn = self._connect(readonly=True)
         try:
-            count, requested = conn.execute(
-                "SELECT count(verdict_sha256), coalesce(sum(requested), 0) FROM scene_redetection"
+            count, requested, failed = conn.execute(
+                "SELECT count(verdict_sha256), coalesce(sum(requested), 0), count(failed_sha256) FROM scene_redetection"
             ).fetchone()
         except sqlite3.OperationalError:
             return None  # a store from before the table holds no scene state
         finally:
             conn.close()
-        if not count and not requested:
+        if not count and not requested and not failed:
             return None
-        return {"needs_redetection_count": int(count), "redetection_queued_count": int(requested)}
+        return {
+            "needs_redetection_count": int(count),
+            "redetection_queued_count": int(requested),
+            "redetection_failed_count": int(failed),
+        }
 
     def scene_verdicts(self) -> dict[str, str]:
         """Each video with the "needs re-detection" verdict → the page hash the verdict names."""
@@ -4194,10 +4267,13 @@ def _scene_status(vault_root: Path, path: str | None) -> dict[str, Any] | None:
         return {"state": "unknown"}
     if state is None:
         return None
-    out: dict[str, Any] = {
-        "needs_redetection": state["verdict_sha256"] is not None,
-        "redetection": "queued" if state["requested"] else ("finished" if state["report"] else None),
-    }
+    if state["requested"]:
+        redetection = "queued"
+    elif state["failed_sha256"] is not None:
+        redetection = "failed"  # `last_redetection.reason` says why
+    else:
+        redetection = "finished" if state["report"] else None
+    out: dict[str, Any] = {"needs_redetection": state["verdict_sha256"] is not None, "redetection": redetection}
     if state["report"] is not None:
         out["last_redetection"] = state["report"]
     return out

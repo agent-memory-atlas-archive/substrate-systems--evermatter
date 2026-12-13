@@ -975,8 +975,8 @@ _REMAINING = {
         _row("replicate", "change_media", ("store",), ("store",), verb="saved"),  # nosemgrep: ep-word-set -- closed tool-schema field names of this operation; only its outcome verb changed.
         _row("attach-speech", "change_media", ("path", "binary_sha256", "binary_size", "segments", "turns", "engine", "asr", "names", "replace_labelled"), ("path", "binary_sha256", "binary_size", "segments", "engine"), verb="saved"),  # nosemgrep: ep-word-set -- closed tool-schema field names of this operation.
         _row("rename-speakers", "change_media", ("path", "renames"), ("path", "renames"), verb="updated"),  # nosemgrep: ep-word-set -- closed tool-schema field names of this operation.
-        # Not marked destructive, as reprocess is not: it trashes only unlinked frames, which detection at the earlier settings writes again.
-        _row("redetect-scenes", "change_media", ("path", "paths"), verb="updated"),  # nosemgrep: ep-word-set -- closed tool-schema field names of this operation.
+        # Destructive: it trashes unlinked frame pages, and recovery cannot put a page back into Evidence.
+        _row("redetect-scenes", "change_media", ("path", "paths"), destructive=True, verb="updated"),  # nosemgrep: ep-word-set -- closed tool-schema field names of this operation.
     )),
     "triage_memory": (None, (
         _row("decision", "triage_memory", verb="saved"),  # nosemgrep: ep-word-set -- closed tool-schema field names of this operation; only its outcome verb changed.

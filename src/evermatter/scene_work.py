@@ -11,15 +11,16 @@ The job reads the video's stored frames and picture vectors first, and from them
   scene without a matching frame, and trash the frames no scene matches.
 - ``UNCHANGED``: a re-detection found every scene and every frame matching. Nothing is written.
 
-This module decodes and encodes, holding no vault boundary. The worker and `backfill-media` commit
-the result (`media_worker.MediaWorker._commit_scene_work`, `backfill`).
+This module decodes and encodes, holding no vault boundary. `commit` applies the D5 commit rules; the
+worker and `backfill-media` call it with their own steps, and only those steps take the boundary
+(`media_worker.MediaWorker._commit_scene_work`, `backfill`).
 """
 
 from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, BinaryIO
 
@@ -211,3 +212,62 @@ def _complete(view: Path | BinaryIO, frames: scene_frames.FrameSet, vector_times
                 len(missing) - len(candidates), len(missing),
             )
     return SceneWork(COMPLETE, False, candidates=candidates)
+
+
+Candidate = tuple[embeddings.Scene, bytes | None, int]
+
+
+@dataclass
+class Commit:
+    """What `commit` did. `frames` are the stored frames once frames of other bytes left, before any add;
+    `digest` is the hash of the video's bytes that names them, or None when no step needed it. `finished`
+    is False when a step stopped the commit, and `stopped_by` is then that step's value."""
+
+    frames: scene_frames.FrameSet
+    digest: str | None
+    replaced: bool = False
+    written: list = field(default_factory=list)
+    finished: bool = True
+    stopped_by: object = None
+
+    def stop(self, value: object) -> Commit:
+        self.finished, self.stopped_by = False, value
+        return self
+
+
+def commit(
+    vault_root: Path,
+    video: Path,
+    work: SceneWork,
+    *,
+    remove: Callable[[list[scene_frames.StoredFrame]], object],
+    add: Callable[[list[Candidate], str | None], object],
+) -> Commit:
+    """Commit a job's scene work by the D5 rules, through the caller's own steps.
+
+    Outside exact-v4, frames of other bytes go first, `FRAME_BATCH` at a time, then the added frames in
+    batches of at most `FRAME_BATCH`. `remove(chunk)` returns True to go on; `add(batch, digest)` returns
+    the frames it wrote, a list, to go on. Any other value stops the commit before the next step. An
+    exact-v4 catalog binds the picture samples to the whole set, so it adds one batch and removes nothing.
+    The video is hashed at most once: each batch gets that hash, and its guard proves the bytes at publish.
+    Raises OSError or ValueError when the video cannot be hashed.
+    """
+    frames = scene_frames.frame_set(vault_root, video)
+    done = Commit(frames, frames.video_sha256)
+    if frames.stale and not work.exact_v4:
+        for start in range(0, len(frames.stale), scene_frames.FRAME_BATCH):
+            outcome = remove(list(frames.stale[start:start + scene_frames.FRAME_BATCH]))
+            if outcome is not True:
+                return done.stop(outcome)
+        done.replaced = True
+        done.frames = scene_frames.frame_set(vault_root, video, digest=done.digest)
+    added = scene_frames.frames_to_add(work.candidates or [], done.frames, redetect=work.kind == REDETECT)
+    if added and done.digest is None:
+        done.digest = scene_frames.video_sha256(vault_root, video)
+    size = max(len(added) if work.exact_v4 else scene_frames.FRAME_BATCH, 1)
+    for start in range(0, len(added), size):
+        outcome = add(added[start:start + size], done.digest)
+        if not isinstance(outcome, list):
+            return done.stop(outcome)
+        done.written.extend(outcome)
+    return done

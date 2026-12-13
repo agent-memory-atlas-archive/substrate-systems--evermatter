@@ -1991,8 +1991,9 @@ config file: `video_scene_threshold`, `video_scene_hist_threshold` and
 `video_scene_min_secs`. The environment wins, and a change applies to videos processed
 after it. A long video can keep more scenes than the keyframe cap: its budget is the larger
 of the cap and the smaller of `EVERMATTER_VIDEO_SCENE_MAX_FRAMES` (the ceiling, default the
-cap) and its minutes times `EVERMATTER_VIDEO_SCENE_FRAMES_PER_MINUTE` (default 2). A ceiling
-above the built-in frame limit reads as the limit, and an exact-v4 vault keeps 40. Config
+cap) and its minutes times `EVERMATTER_VIDEO_SCENE_FRAMES_PER_MINUTE` (0 to 60, default 2;
+a value outside that range reads as the default). The ceiling cannot pass the built-in frame
+limit, which is 40 today: a larger ceiling reads as the limit. An exact-v4 vault keeps 40. Config
 file keys: `video_scene_max_frames` and `video_scene_frames_per_minute`. Each frame is one
 more page, OCR run and picture-search row. To upgrade already-indexed videos,
 run `evermatter backfill-media` with the flag set — idempotent, and it replaces the

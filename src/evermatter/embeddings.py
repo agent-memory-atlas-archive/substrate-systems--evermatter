@@ -832,6 +832,7 @@ def _scene_min_secs() -> float:
 
 VIDEO_SCENE_FRAME_LIMIT = 40  # built-in bound on the ceiling; the slide-change gate raises it (keep-every-slide-change 5.1)
 VIDEO_SCENE_FRAMES_PER_MINUTE = 2.0
+VIDEO_SCENE_FRAMES_PER_MINUTE_MAX = 60.0  # one scene a second; a larger setting reads as the default
 
 
 def scene_budget(duration_secs: float | None, *, capacity: int | None = None) -> int:
@@ -842,7 +843,9 @@ def scene_budget(duration_secs: float | None, *, capacity: int | None = None) ->
     """
     cap = _max_video_keyframes()
     ceiling = min(mode.int_setting("video_scene_max_frames", cap), VIDEO_SCENE_FRAME_LIMIT)
-    per_minute = mode.float_setting("video_scene_frames_per_minute", VIDEO_SCENE_FRAMES_PER_MINUTE, low=0.0)
+    per_minute = mode.float_setting(
+        "video_scene_frames_per_minute", VIDEO_SCENE_FRAMES_PER_MINUTE, low=0.0, high=VIDEO_SCENE_FRAMES_PER_MINUTE_MAX
+    )
     minutes = duration_secs / 60.0 if duration_secs and math.isfinite(duration_secs) and duration_secs > 0 else 0.0
     budget = max(cap, min(ceiling, math.ceil(minutes * per_minute)))
     return min(budget, capacity) if capacity is not None else budget
@@ -1144,15 +1147,6 @@ def detect_video_scenes(path: Path | BinaryIO, *, capacity: int | None = None) -
     return _uniform_detection(path)
 
 
-def sample_video_scenes(path: Path, *, capacity: int | None = None) -> list[tuple[Scene, object]]:
-    """Scene-aware sampling → `[(Scene, full-res PIL representative frame)]`, every batch held at once.
-
-    A scene whose exact read missed gets neither a vector nor a frame (`SceneDetection.batches`).
-    """
-    detection = detect_video_scenes(path, capacity=capacity)
-    return [pair for batch in detection.batches() for pair in batch]
-
-
 def encode_video_images(images: Sequence[object]) -> list[np.ndarray]:
     """CLIP-encode decoded frames → one L2-normalized float32 vector each."""
     if not images:
@@ -1214,7 +1208,7 @@ def embed_video_frames(
 
     `keyframes_out`, when given, receives each embedded keyframe as `(timestamp, PIL image)`, so a caller
     that also reads the frames (the face step) needs no second decode. `capacity` bounds the scenes kept,
-    as `sample_video_scenes` says.
+    as `detect_video_scenes` says.
     """
     if scene_frames_enabled():
         vectors, pairs = embed_video_scenes(path, capacity=capacity)

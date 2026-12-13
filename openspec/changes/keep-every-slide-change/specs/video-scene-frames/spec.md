@@ -116,7 +116,7 @@ Scene detection and frame persistence SHALL change no behavior unless `EVERMATTE
 
 ### Requirement: Scene Budget Follows Video Length
 
-A video's scene budget SHALL be the larger of the keyframe cap and the smaller of the ceiling and its minutes times the frames per minute. The keyframe cap SHALL be 40 unless `EVERMATTER_MAX_VIDEO_KEYFRAMES` sets it. The ceiling SHALL default to the keyframe cap, and a ceiling above the built-in frame limit SHALL be read as that limit. On an exact-v4 vault the budget SHALL NOT exceed the catalog's picture-sample capacity for one item.
+A video's scene budget SHALL be the larger of the keyframe cap and the smaller of the ceiling and its minutes times the frames per minute. The keyframe cap SHALL be 40 unless `EVERMATTER_MAX_VIDEO_KEYFRAMES` sets it. The ceiling SHALL default to the keyframe cap. On an exact-v4 vault the budget SHALL NOT exceed the catalog's picture-sample capacity for one item.
 
 #### Scenario: A long presentation keeps its slide changes
 
@@ -139,20 +139,29 @@ A video's scene budget SHALL be the larger of the keyframe cap and the smaller o
 - **WHEN** an install sets `EVERMATTER_MAX_VIDEO_KEYFRAMES` to 300, sets no ceiling, and the built-in frame limit is 120
 - **THEN** a 10-minute video's budget is 300, as today
 
-#### Scenario: A ceiling above the limit is read as the limit
-
-- **WHEN** an install sets the ceiling to 500 and the built-in frame limit is 120
-- **THEN** the ceiling in force is 120
-
 #### Scenario: An exact-v4 vault keeps the catalog's capacity
 
 - **WHEN** an exact-v4 vault's ceiling is 120 and its catalog holds 40 picture samples for one item
 - **AND** a 90-minute video yields 70 detected scenes
 - **THEN** 40 scenes are kept
 
+### Requirement: Scene Budget Settings Stay In Range
+
+A ceiling above the built-in frame limit SHALL be read as that limit. The frames per minute SHALL be a number from 0 to 60, and a value outside that range SHALL be read as its default of 2.
+
+#### Scenario: A ceiling above the limit is read as the limit
+
+- **WHEN** an install sets the ceiling to 500 and the built-in frame limit is 120
+- **THEN** the ceiling in force is 120
+
+#### Scenario: Frames per minute above the range read as the default
+
+- **WHEN** an install sets 600 frames per minute
+- **THEN** the frames per minute in force are 2
+
 ### Requirement: Frames Commit In Bounded Batches
 
-Outside an exact-v4 vault, the system SHALL commit a video's frames in batches of at most 40 frames, each in its own hold of the vault boundary. A commit SHALL add a frame for each picture-vector time without one and SHALL NOT remove a stored frame of the video's current bytes. The system SHALL remove frames of earlier video bytes in holds of at most 40 frames before the first batch. An exact-v4 vault SHALL commit a video's frames in one batch.
+Outside an exact-v4 vault, the system SHALL commit a video's frames in batches of at most 40, each in its own hold of the vault boundary. A commit SHALL add a frame for each picture-vector time without one and SHALL NOT remove a stored frame of the video's current bytes. Before the first batch, it SHALL remove frames of earlier video bytes, at most 40 per hold. A re-detection SHALL trash each unmatched frame in its own hold. An exact-v4 vault SHALL commit a video's frames in one batch.
 
 #### Scenario: A long video commits in several holds
 
@@ -168,6 +177,11 @@ Outside an exact-v4 vault, the system SHALL commit a video's frames in batches o
 
 - **WHEN** a file-mode vault processes a video whose 120 stored frames name its earlier bytes
 - **THEN** the worker removes them in 3 holds before the first new batch, and a foreground save can commit between two holds
+
+#### Scenario: A save waits for one frame at most
+
+- **WHEN** a foreground save arrives while the job moves unmatched frames to the trash
+- **THEN** the save gets the vault boundary after the frame being moved, before the next one
 
 ### Requirement: Detection Settings Are Configuration
 
@@ -229,7 +243,7 @@ Each keyframe that the system indexes or stores from a video SHALL name the time
 
 ### Requirement: Owner Re-Detection Of Stored Videos
 
-The media command SHALL offer a `redetect-scenes` operation that queues one job per named video. A job SHALL first remove frames of earlier video bytes. It SHALL keep each frame that holds a detected scene's time and picture, add the other detected scenes, and then trash each unmatched frame that no page links to. A job whose scenes and frames all match SHALL write nothing. It SHALL refuse on exact-v4, or when scene frames or picture search are off.
+The media command SHALL offer a `redetect-scenes` operation that queues one job per named video; its reply SHALL first name each video queued. A job SHALL first remove frames of earlier video bytes. It SHALL keep each frame that holds a detected scene's time and picture, add the other detected scenes, and then trash each unmatched frame that no page links to. A job whose scenes and frames all match SHALL write nothing. It SHALL refuse on exact-v4, or when scene frames or picture search are off.
 
 #### Scenario: A stored presentation gains its slides
 
@@ -253,11 +267,6 @@ The media command SHALL offer a `redetect-scenes` operation that queues one job 
 - **THEN** each detected scene gets a new frame under an index above the highest stored index, with its own text and vector
 - **AND** only then each old frame and its page move to the trash, except a frame that a page links to, which the job names
 - **AND** where a linked old frame and its new frame share a time, a video hit attaches the new frame
-
-#### Scenario: A failed commit removes nothing
-
-- **WHEN** a batch of added frames fails to commit
-- **THEN** every stored frame stays, and the job reports the failure instead of done
 
 #### Scenario: A busy vault delays the job
 
@@ -283,3 +292,28 @@ The media command SHALL offer a `redetect-scenes` operation that queues one job 
 
 - **WHEN** the owner re-detects a video while scene frames or picture search are off
 - **THEN** the operation refuses with its reason and queues nothing
+
+### Requirement: A Re-Detection That Cannot Finish Says Why
+
+A re-detection job that cannot finish for a reason other than a busy vault or changed video bytes SHALL end its request as `failed` with its reason, which `status` reports. A new request or new video bytes SHALL clear the failure, and the startup scan SHALL NOT queue a failed request again. A video that leaves its path SHALL take its request with it.
+
+#### Scenario: A failed commit removes nothing
+
+- **WHEN** a batch of added frames fails to commit
+- **THEN** every stored frame stays, and `status` reports the request `failed` with its reason instead of done
+
+#### Scenario: A video that cannot be decoded ends its request
+
+- **WHEN** the owner re-detects a video whose pictures cannot be read
+- **THEN** `status` reports the request `failed` with its reason, and the startup scan does not queue it again
+- **AND** a new request queues it again
+
+#### Scenario: A frame that cannot move stays
+
+- **WHEN** the vault refuses to move one unmatched frame to the trash
+- **THEN** the job moves the other unmatched frames, and `status` reports the request `failed` with the frame that stayed
+
+#### Scenario: A deleted video takes its request with it
+
+- **WHEN** the owner deletes a video whose re-detection waits
+- **THEN** `status` no longer counts the request

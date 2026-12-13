@@ -117,7 +117,7 @@ The gate (D7) sets the frame limit that D4 needs. D1 to D3 and D8 need no gate, 
 **D4. The scene budget follows the video's length.**
 - The keyframe cap is today's effective cap: 40 (`MAX_VIDEO_KEYFRAMES`), or `EVERMATTER_MAX_VIDEO_KEYFRAMES` when an install sets it.
 - Scene budget = max(keyframe cap, min(ceiling, minutes × `video_scene_frames_per_minute`)), rounded up. The limit bounds only the length term, so an override above the limit keeps today's budget.
-- `video_scene_frames_per_minute` defaults to 2. `video_scene_max_frames`, the ceiling, defaults to the keyframe cap. So a default install keeps today's budget.
+- `video_scene_frames_per_minute` defaults to 2, and its valid range is 0 to 60, one scene a second; a value outside it reads as the default. `video_scene_max_frames`, the ceiling, defaults to the keyframe cap. So a default install keeps today's budget.
 - The budget never drops below today's. At the default density, a video of 20 minutes or less keeps the keyframe cap.
 - **Limit.** The ceiling's valid range is any positive whole number, and a ceiling above the built-in frame limit reads as the limit.
   - The gate sets the limit to the largest candidate of 80, 120, 160 and 240 that passes.
@@ -155,8 +155,9 @@ The gate (D7) sets the frame limit that D4 needs. D1 to D3 and D8 need no gate, 
 
 **D6. Owner re-detection.**
 - The media command gains the operation `redetect-scenes` for 1 to 32 named videos. It is a `change_media` mutation, authorised as `reprocess` is. Every surface that serves the media command serves it, in file mode and in store mode.
+- The operation is marked destructive: it trashes unlinked frame pages, and recovery cannot put a page back into Evidence.
 - The operation refuses, with the reason, when scene frames or the picture-search step are off.
-- The operation queues one media job per video and returns the job ids. The `status` operation reports each job.
+- The operation queues one media job per video and returns the job ids. Its reply leads with one sentence that names each video queued, for one path as for several. The `status` operation reports each job.
 - A stored frame matches a detected scene when it carries `frame_clock: file` and its time equals the scene's frame time. The job compares times, not names, because a name holds the scene's index and one new early slide shifts every later index.
 - **Frames stored before D8.** Such a frame can name the right time and hold a neighbouring keyframe's picture, with that picture's OCR text and vector, or it can be named in raw container time.
   - Every frame written after this change carries `frame_clock: file` in its page. The marker states that the frame holds the picture of the time it names.
@@ -173,15 +174,19 @@ The gate (D7) sets the frame limit that D4 needs. D1 to D3 and D8 need no gate, 
   3. If every detected scene has a matching stored frame and every stored frame matches, write nothing and report `unchanged`. Matching reads only times and markers, so this step decodes nothing. A scene whose read misses on every run never gets a frame, so its video never reports `unchanged`: each re-detection decodes it again, rewrites the same vectors and reports nothing added or trashed.
   4. Run the picture-search step with the detected scenes, as a new upload does. It replaces the video's picture vectors, and the job commits the frames itself.
   5. Commit a frame for each detected scene without a matching stored frame, in D5's batches. Queue OCR for each new frame. D5's add rule, which adds only times without a frame, stays for the other paths.
-  6. After every new frame commits, move each unmatched stored frame and its page to the vault trash, at most 40 per hold. Skip a frame that another page links to.
+  6. After every new frame commits, move each unmatched stored frame and its page to the vault trash, one frame per hold, and yield to waiting writes between holds. Moving a frame reads every page's links, so a hold of many frames would keep a foreground save waiting past its deadline. Skip a frame that another page links to. A frame that the vault refuses to move stays, and the job moves the rest.
   7. Queue the re-embed of the video's page. Report the frames kept, added and trashed, and name each linked frame it skipped.
 - **Names.** A kept frame keeps its name and its page, with any owner edits. A new frame at a time that no stored frame holds takes its scene's index in the new detection, and its time makes its name new. A new frame at a time that an unmarked frame holds takes an index above the highest stored index. A folder listing by name may then leave time order, and code orders frames by time.
 - **Trash.** The job moves a removed frame and its page to the trash that `delete_file` uses, so the page, with any owner edits, stays readable there.
   - Recovery cannot put a frame back: `recover_from_trash` refuses Evidence destinations as append-only, and this change keeps that guard.
   - Re-detection at the earlier settings regenerates the removed frames, without their owner edits.
   - `delete_file` also refuses Evidence trees. A frame is derived from its video, and today's re-processing already removes frames, so the job does not stop there.
-- **Failure.** Step 6 runs only after every batch of step 5 commits. A failed batch removes no stored frame. The job reports the failure and does not report done.
-- **Crash.** In process mode, an interrupted job returns to the queue. Its next run keeps the frames it added, adds the rest and then trashes the unmatched ones. In inline mode the queue is in memory, so the owner runs the operation again. No stop removes a frame before every detected time has one.
+- **Failure.** Step 6 runs only after every batch of step 5 commits. A failed batch removes no stored frame.
+  - A job that cannot finish ends the request as `failed` with its reason, and `status` reports both. The reasons are: picture search or scene frames off, a video page no longer admitted, a video that cannot be read or decoded, a failed batch, and frames that stayed in step 6, which the report names.
+  - A busy boundary and changed video bytes leave the request waiting: the job of the new bytes runs it.
+  - The startup scan does not queue a failed request again. A new request clears the failure, and so do new video bytes, which end the verdict too, also when the stored frames name no hash.
+  - A video that leaves its path drops its scene state, so no request waits for a job that cannot run.
+- **Crash.** In process mode, an interrupted job returns to the queue. Its next run keeps the frames it added, adds the rest and then trashes the unmatched ones. In inline mode the queue is in memory, and the startup scan queues the waiting request again. No stop removes a frame before every detected time has one.
 - **Busy boundary.** A job that cannot take the vault boundary retries later. It does not report done while an unmatched frame remains.
 - **Exact-v4.** The operation refuses an exact-v4 vault before it queues a job, with the reason.
   - `prepare_scene_frames` requires the picture samples to match the frames it writes, so an added subset cannot publish.

@@ -259,6 +259,18 @@ def video_sha256(vault_root: Path, video_path: Path) -> str:
     return _content_guard(root, relative)[0]
 
 
+def recorded_video_sha256(vault_root: Path, sidecar: Path) -> str | None:
+    """The `binary_sha256` that a video's page records, or None; it reads the page and never the video."""
+    from .vault import parse_frontmatter
+
+    try:
+        content, _guard = read_guarded_text(vault_root, sidecar)
+        value = parse_frontmatter(content)[0].get("binary_sha256")
+    except Exception:  # noqa: BLE001 - an unreadable page records no hash
+        return None
+    return value if isinstance(value, str) and value else None
+
+
 def frame_set(vault_root: Path, video_path: Path, *, digest: str | None = None) -> FrameSet:
     """The video's stored frames, split into frames of its current bytes and frames of other bytes.
 
@@ -583,8 +595,13 @@ def _format_mmss(ts: float) -> str:
 def _content_guard(
     vault_root: Path,
     relative: str,
+    known_sha256: str | None = None,
 ) -> tuple[str, PathGuard, PathGuard]:
-    """Hash one parent and return cheap identity plus completion guards."""
+    """Hash one parent and return cheap identity plus completion guards.
+
+    With `known_sha256`, a hash that the caller took earlier in its job, the parent is not read
+    again: the content guard re-reads the bytes when the frames publish and refuses other bytes.
+    """
     from . import originals
 
     shared = originals.pooled(vault_root, vault_root / relative)
@@ -596,6 +613,19 @@ def _content_guard(
             raise ValueError("the filing of a shared original changed while it was read")
         return shared.binary_sha256, guard, guard
     stable = PathGuard.capture(vault_root, relative, leaf_policy="stable")
+    if known_sha256 is not None:
+        size = os.stat(vault_root / relative, follow_symlinks=False).st_size
+        return (
+            known_sha256,
+            stable,
+            PathGuard.capture(
+                vault_root,
+                relative,
+                leaf_policy="content",
+                expected_content_hash=known_sha256,
+                expected_content_size=size,
+            ),
+        )
     digest = hashlib.sha256()
     size = 0
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
@@ -726,12 +756,14 @@ def prepare_scene_frames(
     parent_clip_samples: tuple[projected_retrieval.ProjectionClipSample, ...] | None = None,
     indices: Sequence[int] | None = None,
     today: dt.date | None = None,
+    video_sha256: str | None = None,
 ) -> PreparedSceneFrames | None:
     """Encode one JPEG and render one pending sidecar per scene, holding no vault boundary.
 
     `indices` names each frame's index (`scene-<NNN>`): its scene's place in the detection, or a
     number above every stored index for a frame that replaces an unmarked one. By default the
-    scenes are numbered in order.
+    scenes are numbered in order. `video_sha256` is the video's hash when the caller took it in
+    this job; the video is then not read again for each batch.
 
     Returns None when the video cannot be hashed or no frame could be prepared. Encoding failures
     are per-frame soft failures. The parent video's content hash is taken here; the commit's
@@ -743,7 +775,7 @@ def prepare_scene_frames(
         canonical_video = Path(os.path.abspath(video_path))
         video_rel = canonical_video.relative_to(root).as_posix()
         parent_sha256, parent_identity_guard, parent_content_guard = _content_guard(
-            root, video_rel
+            root, video_rel, video_sha256
         )
     except (ValueError, OSError) as e:
         log.warning("scene frames skipped for %s: %s", video_path.name, e)
@@ -969,6 +1001,7 @@ def write_scene_frames(
     parent_clip_samples: tuple[projected_retrieval.ProjectionClipSample, ...] | None = None,
     indices: Sequence[int] | None = None,
     today: dt.date | None = None,
+    video_sha256: str | None = None,
 ) -> list[tuple[Path, Path]]:
     """Persist one JPEG + pending sidecar per scene → `[(jpg_path, sidecar_path)]`.
 
@@ -990,6 +1023,7 @@ def write_scene_frames(
                 parent_clip_samples=parent_clip_samples,
                 indices=indices,
                 today=today,
+                video_sha256=video_sha256,
             ),
             operation="background_media_scene_frame_commit",
         )
@@ -1000,6 +1034,7 @@ def write_scene_frames(
         parent_clip_samples=parent_clip_samples,
         indices=indices,
         today=today,
+        video_sha256=video_sha256,
     )
     if prepared is None:
         return []

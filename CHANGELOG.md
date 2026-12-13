@@ -5,6 +5,77 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.242.0](https://github.com/substrate-systems/evermatter/compare/v0.241.0...v0.242.0) (2026-12-13)
+
+
+### What's new
+
+- **Files moved to another disk now open**
+
+  Opening an original that was moved to another disk\, or one named without its top folder\, now works instead of saying it is unavailable\, even when bringing it back takes a while\.
+
+- **Your assistant can read photos up close**
+
+  Your assistant can now see a stored photo or scan at full detail\, piece by piece\, and turn a sideways page\, so it can read small print instead of guessing\.
+
+- **Recordings show the moment you ask about**
+
+  Asking about something said in a recording now brings back that moment\'s lines\, with the recording\'s name and time\, next to the note about it\.
+
+- **An old failed save leaves the save notice**
+
+  A save that failed over a week ago is no longer counted in the reply notice\. Nothing is deleted\: it stays in review until it lands\, is replaced or you dismiss it\.
+
+- **First rows save with their new collection**
+
+  When your records live in a database\, the first row you add as you create a collection now saves with it\, so you need not add that row again while the collection is set up\.
+
+- **Saves continue while a collection is made**
+
+  You can keep saving to other collections while Evermatter finishes setting up a new one in the background\.
+
+- **Video pictures match their moment**
+
+  Pictures kept from your new videos now show what was on screen at the time they name\, instead of sometimes showing the slide before\.
+
+- **An unsure link save says so**
+
+  When Evermatter cannot tell whether a link was saved\, your assistant now says that it is not confirmed\. Before\, it could say that the link was not saved\.
+
+- **A saved page stays in its reply when edited**
+
+  A save\'s reply no longer loses the page it just saved when another task rewrites that page at the same moment\, so the reply still names the page and its link\.
+
+- **The memory health check passes again**
+
+  The background check that confirms your memory still answers could report a failure after the rename even when the answer was right\. It now accepts the new and the old link spelling\.
+
+- **Failed uploads give one plain reason**
+
+  When a file could not be sent\, the reply now gives one plain reason\, and a refused upload tells the agent how to recover from a used upload\.
+
+
+### Features
+
+* **cloud:** resume large saves on Cloud cells that serve upload sessions ([#4088](https://github.com/substrate-systems/evermatter/issues/4088)) ([633c223](https://github.com/substrate-systems/evermatter/commit/633c22327f07d11f4a7247d2019829dcb004e29d))
+* **media:** read an original image exactly: tiles, rotation, client limits and stale-list notice ([#4097](https://github.com/substrate-systems/evermatter/issues/4097)) ([ca6acfa](https://github.com/substrate-systems/evermatter/commit/ca6acfa676e3fda3da264ea3a67c1317b187d7ed))
+
+
+### Bug Fixes
+
+* **canary:** match a case's pinned ref in either scheme ([#4085](https://github.com/substrate-systems/evermatter/issues/4085)) ([b219dd0](https://github.com/substrate-systems/evermatter/commit/b219dd0d7cd0d392b3bf96acdbfb34cd4e86b21f))
+* **egress:** keep a saved page in its reply when a rewrite replaces its name mid-read ([#4080](https://github.com/substrate-systems/evermatter/issues/4080)) ([0236bee](https://github.com/substrate-systems/evermatter/commit/0236beef2bc3b6cefea645ec2c707689c1f08592))
+* **link-acquisition:** never call an unconfirmed link save "Not saved" ([#4079](https://github.com/substrate-systems/evermatter/issues/4079)) ([6437b0e](https://github.com/substrate-systems/evermatter/commit/6437b0e8027b9e77e307c2515bd62d27ada6bebf))
+* **originals:** deliver an evicted original whose fetch outlasted the request deadline ([#4090](https://github.com/substrate-systems/evermatter/issues/4090)) ([5d773c4](https://github.com/substrate-systems/evermatter/commit/5d773c4a4848fd374c7ee70c6701a87f78dddb61))
+* **recall:** name pages in the current scheme in a recall reply ([#4098](https://github.com/substrate-systems/evermatter/issues/4098)) ([8d02355](https://github.com/substrate-systems/evermatter/commit/8d02355ee72b9e59d2cd4209926e3dcf12d353ba))
+* **recall:** show a cited recording's moment beside its note, whatever its rank ([#4096](https://github.com/substrate-systems/evermatter/issues/4096)) ([c22a207](https://github.com/substrate-systems/evermatter/commit/c22a2072a29aa931c0a2f3be220c42c614f41ad0))
+* **saves:** follow-ups of the one-step upload and saves-contract batches ([#4075](https://github.com/substrate-systems/evermatter/issues/4075)) ([a87719c](https://github.com/substrate-systems/evermatter/commit/a87719ce3bd123a724c81b33ca68248f20db559f))
+* **saves:** stop announcing a failed save a week after it failed; re-read a page the swap check finds replaced ([#4092](https://github.com/substrate-systems/evermatter/issues/4092)) ([dcc1dfe](https://github.com/substrate-systems/evermatter/commit/dcc1dfe8d4affb0053634a2ae13f2c58093ea797))
+* **settings:** name a too-long whole number in the config instead of Python's hint ([#4086](https://github.com/substrate-systems/evermatter/issues/4086)) ([44074b9](https://github.com/substrate-systems/evermatter/commit/44074b99a3a89ee7a774890706f959c5bd8bcc04))
+* **store:** save the first row with a new collection and finish setup in the background ([#4064](https://github.com/substrate-systems/evermatter/issues/4064)) ([7cc9678](https://github.com/substrate-systems/evermatter/commit/7cc9678a3b11ec198a902378bc8f2e64fa09743f))
+* **video:** keyframes show the time they name, and detection thresholds are configuration ([#4087](https://github.com/substrate-systems/evermatter/issues/4087)) ([9179fcd](https://github.com/substrate-systems/evermatter/commit/9179fcd16fe42caf79567146eb538d5c28e47d92))
+
+
 ## [0.241.0](https://github.com/substrate-systems/evermatter/compare/v0.240.0...v0.241.0) (2026-12-13)
 
 

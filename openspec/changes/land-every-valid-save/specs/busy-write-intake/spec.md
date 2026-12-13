@@ -237,7 +237,7 @@ An owner command's reply object from the serving process SHALL carry `save_notic
 
 ### Requirement: A failure stops being announced a week after it failed
 
-The save notice SHALL stop counting and naming a failed save, or a kept save, once seven days have passed since it failed, within the bounded read that it already makes: a save past that read stays counted. Only the notice ends. The save's entry in `unsettled_writes` on a save or recall reply is unchanged. The save's row, its kept input and its review entry SHALL stay until it lands, a later save supersedes it or the owner dismisses it. A save whose outcome is unknown SHALL stay in the notice until it is settled.
+The save notice SHALL stop counting and naming a failed or kept save seven days after it failed, and a count that leaves saves out SHALL say "in the last 7 days". Only the notice ends: the save's row, input and review entry stay, and `unsettled_writes` is unchanged. A save whose outcome is unknown SHALL stay in the notice. A scope whose saves fill the notice's bounded read SHALL retire none.
 
 #### Scenario: A failure a week old is no longer announced
 
@@ -254,6 +254,16 @@ The save notice SHALL stop counting and naming a failed save, or a kept save, on
 
 - **WHEN** a failed save turns seven days old while no save is written
 - **THEN** the next owner reply no longer counts or names it
+
+#### Scenario: A count that leaves out retired saves says so
+
+- **WHEN** a login holds one failed save two days old and one eight days old
+- **THEN** the notice reads "1 save failed in the last 7 days; see review."
+
+#### Scenario: A backlog beyond the read retires nothing
+
+- **WHEN** a scope holds more failed saves than the notice's bounded read covers, all older than seven days
+- **THEN** the notice counts every one of them
 
 #### Scenario: An unconfirmed save is never retired
 

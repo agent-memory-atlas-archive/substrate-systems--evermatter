@@ -1372,7 +1372,7 @@ def test_a_save_that_failed_over_a_week_ago_is_no_longer_announced_but_stays_in_
 
     notice = _notice_for(vault, sender)
 
-    assert _counts(notice) == "1 save failed; see review."
+    assert _counts(notice) == "1 save failed in the last 7 days; see review."
     assert "Young notes" in notice and "Old notes" not in notice
     # The row is still kept, so the owner can redeem or dismiss it; dismissing is never needed to quiet it.
     assert _stored_state(vault, old) == kept.KEPT
@@ -1413,7 +1413,7 @@ def test_a_save_whose_outcome_is_unknown_is_never_retired_by_age(
 
     notice = _notice_for(vault, sender)
 
-    assert _counts(notice) == "1 save failed, 1 save not confirmed; see review."
+    assert _counts(notice) == "1 save failed in the last 7 days, 1 save not confirmed; see review."
     assert "Maybe lost notes" in notice and "Recent refused notes" in notice and "Old refused notes" not in notice
 
 
@@ -1429,4 +1429,24 @@ def test_the_age_read_looks_only_at_the_newest_saves_so_an_old_backlog_does_not_
     for ref in refs:
         _fail_long_ago(vault, ref, 30)
 
-    assert _counts(_notice_for(vault, sender)) == "2 saves failed; see review."
+    # The scan is full, so this scope retires none and its count stays whole and unmarked.
+    assert _counts(_notice_for(vault, sender)) == "4 saves failed; see review."
+
+
+def test_old_failures_do_not_push_a_recent_one_out_of_the_names(
+    vault: Path, managers, drainer, signed_logins,
+) -> None:
+    """Defect: the five names were the newest by sequence, so six retired failures sent after a recent one left the
+    notice counting the recent save and naming nothing."""
+    sender = _login("login-a")
+    recent = _keep_as(vault, sender, "Recent notes")
+    old = [_keep_as(vault, sender, f"Old notes {number}") for number in range(write_intake_notice.NAMED_LIMIT + 1)]
+    _end_every_grace(vault)
+    for ref in old:
+        _fail_long_ago(vault, ref, 30)
+
+    notice = _notice_for(vault, sender)
+
+    assert _counts(notice) == "1 save failed in the last 7 days; see review."
+    assert "Recent notes" in notice and "Old notes" not in notice
+    assert recent

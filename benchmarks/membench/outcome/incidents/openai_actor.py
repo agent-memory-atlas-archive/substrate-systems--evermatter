@@ -365,7 +365,8 @@ def play(
 
         instructions = f"{skill_text(arm, REPLAY_SUITE)}\n\n{served}"
     else:
-        instructions = served if skills else server_instructions
+        # `mcp` keeps the heading whatever `skills` says; only the openai-mcp client takes the bare text.
+        instructions = served if skills or surface == "mcp" else server_instructions
     if custom_instructions is not None:
         instructions = f"# The user's custom instructions\n\n{custom_instructions}\n\n{served}"
     if default := connectors.client_context(case):

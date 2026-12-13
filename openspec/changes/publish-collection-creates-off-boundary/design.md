@@ -161,11 +161,13 @@ While a routine create is pending, a request for the new collection refuses with
 - `COLLECTION_STORE_PUBLICATION_HELD` while kept entries hold publication (`replica.standing_hold`). The text names the entries that the owner must delete, as the stopgap's text does. No retry finishes the create before that.
 - The failed cutover's own code, such as `COLLECTION_STORE_MARKER_CONFLICT`, after a cutover failed. The text says what changed.
 
+One function, `admission.create_wait`, reads that code and cause. The create's own warning and a resend's warning embed the refusal built from it, so each names the code and cause that its collection refuses with. A warning says that the call need not be sent again and never asks for a retry. It names the code first and the cause last, because a compact or replayed answer cuts each warning to a bound. The store thread records a cutover failure only while the intent it failed is still pending, and clears it when a new intent commits or no intent is left. So a failure never reaches a later create.
+
 With the tenure admitted, `preview.selected_writer` would otherwise refuse that request as `COLLECTION_STORE_UNAVAILABLE`, which hides the reason. It refuses as it does for a served import's finish, with the create's code and text. Before it refuses, a request whose identity and request hash name a committed transaction of the new collection replays as `pending`, so a resent first row answers as D11 says.
 
 The other operations behave as follows:
 
-- Another create, with a different idempotency key, refuses before it writes with the same code and text as a request for the new collection. The store holds one intent at a time. With the tenure admitted, `_CreateAdmission.check` would otherwise answer the non-retryable `COLLECTION_STORE_CREATE_CONFLICT`. Today the withdrawn admission refuses it at its checkout with `COLLECTION_STORE_BUSY`.
+- Another create, with a different idempotency key, refuses before it writes with the code that a request for the new collection gets. The store holds one intent at a time. Its own text says that another collection is still being set up and that this call saved nothing; while the code is `COLLECTION_STORE_BUSY`, it asks for a retry shortly. The caller's own collection does not exist, so the new collection's text would mislead it. With the tenure admitted, `_CreateAdmission.check` would otherwise answer the non-retryable `COLLECTION_STORE_CREATE_CONFLICT`. Today the withdrawn admission refuses it at its checkout with `COLLECTION_STORE_BUSY`.
 - A served import apply, an export and a migration refuse before they write, through their existing pending-intent checks.
 - The owner's narrowing rollback keeps its existing pending-create path. It rechecks the create's fence and marker binding, then disables the slice. The create tick does not resume while the slice is disabled, so the create waits until the owner enables the slice again.
 - A title lookup and the governed SQL title refresh go on. `ownership._canonical` with a `check` removes the intent's participants from the admitted set, as the path without a `check` does. It still refuses for a migration or an export intent.
@@ -184,7 +186,7 @@ The other operations behave as follows:
 - a held file copy that reaches its deadline, which each `held_fs` backend raises as `OSError` with `errno.ETIMEDOUT`;
 - the cancellation check that D3 adds to the private verification copy.
 
-The coordinator must already hold a head for this very instance. An interrupted restore can install the new identity before recording its first head. That identity still waits for publication even if takeover returns `admit`. A missing head cannot prove earlier admission.
+The coordinator must already hold a head for this very instance. An interrupted restore can install the new identity before recording its first head. That identity still waits for publication even if takeover returns `admit`. A missing head cannot prove earlier admission. The same check now also applies to a held publication, which earlier admitted without it: without a head, it refuses with `COLLECTION_STORE_PUBLICATION_HELD` until the owner deletes the kept entries and a copy publishes.
 
 The flag comes from the `ETIMEDOUT` error number, a closed protocol value, not from the message. In `_settle`, for action `admit` only, such a `retry_pending` result admits as `held` does. Under the report lock it calls `session.require(token)` and `record_admission`. It keeps the existing guard: a replica that lacks an import original refuses. It then marks the publisher due now. The live store runs ahead of the replica, as it does between coalesced publications.
 

@@ -273,8 +273,9 @@ def selected_writer(vault_root, selector, *, prove=None):
                     raise admission.create_refusal(vault_root, writer.connection, _SERVING.get(Path(vault_root).resolve()))
             # Its create finishes once the owner deletes the kept entries, or else at the serving thread's next
             # resume, also while one is copying; ``unavailable`` would read as final.
-            if (held := replica.standing_hold(vault_root, writer.connection)) is not None:
-                raise CollectionStoreError(replica.HELD_CODE, f"this collection's create cannot finish while replica {held}")
+            code, wait = admission.create_wait(vault_root, writer.connection, None)
+            if code == replica.HELD_CODE:
+                raise CollectionStoreError(code, f"this collection's create {wait}")
             if served(vault_root):
                 raise connection.busy(admission.create_waits(create_retry(vault_root)))
         raise ownership.unavailable()
@@ -1166,7 +1167,7 @@ def _pending_row_replay(vault_root, writer, prove, selector, args, refusal):
     and the caller refuses with ``refusal``.
     """
     from .. import mutation_terminal, writer_lease
-    from . import admission, authority, replica, runtime
+    from . import admission, authority, runtime
     from .writer import CollectionWriter, request_digest
 
     request_id = writer_lease.active_mutation_request_id()
@@ -1186,9 +1187,7 @@ def _pending_row_replay(vault_root, writer, prove, selector, args, refusal):
         raise collections.CollectionError("IDEMPOTENCY_KEY_REUSED", "request identity already names different arguments")
     # The check reads the head that the lease's renewal had acknowledged; it never waits on the coordinator.
     admission.confirm_pending_create(runtime._SERVING.get(Path(vault_root).resolve()), binding)
-    code, reason = admission.failure_reason(refusal)
-    warning = runtime.publication_warning(
-        reason, held=code == replica.HELD_CODE, waits=f"until it is served, this collection's requests refuse as {code}")
+    warning = runtime.publication_warning(refusal)
     receipt = stored["receipt"]
     return mutation_terminal._CanonicalRequestReplay({**receipt, "warnings": [*receipt.get("warnings", ()), warning]})
 

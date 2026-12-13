@@ -280,8 +280,8 @@ def create_new(session, manager, manifest_path, manifest_text, *, why, request_i
                     runtime = manager._collection_store
                     pending = authority.pending_create(writer.connection)
                     if replay is None and authority.routine_create(pending) and runtime is not None and runtime._admitted_token == token:
-                        # The store holds one intent at a time, so another create waits as the pending collection does.
-                        raise create_refusal(session.root, writer.connection, runtime)
+                        # The store holds one intent at a time, so another create waits for the pending one.
+                        raise other_create_refusal(session.root, writer.connection, runtime)
                     if runtime is not None and runtime._admitted_token == token:
                         # Read before the intent commits: a routine create keeps this tenure (design D1).
                         fence = fence_client.collection_store_fence()
@@ -304,6 +304,9 @@ def create_new(session, manager, manifest_path, manifest_text, *, why, request_i
                             routine = _routine(routine_tenure, intent)
                             if routine:
                                 owed = created_binding(writer.connection, intent)
+                                if replay is None and runtime is not None:
+                                    # A new intent: a cutover failure recorded earlier belongs to an earlier create.
+                                    runtime.create_failure = None
                             if runtime is not None and intent is not None and not routine:
                                 runtime._admitted_token = None
                     if owed is not None:
@@ -1675,16 +1678,42 @@ def _attempt_deadline(manager, root):
     return time.monotonic() + manager._mutation_timeout_seconds - ATTEMPT_MARGIN_SECONDS - held
 
 
-def create_refusal(root, conn, runtime):
-    """The refusal of a request that a pending routine create holds back: one for its new collection, or
-    another create, since the store holds one intent at a time (design D6)."""
+def create_wait(root, conn, runtime):
+    """What a pending routine create waits for, as ``(code, wait)``, read from the live store ``conn``.
+
+    It is the one source of its new collection's refusal (``create_refusal``), of the create's own warning
+    (``runtime.publication_warning``, which reads that refusal) and of another create's refusal meanwhile
+    (``other_create_refusal``), so all three name the same code and cause (design D6). ``wait`` ends a sentence
+    whose subject is the create, so each text says whose create waits.
+    """
     held = replica.standing_hold(root, conn)
     if held is not None:
-        return CollectionStoreError(replica.HELD_CODE, f"this collection's create cannot finish while replica {held}")
+        return replica.HELD_CODE, f"cannot finish while replica {held}"
     failure = None if runtime is None else runtime.create_failure
     if failure is not None:
-        return CollectionStoreError(failure[0], f"this collection's create could not finish yet: {failure[1]}")
-    return connection.busy("this collection's publication is finishing; retry shortly")
+        return failure[0], f"could not finish yet: {failure[1]}"
+    return "COLLECTION_STORE_BUSY", "is finishing its publication"
+
+
+def create_refusal(root, conn, runtime):
+    """The refusal of a request for the new collection of a pending routine create (design D6)."""
+    code, wait = create_wait(root, conn, runtime)
+    if code == "COLLECTION_STORE_BUSY":
+        return connection.busy(f"this collection's create {wait}", lead="This collection is still being set up")
+    return CollectionStoreError(code, f"this collection's create {wait}")
+
+
+def other_create_refusal(root, conn, runtime):
+    """The refusal of a create while a routine create of another collection is pending (design D6).
+
+    The store holds one intent at a time, so this create waits for that one, with its code. The text names that
+    collection as another one: the caller's own collection does not exist.
+    """
+    code, wait = create_wait(root, conn, runtime)
+    message = f"another collection's create {wait}, so this create saved nothing"
+    if code == "COLLECTION_STORE_BUSY":
+        return connection.busy(message, lead="Another collection is still being set up, so nothing was saved")
+    return CollectionStoreError(code, message)
 
 
 def created_binding(conn, intent):
@@ -1699,19 +1728,17 @@ def created_binding(conn, intent):
 
 
 def _head_standing(runtime, binding, head):
-    """How the live store stands toward the commit ``binding`` names, by indexed reads as ``holds_head`` makes them:
+    """How the live store stands toward the commit ``binding`` names, by the indexed reads of ``holds_head``:
     "lost" when its chain lacks that commit, "reported" when it also holds the acknowledged ``head`` at or after the
     commit, and "owed" otherwise, an unreadable store included."""
     try:
         with connection.head_reader(runtime.path, runtime.reader_pool()) as reader:
             reader.execute("BEGIN")
-            if reader.execute("SELECT value FROM store_meta WHERE key='store_id'").fetchone() != (binding["store_id"],):
-                return "lost"
-            at = "SELECT store_head_hash FROM txns WHERE commit_seq=?"
-            if reader.execute(at, (binding["commit_seq"],)).fetchone() != (binding["head_hash"],):
+            if (reader.execute("SELECT value FROM store_meta WHERE key='store_id'").fetchone() != (binding["store_id"],)
+                    or not _in_chain(reader, binding["commit_seq"], binding["head_hash"])):
                 return "lost"
             if (head is not None and head.store_id == binding["store_id"] and head.commit_seq >= binding["commit_seq"]
-                    and reader.execute(at, (head.commit_seq,)).fetchone() == (head.head_hash,)):
+                    and _in_chain(reader, head.commit_seq, head.head_hash)):
                 return "reported"
             return "owed"
     except Exception:  # noqa: BLE001 - an unreadable store proves neither outcome
@@ -1743,8 +1770,9 @@ def confirm_pending_create(runtime, binding, *, renew=False):
     if runtime is not None:
         runtime.manager.request_store_renewal()
     raise writer_lease.head_unreported(
-        fate="The collection is saved; only the confirmation is still to come.",
-        message="The collection was created, but Evermatter has not finished confirming the save yet.",
+        fate="The collection is saved, with any row this call added; only the confirmation is still to come.",
+        message="The collection was created, with any row this call added, but Evermatter has not finished "
+                "confirming the save yet.",
         remediation="Send the same call again shortly with the same request identity: it answers once the save is "
                     "confirmed.",
         diagnostic="The store committed the create locally, and its coordinator has not acknowledged a head that holds it.",
@@ -2102,12 +2130,18 @@ def _acquired(runtime, fence, code):
 
 def holds_head(conn, recorded, store_id, instance_id, *, lineage=None):
     """Require this store's instance and chain; a validated lineage also accepts its recorded ancestors."""
-    found = conn.execute(
-        "SELECT store_head_hash FROM txns WHERE commit_seq=?", (recorded.commit_seq,),
-    ).fetchone() if recorded.commit_seq else (None,)
     belongs = recorded.instance_id == instance_id or (lineage is not None and any(
         entry["instance_id"] == recorded.instance_id for entry in lineage))
-    return recorded.store_id == store_id and belongs and found == (recorded.head_hash,)
+    return recorded.store_id == store_id and belongs and _in_chain(conn, recorded.commit_seq, recorded.head_hash)
+
+
+def _in_chain(conn, commit_seq, head_hash):
+    """Whether this store's chain has ``head_hash`` at ``commit_seq``, by one indexed read; sequence 0 is the head
+    of an empty chain, which has no hash."""
+    found = conn.execute(
+        "SELECT store_head_hash FROM txns WHERE commit_seq=?", (commit_seq,),
+    ).fetchone() if commit_seq else (None,)
+    return found == (head_hash,)
 
 
 @call_spans.timed("collection_create.acquisition")

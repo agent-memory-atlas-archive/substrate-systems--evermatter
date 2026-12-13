@@ -1322,8 +1322,9 @@ def test_a_hold_that_begins_during_a_served_create_keeps_reads_going_and_names_t
         workspace.mkdir()
         (workspace / "stage.sqlite").write_bytes(b"an unproved copy")
 
-    created = call(root, "record_memory", action="create", manifest_path=DAILY_PATH, manifest_text=DAILY_TEXT,
-                   why="summary", idempotency_key="daily-create", response_detail="full")
+    # A resend that reaches the store carries the request identity under another key (see the resend test).
+    request = {"mutation_request_id": str(uuid.uuid4())}
+    created = create_daily(root, **request)
 
     assert operational(created)["status"] == "committed"
     assert created["warnings"][-1].startswith("collection_publication_held")
@@ -1338,6 +1339,10 @@ def test_a_hold_that_begins_during_a_served_create_keeps_reads_going_and_names_t
              why="summary write")
     assert created_write.value.code == replica.HELD_CODE
     assert "delete them" in str(created_write.value) and "retry" not in str(created_write.value).lower()
+    # A resend names the hold that its collection refuses with, not a wait that a retry ends.
+    resent = create_daily(root, "daily-create-resent", **request)
+    assert resent["warnings"][-1].startswith("collection_publication_held")
+    assert names_its_refusal(resent["warnings"][-1], created_write.value)
     for workspace in kept:
         shutil.rmtree(workspace)
 
@@ -1356,6 +1361,12 @@ def test_a_hold_that_begins_during_a_served_create_keeps_reads_going_and_names_t
 
 
 WEEKLY = "77777777-7777-4777-8777-777777777777"
+
+
+def create_weekly(root, key="weekly-create"):
+    weekly = sqlite_text(manifest_text().replace(CID, WEEKLY).replace("title: Work", "title: Weekly"))
+    return call(root, "record_memory", action="create", manifest_path=manifest_path().replace("Work", "Weekly"),
+                manifest_text=weekly, why="summary", idempotency_key=key, response_detail="full")
 
 
 def late_clock(late):
@@ -1612,22 +1623,92 @@ def test_a_late_attempt_is_skipped(service, monkeypatch):
 
 def test_a_second_create_waits_for_the_first(service, monkeypatch):
     """Defect: a second create while a routine create is pending fails as a create conflict that no resend
-    clears, although the store takes it once the first create finishes."""
+    clears, although the store takes it once the first create finishes. It then told the agent that its own
+    collection, which was never created, was finishing its publication."""
     root = service.root
     monkeypatch.setattr(admission, "ATTEMPT_MARGIN_SECONDS", 4.5, raising=False)
     copies = HeldCopies(monkeypatch)
     assert operational(create_daily(root))["status"] == "committed"
     intent, head = store_meta(root)[authority.PENDING_CREATE], store_meta(root)[schema.META_COMMIT_SEQ]
-    weekly = sqlite_text(manifest_text().replace(CID, WEEKLY).replace("title: Work", "title: Weekly"))
 
-    refused(lambda: call(root, "record_memory", action="create", manifest_path=manifest_path().replace("Work", "Weekly"),
-                         manifest_text=weekly, why="summary", idempotency_key="weekly-create"),
-            "COLLECTION_STORE_BUSY")
+    with pytest.raises(OpError) as other:
+        create_weekly(root)
 
+    assert other.value.code == "COLLECTION_STORE_BUSY"
+    assert "another collection" in str(other.value).lower() and "this collection" not in str(other.value).lower()
     assert store_meta(root)[authority.PENDING_CREATE] == intent
     assert store_meta(root)[schema.META_COMMIT_SEQ] == head
     copies.release()
     _until(lambda: DAILY in routed(root))
+
+
+def wait_warning(answer):
+    """The warning in which a pending create's answer says what its new collection waits for."""
+    return next(warning for warning in answer["warnings"] if warning.startswith("collection_publication_"))
+
+
+def names_its_refusal(warning, refusal):
+    """Whether ``warning`` names the code of ``refusal`` and ends with its cause, which a replayed answer may cut."""
+    cause = getattr(refusal, "reason", None) or refusal.message
+    told = warning.partition("requests refuse: ")[2]
+    return refusal.code in warning and "retry" not in warning and told != "" and cause.startswith(told)
+
+
+def test_a_pending_create_names_the_wait_that_its_collection_refuses_with(service, monkeypatch):
+    """Defect: a create whose marker check failed answered that its collection refuses as busy, and so did its
+    resend, while that collection refused every request with the marker conflict that only the owner repairs."""
+    root = service.root
+    waiting = cutovers_wait(monkeypatch)
+    check = admission._require_create_file_ownership
+
+    def conflicting(writer, intent):
+        raise CollectionStoreError("COLLECTION_STORE_MARKER_CONFLICT", "create marker preimage changed")
+
+    monkeypatch.setattr(admission, "_require_create_file_ownership", conflicting)
+    request = {"mutation_request_id": str(uuid.uuid4())}
+
+    created = create_daily(root, **request)
+    resent = create_daily(root, "daily-create-resent", **request)
+    with pytest.raises((OpError, CollectionStoreError)) as refusal:
+        append(root, DAILY, "Daily row")
+
+    assert operational(created)["status"] == "committed"
+    assert refusal.value.code == "COLLECTION_STORE_MARKER_CONFLICT"
+    for answer in (created, resent):
+        assert names_its_refusal(wait_warning(answer), refusal.value)
+    monkeypatch.setattr(admission, "_require_create_file_ownership", check)
+    waiting[0] = False
+    _until(lambda: DAILY in routed(root), seconds=60)
+
+
+def test_a_cutover_failure_after_its_create_finished_does_not_reach_the_next_create(service, monkeypatch):
+    """Defect: a check that failed after the store thread's cutover had ended the create stayed recorded, so the
+    next create's collection refused with that earlier create's reason while its own copy could still finish."""
+    root = service.root
+    late = [True]
+    monkeypatch.setattr(admission, "time", late_clock(late))  # each request's own attempt misses its deadline
+    waiting = cutovers_wait(monkeypatch)
+    assert operational(create_daily(root))["status"] == "committed"
+    upgrade, failed = admission._upgrade_marker, []
+
+    def failing_once(session, writer, token):
+        if not failed:
+            failed.append(True)
+            raise CollectionStoreError("COLLECTION_STORE_MARKER_CONFLICT", "the first create's marker check")
+        return upgrade(session, writer, token)
+
+    monkeypatch.setattr(admission, "_upgrade_marker", failing_once)
+    waiting[0] = False
+    _until(lambda: failed and authority.PENDING_CREATE not in store_meta(root), seconds=60)
+    waiting[0] = True
+
+    created = create_weekly(root)
+
+    assert operational(created)["status"] == "committed"
+    assert "COLLECTION_STORE_BUSY" in wait_warning(created)
+    refused(lambda: append(root, WEEKLY, "Weekly row"), "COLLECTION_STORE_BUSY")
+    late[0] = waiting[0] = False
+    _until(lambda: WEEKLY in routed(root), seconds=60)
 
 
 def test_a_large_store_publishes_past_the_request_deadline(service, monkeypatch):

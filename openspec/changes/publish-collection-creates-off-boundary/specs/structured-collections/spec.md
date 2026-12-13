@@ -16,7 +16,7 @@ This narrows the bootstrap sentence of "Collection store snapshots are consisten
 
 ### Requirement: Only the pending collection waits for its create
 
-While a routine create is pending, other writes and reads, title lookups included, SHALL go on. Requests for the new collection and another create SHALL refuse with the code of what the create waits for: `COLLECTION_STORE_BUSY` while a copy can finish, `COLLECTION_STORE_PUBLICATION_HELD` with the owner's step while kept entries hold publication, or the failed cutover's code. A served import, an export and a migration SHALL refuse before they write.
+While a routine create is pending, other writes and reads, title lookups included, SHALL go on. Requests for the new collection and another create SHALL refuse with the code of what the create waits for: `COLLECTION_STORE_BUSY` while a copy can finish, `COLLECTION_STORE_PUBLICATION_HELD` while kept entries hold publication, or the failed cutover's code. The create's answer SHALL name that code and cause. A served import, an export and a migration SHALL refuse before they write.
 
 #### Scenario: A reader cannot access the pending manifest
 
@@ -46,7 +46,19 @@ While a routine create is pending, other writes and reads, title lookups include
 
 - **WHEN** a create request with a different idempotency key arrives while a routine create is pending
 - **THEN** it refuses before it writes, with the code that a request for the pending collection gets at that moment
+- **AND** its text says that another collection is still being set up and that this call saved nothing
 - **AND** the first create's intent is unchanged
+
+#### Scenario: A pending create's answer names its collection's wait
+
+- **WHEN** a routine create, or a resend of it, answers while its collection waits for a held publication or a failed cutover
+- **THEN** its warning names the code and cause that a request for the new collection refuses with
+- **AND** it says that the call need not be sent again, and it does not ask for a retry
+
+#### Scenario: A failed cutover does not reach the next create
+
+- **WHEN** a check after a cutover fails once the create's intent is gone, and a new routine create is then pending
+- **THEN** a request for the new create's collection refuses with `COLLECTION_STORE_BUSY`, not with the earlier failure
 
 #### Scenario: Another collection operation waits for the create
 
@@ -264,12 +276,17 @@ This narrows the scenario "Interrupted replica publication is recoverable" of "C
 
 ### Requirement: A same-instance re-admission does not wait for a copy that runs out of time
 
-This narrows the bootstrap sentence of "Collection store snapshots are consistent and portable" for a same-instance re-admission. When its copy stops at its time limit or is cancelled, the takeover SHALL confirm the lease, admit the tenure as it does for a held publication, and mark the publisher due. Any other copy failure, an adoption, a foreign lineage, a new instance, a missing import original, divergence and lost custody SHALL still wait for durable publication.
+This narrows the bootstrap sentence of "Collection store snapshots are consistent and portable" for a same-instance re-admission. When its copy times out or is cancelled, the takeover SHALL confirm the lease, admit the tenure as for a held publication, and mark the publisher due. Both SHALL need a coordinator head for that instance. Any other copy failure, an adoption, a foreign lineage, a missing import original, divergence and lost custody SHALL still wait for durable publication.
 
 #### Scenario: An interrupted restore lacks a recorded head for its instance
 
 - **WHEN** the installed instance has no matching coordinator head and its first publication times out
 - **THEN** the service SHALL wait for publication before admitting that instance
+
+#### Scenario: A held publication without a recorded head still waits
+
+- **WHEN** kept entries hold the publication of a same-instance re-admission whose instance has no matching coordinator head
+- **THEN** the re-admission refuses with `COLLECTION_STORE_PUBLICATION_HELD` until the owner deletes the entries and a copy publishes
 
 #### Scenario: A restart re-admits while the copy runs
 

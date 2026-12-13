@@ -1,4 +1,4 @@
 ---
 title: First rows save with their new collection
 ---
-The first row you add when you create a collection is now saved together with it, so you no longer need to add that row again while the collection is being set up.
+When your records live in a database, the first row you add as you create a collection now saves with it, so you need not add that row again while the collection is set up.

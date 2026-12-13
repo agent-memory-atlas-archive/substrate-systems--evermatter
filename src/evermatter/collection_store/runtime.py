@@ -1764,13 +1764,10 @@ def served_create(vault_root, arguments, facade_profile=None):
             reason = result.get("reason")
             held = result.get("publication") == "held"
             if kept:
-                waits = (f"the service can finish its publication only once the owner deletes those leftover "
-                         f"staging entries; until then this collection's requests refuse as {replica.HELD_CODE}"
-                         if held else
-                         "the service is finishing its publication; until then this collection's requests "
-                         "refuse as COLLECTION_STORE_BUSY")
-                warning = publication_warning(reason, held=held,
-                                              waits=f"{waits}, and other collections and pages go on as usual")
+                # Its collection's own refusal, read now, so the answer and that refusal agree; a resend's result
+                # carries no publication state of its own (design D6).
+                with connection.head_reader(server.runtime.path, server.runtime.reader_pool()) as reader:
+                    warning = publication_warning(admission.create_refusal(root, reader, server.runtime))
             elif held:
                 warning = (
                     f"collection_publication_held ({reason}): the collection is created, but the "
@@ -1790,11 +1787,19 @@ def served_create(vault_root, arguments, facade_profile=None):
         return mutation_terminal._CanonicalRequestReplay(result) if replayed else result
 
 
-def publication_warning(reason, *, held, waits):
-    """The warning of a routine create that committed before the marker named its collection; ``waits`` says what
-    its collection waits for (design D6, D11)."""
-    return (f"collection_publication_{'held' if held else 'pending'} ({reason}): the collection is created and "
-            f"committed, with any row this call added, so this call need not be sent again; {waits}")
+def publication_warning(refusal):
+    """The warning of a routine create that committed before the marker named its collection (design D6, D11).
+
+    ``refusal`` is what that collection's requests refuse with meanwhile (``admission.create_refusal``), so the
+    warning names its code and cause. It never asks for a retry: this call is saved. The code leads and the cause
+    comes last, because a compact or replayed answer cuts each warning to a bound and a held cause lists entries.
+    """
+    from .admission import failure_reason
+
+    code, cause = failure_reason(refusal)
+    return (f"collection_publication_{'held' if code == replica.HELD_CODE else 'pending'} ({code}): the collection "
+            f"and any row this call added are saved, so this call need not be sent again; until it is served, its "
+            f"requests refuse: {cause}")
 
 
 def _closed(manager):
@@ -4284,6 +4289,7 @@ class StoreServer:
             if intent is None:
                 self.pending_create, self._create_held = None, False
                 self._create_failures, self.create_retry = 0, None
+                self.runtime.create_failure = None
                 return IMPORT_IDLE_SECONDS
             if served_import.is_served(intent):
                 # A served import rolls forward here once no live job owns its finish; it never restores.
@@ -4359,7 +4365,7 @@ class StoreServer:
     def _cut_over(self, intent):
         """Name a routine create's collection in the marker once the installed replica covers it (D4)."""
         from ..governance import principal
-        from . import admission
+        from . import admission, authority
 
         with connection.head_reader(self.runtime.path, self.runtime.reader_pool()) as reader:
             due = replica.covering_head(reader, intent) is not None
@@ -4370,8 +4376,12 @@ class StoreServer:
             with principal.library_scope():
                 result = admission.cut_over_local(self.session, self.manager, fence_client=self.session.fence_client)
         except Exception as error:  # noqa: BLE001 - the create stays pending and its collection names the failure
-            self.runtime.create_failure = admission.failure_reason(error)
             logger.warning("a pending collection create could not cut over; retrying later", exc_info=True)
+            # A check after the cutover ended the intent fails no create: the next create's collection must not
+            # refuse with it.
+            with connection.head_reader(self.runtime.path, self.runtime.reader_pool()) as reader:
+                if (authority.pending_create(reader) or {}).get("txn_id") == intent["txn_id"]:
+                    self.runtime.create_failure = admission.failure_reason(error)
             return IMPORT_RETRY_SECONDS
         if result is None:
             return IMPORT_IDLE_SECONDS

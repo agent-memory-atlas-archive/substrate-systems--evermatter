@@ -715,7 +715,9 @@ def _resent_creating(root: Path, request_id: str | None, title: str, append: Map
     The store finds the create under the call's step identity by indexed reads. The resend answers through the plain
     append, which replays the first row, as `pending` while the collection is not served yet, in the first call's
     shape: with `automatic` and `created_collection`. A create recorded without its row, which only a release before
-    the first row joined the create can leave, gets the row that way.
+    the first row joined the create can leave, gets the row that way. Once the collection is served, its title
+    resolves to it, so a resend that starts then is a plain append: it replays the row's receipt without
+    `automatic` and `created_collection`, as the spec allows.
     """
     if request_id is None:
         return None

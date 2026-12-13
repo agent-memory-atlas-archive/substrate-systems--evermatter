@@ -729,6 +729,9 @@ def test_a_pending_create_keeps_its_first_row(service, monkeypatch):
     assert (resent["item_key"], resent["after_item_hash"]) == (first["item_key"], first["after_item_hash"])
     # The resend answers the first call's outcome, so the caller still learns which collection the call created.
     assert (resent.get("automatic"), resent.get("created_collection")) == (True, first["created_collection"])
+    # Its warning says that the call need not be sent again, and so never also asks for a retry.
+    waits = [warning for warning in resent["warnings"] if warning.startswith("collection_publication_")]
+    assert waits and "retry" not in waits[0]
     with pytest.raises((OpError, CollectionError)) as other:
         served_ledger(service, idempotency_key="other", item={**ROW, "count": 3}, **request)
     assert other.value.code == "IDEMPOTENCY_KEY_REUSED"

@@ -350,3 +350,30 @@ def test_the_first_prompt_after_a_saved_off_expired_injects_nothing_when_the_fet
 
     assert len(service.requests) == 1
     assert _both_levels(env) == ("off", "off")
+
+
+def test_a_stored_level_dated_in_the_future_stops_outranking_the_config(tmp_path):
+    """A clock set back would keep a future-dated record "recent" for as long as the clock lags, so it must count as none."""
+    (tmp_path / "config.json").write_text(json.dumps({"prominence": "light"}), encoding="utf-8")
+    env = _env(tmp_path)
+    ahead = int(time.time()) + 3600
+    checkpoint.write_nudge_file(
+        checkpoint.hook_cadence_path(tmp_path / "state"),
+        json.dumps({"level": "maximal", "source": SAVED, "received_at": ahead}).encode(),
+    )
+
+    assert _both_levels(env) == ("light", "light")
+
+
+def test_a_saved_off_whose_file_time_is_in_the_future_still_asks_the_service(tmp_path):
+    """With the clock set back, a future file time would hold the off window shut until the clock catches up."""
+    with _Service([_carried("off"), _carried("light")]) as service:
+        env = _env(tmp_path, service.port)
+        _prompt(env)
+        stored = tmp_path / "state" / ".cache" / "exomem-nudge" / "hook_cadence"
+        ahead = time.time() + 3600
+        os.utime(stored, (ahead, ahead))
+        _prompt(env)
+
+    assert len(service.requests) == 2
+    assert _both_levels(env) == ("light", "light")

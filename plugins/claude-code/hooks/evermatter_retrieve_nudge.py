@@ -4959,7 +4959,8 @@ def _refresh_saved_cadence(session_id: str, data: dict) -> None:
         if _canonical_level(os.environ.get("EVERMATTER_PROMINENCE")) or _stored_cadence() is None:
             return
         # Under Off only, even a failed attempt starts the next quiet window.
-        if time.time() - _state_core().hook_cadence_path(_hook_home()).stat().st_mtime < _OFF_REFRESH_SECONDS:
+        # A file time in the future (a clock set back) ends the window, or off would never ask again until then.
+        if 0 <= time.time() - _state_core().hook_cadence_path(_hook_home()).stat().st_mtime < _OFF_REFRESH_SECONDS:
             return
         if not _prompt(data).strip() or _is_task_control_event(data) or _inject_mode() != _MCP_MODE:
             return

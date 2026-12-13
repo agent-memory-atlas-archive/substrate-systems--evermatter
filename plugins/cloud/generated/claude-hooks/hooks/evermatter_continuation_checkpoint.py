@@ -1931,7 +1931,8 @@ def stored_hook_cadence(hook_home: Path, *, max_age: int = HOOK_CADENCE_MAX_AGE_
     if not isinstance(data, dict):
         return None
     received = data.get("received_at")
-    if type(received) is not int or time.time() - received > max_age:
+    # A record dated in the future (a clock set back) is no record: it would otherwise stay "recent" for days.
+    if type(received) is not int or not 0 <= time.time() - received <= max_age:
         return None
     if data.get("source") == HOOK_CADENCE_NONE:
         return {"source": HOOK_CADENCE_NONE}

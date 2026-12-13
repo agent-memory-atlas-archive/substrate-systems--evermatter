@@ -1045,6 +1045,30 @@ def test_the_longest_host_suffix_wins_the_override(upload_env, origin, monkeypat
     assert reply["outcome"] == "saved_link_only"
 
 
+@pytest.mark.parametrize(("withheld", "named"), [(1, True), (99, False)])
+def test_a_save_that_landed_is_never_reported_as_failed_when_its_reply_names_no_page(
+        upload_env, origin, monkeypatch, tmp_path, withheld, named):
+    """The reply filter drops the row of a page that background work rewrites while it looks."""
+    from evermatter import write_intake
+
+    real, replies = write_intake.invoke_in_background, []
+
+    def filtered(*args, **kwargs):
+        reply = real(*args, **kwargs)
+        replies.append(reply)
+        if len(replies) > withheld:
+            return reply
+        return {**{key: value for key, value in reply.items() if key != "path"}, "files": []}
+
+    monkeypatch.setattr(write_intake, "invoke_in_background", filtered)
+    origin.serve("/article", ARTICLE)
+
+    reply = _save(upload_env, monkeypatch, tmp_path, {"title": "Notes on tides", "url": origin.url("/article")})
+
+    assert reply["outcome"] == "saved" and ("source" in reply) is named
+    assert len(_pages(upload_env[0])) == 1  # asking again for the reply saved nothing twice
+
+
 def test_a_redirect_target_with_a_fragment_is_fetched_without_the_fragment(
         upload_env, origin, monkeypatch, tmp_path):
     origin.serve("/go", status=302, headers={"Location": f"https://127.0.0.1:{origin.port}/article#section-2"})

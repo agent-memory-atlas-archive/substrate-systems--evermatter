@@ -4,8 +4,8 @@ It is the client class of a chat client that has MCP tools and the skill text bu
 where an incident can happen that the Claude Code plugin's hooks would have prevented. The agent's instructions
 are the arm's Exomem skill files (the replay suite's, from the arm's scaffold) followed by the arm's server
 instructions, and nothing is injected before the turn. With ``skills=False`` (the ``openai-mcp`` client) the
-instructions are the arm's server instructions alone: a chat client that loads no skills of its own and sees
-only what the MCP server serves. The server is the arm's own (``isolation.mcp_server``) on
+skill files are left out: a chat client that loads no skills of its own and sees only what the MCP server serves,
+plus what a case adds as the client's own (custom instructions, saved memories). The server is the arm's own (``isolation.mcp_server``) on
 the unit's own vault, so a tool call reaches nothing else. A case that names ``"transport": "http"`` is served as
 the Claude actor's is (``server.loopback_mcp``: the product's sign-in, one verified owner session), and this actor
 connects with the SDK's streamable-HTTP client, as a chat client does; only that session can hand a file's bytes
@@ -321,26 +321,24 @@ def play(
     """
     shown = case.get("server_instructions", True)
     memory = case.get("client_memory")
+    # One builder for both paths, as headed sections, so the client's own memory cannot read as the server's text
+    # and the unit record below never claims a section the agent did not get.
+    sections = []
     if skills:
         # The repository's own skill reader, so this actor and the import-guidance suites show the same text.
         from import_guidance.runner import skill_text
         from import_guidance.scripted_replies import REPLAY_SUITE
 
-        instructions = (
-            f"{skill_text(arm, REPLAY_SUITE)}\n\n# Exomem server instructions\n\n{server_instructions}"
-        )
-    elif custom_instructions is None and memory is None:
-        instructions = server_instructions if shown else ""
-    else:
-        # Headed sections, so the client's own memory cannot read as part of the server's text.
-        sections = []
-        if custom_instructions is not None:
-            sections.append(f"# The user's custom instructions\n\n{custom_instructions}")
-        if shown:
-            sections.append(f"# Exomem server instructions\n\n{server_instructions}")
-        if memory is not None:
-            sections.append(f"# Saved memories (from the client's own memory feature)\n\n{memory}")
-        instructions = "\n\n".join(sections)
+        sections.append(skill_text(arm, REPLAY_SUITE))
+    if custom_instructions is not None:
+        sections.append(f"# The user's custom instructions\n\n{custom_instructions}")
+    if shown:
+        # Unheaded when it is all the agent gets: the bytes the server sends, as admitted cases were run on.
+        alone = not sections and memory is None
+        sections.append(server_instructions if alone else f"# Exomem server instructions\n\n{server_instructions}")
+    if memory is not None:
+        sections.append(f"# Saved memories (from the client's own memory feature)\n\n{memory}")
+    instructions = "\n\n".join(sections)
     record["instructions_chars"] = len(instructions)
     # The hash of the custom-instructions text alone, so a unit shows which text its arm laid.
     record["custom_instructions_sha256"] = (

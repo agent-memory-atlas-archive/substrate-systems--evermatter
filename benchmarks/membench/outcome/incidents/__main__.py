@@ -205,8 +205,8 @@ from epistemic.journeys.f33_referent_replay import tool_calls
 from import_guidance.session_close import GENERATED_PAGES
 
 from evermatter import envelope as product_envelope
+from evermatter import memory_refs, public_surface, recall_summary, skills_extension, vault_skills
 from evermatter import prominence as product_prominence
-from evermatter import public_surface, recall_summary, skills_extension, vault_skills
 from evermatter import vault as product_vault
 from evermatter.kbdir import kb_dirname
 from membench import skills_client
@@ -1335,9 +1335,6 @@ def argument_strings(value: object) -> list[str]:
 
 
 #: The canonical form of a memory id in a tool's arguments and results (a protocol token, not vocabulary).
-MEMORY_REF_PREFIX = "evermatter://memory/"
-
-
 def read_target(value: str) -> str:
     """A page name as an argument spells it, reduced to how ``surfaced_refs`` names it, without ``.md``.
 
@@ -1346,7 +1343,11 @@ def read_target(value: str) -> str:
     A canonical ``evermatter://memory/<id>`` ref, as the tools return and accept it, is the bare memory id.
     """
     page, _anchor = product_vault.split_wikilink_target(value.strip())
-    return page.removeprefix(MEMORY_REF_PREFIX).removeprefix(f"{kb_dirname()}/").removesuffix(".md")
+    # The product's own ref reader: it takes either scheme in any case, as read_page does.
+    memory_id = memory_refs.parse_memory_ref(page)
+    if memory_id is not None:
+        return memory_id
+    return page.removeprefix(f"{kb_dirname()}/").removesuffix(".md")
 
 
 def opened(

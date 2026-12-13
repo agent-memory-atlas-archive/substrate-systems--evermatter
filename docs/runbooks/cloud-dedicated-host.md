@@ -227,9 +227,10 @@ Use its local K3s client and kubeconfig for the checks in this window.
 [Cloud operator access](cloud-operator-access.md) describes the session.
 Record the cells expected to serve during the switch.
 
-Before the window, prepare two things:
+Before the window, prepare three things:
 
 - Converge the fleet with the gate of [Converge the fleet](cloud-platform-deploy.md#converge-the-fleet) at current `main`, and record that commit as `gate_commit`. The switch run then changes only the backend and the certificate cap.
+- On the server, check that its kernel loads the WireGuard module: `ssh exomem-admin@<server> 'sudo modprobe wireguard && echo module-loads'`. If it does not print `module-loads`, install the module for the running kernel before the window.
 - Open the rollback PR of [Roll the backend back](#roll-the-backend-back), stacked on the switch branch, and get its review and green CI. Merge it only if the switch fails.
 
 1. Freeze deployments with [Freeze and thaw deployments](#freeze-and-thaw-deployments). Start no platform deploy, cell image release, host join or other playbook until the last step is done.
@@ -274,6 +275,19 @@ MTUs, so those connections keep working. The rehearsal keeps one pod at the
 VXLAN pod MTU and starts one at the WireGuard pod MTU, and a no-fragment ping
 and a 256 KiB TCP body cross between them both ways (check 14).
 
+If a run stops before the device check, read its failing task. A refusal from
+a guard or the module check changed nothing on the server. A later failure,
+such as a package error or K3s not starting, can leave the firewall on the new
+port or K3s stopped. Cell pods keep running, and with one server no pod traffic
+crosses a node. Keep deployments frozen.
+
+1. Fix the cause that the failing task names. If K3s does not start, read `sudo journalctl -u k3s` on the server.
+2. Run steps 7 and 8 again.
+3. When the run passes, repeat steps 9 to 12, then run steps 13 to 15.
+4. If the window cannot fix the cause, roll the backend back in this window. Keep this freeze and its record. If K3s is stopped, the checks of steps 11 to 14 of [Freeze and thaw deployments](#freeze-and-thaw-deployments) cannot read the cluster: skip them, because this freeze already found no upgrade or restore, and cell upgrades stay paused.
+
+Expected result: the run passes and deployments thaw, or the rollback starts with deployments still frozen.
+
 If a run fails at the device check, it stopped before the rest of the
 convergence. A rerun recreates a device whose MTU or backend differs from the
 configuration, but not a device that is missing.
@@ -296,19 +310,24 @@ checks after [Add the host](#add-the-host) or
 each later join.
 
 1. On the inventory server, read the new node's backend with the command of step 9 of [Switch the flannel backend](#switch-the-flannel-backend).
-2. On the server, read the WireGuard peers: `ssh exomem-admin@<server> 'sudo wg show flannel-wg endpoints; sudo wg show flannel-wg latest-handshakes'`.
-3. Probe pod traffic from the server to the new node. The probe needs no cell, so it works on an agent that runs none yet.
+2. Probe pod traffic from the server to the new node. The probe needs no cell, so it works on an agent that runs none yet.
    1. In the server admin session, start a probe pod on the new node, with the pause image of the pinned K3s. Kubectl may print a Pod Security warning, which does not stop the pod:
       `sudo k3s kubectl run flannel-join-probe --namespace default --image rancher/mirrored-pause:3.6 --image-pull-policy IfNotPresent --restart Never --overrides '{"apiVersion": "v1", "spec": {"nodeName": "<node>", "tolerations": [{"operator": "Exists"}]}}'`.
    2. Wait for the pod and read its IP: `sudo k3s kubectl wait --namespace default --for condition=Ready pod/flannel-join-probe --timeout 120s && probe_ip="$(sudo k3s kubectl get pod --namespace default flannel-join-probe -o jsonpath='{.status.podIP}')" && echo "${probe_ip}"`.
    3. In the same session, ping the pod at the WireGuard pod MTU with fragmentation forbidden: `ping -c 3 -M do -s 1292 "${probe_ip:?}"`. The 1292-byte payload and 28 bytes of headers make 1320 bytes.
    4. Delete the probe pod, also when an earlier sub-step failed: `sudo k3s kubectl delete pod --namespace default flannel-join-probe`.
-4. Record the capture of `encrypt-cloud-pod-traffic` task 2.2 for the first agent.
+3. On the server, read the WireGuard peers and the server's clock: `ssh exomem-admin@<server> 'sudo wg show flannel-wg endpoints; date +%s; sudo wg show flannel-wg latest-handshakes'`.
+4. For the first agent, capture a gateway request to a cell on it, which is the evidence of `encrypt-cloud-pod-traffic` task 2.2. Both captures print packet headers only and store nothing. If a server has no `tcpdump`, install it first.
+   1. On the new node, show every packet between the two nodes that is neither flannel's WireGuard, K3s host traffic nor Tang: `ssh exomem-admin@<node> 'sudo timeout 60 tcpdump -nn -q -i <private interface> "host <server private address> and host <node private address> and not udp port 51830 and not tcp port 6443 and not tcp port 10250 and not tcp port 7500"'`.
+   2. At the same time, in a second terminal, show the request inside the tunnel: `ssh exomem-admin@<node> 'sudo timeout 60 tcpdump -nn -q -i flannel-wg "host <gateway pod IP> and host <cell pod IP>"'`.
+   3. While both run, send a request through the gateway to the cell.
 
-Expected result: step 1 prints `wireguard` for the new node. Step 2 lists the
-new node's private address on port 51830, with a handshake time from the last
-two minutes. In step 3, the pod's IP prints, and the ping reports `3 received`
-and `0% packet loss`.
+Expected result: step 1 prints `wireguard` for the new node. In step 2, the
+pod's IP prints, and the ping reports `3 received` and `0% packet loss`. Step 3
+lists the new node's private address on port 51830, with a handshake at most
+180 seconds before the printed clock. In step 4, the first capture prints no
+packet and the second prints the request's packets. The captures are not
+rehearsed.
 
 If a check fails, first read the server's own backend with the command of
 step 9 of [Switch the flannel backend](#switch-the-flannel-backend). If the
@@ -441,8 +460,9 @@ Roll back in an operator window when the switch fails its checks, or when pod
 traffic between nodes fails and removing a newly joined agent does not restore
 it ([Check an agent's join after the switch](#check-an-agents-join-after-the-switch)).
 Open the rollback PR and get its review and CI before the switch window. The
-repository merges by squash only, so stack the PR on the switch branch: its
-diff is then the rollback commit alone. Right after the switch merges, move the
+repository merges by squash only, so stack the PR on the switch PR's final
+head, as one commit: its diff is then the rollback alone. If the switch PR's
+head changes later, rebase the rollback commit onto it. Right after the switch merges, move the
 PR onto `main` with [Move the rollback PR onto main](#move-the-rollback-pr-onto-main),
 so that its CI runs during the switch's checks. A failed switch then waits
 only for that CI run and the merge. A switch that passed leaves the PR as a
@@ -466,9 +486,9 @@ Include the node that prompted rollback even if its serving pod is gone.
 1. Freeze deployments with [Freeze and thaw deployments](#freeze-and-thaw-deployments). Start no platform deploy, cell image release, host join or other playbook until the last step is done.
 2. Merge the rollback commit, then run steps 4 and 5 of [Select the merged commit](#select-the-merged-commit).
 3. Converge every node in one run, with the backend change flag that lets it change the backend each node runs: `infra/scripts/ansible_with_sops.sh --inventory infra/ansible/inventory.yml "${fleet_vars[@]}" --k3s-flannel-backend-change`. `site.yml` checks every node's backend and converges every node's firewall first, then the server, then each agent one at a time. Pod traffic between the server and an agent stops until that agent's run ends. *Rehearsed: k3s-link check 17.*
-4. Read every node's flannel backend with the command of step 9 above. *Rehearsed: k3s-link check 17.*
+4. Read every node's flannel backend with the command of step 9 of [Switch the flannel backend](#switch-the-flannel-backend). *Rehearsed: k3s-link check 17.*
 5. On each node, read the device: `ssh exomem-admin@<node> 'cat /sys/class/net/flannel.1/mtu; grep FLANNEL_MTU /run/flannel/subnet.env; ls /sys/class/net'`. *Rehearsed: k3s-link check 17.*
-6. On each node, list the firewall rules as in step 11 above, and list the cell pods as in step 12 above.
+6. On each node, list the firewall rules, then list the cell pods, with the commands of steps 11 and 12 of [Switch the flannel backend](#switch-the-flannel-backend).
 7. Check pod traffic from cellctl to each expected node outside its own node.
    1. In the server admin session, list serving pods and cellctl:
       `sudo k3s kubectl get pods --all-namespaces --selector app.kubernetes.io/name=exomem-cell --field-selector metadata.name=cell-0 --output wide`
@@ -484,8 +504,8 @@ Include the node that prompted rollback even if its serving pod is gone.
       The cell's network policy permits this request from cellctl.
       *The rehearsal checks the link with retained pods and mixed MTUs (k3s-link check 17).*
 8. Restart nothing: a pod that started under WireGuard has the smaller pod MTU, 1320, which fits the VXLAN path.
-9. If `docs/cloud-security-model.md` or the [privacy page](https://evermatter.ai/privacy) states that pod traffic between nodes is encrypted, correct each in a reviewed change. The privacy page lives in a separate repository. Name the rollback, its date and VXLAN as the backend.
-10. Thaw deployments with [Freeze and thaw deployments](#freeze-and-thaw-deployments).
+9. Thaw deployments with [Freeze and thaw deployments](#freeze-and-thaw-deployments).
+10. If `docs/cloud-security-model.md` or the [privacy page](https://evermatter.ai/privacy) states that pod traffic between nodes is encrypted, correct each in a reviewed change. The privacy page lives in a separate repository. Name the rollback, its date and VXLAN as the backend.
 
 If the run fails at a node's device check, it stops before the nodes after it,
 while every firewall already admits VXLAN. If that node has neither device
@@ -511,7 +531,7 @@ holds the rollback branch, never in the selected checkout of
 [Select the merged commit](#select-the-merged-commit). The rebase checks the
 rollback branch out, so the switch's next converge would run from it.
 
-1. Rebase the rollback commit onto `main`: `git fetch origin && git rebase --onto origin/main "$(gh pr view <switch PR> --json headRefOid --jq .headRefOid)" <rollback branch>`.
+1. Rebase the rollback commit, which is the branch's last and only own commit, onto `main`: `git fetch origin && git rebase --onto origin/main <rollback branch>~1 <rollback branch>`.
 2. Retarget the PR: `gh pr edit <rollback PR> --base main`.
 3. Push the rebased branch, which starts its CI: `git push --force-with-lease origin <rollback branch>`.
 

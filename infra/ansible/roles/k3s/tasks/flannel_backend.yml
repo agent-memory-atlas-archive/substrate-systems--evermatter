@@ -18,9 +18,10 @@
       k3s_flannel_backend must be one of {{ k3s_flannel_backends | join(', ') }}.
       It is {{ k3s_flannel_backend | to_json }}.
 
-# validate.yml ends a removed agent's run on this result. The backend guard
-# reads it too: a removed agent keeps its flannel file until its server is
-# destroyed, and must not block runs on the rest of the fleet.
+# validate.yml ends a removed agent's run on this result. The backend guard and
+# the module check read it too: a removed agent runs no K3s and keeps its
+# flannel file until its server is destroyed, and must not block runs on the
+# rest of the fleet.
 - name: Look for the removal marker on the agent
   ansible.builtin.stat:
     path: /etc/rancher/k3s/removed
@@ -153,7 +154,9 @@
   register: k3s_flannel_wireguard_module
   changed_when: false
   failed_when: false
-  when: k3s_flannel_backend == 'wireguard-native'
+  when:
+    - k3s_flannel_backend == 'wireguard-native'
+    - k3s_node_role != 'agent' or not k3s_removed_marker.stat.exists
 
 # Prevents: K3s restarting on a kernel that cannot create flannel's WireGuard
 # device, which leaves the node without a pod network. Fires wrongly: never
@@ -168,4 +171,6 @@
       {{ k3s_flannel_wireguard_module.stderr | default('', true) | trim
          or k3s_flannel_wireguard_module.msg | default('no output', true) }}.
       Nothing was changed on this node. Install the module for the running kernel, then run again.
-  when: k3s_flannel_backend == 'wireguard-native'
+  when:
+    - k3s_flannel_backend == 'wireguard-native'
+    - k3s_node_role != 'agent' or not k3s_removed_marker.stat.exists

@@ -970,7 +970,8 @@ def test_the_role_refuses_to_unset_a_flannel_mtu_it_applied(tmp_path: Path, inst
         # A node before the MTU rollout, or a fresh agent, has no file yet.
         (None, "wireguard-native", False, False, False),
         # An agent that remove-agent.yml stopped keeps its VXLAN file until its
-        # server is destroyed; after the switch it must not block every run.
+        # server is destroyed; after the switch neither that file nor a kernel
+        # without the module may block every run.
         ("vxlan", "wireguard-native", False, False, True),
     ],
 )
@@ -990,15 +991,19 @@ def test_the_role_refuses_to_change_the_installed_flannel_backend_outside_a_wind
         "Look for the removal marker on the agent",
         "Read the flannel backend the node runs",
         "Refuse a run that would change the flannel backend outside a window",
+        "Load the WireGuard kernel module",
+        "Refuse a node whose kernel cannot load the WireGuard module",
     )]
-    assert len(checks) == 3
+    assert len(checks) == 5
     # The real marker check, pointed at this test's directory instead of /etc.
     checks[0]["ansible.builtin.stat"]["path"] = str(marker)
     play = tmp_path / "backend-change.yml"
     play.write_text(yaml.safe_dump([{"hosts": "localhost", "gather_facts": False, "tasks": [
         {"ansible.builtin.include_vars": {"file": str(K3S_ROLE / "defaults/main.yml")}},
         {"ansible.builtin.set_fact": {"k3s_flannel_conf_path": str(conf), "k3s_flannel_backend": requested,
-                                      "k3s_flannel_backend_change": change, "k3s_node_role": "agent"}},
+                                      "k3s_flannel_backend_change": change, "k3s_node_role": "agent",
+                                      "k3s_flannel_wireguard_modprobe": [
+                                          "/usr/bin/false" if removed else "/usr/bin/true"]}},
         *checks,
     ]}]))
     result = subprocess.run([str(ANSIBLE_PLAYBOOK), "-i", "localhost,", "-c", "local", str(play)],

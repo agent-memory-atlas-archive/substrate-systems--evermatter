@@ -11167,10 +11167,13 @@ def _download_outcome(handoffs: list[dict]) -> str:
     from . import command_surface
 
     ready = [h for h in handoffs if "error" not in h]
-    refused = [str(h["page"]) for h in handoffs if "error" in h]
+    refused = [str(h["page"]) for h in handoffs if "error" in h and "not_tried" not in h]
+    later = [str(h["page"]) for h in handoffs if "not_tried" in h]
     context = command_surface.gateway_client_context()
     lines = [f"{len(ready)} of {len(handoffs)} files ready" + (
         f"; {len(refused)} could not be found or opened ({', '.join(refused)})." if refused else ".")]
+    if later:
+        lines.append(f"{len(later)} not tried yet for lack of time; ask for {', '.join(later)} again.")
     for h in ready:
         found = h.get("artifact") or {}
         if h.get("link") and context != prominence_module.CODING_CONTEXT:
@@ -11348,7 +11351,15 @@ def op_transfer_artifact(
         if not 1 <= len(artifacts) <= _DOWNLOAD_BATCH_MAX:
             raise ValueError(f"INVALID_MODE: artifacts takes 1 to {_DOWNLOAD_BATCH_MAX} pages")
         handoffs: list[dict] = []
+        budget = request_budget_module.current()
         for named in artifacts:
+            # Fetching an evicted original can take most of a call. A client that times out gets none of the links,
+            # so stop starting new ones; the first page always runs.
+            if handoffs and budget is not None and budget.remaining() <= request_budget_module.DELIVERY_RESERVE_SECONDS:
+                handoffs.append({"page": named, "not_tried": True,
+                                 "error": {"message": "ORIGINAL_NOT_FETCHED_YET: this call ran out of "
+                                 "time before reaching this page; ask for it again"}})
+                continue
             try:
                 reply = op_transfer_artifact(
                     vault_root, operation="download",

@@ -370,17 +370,33 @@ def test_a_catalogue_that_cannot_be_read_is_named_as_a_failure_not_as_no_match(
 ) -> None:
     """Catches a warming catalogue reported as `cited_not_retrieved`, which tells the reader no recording matched."""
     _growers_vault(tmp_path)
-    _vector_lane(monkeypatch, tmp_path, [NOTE, RECORDING, *DISTRACTORS])
+    # The vector lane ranks the recording below the limit, so the shipped rank rule cannot place it either.
+    _vector_lane(monkeypatch, tmp_path, [NOTE, *DISTRACTORS, RECORDING], recording=0.10)
 
     def warming(*_args, **_kwargs):
         raise RuntimeError("the catalogue is warming")
 
     monkeypatch.setattr(find_module, "_speech_pages", warming)
 
-    reply = _ask(tmp_path)
+    reply = _ask(tmp_path, limit=3)
 
     assert _outcome(reply) == "read_failed"
-    assert RECORDING not in [hit["path"] for hit in reply["hits"]][:2]
+    assert RECORDING not in [hit["path"] for hit in reply["hits"]]
+
+
+def test_the_python_lexical_backend_keeps_the_shipped_placement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Catches the lexical kill switch, under which the catalogue cannot be read, dropping the shipped placement."""
+    monkeypatch.setenv("EVERMATTER_LEXICAL_BACKEND", "python")
+    _growers_vault(tmp_path)
+    _vector_lane(monkeypatch, tmp_path, [NOTE, RECORDING, *DISTRACTORS])
+
+    reply = _ask(tmp_path)
+
+    paths = [hit["path"] for hit in reply["hits"]]
+    assert paths[paths.index(NOTE) + 1] == RECORDING, paths
+    assert _outcome(reply) in {"inserted", "already_shown"}
 
 
 def test_a_passage_without_whole_lines_keeps_its_mid_line_cut() -> None:

@@ -8183,7 +8183,8 @@ def _find_semantic(
                     except Exception:  # noqa: BLE001 — the optional step must not fail the search
                         # A failed read is its own outcome, never "none qualifies" (Honest values).
                         log.warning("cited recording scoring unavailable", exc_info=True)
-                        cited_recording_failed = True
+                        # The shipped rank rule needs neither the catalogue nor any scoring, so it still runs.
+                        cited_recording_failed = uncalibrated = True
             else:
                 uncalibrated = bool(wanted)
             if uncalibrated and not cited_recording_skipped:
@@ -8578,8 +8579,6 @@ def _find_semantic(
         cited_outcome = placement = cited_displaced = None
         if cited_recording_skipped:
             cited_outcome = "skipped_deadline"
-        elif cited_recording_failed:
-            cited_outcome = "read_failed"
         elif prefer_source_passages:
             recordings = {
                 path: built[path] for path in sorted(cited_scores, key=lambda p: (-cited_scores[p], p))
@@ -8596,6 +8595,9 @@ def _find_semantic(
             hits, cited_outcome, placement = _place_cited_recording(
                 hits, recordings, limit=limit, listed=listed_by,
             )
+            if cited_recording_failed and cited_outcome == "cited_not_retrieved":
+                # The shipped rank rule found nothing either; the reader learns the read failed (Honest values).
+                cited_outcome = "read_failed"
             shown_after = {hit.path for hit in hits[:limit]}
             cited_displaced = next((path for path in shown_before if path not in shown_after), None)
         final_hits = hits[:limit]

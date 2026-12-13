@@ -133,6 +133,7 @@ This narrows the bootstrap sentence of "Collection store snapshots are consisten
 - **WHEN** a create commits locally and, when the writer answers, the coordinator has not acknowledged a head at or after the create's transaction
 - **THEN** the writer SHALL report the committed but uncertain outcome and preserve the original request identity for reconciliation
 - **AND** no request, retry or sweep SHALL wait on the coordinator for that head: each SHALL check the head that the lease's own renewal last had acknowledged, and MAY only ask the renewer for an early renewal
+- **AND** a create in a process that runs no renewer thread SHALL renew the lease once itself after the vault boundary ends, then check that head, so that its reply can confirm
 - **AND** a local commit alone SHALL NOT settle a queued or redeemed save as applied
 - **AND** the request's record SHALL name the create's store, commit sequence and head hash, under a state that a release since v0.217.0 reads as an unknown outcome
 - **AND** a retry with the same identity, the redeem sweep and the queued-save sweep SHALL settle the save as stored only after the coordinator has acknowledged a head at or after the commit and the live store still holds that commit

@@ -727,6 +727,8 @@ def test_a_pending_create_keeps_its_first_row(service, monkeypatch):
     # A resend is answered from the store's record of the first call, by the same identity under another key.
     resent = served_ledger(service, idempotency_key="resent", **request)
     assert (resent["item_key"], resent["after_item_hash"]) == (first["item_key"], first["after_item_hash"])
+    # The resend answers the first call's outcome, so the caller still learns which collection the call created.
+    assert (resent.get("automatic"), resent.get("created_collection")) == (True, first["created_collection"])
     with pytest.raises((OpError, CollectionError)) as other:
         served_ledger(service, idempotency_key="other", item={**ROW, "count": 3}, **request)
     assert other.value.code == "IDEMPOTENCY_KEY_REUSED"

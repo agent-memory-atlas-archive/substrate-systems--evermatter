@@ -694,8 +694,14 @@ def _append_creating(vault_root: Path, values: dict[str, Any], declared: dict[st
         appended = first.reply
     else:
         appended = _append_after_create(vault_root, title, append, made)
-    warnings = [*created.get("warnings", ()), *appended.get("warnings", ())]
-    return {**appended, "automatic": True, "created_collection": made, **({"warnings": warnings} if warnings else {})}
+    return _created_reply(appended, made, created.get("warnings", ()))
+
+
+def _created_reply(appended: Mapping[str, Any], made: Mapping[str, Any], create_warnings=()) -> dict[str, Any]:
+    """The answer of an `add_record` with `new_collection`, for its first call and a resend alike: the row's reply,
+    marked automatic, with the collection that it created."""
+    warnings = [*create_warnings, *appended.get("warnings", ())]
+    return {**appended, "automatic": True, "created_collection": dict(made), **({"warnings": warnings} if warnings else {})}
 
 
 def _plain_append(append: Mapping[str, Any]) -> dict[str, Any]:
@@ -707,8 +713,9 @@ def _resent_creating(root: Path, request_id: str | None, title: str, append: Map
     """The answer to a resend of an `add_record` with `new_collection` whose create the store holds, else None (D11).
 
     The store finds the create under the call's step identity by indexed reads. The resend answers through the plain
-    append, which replays the first row, as `pending` while the collection is not served yet. A create recorded
-    without its row, which only a release before the first row joined the create can leave, gets the row that way.
+    append, which replays the first row, as `pending` while the collection is not served yet, in the first call's
+    shape: with `automatic` and `created_collection`. A create recorded without its row, which only a release before
+    the first row joined the create can leave, gets the row that way.
     """
     if request_id is None:
         return None
@@ -723,7 +730,13 @@ def _resent_creating(root: Path, request_id: str | None, title: str, append: Map
     if created["title"] != title or created["natural_key"] != list(natural_key) or (
             row is not None and (row["collection_id"] != created["collection_id"] or row["request_hash"] != digest)):
         raise CollectionError("IDEMPOTENCY_KEY_REUSED", "request identity already names different arguments")
-    return record_memory(root, "append", collection=created["manifest_path"], **append)
+    appended = record_memory(root, "append", collection=created["manifest_path"], **append)
+    made = {
+        "collection_id": created["collection_id"], "title": title, "manifest_path": created["manifest_path"],
+        "natural_key": list(natural_key), "fields": created["fields"],
+        **({"status": "pending"} if created["pending"] else {}),
+    }
+    return _created_reply(appended, made)
 
 
 def _append_after_create(vault_root: Path, title: str, append: dict[str, Any], made: dict[str, Any]) -> dict[str, Any]:

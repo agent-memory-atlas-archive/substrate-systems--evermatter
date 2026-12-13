@@ -423,7 +423,7 @@ def _acknowledged_before_head_checks(monkeypatch):
     """
     confirm = admission.confirm_pending_create
 
-    def acknowledged(runtime, binding):
+    def acknowledged(runtime, binding, **options):
         if runtime is not None:
             manager = runtime.manager
 
@@ -433,7 +433,7 @@ def _acknowledged_before_head_checks(monkeypatch):
 
             # Under the per-test timeout: the renewer's own schedule renews within one interval.
             _until(settled, seconds=30)
-        return confirm(runtime, binding)
+        return confirm(runtime, binding, **options)
 
     monkeypatch.setattr(admission, "confirm_pending_create", acknowledged)
 
@@ -1843,10 +1843,10 @@ def test_a_routine_create_never_waits_under_the_vault_for_the_renewal_it_request
             # The create goes on under the vault boundary only once its renewal is in the coordinator call.
             began.append(in_call.wait(30))
 
-    def leaving(runtime, binding):
+    def leaving(runtime, binding, **options):
         # The create's head check runs after the vault boundary ends.
         left.set()
-        return confirm(runtime, binding)
+        return confirm(runtime, binding, **options)
 
     monkeypatch.setattr(manager.client, "renew", slow_coordinator)
     monkeypatch.setattr(manager, "request_store_renewal", requesting)

@@ -1881,19 +1881,27 @@ class _HeadUnreported(_PartialResultLost):
     succeeds and the live store still holds that commit. It keeps the acknowledgement code, which asks for that retry.
     """
 
-    def __init__(self, *, message: str, remediation: str, fate: str, binding: Mapping[str, Any]) -> None:
+    def __init__(
+        self, *, message: str, remediation: str, fate: str, binding: Mapping[str, Any], diagnostic: str | None = None,
+    ) -> None:
         super().__init__(None)
         self.message, self.remediation = message, remediation
         self.args = (f"{self.code}: {message}",)
-        self.details = {**self.details, "fate": fate}
+        # `diagnostic` is internal detail: the agent's refusal shows only the message, remediation and fate.
+        self.details = {**self.details, "fate": fate, **({"diagnostic": diagnostic} if diagnostic else {})}
         self.binding = _head_binding(binding)
         #: The call's request identity, which the writer lease sets as the error leaves the leaf.
         self.request_id: str | None = None
 
 
-def head_unreported(*, message: str, remediation: str, fate: str, binding: Mapping[str, Any]) -> OpError:
-    """The failure of a leaf that committed locally and could not report its store's head, in its own words."""
-    return _HeadUnreported(message=message, remediation=remediation, fate=fate, binding=binding)
+def head_unreported(
+    *, message: str, remediation: str, fate: str, binding: Mapping[str, Any], diagnostic: str | None = None,
+) -> OpError:
+    """The failure of a leaf that committed locally and could not report its store's head, in its own words.
+
+    `message`, `remediation` and `fate` are plain words the agent can repeat; `diagnostic` holds the internal account.
+    """
+    return _HeadUnreported(message=message, remediation=remediation, fate=fate, binding=binding, diagnostic=diagnostic)
 
 
 def _head_binding(value: Any) -> dict[str, Any]:
@@ -10337,6 +10345,23 @@ class LeaseManager:
         if due_at is not None and due_at <= time.monotonic():
             return  # the renewal that starts now reads the head after this request's commit
         stop.renew_requested.set()
+
+    def renew_store_unserved(self) -> None:
+        """Renew now when no renewer thread runs, so that a commit whose head the coordinator lacks can settle.
+
+        A running renewer serves `request_store_renewal` instead, and this does nothing. It waits on the coordinator,
+        so only a caller outside the vault boundary calls it; with no renewer there is no store thread to stall. Never
+        raises: a failed renewal leaves the head unacknowledged, and the caller's head check answers so.
+        """
+        if self._renewer is not None and self._renewer.is_alive():
+            return
+        token = self._fencing_token
+        if token is None:
+            return
+        try:
+            self._renew_collection_store(token)
+        except Exception:  # noqa: BLE001 - the head check that follows reports the unacknowledged head
+            logger.warning("an inline collection store renewal failed", exc_info=True)
 
     def acknowledged_store_head(self) -> CollectionStoreHead | None:
         """The last collection store head that the coordinator acknowledged through this tenure's renewal, or None."""

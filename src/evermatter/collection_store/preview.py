@@ -1128,13 +1128,15 @@ def _created_with_row(writer, request_id):
     """The collection that `add_record` with `new_collection` under ``request_id`` created, by indexed reads (D11).
 
     None when the store holds no create under the request's step identity. Otherwise the collection's id, manifest
-    path, original title and natural key, and the collection and request hash of the transaction under ``request_id`` itself: the
-    first row, or None for a create recorded without its row.
+    path, original title, natural key and field names, whether the store still holds the create pending, and the
+    collection and request hash of the transaction under ``request_id`` itself: the first row, or None for a create
+    recorded without its row.
     """
     import json
 
     from .. import vault
     from ..writer_lease import step_request_id
+    from . import authority
 
     with writer.read_snapshot(mutation=True):
         created = writer.request_receipt(step_request_id(request_id, "create"))
@@ -1147,9 +1149,12 @@ def _created_with_row(writer, request_id):
             "ON m.collection_id = c.collection_id AND m.manifest_version = 1 WHERE c.collection_id = ?",
             (created["collection_id"],),
         ).fetchone()
-    return {"collection_id": created["collection_id"], "manifest_path": path,
-            "title": vault.parse_frontmatter(manifest, strict=True)[0]["title"],
+        intent = authority.pending_create(writer.connection)
+    front = vault.parse_frontmatter(manifest, strict=True)[0]
+    return {"collection_id": created["collection_id"], "manifest_path": path, "title": front["title"],
             "natural_key": None if natural_key is None else json.loads(natural_key),
+            "fields": list((front.get("item_schema") or {}).get("fields") or ()),
+            "pending": intent is not None and created["collection_id"] in authority.intent_collection_ids(intent),
             "row": None if row is None else {"collection_id": row["collection_id"], "request_hash": row["request_hash"]}}
 
 

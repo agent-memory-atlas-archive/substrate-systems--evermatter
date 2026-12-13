@@ -111,6 +111,28 @@ def request_digest(action: str, selector: str, args: Mapping[str, Any]) -> str:
     ).hexdigest()
 
 
+def request_receipt(conn: sqlite3.Connection, operation, request_id: str) -> dict[str, Any] | None:
+    """The transaction a request id committed on ``conn``: its request hash, collection, receipt and commit time.
+
+    None when no transaction carries the id. ``operation`` (an ``OperationAuthorization``) must allow its collection:
+    one this caller may not see reads as absent, so the refusal is the one a missing collection gives. Every receipt
+    read goes through here, so who may see a receipt is decided in one place.
+    """
+    found = conn.execute(
+        "SELECT request_hash, collection_id, receipt_json, committed_at FROM txns WHERE request_id = ?",
+        (request_id,),
+    ).fetchone()
+    if found is None:
+        return None
+    operation.require_collection(found[1])
+    return {
+        "request_hash": found[0],
+        "collection_id": found[1],
+        "receipt": json.loads(found[2]),
+        "committed_at": found[3],
+    }
+
+
 def _row(cursor: sqlite3.Cursor) -> dict[str, Any] | None:
     result = cursor.fetchone()
     return (
@@ -1019,24 +1041,8 @@ class CollectionWriter:
         return identity, digest, None
 
     def request_receipt(self, request_id: str) -> dict[str, Any] | None:
-        """The transaction a request id committed: its request hash, collection, receipt and commit time.
-
-        None when no transaction carries the id. A collection this caller may not see reads as absent,
-        so the refusal is the one a missing collection gives. Call it inside a snapshot or a mutation.
-        """
-        found = self.connection.execute(
-            "SELECT request_hash, collection_id, receipt_json, committed_at FROM txns WHERE request_id = ?",
-            (request_id,),
-        ).fetchone()
-        if found is None:
-            return None
-        self._operation.require_collection(found[1])
-        return {
-            "request_hash": found[0],
-            "collection_id": found[1],
-            "receipt": json.loads(found[2]),
-            "committed_at": found[3],
-        }
+        """``request_receipt`` on this writer's connection and authorization. Call it inside a snapshot or a mutation."""
+        return request_receipt(self.connection, self._operation, request_id)
 
     def published_views(self, collection_id: str) -> list[tuple[str, str, str | None, str]]:
         """The store's view of each generated file of a collection: path, kind, published digest, state.

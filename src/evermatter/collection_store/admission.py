@@ -317,7 +317,7 @@ def create_new(session, manager, manifest_path, manifest_text, *, why, request_i
     finally:
         if owed is not None:
             # Even a failed preparation check can release a committed receipt through intake, so an error checks too.
-            confirm_pending_create(manager._collection_store, owed)
+            confirm_pending_create(manager._collection_store, owed, renew=True)
 
 
 def _routine(routine_tenure, intent):
@@ -1720,16 +1720,22 @@ def _head_standing(runtime, binding, head):
 
 
 @call_spans.timed("collection_create.head_report")
-def confirm_pending_create(runtime, binding):
+def confirm_pending_create(runtime, binding, *, renew=False):
     """Confirm that the coordinator holds a head at or after a routine create's commit ``binding`` (D11).
 
     It reads the head that the tenure's own renewal last had acknowledged and never waits on the coordinator, so the
     store thread and a holder of the vault boundary may run it. While that head predates the commit, it asks the
     renewer for an early renewal and raises the create's error. A store replaced by a copy from before the commit
     answers lost, never saved.
+
+    ``renew`` is for ``create_new``, which calls it after the vault boundary: with no renewer thread to serve the
+    request, it renews inline and checks again, so a create in a process without a renewer can still confirm.
     """
     standing = "owed" if runtime is None else _head_standing(
         runtime, binding, runtime.manager.acknowledged_store_head())
+    if standing == "owed" and renew and runtime is not None:
+        runtime.manager.renew_store_unserved()
+        standing = _head_standing(runtime, binding, runtime.manager.acknowledged_store_head())
     if standing == "reported":
         return
     if standing == "lost":
@@ -1737,10 +1743,11 @@ def confirm_pending_create(runtime, binding):
     if runtime is not None:
         runtime.manager.request_store_renewal()
     raise writer_lease.head_unreported(
-        fate="Only this store can confirm the local commit until the coordinator receives its head.",
-        message="This store kept the collection locally, and its coordinator has not confirmed the save yet.",
-        remediation="Keep this store available. Send the same call again with the same identity shortly: it answers "
-                    "once the coordinator has confirmed the save.",
+        fate="The collection is saved; only the confirmation is still to come.",
+        message="The collection was created, but Evermatter has not finished confirming the save yet.",
+        remediation="Send the same call again shortly with the same request identity: it answers once the save is "
+                    "confirmed.",
+        diagnostic="The store committed the create locally, and its coordinator has not acknowledged a head that holds it.",
         binding=binding,
     )
 
@@ -1753,11 +1760,11 @@ def confirm_recorded_create(runtime, binding, request_id):
 
 
 def recorded_receipt(runtime, request_id):
-    """The receipt that the live store holds for ``request_id``, or None. Never raises.
-
-    It is read as ``CollectionWriter.request_receipt`` reads it: only when the caller may see its collection.
+    """The receipt that the live store holds for ``request_id``, or None, read by ``writer.request_receipt``: only
+    when the caller may see its collection. Never raises.
     """
     from . import governance
+    from .writer import request_receipt
 
     if runtime is None:
         return None
@@ -1765,16 +1772,12 @@ def recorded_receipt(runtime, request_id):
         reader, _ = connection._open_read_only(runtime.path, connection.BUSY_TIMEOUT_MS)
         with closing(reader):
             reader.execute("BEGIN")
-            found = reader.execute(
-                "SELECT collection_id, receipt_json FROM txns WHERE request_id=?", (request_id,)).fetchone()
-            if found is None:
-                return None
             operation = governance.OperationAuthorization(runtime.root, reader, mutation=True)
             try:
-                operation.require_collection(found[0])
+                found = request_receipt(reader, operation, request_id)
             finally:
                 operation.close()
-            return json.loads(found[1])
+            return None if found is None else found["receipt"]
     except Exception:  # noqa: BLE001 - the report stands; only the receipt is missing from the answer
         logger.warning("could not read the receipt of a reported collection create", exc_info=True)
         return None

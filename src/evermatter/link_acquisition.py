@@ -74,6 +74,7 @@ _HOLD_MARGIN_SECONDS = 120
 
 _SAVE_TEXT = "save the text with content and keep url"
 _LINK_ONLY_FIX = f"keep the item itself on your device: save its file with files, or {_SAVE_TEXT}"
+_STILL_WORKING_STEP = "answer the person now; call read_page with `ref` once, when they next ask"
 #: How often the call re-asks the earlier-save check while the index is unready, inside its answer window.
 _EARLIER_SAVE_POLL_SECONDS = 0.25
 #: How long a job waits for an unready check before it fetches: a cold index is a first-seconds
@@ -805,6 +806,9 @@ def _reply_for(record: dict[str, Any] | None, result: dict[str, Any] | None, *, 
     for key in ("reason", "fix", "retry_after_ms", "episodes", "queued_write"):
         if result.get(key) is not None:
             reply[key if key != "fix" else "next_step"] = result[key]
+    if outcome == STILL_WORKING:
+        # `ref` follows the fetch and its queued save to the end; the `queued_write` ref never names the fetch's outcome.
+        reply["next_step"] = _STILL_WORKING_STEP
     reply["user_summary"] = _summary(outcome, result, title)
     if result.get("diagnostics"):
         reply["diagnostics"] = result["diagnostics"]
@@ -812,21 +816,29 @@ def _reply_for(record: dict[str, Any] | None, result: dict[str, Any] | None, *, 
 
 
 def _summary(outcome: str, result: Mapping[str, Any], title: str) -> str:
+    """The line the agent repeats to the person as it is: what the agent does next stays in `next_step`."""
     if outcome == SAVED:
         text = {TEXT_READY: "its text is ready to read", TEXT_PENDING: "its text is ready once extraction finishes",
                 TEXT_NONE: "this service does not extract its text"}[result["text"]]
         return f"Saved {title}. The original is stored; {text}."
     if outcome == SAVED_LINK_ONLY:
-        step = result.get("fix") or _LINK_ONLY_FIX
-        return (f"Only the link to {title} was kept — the item itself is not stored: "
-                f"{result.get('reason')}. {step[:1].upper()}{step[1:]}.")
+        return f"Only the link to {title} was kept — the item itself is not stored: {_sentence(result.get('reason'))}"
     if outcome == ALREADY_SAVED:
         return f"Already saved: {(result.get('source') or {}).get('path')} holds this link's content."
     if outcome == STILL_WORKING:
         if result.get("queued_write"):
+            pending = result.get("pending") or {}
+            if pending.get("outcome") == SAVED_LINK_ONLY:
+                return (f"Only the link to {title} will be kept, and its save is queued behind another write: "
+                        f"{_sentence(pending.get('reason'))}")
             return f"The fetch of {title} finished and its save is queued behind another write."
-        return f"Still fetching {title}; read the ref again shortly."
-    return f"Not saved: {result.get('reason')}."
+        return f"Still fetching {title}; the fetch continues on its own."
+    return f"Not saved: {_sentence(result.get('reason'))}"
+
+
+def _sentence(reason: object) -> str:
+    """A provider row's reason is full sentences and a job's is a clause; both end in one full stop."""
+    return f"{str(reason).rstrip('.')}."
 
 
 # --------------------------------------------------------------------------- the job
@@ -1232,7 +1244,6 @@ class _Job:
         outcome = self._capture(principal, arguments)
         if outcome.get("queued_write") is not None:
             return {"outcome": STILL_WORKING, "queued_write": outcome["queued_write"],
-                    "fix": "read the save again with its queued_write ref",
                     "pending": {"outcome": SAVED, "text": filing["text"]}}
         return {"outcome": SAVED, "text": filing["text"], "source": outcome["source"]}
 
@@ -1260,7 +1271,6 @@ class _Job:
         outcome = self._capture(principal, arguments)
         if outcome.get("queued_write") is not None:
             return {"outcome": STILL_WORKING, "queued_write": outcome["queued_write"],
-                    "fix": "read the save again with its queued_write ref",
                     "pending": {"outcome": SAVED_LINK_ONLY, "reason": reason, "fix": _LINK_ONLY_FIX}}
         return {"outcome": SAVED_LINK_ONLY, "reason": reason, "fix": _LINK_ONLY_FIX, "source": outcome["source"]}
 

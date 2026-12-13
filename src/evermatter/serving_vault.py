@@ -258,7 +258,7 @@ def display_name(vault_root: Path | str | None = None) -> str:
 
 def summary_suffix(*, mark_read_only: bool = False) -> str:
     """The parenthesis that ends a `user_summary`, read at render time: "(Home notes)", or on a read-only vault
-    "(Archive, read-only; new saves go to Home notes)" or "(Archive, read-only; it takes no new saves)".
+    "(Archive, read-only; send a save here first; its refusal says where it may go)".
 
     A summary has no vault in scope, so it names the vault that this process serves.
     """
@@ -266,11 +266,10 @@ def summary_suffix(*, mark_read_only: bool = False) -> str:
     name = display_name(root)
     if not (mark_read_only and read_only(root)):
         return f"({name})"
-    # The block says read_only but not where writes go: an agent that trusts it gives up before any refusal
-    # names the primary, so the summary that leads the result names it.
-    found = primary(root)
-    where = f"new saves go to {found['label']}" if found else "it takes no new saves"
-    return f"({name}, read-only; {where})"
+    # Naming the primary here let agents route by its label and skip the refusal and the store check, and
+    # "takes no new saves" read as "use the other one". Saying only "read-only" made agents give up before any
+    # refusal. So the summary sends the save here, where the refusal names a primary only with its vault id.
+    return f"({name}, read-only; send a save here first; its refusal says where it may go)"
 
 
 _BOUND: list[Path] = []

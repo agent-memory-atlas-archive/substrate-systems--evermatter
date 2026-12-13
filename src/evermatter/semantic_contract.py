@@ -3237,6 +3237,18 @@ def _lstat_is_page_file(info: os.stat_result) -> bool:
     return stat.S_ISREG(info.st_mode) and not vault._is_reparse(info)
 
 
+def _listing_is_reparse_folder(child: os.DirEntry) -> bool:
+    """Whether a listed folder is a reparse point, which the vault walk leaves out as it does a link.
+
+    ``DirEntry.is_dir(follow_symlinks=False)`` reads a Windows junction as a folder, and ``is_symlink()`` is false
+    for it, so the listing's type alone would enter it. Only Windows stat results carry ``st_file_attributes``
+    (``os.stat_result`` has no such field elsewhere), and the listing supplies them with no further call; a POSIX
+    folder is judged by the listing's type alone, with no stat. The rule is the one that the walk and the page
+    check apply (``vault._is_reparse``).
+    """
+    return hasattr(os.stat_result, "st_file_attributes") and vault._is_reparse(child.stat(follow_symlinks=False))
+
+
 def _disk_page_census(root: Path) -> frozenset[_FileEntry] | None:
     """Stat census of every Markdown file that ``build_corpus_context`` reads from the disk.
 
@@ -3277,28 +3289,36 @@ def _disk_page_census(root: Path) -> frozenset[_FileEntry] | None:
     def strict_kind(_entry: find_corpus.WalkEntry, info: os.stat_result) -> str | None:
         # Alias refusal applies to EVERY entry that the name rule admits, exactly as
         # in the walk this mirrors: an aliased subtree can hide or duplicate pages.
-        if stat.S_ISLNK(info.st_mode) or vault._is_reparse(info):
-            raise _CensusUnsafe
-        if stat.S_ISDIR(info.st_mode):
+        # A page, the common entry, is tested first.
+        if stat.S_ISREG(info.st_mode) and not vault._is_reparse(info):
+            return "md"
+        if stat.S_ISDIR(info.st_mode) and not vault._is_reparse(info):
             return "dir"
-        if not stat.S_ISREG(info.st_mode):
+        raise _CensusUnsafe
+
+    def strict_listed(item: os.DirEntry) -> str:
+        # `strict_kind` for a folder that the listing types as a directory, which is no link.
+        if _listing_is_reparse_folder(item):
             raise _CensusUnsafe
-        return "md"
+        return "dir"
 
     def loose_name(folder: find_corpus.WalkFolder, name: str, directory: bool) -> bool:
         # Mirror of vault.walk_vault_md: skip dirs and sync-conflict copies.
-        rel = folder.below + name
-        if owned is not None and owned(rel):
+        if owned is not None and owned(folder.below + name):
             return False
         if directory:
-            return not vault.in_excluded_scan_dir(rel)
+            return not vault.in_excluded_scan_dir(folder.below + name)
         return _markdown_name(name) and ".sync-conflict-" not in name
 
     def loose_kind(_entry: find_corpus.WalkEntry, info: os.stat_result) -> str | None:
         # It leaves out every link or reparse point, a folder or a page, as the `lstat` rule of walk_vault_md does.
-        if stat.S_ISDIR(info.st_mode) and not vault._is_reparse(info):
-            return "dir"
-        return "md" if _lstat_is_page_file(info) else None
+        if _lstat_is_page_file(info):
+            return "md"
+        return "dir" if stat.S_ISDIR(info.st_mode) and not vault._is_reparse(info) else None
+
+    def loose_listed(item: os.DirEntry) -> str | None:
+        # `loose_kind` for a folder that the listing types as a directory, which is no link.
+        return None if _listing_is_reparse_folder(item) else "dir"
 
     def refuse(_where: object, error: OSError) -> None:
         raise error
@@ -3313,16 +3333,26 @@ def _disk_page_census(root: Path) -> frozenset[_FileEntry] | None:
             return
         raise error
 
-    def walk(anchor: Path, prefix: str, rule: find_corpus.EntryRule, on_stat_error) -> None:
-        for entry, info in find_corpus.walk_tree(
+    # The strict walk's page stats, by path. The loose walk crosses the managed root again, and judges a page that
+    # the strict walk took by the same `lstat`, so the census holds one stat of each page.
+    taken: dict[str, os.stat_result] = {}
+
+    def walk(anchor: Path, prefix: str, rule: find_corpus.EntryRule, on_stat_error, *, strict: bool) -> None:
+        # From a stack, which keeps one folder open: the census is a set and needs no walk order.
+        pages = find_corpus.walk_tree(
             anchor,
             rule,
             prefix=prefix,
+            stacked=True,
+            taken=None if strict else taken,
             checkpoint=request_budget.checkpoint,
             on_list_error=refuse,
             on_stat_error=on_stat_error,
-        ):
+        )
+        for entry, info in pages:
             entries.add(_file_entry(entry.rel, info))
+            if strict:
+                taken[entry.path] = info
 
     try:
         try:
@@ -3335,8 +3365,10 @@ def _disk_page_census(root: Path) -> frozenset[_FileEntry] | None:
             if not stat.S_ISDIR(kb_info.st_mode) or vault._is_reparse(kb_info):
                 raise _CensusUnsafe
             # The managed root's own path is "." in a `root` vault, and the strict entries have always been spelled from it.
-            walk(kb, kb.relative_to(root).as_posix(), find_corpus.EntryRule(strict_name, strict_kind), refuse)
-        walk(root, "", find_corpus.EntryRule(loose_name, loose_kind), loose_stat_error)
+            rule = find_corpus.EntryRule(strict_name, strict_kind, listed=strict_listed)
+            walk(kb, kb.relative_to(root).as_posix(), rule, refuse, strict=True)
+        rule = find_corpus.EntryRule(loose_name, loose_kind, listed=loose_listed)
+        walk(root, "", rule, loose_stat_error, strict=False)
     except _CensusUnsafe:
         # A deliberate refusal: the tree holds an alias or a nonregular page.
         log.debug("corpus census refused an unsafe tree at %s", root)

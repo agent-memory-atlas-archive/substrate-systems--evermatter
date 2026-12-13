@@ -771,11 +771,16 @@ class EntryRule:
     `kind` reads the entry's `lstat` and answers "dir" to enter, "md" to yield or None to leave the entry out; it
     may raise to refuse the whole walk. The name and reserved tests run first, so an entry that they refuse costs
     no stat. The answer of `kind` stands only when the name rule admits that kind.
+
+    `listed`, when a rule has it, judges an entry that the listing types as a directory from the listing alone,
+    with no stat, and answers as `kind` does. It must give the answer that `kind` gives for such an entry. The
+    census walks take it: their result keys no folder by its `lstat` until the listing cache serves them (design D1).
     """
 
     name: Callable[[WalkFolder, str, bool], bool]
     kind: Callable[[WalkEntry, os.stat_result], str | None]
     reserved: Callable[[str], bool] | None = None
+    listed: Callable[[os.DirEntry], str | None] | None = None
 
 
 def walk_kind(_entry: WalkEntry, info: os.stat_result) -> str | None:
@@ -827,18 +832,7 @@ def judge_entry(
     as_folder = entry.folder and rule.name(folder, entry.name, True)
     if not (as_page or as_folder):
         return None, None
-    return _judge_admitted(rule, folder, entry, as_page, as_folder, on_stat_error)
-
-
-def _judge_admitted(
-    rule: EntryRule,
-    folder: WalkFolder,
-    entry: WalkEntry,
-    as_page: bool,
-    as_folder: bool,
-    on_stat_error: Callable[[WalkEntry, OSError], None] | None,
-) -> tuple[str | None, os.stat_result | None]:
-    """`judge_entry` for an entry that the name test admitted as a page (`as_page`) or as a folder (`as_folder`)."""
+    # `walk_tree` judges a listed entry by these steps too, inline; a change here changes it there.
     if rule.reserved is not None and rule.reserved(entry.rel):
         return None, None
     try:
@@ -864,6 +858,7 @@ def walk_tree(
     skip: Callable[[str], bool] | None = None,
     sort_key: Callable[[os.DirEntry], Any] | None = None,
     stacked: bool = False,
+    taken: Mapping[str, os.stat_result] | None = None,
     checkpoint: Callable[[], None] | None = None,
     on_list_error: Callable[[str, OSError], None] | None = None,
     on_stat_error: Callable[[WalkEntry, OSError], None] | None = None,
@@ -873,9 +868,11 @@ def walk_tree(
     This is the one walker of the corpus walks: `walk_md`, `vault.walk_vault_md`, `working_set_index._walk_kb`
     and the two census walks of `semantic_contract`, each with its own rule. It lists each folder that it enters
     once and judges each entry as `judge_entry` does: the name test first, then `skip` for a page name, asked with
-    the entry's path string, then the reserved test, then one `lstat` of each entry that they admit. An entry that
-    the name test or `skip` refuses costs no object and no stat. The anchor itself is listed with no test. An
-    entry's `rel` is its path below the anchor, after `prefix` when one is given.
+    the entry's path string, then the reserved test, then one `lstat` of each entry that they admit, except a folder
+    that the rule judges from the listing (`EntryRule.listed`) and an entry whose `lstat` the caller passes in
+    `taken`, by its path, from an earlier walk of the same pass. An entry that the name test or `skip` refuses costs
+    no object and no stat. The anchor itself is listed with no test. An entry's `rel` is its path below the anchor,
+    after `prefix` when one is given.
 
     Each walk keeps its own order. A folder's entries come in the listing's order, or ordered by `sort_key` of
     each listed `os.DirEntry`. The walk enters a folder where it meets it, or, when `stacked`, walks from a stack
@@ -884,9 +881,11 @@ def walk_tree(
     `on_stat_error` of an entry that it could not stat; each returns to leave it out or raises to stop the walk.
     Without them the walk leaves such a folder or entry out silently.
     """
-    name_test = rule.name
+    name_test, kind_test, reserved, listed = rule.name, rule.kind, rule.reserved, rule.listed
+    # Builds a `WalkEntry` without the NamedTuple's own `__new__`, the slower path on this hot loop.
+    new_tuple = tuple.__new__
 
-    def judged(directory: str, base: str, top: bool) -> Iterator[tuple[WalkEntry, str, os.stat_result]]:
+    def opened(directory: str, base: str, top: bool) -> tuple[Iterator[os.DirEntry], WalkFolder] | None:
         if checkpoint is not None:
             checkpoint()
         try:
@@ -895,11 +894,25 @@ def walk_tree(
         except OSError as error:
             if on_list_error is not None:
                 on_list_error(directory, error)
-            return
+            return None
         if sort_key is not None:
             items.sort(key=sort_key)
-        folder = _walk_folder(base, top)
-        below = folder.below
+        return iter(items), _walk_folder(base, top)
+
+    # One generator walks every folder, so a page is yielded once, not once per level of the tree. `frames` holds
+    # the open folders, the innermost last; a walk in the listing's order enters a folder where it meets it. A
+    # stacked walk keeps one folder open and enters its folders from `later` once it is done, the last met first.
+    later: list[tuple[str, str, bool]] = [(os.fspath(anchor), prefix, True)]
+    frames: list[tuple[Iterator[os.DirEntry], WalkFolder]] = []
+    while frames or later:
+        if not frames:
+            frame = opened(*later.pop())
+            if frame is None:
+                continue
+            frames.append(frame)
+        items, folder = frames[-1]
+        below, top = folder
+        entered = None
         for item in items:
             if checkpoint is not None:
                 checkpoint()
@@ -912,34 +925,51 @@ def walk_tree(
             # it with no stat, unless the filesystem leaves the entry's type out. A file that is a reparse point but
             # no link, such as a cloud placeholder, is a file: it is statted only when the name rule admits it.
             try:
-                listed_folder = item.is_dir(follow_symlinks=False) or item.is_symlink()
+                listed_directory = item.is_dir(follow_symlinks=False)
+                listed_folder = listed_directory or item.is_symlink()
             except OSError:
-                listed_folder = True
+                listed_directory, listed_folder = False, True
             as_folder = listed_folder and name_test(folder, name, True)
             if not (as_page or as_folder):
                 continue
-            entry = WalkEntry(item.path, name, below + name, top, listed_folder)
-            kind, info = _judge_admitted(rule, folder, entry, as_page, as_folder, on_stat_error)
-            if kind is not None:
-                yield entry, kind, info
-
-    def walk(directory: str, base: str, top: bool) -> Iterator[tuple[WalkEntry, os.stat_result]]:
-        for entry, kind, info in judged(directory, base, top):
-            if kind == "dir":
-                yield from walk(entry.path, entry.rel, False)
+            # The rest is `judge_entry`'s, inline for the same reason as the listed-folder test; a change here
+            # changes it there.
+            rel = below + name
+            if reserved is not None and reserved(rel):
+                continue
+            if listed_directory and listed is not None:
+                if listed(item) != "dir" or not as_folder:
+                    continue
             else:
-                yield entry, info
-
-    if not stacked:
-        yield from walk(os.fspath(anchor), prefix, True)
-        return
-    stack: list[tuple[str, str, bool]] = [(os.fspath(anchor), prefix, True)]
-    while stack:
-        for entry, kind, info in judged(*stack.pop()):
-            if kind == "dir":
-                stack.append((entry.path, entry.rel, False))
+                entry = new_tuple(WalkEntry, (item.path, name, rel, top, listed_folder))
+                info = None if taken is None else taken.get(item.path)
+                if info is None:
+                    try:
+                        info = os.lstat(item.path)
+                    except OSError as error:
+                        if on_stat_error is not None:
+                            on_stat_error(entry, error)
+                        continue
+                kind = kind_test(entry, info)
+                if kind == "md":
+                    if as_page:
+                        yield entry, info
+                    continue
+                # A file that the listing named a file is a folder by its `lstat` only after a swap; its folder name
+                # is judged now.
+                if kind != "dir" or not (as_folder if listed_folder else name_test(folder, name, True)):
+                    continue
+            if stacked:
+                later.append((item.path, rel, False))
             else:
-                yield entry, info
+                entered = (item.path, rel)
+                break
+        if entered is None:
+            frames.pop()
+        else:
+            frame = opened(*entered, False)
+            if frame is not None:
+                frames.append(frame)
 
 
 def _walk_md_entry(

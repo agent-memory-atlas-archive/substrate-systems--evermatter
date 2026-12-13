@@ -25,7 +25,7 @@ Write these tests first. Each one fails on today's code where it says so, and pa
 
 ## 2. The shared walker (D5)
 
-- [x] 2.1 Add the shared walker to `find_corpus`, with an entry rule composed of a name rule, the reserved test and a kind test, and the `skip` test. Make `walk_md`, `walk_vault_md`, `_walk_kb` and both census walks use it, each with its own entry rule. Apply the name rule first, then `lstat` each folder entry and each admitted file entry.
+- [x] 2.1 Add the shared walker to `find_corpus`, with an entry rule composed of a name rule, the reserved test and a kind test, and the `skip` test. Make `walk_md`, `walk_vault_md`, `_walk_kb` and both census walks use it, each with its own entry rule. Apply the name rule first, then `lstat` each folder entry and each admitted file entry. Until the cache serves it, the page census judges a folder that the listing types as a directory by the listing, and its loose walk takes the strict walk's `lstat` of a page that both walks reach.
   - Proof: the baseline of 1.2 is unchanged for `walk_md`, `walk_vault_md` and both census walks, including the excluded folder, and the recorder shows no `lstat` of a plain file that the name rule refuses.
 - [ ] 2.2 Make `entry_kind` read `st_reparse_tag` from the `lstat` that it gets, on every supported Python version, and drop its `os.path.isjunction` call.
   - Proof: in the `windows-held-filesystem` job, with the test module on its file list, `walk_md` and `_walk_kb` refuse the junction at every level on Python 3.13 and with `os.path.isjunction` patched out inside the test, and test 1.7 passes.

@@ -8,6 +8,8 @@ The open tasks of that change mixed both steps, so the change could not archive 
 
 - Move the tasks of D15 step 2 here from `make-vault-store-canonical`, with their text and evidence: native Windows acceptance (was 6.3, whose evidence lines stay under 6.3 there), the Cloud cell projection decision (was 6.2), Cloud cell migration (was 7.5), Cloud cell backup and restore (was 10.9), the removal of the in-vault collection replica (was 10.13) and the deletion of the file-mode modules (was 8.1).
 - Move the gates of public Stage 2 retrieval here: the outcome comparison of unit-level links (was 5.4) and the run of the outcome evaluation before public Stage 2 retrieval ships (the second half of 7.3).
+- Add the steps of D15 step 2 that had no task: the releases of `VAULT_STORE_FIRST_START_V1` and `VAULT_STORE_CLOUD_V1`, the release notes of condition 4, and the lift of `VAULT_STORE_WINDOWS_UNSUPPORTED` after Windows acceptance.
+- Hold the owner's read and save budgets that section 7 of `make-vault-store-canonical` continues after the switch.
 - `make-vault-store-canonical` keeps D15 step 1, its gates and its switch, and archives when they hold.
 
 ## Capabilities
@@ -18,7 +20,13 @@ None.
 
 ### Modified Capabilities
 
-None yet. Task 1.6 removes the requirements that only describe file-mode sync, and it adds those spec deltas when it is built.
+None yet. The tasks add these spec deltas when they are built:
+
+- 1.3: `hosted-tenant-cell`, whose re-admission requirement gains the fleet default's rule.
+- 1.5: the register requirement of `canonical-vault-store`, and `hosted-vault-portability`, `structured-collections` and `machine-local-state-placement`, the four capabilities that D17 names.
+- 1.6: the removal of the requirements that only describe file-mode sync, starting with `live-index-freshness`.
+
+`skip_specs` comes off `.openspec.yaml` when the first of these deltas lands.
 
 ## Impact
 

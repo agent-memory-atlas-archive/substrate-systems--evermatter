@@ -250,7 +250,9 @@ def test_collections_rollback_refuses_a_store_mode_vault_before_it_turns_its_sum
     stored, capsys
 ):
     """Defect: `collections rollback` reaches the live store of a migrated vault and turns its summary collections off
-    for good. The store lies outside the vault, so a check of the vault's files alone misses that change."""
+    for good. The store lies outside the vault, so a check of the vault's files alone misses that change. The refusal
+    must also give its own reason: no service tool does this job, so "the service does its job there" would send the
+    owner looking for a tool that does not exist."""
     before = tree(stored)
     meta = store_rows(stored, "SELECT key, value FROM store_meta ORDER BY key")
 
@@ -258,6 +260,8 @@ def test_collections_rollback_refuses_a_store_mode_vault_before_it_turns_its_sum
 
     assert status != 0
     assert cli_fence.REFUSED in err
+    assert f"because {cli_fence.ACCESS['collections rollback'].reason}." in err
+    assert "the service does its job there" not in err
     assert "evermatter store-mode rollback" in err
     assert store_rows(stored, "SELECT key, value FROM store_meta ORDER BY key") == meta
     assert tree(stored) == before

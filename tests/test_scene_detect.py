@@ -310,6 +310,40 @@ def test_frames_show_the_time_they_name(tmp_path: Path, name, codec, options, fi
     assert [shown[ts] for ts, _ in sampled] == pytest.approx([shade_of(i) for _, i in sampled], abs=3)
 
 
+def test_a_clip_trimmed_without_re_encoding_keeps_its_first_shown_frame(tmp_path: Path) -> None:
+    """Its first keyframe lies before the cut and never shows, so a keyframe-only read finds nothing."""
+    av = pytest.importorskip("av")
+    pytest.importorskip("PIL")
+    full, trimmed = tmp_path / "full.mp4", tmp_path / "trimmed.mp4"
+    with av.open(str(full), "w") as container:
+        stream = container.add_stream("libx264", rate=30)
+        stream.width = stream.height = 64
+        stream.pix_fmt = "yuv420p"
+        stream.gop_size = 600
+        stream.options = {"sc_threshold": "0"}
+        for i in range(240):
+            shade = np.full((64, 64, 3), i, dtype=np.uint8)
+            for packet in stream.encode(av.VideoFrame.from_ndarray(shade, format="rgb24")):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+    with (
+        av.open(str(full)) as source,
+        av.open(str(trimmed), "w", options={"avoid_negative_ts": "disabled"}) as target,
+    ):
+        stream = source.streams.video[0]
+        copy = target.add_stream_from_template(stream)
+        cut = round(3 / float(stream.time_base))
+        for packet in source.demux(stream):
+            if packet.dts is not None:
+                packet.pts, packet.dts, packet.stream = packet.pts - cut, packet.dts - cut, copy
+                target.mux(packet)
+    sampled = embeddings._sample_video_keyframes(trimmed)
+    assert [ts for ts, _ in sampled] == [0.0]
+    assert int(np.asarray(sampled[0][1].convert("L")).mean()) == pytest.approx(90, abs=4)  # second 3
+    assert embeddings._decode_frames_at(trimmed, [2.0])[0] is not None
+
+
 def test_samples_that_share_a_keyframe_yield_one_frame(tmp_path: Path) -> None:
     """The picture index holds one row per video and time, so a repeated time would collide."""
     av = pytest.importorskip("av")

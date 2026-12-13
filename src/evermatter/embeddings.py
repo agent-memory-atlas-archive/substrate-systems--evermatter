@@ -644,8 +644,7 @@ def _stream_seconds(stream, frame) -> float | None:
 
 
 def _keyframe_at(container, stream, seconds: float):
-    """The keyframe at or before `seconds` on the stream's clock."""
-    stream.codec_context.skip_frame = "NONKEY"
+    """The keyframe at or before `seconds` on the stream's clock, or a trimmed clip's first shown frame."""
     limit = seconds + _KEYFRAME_TIME_SLACK_SECS
     # A transport stream has no index, and its seek can land on the keyframe after the time.
     # Only then does a read start earlier and walk forward.
@@ -654,14 +653,20 @@ def _keyframe_at(container, stream, seconds: float):
         # its whole timestamp, and truncating it seeks to the keyframe before.
         ticks = round((limit - back) / float(stream.time_base))
         container.seek((stream.start_time or 0) + ticks, stream=stream, backward=True)
+        # The first attempt decodes every frame: a clip trimmed without re-encoding starts on a
+        # frame that is no keyframe, because its first keyframe lies before the cut and never shows.
+        stream.codec_context.skip_frame = "NONKEY" if back else "DEFAULT"
         found = None
-        for frame in container.decode(stream):
-            at = _stream_seconds(stream, frame)
-            if at is not None and at > limit:
-                break
-            found = frame
-            if at is None or back == 0.0:
-                break
+        try:
+            for frame in container.decode(stream):
+                at = _stream_seconds(stream, frame)
+                if at is not None and at > limit:
+                    break
+                found = frame
+                if at is None or not back:
+                    break
+        finally:
+            stream.codec_context.skip_frame = "DEFAULT"
         if found is not None:
             return found
     raise ValueError(f"no keyframe at or before {seconds:g} s")

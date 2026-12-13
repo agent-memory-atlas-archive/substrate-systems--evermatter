@@ -658,7 +658,7 @@ jobs:
           EVERMATTER_DISABLE_WARMUP: "1"
           PYTHONDONTWRITEBYTECODE: "1"
         shell: pwsh
-        # The numbers are the owner's evidence, so they go to a short-lived artifact, not to the log.
+        # The numbers go to a short-lived artifact, not to the log.
         run: uv run --frozen --python 3.13 python scripts/measure_owned_walk_share.py --notes 2000 --repeats 9 > "$env:RUNNER_TEMP\owned-walk-share-windows.json"
       - name: Upload the walk share measurement
         if: ${{ !cancelled() }}

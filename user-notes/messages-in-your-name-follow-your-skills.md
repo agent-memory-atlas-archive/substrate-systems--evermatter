@@ -1,4 +1,4 @@
 ---
 title: Messages in your name follow your skills
 ---
-When you ask any assistant to write a message in your name, it now checks your memory first, so a writing skill you saved shapes the draft even on the first message.
+When you ask an assistant connected to Evermatter to write a message in your name, it is now asked to check your memory first, so a writing skill you saved can shape the first draft.

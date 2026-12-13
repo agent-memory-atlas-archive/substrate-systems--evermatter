@@ -3034,6 +3034,10 @@ def main(argv: list[str] | None = None) -> None:
                         f"{recorded[field]!r}, not {value!r}"
                     )
     actors = {args.actor or case.get("client", "claude") for case in cases}
+    if without and (unplaced := sorted(actors - {*CLAUDE_CODE_ACTORS, *OPENAI_ACTORS})):
+        # A skills-only actor keeps no user instruction, so both arms would run the same session. Checked
+        # here, before any session runs, so a wrong flag spends nothing.
+        raise SystemExit(f"--without-instruction: actors {', '.join(unplaced)} have no place for a user instruction")
     if actors & set(OPENAI_ACTORS):
         openai_actor.require_sdk(os.environ)
     # Refuses a credits declaration without a key before the run directory or any session exists.
@@ -3082,9 +3086,6 @@ def main(argv: list[str] | None = None) -> None:
                 session["executable"] = envelope.executable
             if actor in CLAUDE_CODE_ACTORS:
                 session["surface"] = args.surface
-            if without and actor not in (*CLAUDE_CODE_ACTORS, *OPENAI_ACTORS):
-                # A skills-only actor keeps no user instruction, so both arms would run the same session.
-                raise SystemExit(f"--without-instruction: actor {actor} has no place for a user instruction")
             for name in list(arms) if rep % 2 else list(reversed(arms)):
                 # A neutral id: no session or judge directory carries the arm's name.
                 unit = uuid.uuid4().hex[:12]

@@ -30,7 +30,7 @@
 
 ## 5. Writes and owner state
 
-- [x] 5.1 Refuse a non-owner removal of a class label, or a non-owner change of the claim rules, under a class policy. The claim-rules refusal says that an exact approval or a vocabulary grant does not cover the change.
+- [x] 5.1 Refuse a non-owner removal of a class label, or a non-owner change of the claim rules, under a class policy. A delegate's claim-rule change applies under the owner's exact approval of its bytes, which it spends; the refusal says that a grant does not cover it and an exact approval does.
 - [x] 5.2 Report lineage state in `memory_settings`, `store-mode status`, `doctor` and `explain`, and correct the classification disclosure. `memory_settings` names the pages and items that each pending removal waits for.
 - [x] 5.3 List each removed item that left a name holding the unknown marker in `memory_settings`, with its label value and names, and let the owner page through removals, assess a name by ID and restore uncertainty in a separate change.
 

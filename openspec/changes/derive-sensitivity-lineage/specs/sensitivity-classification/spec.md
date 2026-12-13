@@ -56,9 +56,9 @@ Under a policy that holds a class scope, only the owner principal SHALL remove a
 - **WHEN** under a class policy a caller that may read `health` drops a citation of a `health` page from a page it may write
 - **THEN** the write succeeds, and the page stops holding `health` once the recheck runs
 
-### Requirement: Only the owner changes the claim rules under a class policy
+### Requirement: Only the owner or the owner's exact approval changes the claim rules under a class policy
 
-Under a policy that holds a class scope, only the owner principal SHALL save a relation registry change that alters the claim-rules digest, because it can lift a class from every item that a claim reaches. The store SHALL refuse any other caller, a delegate with an exact approval or a grant included, with the label-removal code and say that the owner must save it. With no class scope, the registry's own rules apply.
+Under a class policy, the store SHALL admit a relation registry save that alters the claim-rules digest only from the owner, or from a delegate under the owner's exact approval of its bytes, which the save spends. The store SHALL refuse any other caller, including a delegate with a grant, with the label-removal code. With no class scope, the registry's own rules apply.
 
 #### Scenario: A connector cannot change which relations carry a class
 
@@ -69,5 +69,11 @@ Under a policy that holds a class scope, only the owner principal SHALL save a r
 #### Scenario: A vocabulary grant does not cover a claim-rule change
 
 - **WHEN** under a class policy a delegate that holds a grant to add relation types saves an extension under an inheriting relation
-- **THEN** the save is refused, and the refusal says that an exact approval or a vocabulary grant does not cover the change and that the owner must save it
+- **THEN** the save is refused, and the refusal says that a vocabulary grant does not cover the change and that the owner's exact approval of these registry bytes does
 - **AND** the same grant still lets the delegate add a relation type that carries no class
+
+#### Scenario: An exact owner approval admits one claim-rule change
+
+- **WHEN** under a class policy the owner approves exactly the pending request of a delegate's claim-rule change, and the delegate retries the same save
+- **THEN** the save applies and the approval is spent
+- **AND** a later claim-rule change, or a save whose bytes differ from the approved ones, is refused

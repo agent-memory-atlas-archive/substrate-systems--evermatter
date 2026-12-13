@@ -77,12 +77,16 @@ When the service cannot tell whether an item was stored, it SHALL answer `unclas
 #### Scenario: A save whose outcome stays unknown
 - **WHEN** no answer of the write path, direct or queued, says whether the item was stored
 - **THEN** the reply is `unclassified`, and `user_summary` says that the save is not confirmed
-- **AND** saving the link again finds a stored copy
+- **AND** saving the link again once the site answers finds a stored copy
 
 #### Scenario: A restart after the save was sent
 - **WHEN** the service stops before the write path answers, and the next start adopts the job
 - **THEN** the job looks for the stored copy before it fetches again
 - **AND** a failure in that run answers that the save is not confirmed
+
+#### Scenario: A restart that cannot read the index
+- **WHEN** the next start adopts a job whose save was sent, the index cannot answer yet, and the site now gives only a link
+- **THEN** the reply says that the save is not confirmed, and the job files no link-only Source
 
 ### Requirement: A saved reply states whether the text exists
 

@@ -476,10 +476,13 @@ class Acquirer:
             log.warning("link acquisition job %s failed", job_id, exc_info=True)
             result = {"outcome": UNCLASSIFIED, "reason": "the fetch failed for a reason the service cannot name",
                       "fix": "try again later", "diagnostics": {"cause": "internal"}}
-        if result is not None and record.get("save_asked") and result["outcome"] in (REFUSED, FAILED, UNCLASSIFIED):
+        if (result is not None and record.get("save_asked") and not result.get("unconfirmed")
+                and result["outcome"] in (REFUSED, FAILED, UNCLASSIFIED)):
             # An earlier run of this job sent the save and stopped before its answer, so the item can be stored and
-            # nothing that this run was refused shows otherwise.
-            result = _unconfirmed(last_reason=result["reason"])
+            # nothing that this run was refused shows otherwise. This run's diagnostics stay beside the new cause.
+            unconfirmed = _unconfirmed(last_reason=result["reason"])
+            unconfirmed["diagnostics"] = {**(result.get("diagnostics") or {}), **unconfirmed["diagnostics"]}
+            result = unconfirmed
         if self._stop.is_set() and result is None:
             return  # the service is stopping: stop() releases the job's lease, and the next start adopts it at once
         record = _read(self.vault_root, job_id) or record
@@ -866,7 +869,7 @@ def _reply_for(record: dict[str, Any] | None, result: dict[str, Any] | None, *, 
 def _unconfirmed(**diagnostics: Any) -> dict[str, Any]:
     """The result of a save that may have landed: neither "saved" nor "not saved" would be true."""
     return {"outcome": UNCLASSIFIED, "unconfirmed": True, "reason": "the service could not tell whether this was stored",
-            "fix": "save the link again shortly; if this save was stored, that call finds it",
+            "fix": "save the link again later; once the site answers, that call finds this save if it was stored",
             "diagnostics": {"cause": "save_unconfirmed", **diagnostics}}
 
 
@@ -1400,6 +1403,10 @@ class _Job:
         holding, existing, unknown = _earlier_save_check(
             self.vault_root, self.request["canonical"], self.request["given"], deadline=time.monotonic(),
             principal=principal)
+        if unknown and self.unsettled:
+            # An earlier call of this job's save got no answer and the index cannot show what it stored: the item
+            # may be here, so neither "only the link" nor a second filing would be true.
+            return _unconfirmed(earlier_save_check="unknown")
         if unknown:
             existing = self.request.get("existing_link_only")
         if holding is not None:

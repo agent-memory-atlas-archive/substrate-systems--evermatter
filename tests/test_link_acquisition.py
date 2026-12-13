@@ -1199,6 +1199,52 @@ def test_a_save_the_service_stopped_in_is_settled_at_the_next_start(
     assert len(_pages(vault)) == (0 if outcome == "unclassified" else 1)
 
 
+@pytest.mark.parametrize("site", ["paid", "down"])
+def test_a_restart_that_cannot_read_the_index_never_denies_a_save_the_earlier_run_sent(
+        upload_env, origin, monkeypatch, tmp_path, site):
+    """A cold index hides the stored page, and the older link-only Source would say "only the link was kept"."""
+    from evermatter import sources_by_url, write_intake
+
+    vault, real = upload_env[0], write_intake.invoke_in_background
+
+    def stored_then_stopped(*args, **kwargs):
+        real(*args, **kwargs)
+        link_acquisition.acquirer_for(vault)._stop.set()
+        raise OpError("MUTATION_ACKNOWLEDGEMENT_PENDING", "the store has not answered", "Send it again.",
+                      details={"committed": None})
+
+    url = origin.url("/article")
+    origin.serve("/article", PAID % b'{"isAccessibleForFree": false}')
+    assert _save(upload_env, monkeypatch, tmp_path, {"title": "Notes on tides", "url": url})["outcome"] == "saved_link_only"
+    monkeypatch.setattr(write_intake, "invoke_in_background", stored_then_stopped)
+    monkeypatch.setattr(link_acquisition, "WAIT_SECONDS", 0.5)
+    origin.serve("/article", ARTICLE)
+    ref = _save(upload_env, monkeypatch, tmp_path, {"title": "Notes on tides", "url": url})["ref"]
+    link_acquisition.stop_all(timeout=30)
+    job_id = ref.rsplit("/", 1)[-1]
+    record = link_acquisition._read(vault, job_id)
+    record["handle"]["expires_at"] = link_acquisition._now()
+    link_acquisition._write(vault, record)
+
+    monkeypatch.setattr(write_intake, "invoke_in_background", real)
+    monkeypatch.setattr(link_acquisition, "_JOB_CHECK_WAIT_SECONDS", 0.2)
+    monkeypatch.setattr(sources_by_url, "lookup", lambda *args: {"state": "unknown", "sources": []})
+    if site == "paid":
+        origin.serve("/article", PAID % b'{"isAccessibleForFree": false}')
+    else:
+        origin.serve("/article", b"", status=503)
+    acquirer = link_acquisition.start(vault)
+    deadline = time.monotonic() + 30
+    while link_acquisition._read(vault, job_id)["state"] == "open" and time.monotonic() < deadline:
+        time.sleep(0.05)
+    acquirer.stop(timeout=5)
+
+    reply = _read(upload_env, monkeypatch, tmp_path, ref)
+    assert reply["user_summary"].startswith("Not confirmed: ")
+    assert reply["diagnostics"]["earlier_save_check"] == "unknown"
+    assert len(_holding(vault, url)) == 2  # the older link-only Source and the page the stopped run stored, no third
+
+
 def test_a_redirect_target_with_a_fragment_is_fetched_without_the_fragment(
         upload_env, origin, monkeypatch, tmp_path):
     origin.serve("/go", status=302, headers={"Location": f"https://127.0.0.1:{origin.port}/article#section-2"})

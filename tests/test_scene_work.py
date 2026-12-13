@@ -35,6 +35,7 @@ from evermatter import (
 )
 from evermatter.cli_ops import OpError
 from evermatter.embeddings import Scene, SceneDetection
+from evermatter.governance import store as governance_store
 
 Image = pytest.importorskip("PIL.Image")
 
@@ -521,6 +522,20 @@ def test_backfill_completes_a_partial_set_at_the_vector_times_and_a_second_run_c
     }
 
 
+def test_backfill_gives_a_frame_whose_picture_is_gone_a_new_one(vault, monkeypatch) -> None:
+    """Catches a frame page without its JPEG counted as done, so `backfill-media` never restores the slide's picture."""
+    video = _Video(vault, monkeypatch)
+    video.times = [0.0, 10.0, 20.0]
+    video.process()
+    next(frame for frame in video.frames() if frame.ms == 10_000).jpg.unlink()
+
+    stats = backfill.backfill_media(vault, do_ocr=False, log_fn=lambda *_: None)
+    again = backfill.backfill_media(vault, do_ocr=False, log_fn=lambda *_: None)
+
+    assert stats.scene_frames_written == 1 and again.scene_frames_written == 0
+    assert {frame.ms for frame in video.frames() if frame.jpg.is_file()} == {0, 10_000, 20_000}
+
+
 # ---------------- D6: owner re-detection ----------------
 
 
@@ -615,6 +630,29 @@ def test_a_failed_redetection_batch_trashes_nothing_and_reports_the_failure(vaul
     assert status["redetection"] == "failed" and status["last_redetection"]["reason"]
 
 
+def test_a_failed_redetection_still_reports_that_the_frames_need_it(vault, monkeypatch) -> None:
+    """Catches a failed re-detection that ends the verdict: `status` stops telling the owner that stored
+    frames are not in the video, though no frame changed."""
+    video = _Video(vault, monkeypatch)
+    video.times = [0.0, 10.0]
+    video.process()
+    embeddings.ClipIndex(vault).delete(video.rel)
+    video.misses = {10.0}  # the rebuild reads 10 s at 15 s, so a stored frame is not in the video
+    video.process()
+    assert video.scene_status()["needs_redetection"] is True
+    video.misses = set()
+    video.times = [0.0, 20.0]
+    monkeypatch.setattr(scene_frames, "batch_atomic_write", lambda *a, **k: (_ for _ in ()).throw(OSError("full")))
+
+    video.redetect()
+    video.process()
+
+    status = video.scene_status()
+    assert status["redetection"] == "failed"
+    assert status["needs_redetection"] is True
+    assert video.frame_ms() == [0, 10_000]
+
+
 def test_a_redetection_that_cannot_read_the_video_fails_with_its_reason_until_asked_again(vault, monkeypatch) -> None:
     """Catches a request that no job can finish: `status` reports it queued forever and every start queues it again."""
     video = _Video(vault, monkeypatch)
@@ -657,6 +695,41 @@ def test_a_frame_the_vault_will_not_trash_stays_and_the_others_still_move(vault,
     assert status["redetection"] == "failed" and status["last_redetection"]["reason"]
     assert status["last_redetection"]["stayed"] == [held.jpg.name]
     assert status["last_redetection"]["trashed"] == 1
+
+
+def test_redetection_replaces_a_frame_whose_picture_is_gone(vault, monkeypatch) -> None:
+    """Catches a frame page without its JPEG counted as a match: the slide keeps no picture, and the job
+    reports the video unchanged."""
+    video = _Video(vault, monkeypatch)
+    video.times = [0.0, 10.0, 20.0]
+    video.process()
+    lost = next(frame for frame in video.frames() if frame.ms == 10_000)
+    lost.jpg.unlink()
+
+    video.redetect()
+    video.process()
+
+    assert video.frame_ms() == [0, 10_000, 20_000]
+    assert all(frame.jpg.is_file() for frame in video.frames())
+    assert [name for name in video.trashed() if name.endswith(lost.sidecar.name)]
+    assert video.scene_status()["last_redetection"]["added"] == 1
+
+
+def test_a_trashed_frame_keeps_its_page_beside_its_picture(vault, monkeypatch) -> None:
+    """Catches a trash step that files one frame's page and JPEG under different names, so the page in the
+    trash describes a picture that is not there."""
+    video = _Video(vault, monkeypatch)
+    video.times = [0.0, 10.0, 20.0]
+    video.process()
+    video.times = [0.0]
+
+    video.redetect()
+    video.process()
+
+    trashed = video.trashed()
+    pictures = [name for name in trashed if name.endswith(".jpg")]
+    assert len(pictures) == 2
+    assert sorted(f"{name}.md" for name in pictures) == sorted(name for name in trashed if name.endswith(".jpg.md"))
 
 
 def test_a_save_during_the_trash_step_waits_for_one_frame_at_most(vault, monkeypatch, holds) -> None:
@@ -734,6 +807,74 @@ def test_a_busy_boundary_keeps_the_frames_and_the_request_until_a_later_run(vaul
     video.process(worker)
     assert video.frame_ms() == [0, 20_000]
     assert video.scene_status()["last_redetection"]["outcome"] == "done"
+
+
+def test_a_request_made_while_a_redetection_runs_is_run_after_it(vault, monkeypatch) -> None:
+    """Catches the running job ending a request that the owner made after its detection read the video, so
+    the owner's second re-detection never runs."""
+    video = _Video(vault, monkeypatch)
+    video.times = [0.0, 10.0, 20.0]
+    video.process()
+    video.times = [0.0, 10.0]
+    video.redetect()
+    worker = media_worker.MediaWorker(vault, execution_mode="inline")
+    queued: list[Path] = []
+    monkeypatch.setattr(worker, "enqueue", lambda **job: queued.append(job["binary_path"]))
+    asked_again: list[dict] = []
+
+    def detect_while_the_owner_asks_again(path, *, capacity=None):
+        if not asked_again:
+            asked_again.append(video.redetect())
+        return video._detect(path, capacity=capacity)
+
+    monkeypatch.setattr(embeddings, "detect_video_scenes", detect_while_the_owner_asks_again)
+
+    video.process(worker)
+
+    assert video.frame_ms() == [0, 10_000]
+    assert video.scene_status()["redetection"] == "queued"
+    assert queued == [video.path]
+    video.process(worker)
+    assert video.scene_status()["redetection"] == "finished"
+
+
+@pytest.mark.parametrize("ended", ["failed", "blocked"])
+def test_a_request_on_a_video_whose_job_ended_returns_its_job_to_the_queue(vault, monkeypatch, ended) -> None:
+    """Catches a request merged into a failed or blocked job, which no worker claims: `status` reports the
+    re-detection queued forever."""
+    video = _Video(vault, monkeypatch)
+    video.times = _slides(2)
+    video.process()
+    store = media_jobs.MediaJobStore(vault)
+    store.enqueue(media_jobs.MediaJob(video.path, video.sidecar, "video", do_ocr=True, do_clip=False))
+    speech = store.claim_next()
+    assert speech is not None
+    store.mark(speech, ended, "the speech engine failed", blocked_reason="runtime_unavailable" if ended == "blocked" else None)
+
+    reply = video.redetect()
+
+    assert reply["state"] == "pending"
+    claimed = store.claim_next()
+    assert claimed is not None and claimed.do_clip
+
+
+def test_redetection_refuses_while_the_governance_store_cannot_be_read(vault, monkeypatch) -> None:
+    """Catches the refusal for an exact-v4 catalog given while the store only cannot be read, which tells
+    the agent that this vault can never replace frames."""
+    video = _Video(vault, monkeypatch)
+    video.times = _slides(2)
+    video.process()
+
+    def contended(_root):
+        raise governance_store.GovernanceStoreContended()
+
+    monkeypatch.setattr(governance_store, "authorization_session_schema_version", contended)
+
+    with pytest.raises(OpError) as refused:
+        video.redetect()
+
+    assert refused.value.code == "GOVERNANCE_STORE_UNREADABLE"
+    assert video.scene_status() is None
 
 
 class _NoTimer:
@@ -825,7 +966,7 @@ def test_redetection_refuses_on_an_exact_v4_vault(vault, monkeypatch) -> None:
     video = _Video(vault, monkeypatch)
     video.times = _slides(2)
     video.process()
-    monkeypatch.setattr(scene_frames, "picture_sample_capacity", lambda _root: 40)
+    monkeypatch.setattr(scene_frames, "picture_sample_capacity", lambda _root, **_options: 40)
 
     with pytest.raises(OpError) as refused:
         video.redetect()

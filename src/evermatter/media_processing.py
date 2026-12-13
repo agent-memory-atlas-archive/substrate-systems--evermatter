@@ -1689,7 +1689,8 @@ def redetect_scenes(
 
     The request is recorded first, then a frame-vector job is queued. The worker runs re-detection on
     the video's next frame-vector job while the request stands, and its start-up scan queues a job for
-    a request whose job was lost. The caller checks the vault-wide refusals first.
+    a request whose job was lost. A failed or blocked job row returns to pending, as `retry` returns it,
+    and the reply carries the row's state that results. The caller checks the vault-wide refusals first.
     """
     vault = Path(vault_root).resolve()
     binary = Path(binary_path)
@@ -1706,6 +1707,10 @@ def redetect_scenes(
     with queue_guard() if queue_guard is not None else nullcontext():
         store.request_redetection(relative)
         job_id = store.enqueue(_frame_vector_job(binary, sidecar, media_type))
+        if _runtime_unavailable(vault) is None:
+            # The merge keeps a failed or blocked row's state, which no worker claims, so the request
+            # would wait for good. Without a runtime the row stays as it is, as an owner's retry leaves it.
+            store.retry(binary_path=binary, media_type=media_type, include_failed=True)
         job = store.get(job_id)
     return ReconcileResult(
         media_type, job.state if job is not None else media_jobs.PENDING, sidecar, job_id, requeued=1, attached=True

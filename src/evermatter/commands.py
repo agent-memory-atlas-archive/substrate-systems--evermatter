@@ -11580,7 +11580,22 @@ def _require_scene_redetection(vault_root: Path) -> None:
             "picture search is off, and re-detection runs in its step; unset EVERMATTER_DISABLE_CLIP and restart "
             "the service, then ask again",
         )
-    if scene_frames.picture_sample_capacity(vault_root) is not None:
+    from .governance import store as governance_store
+
+    try:
+        capacity = scene_frames.picture_sample_capacity(vault_root, strict=True)
+    except governance_store.GovernanceStoreUnreadable as error:
+        then = (
+            "ask again in a moment"
+            if isinstance(error, governance_store.GovernanceStoreContended)
+            else "make the vault's governance store readable by this release, then ask again"
+        )
+        raise OpError(
+            "GOVERNANCE_STORE_UNREADABLE",
+            "this vault's governance store could not be read, so re-detection cannot tell whether a scene frame "
+            f"can be removed; its stored frames are unchanged; {then}",
+        ) from None
+    if capacity is not None:
         raise OpError(
             "SCENE_REDETECTION_UNSUPPORTED",
             "this vault's catalog cannot remove a scene frame yet, so it cannot re-detect a video; "

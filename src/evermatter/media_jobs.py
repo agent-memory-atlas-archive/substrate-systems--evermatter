@@ -238,19 +238,21 @@ def _validated_ms(value: object) -> bool:
 
 def _validated_scene_frames(payload: dict[str, object]) -> dict[str, object] | None:
     """A video's scene work: each encoded JPEG (base64) with its time and place, the exact-v4 CLIP
-    samples, and a re-detection's detected times.
+    samples, a re-detection's detected times, the request count the job read and the video's hash.
 
     The frames may be empty: a re-detection or a changed video still removes frames. The samples are
     empty outside exact-v4, which alone binds them to the whole set (keep-every-slide-change D5).
     """
     frames, samples = payload.get("frames"), payload.get("clip_samples")
-    detected = payload.get("detected_ms")
+    detected, request, digest = payload.get("detected_ms"), payload.get("request", 0), payload.get("video_sha256")
     if (
         not isinstance(frames, list)
         or not isinstance(samples, list)
         # the sampler bounds the count (`EVERMATTER_MAX_VIDEO_KEYFRAMES`, the scene budget); the byte bounds below hold the rest
         or (samples and len(samples) != len(frames))
         or (detected is not None and (not isinstance(detected, list) or len(detected) > _MAX_SCENE_FRAME_TIMES))
+        or not _validated_ms(request)
+        or (digest is not None and not _is_sha256(digest))
     ):
         return None
     clean_frames: list[dict[str, object]] = []
@@ -285,7 +287,9 @@ def _validated_scene_frames(payload: dict[str, object]) -> dict[str, object] | N
         ):
             return None
         clean_samples.append({"ms": milliseconds, "vector": [float(item) for item in vector]})
-    clean: dict[str, object] = {"frames": clean_frames, "clip_samples": clean_samples}
+    clean: dict[str, object] = {"frames": clean_frames, "clip_samples": clean_samples, "request": request}
+    if digest is not None:
+        clean["video_sha256"] = digest
     if detected is not None:
         if not all(_validated_ms(milliseconds) for milliseconds in detected):
             return None
@@ -1142,12 +1146,13 @@ class MediaJobStore:
                 self._migrate_match_stage(conn)
                 # A video's scene-frame state that outlives its jobs (keep-every-slide-change D5, D6): the
                 # "needs re-detection" verdict for the page hash a rebuild missed on, an owner's request
-                # to re-detect, the last re-detection's report, and the page hash a failed one ran on.
-                # The scan compares stored values only.
+                # to re-detect with the count of requests made, the last re-detection's report, and the
+                # page hash a failed one ran on. The scan compares stored values only.
                 conn.execute(
                     "CREATE TABLE IF NOT EXISTS scene_redetection ("
                     "binary_rel TEXT PRIMARY KEY, verdict_sha256 TEXT, "
-                    "requested INTEGER NOT NULL DEFAULT 0, report TEXT, failed_sha256 TEXT, updated_at REAL NOT NULL)"
+                    "requested INTEGER NOT NULL DEFAULT 0, request_seq INTEGER NOT NULL DEFAULT 0, "
+                    "report TEXT, failed_sha256 TEXT, updated_at REAL NOT NULL)"
                 )
                 conn.execute(
                     """
@@ -3027,45 +3032,58 @@ class MediaJobStore:
     def request_redetection(self, binary_rel: str) -> None:
         """Record an owner's request to re-detect the video's scenes; its next picture job runs it.
 
-        A new request ends the failed state of an earlier one.
+        Each request counts up `request`, so a run that read an earlier count leaves this one waiting
+        (`finish_redetection`). A new request ends the failed state of an earlier one.
         """
         conn = self._connect()
         try:
             with conn:
-                self._scene_row(conn, binary_rel, requested=1, failed_sha256=None)
-        finally:
-            conn.close()
-
-    def finish_redetection(self, binary_rel: str, report: dict[str, Any]) -> None:
-        """End a re-detection with its report; it clears the request and the verdict."""
-        conn = self._connect()
-        try:
-            with conn:
-                self._scene_row(
-                    conn, binary_rel, requested=0, verdict_sha256=None, failed_sha256=None,
-                    report=json.dumps(report, ensure_ascii=False, sort_keys=True),
+                conn.execute(
+                    "INSERT INTO scene_redetection (binary_rel, requested, request_seq, updated_at) VALUES (?, 1, 1, ?) "
+                    "ON CONFLICT(binary_rel) DO UPDATE SET requested = 1, request_seq = request_seq + 1, "
+                    "failed_sha256 = NULL, updated_at = excluded.updated_at",
+                    (binary_rel, time.time()),
                 )
         finally:
             conn.close()
 
-    def fail_redetection(self, binary_rel: str, report: dict[str, Any], page_sha256: str | None) -> bool:
-        """End a waiting re-detection that its job could not finish; False when none waited.
+    def finish_redetection(self, binary_rel: str, report: dict[str, Any], request: int) -> None:
+        """End a re-detection with its report; it clears the verdict, and the request that the run read.
+
+        `request` is the count the run read (`scene_state`). A request made since then stays waiting.
+        """
+        conn = self._connect()
+        try:
+            with conn:
+                conn.execute(
+                    "UPDATE scene_redetection SET requested = CASE WHEN request_seq = ? THEN 0 ELSE requested END, "
+                    "verdict_sha256 = NULL, failed_sha256 = NULL, report = ?, updated_at = ? WHERE binary_rel = ?",
+                    (request, json.dumps(report, ensure_ascii=False, sort_keys=True), time.time(), binary_rel),
+                )
+        finally:
+            conn.close()
+
+    def fail_redetection(
+        self, binary_rel: str, report: dict[str, Any], page_sha256: str | None, request: int
+    ) -> bool:
+        """End the waiting re-detection that its job read and could not finish; False when none waited.
 
         `status` reports it failed, with the report's reason, until a new request or new bytes
-        (`settle_scene_state`); the startup scan does not queue it again. The verdict stays, since
-        the failed run settled nothing.
+        (`settle_scene_state`); the startup scan does not queue it again. A request made since the
+        run read `request` stays waiting, and so does the verdict, since the failed run settled nothing.
         """
         conn = self._connect()
         try:
             with conn:
                 cursor = conn.execute(
                     "UPDATE scene_redetection SET requested = 0, failed_sha256 = ?, report = ?, updated_at = ? "
-                    "WHERE binary_rel = ? AND requested = 1",
+                    "WHERE binary_rel = ? AND requested = 1 AND request_seq = ?",
                     (
                         page_sha256 or "",
                         json.dumps(report, ensure_ascii=False, sort_keys=True),
                         time.time(),
                         binary_rel,
+                        request,
                     ),
                 )
         finally:
@@ -3112,12 +3130,13 @@ class MediaJobStore:
             conn.close()
 
     def scene_state(self, binary_rel: str) -> dict[str, Any] | None:
-        """The video's verdict hash, whether a re-detection waits, its last report and the page hash a
-        failed one ran on; None when none."""
+        """The video's verdict hash, whether a re-detection waits and the count of requests made, its
+        last report and the page hash a failed one ran on; None when none."""
         conn = self._connect(readonly=True)
         try:
             row = conn.execute(
-                "SELECT verdict_sha256, requested, report, failed_sha256 FROM scene_redetection WHERE binary_rel = ?",
+                "SELECT verdict_sha256, requested, request_seq, report, failed_sha256 FROM scene_redetection "
+                "WHERE binary_rel = ?",
                 (binary_rel,),
             ).fetchone()
         except sqlite3.OperationalError:
@@ -3129,6 +3148,7 @@ class MediaJobStore:
         return {
             "verdict_sha256": row["verdict_sha256"],
             "requested": bool(row["requested"]),
+            "request": int(row["request_seq"]),
             "report": json.loads(row["report"]) if row["report"] else None,
             "failed_sha256": row["failed_sha256"],
         }

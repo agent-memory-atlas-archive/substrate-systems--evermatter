@@ -71,14 +71,24 @@ def frames_dir_for(video_path: Path) -> Path:
     return video_path.with_name(video_path.name + FRAMES_DIR_SUFFIX)
 
 
-def picture_sample_capacity(vault_root: Path) -> int | None:
-    """The most picture samples one video may keep in this vault: the catalog's capacity on exact-v4, else None."""
+def picture_sample_capacity(vault_root: Path, *, strict: bool = False) -> int | None:
+    """The most picture samples one video may keep in this vault: the catalog's capacity on exact-v4, else None.
+
+    A governance store that cannot be read keeps a job within the capacity; with `strict` it raises
+    `store.GovernanceStoreUnreadable`, for a caller that must not act on a guess.
+    """
     from .governance import schema_v4, store
 
     try:
         version = store.authorization_session_schema_version(vault_root)
     except store.GovernanceStoreUnreadable:
+        if strict:
+            raise
         # A budget above the capacity makes an exact-v4 catalog refuse the whole video, so an unreadable store keeps within it.
+        log.warning(
+            "scene frames: the vault's governance store could not be read, so this job keeps each video within "
+            "the exact-v4 picture-sample capacity and removes no frame of earlier bytes"
+        )
         version = schema_v4.SCHEMA_USER_VERSION
     if version == schema_v4.SCHEMA_USER_VERSION:
         return projected_retrieval.MAX_PROJECTED_CLIP_SAMPLES_PER_VARIANT
@@ -146,7 +156,7 @@ class StoredFrame:
 
     `parent_sha256` is the video hash the page names (`governance_companion.parent_sha256`), None for
     a frame written before frames recorded it. `marked` says the page carries `frame_clock: file`,
-    so the frame holds the picture of the time it names.
+    so the frame holds the picture of the time it names. `picture` says the JPEG is there.
     """
 
     index: int
@@ -155,6 +165,12 @@ class StoredFrame:
     sidecar: Path
     parent_sha256: str | None
     marked: bool
+    picture: bool
+
+    @property
+    def matched(self) -> bool:
+        """Whether the frame shows the picture of the time it names: its page says so and its JPEG is there."""
+        return self.marked and self.picture
 
 
 @dataclass(frozen=True)
@@ -170,12 +186,12 @@ class FrameSet:
     stale: tuple[StoredFrame, ...]
 
     def times(self) -> set[int]:
-        """The milliseconds that a frame of the current bytes holds."""
-        return {frame.ms for frame in self.current}
+        """The milliseconds that a frame of the current bytes holds with its JPEG; a page alone shows nothing."""
+        return {frame.ms for frame in self.current if frame.picture}
 
     def matched_times(self) -> set[int]:
-        """The milliseconds that a frame of the current bytes holds with its own picture (`frame_clock: file`)."""
-        return {frame.ms for frame in self.current if frame.marked}
+        """The milliseconds that a frame of the current bytes holds with its own picture (`StoredFrame.matched`)."""
+        return {frame.ms for frame in self.current if frame.matched}
 
 
 def _frame_page_fields(text: str | None) -> tuple[str | None, bool]:
@@ -215,6 +231,7 @@ def stored_frames(vault_root: Path, video_path: Path) -> list[StoredFrame]:
     d = frames_dir_for(video_path)
     frames_rel = stored_frames_folder(root, d)
     pages: dict[str, str | None] = {}
+    pictures: set[str] = set()
     if frames_rel is not None:
         from .vault_store import read
 
@@ -224,6 +241,7 @@ def stored_frames(vault_root: Path, video_path: Path) -> list[StoredFrame]:
                 page = view.page(rel)
                 pages[rel.rsplit("/", 1)[-1][:-3]] = None if page is None else page.body.decode("utf-8", "replace")
         for rel in recorded:
+            pictures.add(rel.rsplit("/", 1)[-1])
             pages.setdefault(rel.rsplit("/", 1)[-1], None)
     else:
         try:
@@ -240,6 +258,7 @@ def stored_frames(vault_root: Path, video_path: Path) -> list[StoredFrame]:
                 except (OSError, UnicodeError):
                     pages[name] = None
             else:
+                pictures.add(name)
                 pages.setdefault(name, None)
     out: list[StoredFrame] = []
     for name, text in pages.items():
@@ -248,7 +267,9 @@ def stored_frames(vault_root: Path, video_path: Path) -> list[StoredFrame]:
             continue
         parent, marked = _frame_page_fields(text)
         jpg = d / name
-        out.append(StoredFrame(parsed[0], parsed[1], jpg, jpg.with_name(name + ".md"), parent, marked))
+        out.append(
+            StoredFrame(parsed[0], parsed[1], jpg, jpg.with_name(name + ".md"), parent, marked, name in pictures)
+        )
     return sorted(out, key=lambda frame: (frame.ms, frame.index))
 
 
@@ -296,7 +317,7 @@ def missing_times(times: Sequence[float], held: set[int]) -> list[tuple[int, flo
 
 
 def is_complete(vector_times: Sequence[float], frames: FrameSet) -> bool:
-    """A frame set is done when the video has picture vectors and each vector time has a frame."""
+    """A frame set is done when the video has picture vectors and each vector time has a frame with its JPEG."""
     return bool(vector_times) and not frames.stale and not missing_times(vector_times, frames.times())
 
 
@@ -305,13 +326,14 @@ def frames_to_add(
 ) -> list[tuple[embeddings.Scene, bytes | None, int]]:
     """The candidate frames `(scene, jpeg, place)` that a commit writes, each with its index.
 
-    A commit adds a frame only at a time that no frame of the current bytes holds (D5). Re-detection
-    also replaces a frame without `frame_clock: file`: the new frame takes an index above the highest
-    stored index, so its name is new (D6). A frame at a time no stored frame holds takes its place
-    among the scenes as its index; its time makes its name new.
+    A commit adds a frame only at a time that no frame of the current bytes holds (D5); a page whose
+    JPEG is gone holds none. Re-detection also replaces a frame without `frame_clock: file`. A frame
+    at a time that a stored frame names takes an index above the highest stored index, so its name
+    is new (D6). A frame at any other time takes its place among the scenes as its index; its time
+    makes its name new.
     """
     held = frames.matched_times() if redetect else frames.times()
-    occupied = frames.times()
+    occupied = {frame.ms for frame in frames.current}
     top = max((frame.index for frame in (*frames.current, *frames.stale)), default=-1)
     out: list[tuple[embeddings.Scene, bytes | None, int]] = []
     for scene, jpeg, place in candidates:
@@ -329,15 +351,15 @@ def frames_to_add(
 def frames_to_trash(frames: FrameSet, detected_ms: Sequence[int]) -> list[StoredFrame]:
     """The frames of the current bytes that re-detection moves to the trash: each that matches no detected scene.
 
-    A frame matches when it carries `frame_clock: file` and holds a detected scene's time. A frame at
-    a detected time that no matching frame holds yet stays, so no time loses its only frame (D6).
+    A frame matches when it is `StoredFrame.matched` and holds a detected scene's time. A frame at a
+    detected time that no matching frame holds yet stays, so no time loses its only frame (D6).
     """
     detected = set(detected_ms)
     matched = frames.matched_times()
     return [
         frame
         for frame in frames.current
-        if not (frame.marked and frame.ms in detected) and not (frame.ms in detected and frame.ms not in matched)
+        if not (frame.matched and frame.ms in detected) and not (frame.ms in detected and frame.ms not in matched)
     ]
 
 
@@ -511,19 +533,23 @@ def linked_frames(vault_root: Path, frames: Sequence[StoredFrame]) -> set[str]:
 
 
 def trash_scene_frame(vault_root: Path, frame: StoredFrame) -> bool:
-    """Move one frame's page and JPEG to the vault trash, as `delete_file` does; the caller holds the
-    boundary. False, with nothing moved, when a page links to the frame."""
+    """Move one frame's JPEG and page to the vault trash under one name, as `delete_file` does; the
+    caller holds the boundary. False, with nothing moved, when a page links to the JPEG."""
     from . import delete_file
 
     root = Path(vault_root)
-    for path in (frame.sidecar, frame.jpg):
+    # One clock names both halves. The JPEG goes first: a page moved first takes the JPEG's companion
+    # slot, and the JPEG then gets another name. Links to a frame mostly name its JPEG; a link made to
+    # the page since the caller's check refuses the page alone, and that error reports the frame as stayed.
+    now = dt.datetime.now()
+    for first, path in ((True, frame.jpg), (False, frame.sidecar)):
         rel = path.relative_to(root).as_posix()
         try:
-            delete_file.delete_file(root, path=rel, confirm=True, _scene_frame=True)
+            delete_file.delete_file(root, path=rel, confirm=True, now=now, _scene_frame=True)
         except delete_file.DeleteFileError as error:
             if error.code == "NOT_FOUND":
                 continue  # the other half of a frame whose page or JPEG is already gone
-            if error.code == "INBOUND_LINKS":
+            if error.code == "INBOUND_LINKS" and first:
                 return False
             raise
     return True

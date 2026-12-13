@@ -102,6 +102,11 @@ With scene frames enabled, `backfill-media` SHALL regenerate scene frames and sc
 - **WHEN** a video's frame commit stopped after its first batch, a detection setting then changed, and `backfill-media` runs with scene frames enabled
 - **THEN** the frames from the first batch stay with their names and pages, each other stored picture-vector time gains a frame, the vectors stay as stored, and a second run makes no changes
 
+#### Scenario: A frame whose picture is gone is completed
+
+- **WHEN** one stored frame's page remains without its JPEG, and `backfill-media` runs with scene frames enabled
+- **THEN** that time gains a frame with its JPEG under a new index, the page without a JPEG stays, and a second run makes no changes
+
 ### Requirement: Default-Off and Byte-Identical When Unset
 
 Scene detection and frame persistence SHALL change no behavior unless `EVERMATTER_VIDEO_SCENE_FRAMES` is set. With the flag unset, video CLIP indexing SHALL use the uniform sampler, whose keyframes name the time of the frame they decoded. No files SHALL be written, and no `find` hit SHALL carry a scene frame.
@@ -261,6 +266,16 @@ The media command SHALL offer a `redetect-scenes` operation that queues one job 
 - **WHEN** the owner re-detects a video whose stored frames carry `frame_clock: file` and whose detected frame times equal its stored frame times
 - **THEN** the job reports `unchanged`, and no file, page or vector changes
 
+#### Scenario: A frame whose picture is gone is replaced
+
+- **WHEN** one stored frame's page remains without its JPEG, and the owner re-detects the video at unchanged settings
+- **THEN** that time gains a new frame with its JPEG, the page without a JPEG moves to the trash, and the job does not report `unchanged`
+
+#### Scenario: A trashed frame keeps one name
+
+- **WHEN** re-detection moves an unmatched frame to the trash
+- **THEN** its JPEG and its page take one name there, with the page in the JPEG's companion slot
+
 #### Scenario: A frame stored before the marker is replaced
 
 - **WHEN** a video's stored frames lack `frame_clock: file`, and the owner re-detects it at unchanged settings
@@ -293,14 +308,38 @@ The media command SHALL offer a `redetect-scenes` operation that queues one job 
 - **WHEN** the owner re-detects a video while scene frames or picture search are off
 - **THEN** the operation refuses with its reason and queues nothing
 
+### Requirement: Every Re-Detection Request Reaches A Job
+
+A `redetect-scenes` request SHALL reach a job that a worker claims: a failed or blocked job row SHALL return to pending, and the reply SHALL carry the row's resulting state. A job SHALL end only the request that it read when it started; a request made while it runs SHALL stay queued and run after it. The operation SHALL refuse, naming the store, while the vault's governance store cannot be read.
+
+#### Scenario: A video whose job ended
+
+- **WHEN** a video's job row is failed or blocked, and the owner re-detects the video
+- **THEN** the row returns to pending with its picture stage, and the reply reports it pending
+
+#### Scenario: A request made while the job runs
+
+- **WHEN** the owner re-detects a video again while its re-detection job runs
+- **THEN** `status` reports the request queued after that job, and the worker queues the video again
+
+#### Scenario: An unreadable governance store refuses
+
+- **WHEN** the owner re-detects a video while the vault's governance store cannot be read
+- **THEN** the operation refuses with a reason that names the store, queues nothing, and the stored frames stay
+
 ### Requirement: A Re-Detection That Cannot Finish Says Why
 
-A re-detection job that cannot finish for a reason other than a busy vault or changed video bytes SHALL end its request as `failed` with its reason, which `status` reports. A new request or new video bytes SHALL clear the failure, and the startup scan SHALL NOT queue a failed request again. A video that leaves its path SHALL take its request with it.
+A re-detection job that cannot finish for a reason other than a busy vault or changed video bytes SHALL end its request as `failed` with its reason, which `status` reports, and SHALL keep the verdict "needs re-detection". A new request or new video bytes SHALL clear the failure, and the startup scan SHALL NOT queue a failed request again. A video that leaves its path SHALL take its request with it.
 
 #### Scenario: A failed commit removes nothing
 
 - **WHEN** a batch of added frames fails to commit
 - **THEN** every stored frame stays, and `status` reports the request `failed` with its reason instead of done
+
+#### Scenario: A failed re-detection keeps the verdict
+
+- **WHEN** a video has the verdict "needs re-detection", and its re-detection fails
+- **THEN** `status` still reports the verdict with the failure
 
 #### Scenario: A video that cannot be decoded ends its request
 

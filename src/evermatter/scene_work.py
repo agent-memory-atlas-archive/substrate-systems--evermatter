@@ -43,7 +43,9 @@ class SceneWork:
     `vectors` replace the video's picture vectors; None keeps the stored ones. `candidates` are the
     frames the commit may add, each `(scene, jpeg, place)` with its place among the new vector
     times; `scene_frames.frames_to_add` picks the ones it writes. `faces` is None when the job
-    did not scan faces, and `faces_scanned` says whether a face commit follows.
+    did not scan faces, and `faces_scanned` says whether a face commit follows. `request` is the
+    count of re-detection requests that the job read, and `digest` the video hash that the plan
+    took, None when it took none, so the commit does not hash the video again.
     """
 
     kind: str
@@ -56,6 +58,8 @@ class SceneWork:
     faces: list | None = None
     faces_scanned: bool = False
     stale: bool = False
+    request: int = 0
+    digest: str | None = None
 
     def writes_frames(self) -> bool:
         """Whether the commit has anything to do: frames to add, frames of other bytes, or a re-detection."""
@@ -93,6 +97,7 @@ def plan(
     else:
         work = _complete(view, frames, vector_times)
     work.stale = bool(frames.stale)
+    work.digest = frames.video_sha256
     return work
 
 
@@ -154,12 +159,12 @@ def _redetect(
     if (
         detected
         and not frames.stale
-        and all(frame.marked for frame in frames.current)
+        and all(frame.matched for frame in frames.current)
         and set(stored) == set(detected)
         # Lost or partial vectors are no match: `unchanged` writes nothing, so they would stay lost.
         and {scene_frames.frame_timestamp_ms(t) for t in vector_times} == set(detected)
     ):
-        # Matching reads only times and markers, so an unchanged video decodes nothing (D6 step 3).
+        # Matching reads only times, markers and which JPEGs exist, so an unchanged video decodes nothing (D6 step 3).
         return SceneWork(UNCHANGED, capacity is not None, detected_ms=detected)
     matched = frames.matched_times()
     faces = _Faces(scan_faces)
@@ -249,10 +254,11 @@ def commit(
     batches of at most `FRAME_BATCH`. `remove(chunk)` returns True to go on; `add(batch, digest)` returns
     the frames it wrote, a list, to go on. Any other value stops the commit before the next step. An
     exact-v4 catalog binds the picture samples to the whole set, so it adds one batch and removes nothing.
-    The video is hashed at most once: each batch gets that hash, and its guard proves the bytes at publish.
-    Raises OSError or ValueError when the video cannot be hashed.
+    The video is hashed at most once per job: the plan's hash (`work.digest`) or one taken here. Each
+    batch gets that hash, and its guard proves the bytes at publish. Raises OSError or ValueError when
+    the video cannot be hashed.
     """
-    frames = scene_frames.frame_set(vault_root, video)
+    frames = scene_frames.frame_set(vault_root, video, digest=work.digest)
     done = Commit(frames, frames.video_sha256)
     if frames.stale and not work.exact_v4:
         for start in range(0, len(frames.stale), scene_frames.FRAME_BATCH):

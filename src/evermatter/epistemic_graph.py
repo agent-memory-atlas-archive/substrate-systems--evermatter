@@ -16819,7 +16819,8 @@ def _hash(value: str) -> str:
 
 
 def _edge_key(
-    src_key: str, dst_key: str, raw_relation: str, origin: str, source_path: str, source_anchor: str | None,
+    src_key: str, dst_key: str, raw_relation: str, origin: str, source_path: str,
+    source_anchor: str | None,
 ) -> str:
     material = "\n".join((src_key, dst_key, raw_relation, origin, source_path, source_anchor or ""))
     return f"edge:{_hash(material)}"

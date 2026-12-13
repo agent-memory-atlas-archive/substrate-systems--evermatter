@@ -19,13 +19,13 @@ The connector ceiling already gives every read path one content floor that appli
 - **Two operations accept a view.** The view is declared per door operation. This change declares it on the page search of `search_memory`, and on the guarded unit operations of issue #3970 when they ship. A write among them accepts it only when it applies both write checks and has its sample in the differential run. Every other operation refuses with `READ_VIEW_UNSUPPORTED`, the typed reads and note writes included.
 - **A view search can rank by cosine.** `search_memory` takes `temporal` in its options. Under a view, a vector-only search keeps each hit's cosine, `signals.vector_score`, which a filtering caller does not receive today.
 - **Echo and discovery.** Each successful reply under a view carries the view in the result `_meta`. A refusal carries no echo. The service contract lists the `read_views` feature and the kinds that the cell serves.
-- **A narrow view reads only its own vectors.** On a `service-v1` cell, a search with a small admitted set reads only the admitted vector rows. It reads them by primary key.
 - **Default-off and soft-fail.** Nothing changes until the owner declares a serving scope. A read narrows only when a caller sends the key. A refused view never falls back to a full read. To roll back, a caller stops sending the key. The capability runs no model.
 - **The declaration has effects for every caller.** On a vault with no governance policy, the declared scope makes the policy non-empty. Non-owner connectors then become restricted writers. An older release cannot compile the scope field. So a declaring cell records an optional state compatibility ID, and an older release refuses to start that cell. Cells that declare no scope keep no floor.
 - Add a user note.
 
 Not in this change:
 
+- The narrow vector read: on a `service-v1` cell, a view search that reads only the admitted vector rows by primary key. A later change adds it.
 - The view on any other operation, and the full read floor behind it: the audit of every owner fast path, shared derived items, walks and listings, pointers on other reads, continuation tokens, and the differential over every registered read. They move with the member view below, where one missed path leaks.
 - The member view. It is the read side of `add-service-cell-contract` Stage 3, because the member comes only from a gateway-verified subject assertion (that change's design.md:225-246, 364).
 - The public-knowledge view.
@@ -35,7 +35,7 @@ Not in this change:
 
 ### New Capabilities
 
-- `read-views`: the per-call read view and its declaration in governance policy. It also covers enforcement on the two declared operations, the write rule, the echo, discovery, the cosine under a view, the narrow vector read and the differential proof.
+- `read-views`: the per-call read view and its declaration in governance policy. It also covers enforcement on the two declared operations, the write rule, the echo, discovery, the cosine under a view and the differential proof.
 
 ## Impact
 
@@ -44,7 +44,6 @@ Not in this change:
 - `governance/connector_boundary.py`, `governance/egress.py` and `governance/admitted_view.py`: the ceiling carries the view scope, and every admission and cache identity includes it.
 - `commands.py`: `ask_memory` takes `temporal`; a view search keeps `vector_score`; `search_memory` refuses `more` and `deep` under a view.
 - Other read leaves: no change. Their operations refuse under a view until the Stage 3 member-view change.
-- `embedding_index.py`: the narrow vector read.
 - `cell_identity.py`: the feature and the served kinds in the service contract.
 - `cli_ops.py`: four refusal codes.
 - `state_migration.py`: one optional state compatibility ID, recorded with the first serving scope and dropped with the last.

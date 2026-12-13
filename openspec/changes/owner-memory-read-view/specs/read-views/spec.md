@@ -183,6 +183,12 @@ Every verdict cache and result cache that keys on the caller's ceiling or admiss
 
 A view SHALL only narrow writes. Under a view, a write SHALL pass two checks. The caller could make it without the view. Its resulting page belongs to the view scope. A write that only the view scope check refuses SHALL refuse with `READ_VIEW_WRITE_OUTSIDE`, decided from the proposed page alone. A write that the caller could not make without the view SHALL keep its existing refusal. A write to an existing page outside the view SHALL refuse with the answer for a target that does not exist.
 
+#### Scenario: A create resend whose note lies outside the view
+
+- **WHEN** a caller resends a committed create under `owner_memory`, and the note that it committed lies outside the view
+- **THEN** the service refuses with `WRITE_REFUSED`
+- **AND** the reply carries nothing from the first result
+
 #### Scenario: A create inside the view scope
 
 - **WHEN** a caller sends a guarded create in a folder that the view scope selects, under `owner_memory`
@@ -224,16 +230,6 @@ Each successful reply to a call under a view SHALL carry the view kind in the re
 - **WHEN** a caller sends the key to a release whose service contract lacks the `read_views` feature
 - **THEN** the caller does not use the reply, because it carries no echo
 
-### Requirement: A narrow view reads only the admitted vector rows
-
-A named bound limits the size of a narrow admitted set. On a `service-v1` cell with a narrow admitted set, the vector lane and the unit lane SHALL read only the admitted rows. They SHALL read them through the primary keys of `chunks` and `semantic_unit_vectors`. The results SHALL equal the results of the full scan for the same admitted set, ties included.
-
-#### Scenario: A narrow search
-
-- **WHEN** a caller searches under `owner_memory` on a `service-v1` cell whose view scope holds fewer pages than the bound
-- **THEN** the vector lane reads only the rows of admitted pages
-- **AND** the hits equal the hits of a full scan with the same admitted set
-
 ### Requirement: A declared view records a state floor
 
 A policy commit that leaves a `serves_view` scope SHALL record the optional state compatibility ID `read-views-v1` before it commits. A commit that leaves no such scope SHALL drop the ID after it commits. A vault that never declared a scope SHALL carry no ID. The record and the drop SHALL pass an authority check: the running release supports the ID, and the process is not in service standby.
@@ -264,18 +260,17 @@ A policy commit that leaves a `serves_view` scope SHALL record the optional stat
 
 ### Requirement: A view call equals the call on the vault without its outside pages
 
-Each operation that declares `read_views` SHALL answer under a view as the same operation answers on the same vault with every outside page removed. A run on a running server, through the MCP door, in store mode and in file mode, SHALL prove it. The run SHALL take its operations from the declarations.
+Each operation that declares `read_views` SHALL answer under a view as the same operation answers on the same vault with every outside page removed. A run on a running server, through the MCP door, in store mode and in file mode, SHALL prove it by that equality. The run SHALL take its operations from the declarations. This change's run covers no compiled note and no captured Source with passages. It asserts no canary absence, because an inside note can name an outside note's slug.
 
 #### Scenario: The differential run
 
-- **WHEN** the run builds a FULL vault with owner-memory notes, compiled notes and captured Sources with passages
-- **AND** relations, supersession and links in FULL cross the view boundary
+- **WHEN** the run builds a FULL vault with owner-memory notes inside the view and outside pages: a note outside the view's folder, a note in it under the excluded tag, and a Markdown page of type `source`
+- **AND** inside notes link to an outside note, and one is superseded by it
 - **AND** each outside page carries a unique canary in its title, body, tags and slug
 - **AND** the run builds TWIN, which is FULL minus every outside page
 - **AND** the run calls each operation that declares `read_views` on FULL under `owner_memory`, through the MCP door
 - **AND** the arguments are hostile: outside canaries as queries, outside paths, unit refs, `relation_of` values and tags of outside pages
-- **THEN** no outside canary, path, ref or hash appears in any serialized reply
-- **AND** each reply equals the same call's reply on TWIN under `owner_memory`, without call ids and timestamps
+- **THEN** each reply equals the same call's reply on TWIN under `owner_memory`, without call ids and timestamps
 - **AND** the only differences are the effects and exceptions that the kernel names for a filtering caller
 - **AND** the two replies hold the same items, order, scores, kept `vector_score` values, counts and pointers
 - **AND** each reply echoes `owner_memory`

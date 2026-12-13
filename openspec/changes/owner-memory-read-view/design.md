@@ -123,7 +123,7 @@ A view never admits a write that the same caller could not make without the view
 
 The first check reads the ceiling without the view at every write admission, a side-effect write included. A vocabulary auxiliary that a status write binds lies outside the view scope's selectors, so its admission (`vocabulary_auxiliaries.primary_admission`) reads the ceiling with `view=False`. The second check, in the semantic preflight, decides the primary page.
 
-A write that passes the first check and fails the second refuses with `READ_VIEW_WRITE_OUTSIDE`. A write that fails the first check keeps its existing refusal. A target that exists outside the view receives the answer for a target that does not exist: `NOT_FOUND` for a status transition and `OLD_NOT_FOUND` for a supersede. A write therefore never reveals an outside page.
+A write that passes the first check and fails the second refuses with `READ_VIEW_WRITE_OUTSIDE`. A write that fails the first check keeps its existing refusal. A target that exists outside the view receives the answer for a target that does not exist: `NOT_FOUND` for a status transition and `OLD_NOT_FOUND` for a supersede. A create resend whose committed note lies outside the view refuses with `WRITE_REFUSED`. A write therefore never reveals an outside page.
 
 A reply under a view alone may name a page that no page holds, such as a create preview's own destination. The terminal filter releases that name, because a missing-alike refusal names it too. A denied scope keeps its refusal of such a name.
 
@@ -146,11 +146,9 @@ The service contract builds its features from command declarations (`cell_identi
 
 A caller that needs a view requires the feature when it opens a session. It treats a reply without the matching echo as unconfirmed and does not use it. This guards against a release that ignores the key (D1).
 
-### D9. A narrow view reads only its own vector rows
+### D9. Moved: the narrow vector read
 
-On a `service-v1` cell, `_disk_score` reads every chunk row for each query (`embedding_index.py:3563-3576`; the scan at `:3656-3658`). It admits row by row in each block (`:3686`). A view of a few hundred notes would still cost a full-table scan.
-
-Under a named bound of admitted pages, the vector lane reads only the admitted rows. It reads them through the primary key `chunks(file_path, chunk_idx)` (`:1327-1334`). The unit lane reads through `semantic_unit_vectors(parent_path, unit_key)` (`:1359-1374`). The results equal the full scan's results for the same admitted set, ties included. A timing task sets the bound. No new index is needed.
+The narrow vector read leaves this change for a later change. On a `service-v1` cell, a view search scans every chunk row and admits row by row, as a search by any filtering caller does (`embedding_index.py:3563-3576, 3686`).
 
 ### D10. The proof is a differential test through the MCP door
 
@@ -159,11 +157,13 @@ The test extends the store visibility parity harness and reuses its delete-and-c
 The view arm differs from the existing arms in four ways:
 
 1. It calls a started server through an MCP client session, with the key in the request metadata. `tests/test_membench_tool_selection_canonical.py:467-509` shows the session pattern.
-2. Its fixture holds owner-memory notes, compiled notes and captured Sources with passages. Relations, supersession and links cross the view boundary. Each outside page carries a unique canary in its title, body, tags and slug.
+2. Its fixture holds owner-memory notes inside the view and three outside pages: a note outside the view's folder, a note in it under the excluded tag, and a Markdown page of type `source`. Inside notes link to an outside note, and one is superseded by it. Each outside page carries a unique canary in its title, body, tags and slug.
 3. Its arguments are hostile. They include outside canaries as queries, outside paths, unit refs, `relation_of` values and tags of outside pages. They also include `more`, `deep` and a passage search, which must refuse.
 4. It runs in store mode and in file mode.
 
 Each write operation that declares `read_views` has a write sample in the same run. The sample sends the write under the view with an outside target and with a result outside the scope. It checks the D6 refusals, and that the outside-target refusal equals a missing target's refusal. A declared write without a sample fails the run, as a read does.
+
+The proof is the equality check: each reply on FULL equals the same call's reply on TWIN, the vault without its outside pages. The run asserts no canary absence, because inside notes name an outside note's slug and TWIN keeps that text. It covers no compiled note and no captured Source with passages; the passage search refuses under the view.
 
 Equality with the reduced vault proves that outside pages were never ranked. It fails when outside pages move corpus statistics, graph features, counts or a kept `signals.vector_score` (D12). As for any filtering caller, the only allowed differences are the kernel's named effects and exceptions (`openspec/specs/governance-kernel/spec.md:1294`).
 
@@ -206,6 +206,7 @@ Page search defaults to `mode: "hybrid"`: BM25 and vectors fused by reciprocal r
 - A release before this change cannot compile a policy that names `serves_view`. → The declaration records a state floor (D11). An older release refuses to start on that cell, and cellctl restores it.
 - The view serves two operations only, so a caller that needs recall or browsing under a view must wait for Stage 3. → Accepted: the owner-memory caller needs search and the guarded unit operations only.
 - Admission adds one membership test per page. → It is memoized per request and by policy fingerprint.
+- A view search on a `service-v1` cell still scans every chunk row, as a search by any filtering caller does. → A later change adds the narrow vector read (D9).
 
 ## Migration Plan
 

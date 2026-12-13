@@ -33,7 +33,7 @@ Each operation SHALL take only its closed list of request fields and SHALL retur
 
 ### Requirement: A write reply holds only its fields on every door
 
-A write reply SHALL hold exactly its closed reply fields on MCP, REST and CLI. It SHALL NOT carry the writer's derived-graph or advice state. When the writer lost a commit's reply and kept only its portable receipt, a resend under the same key SHALL rebuild the reply with its fields and the hash of the file written, or SHALL refuse and say that the save is stored.
+A write reply SHALL hold exactly its closed reply fields on MCP, REST and CLI. It SHALL NOT carry the writer's derived-graph or advice state. When the writer lost a commit's reply and kept only its portable receipt, a resend under the same key SHALL rebuild the reply with its fields and the hash of the file written, or SHALL refuse with `MUTATION_COMMITTED_ACKNOWLEDGEMENT_UNCERTAIN` and say that the save is stored.
 
 #### Scenario: A write reply on each door
 
@@ -46,6 +46,25 @@ A write reply SHALL hold exactly its closed reply fields on MCP, REST and CLI. I
 - **WHEN** a create, supersede or status commit lands, the writer loses its reply, and the caller resends it under the same key
 - **THEN** the reply holds exactly its fields
 - **AND** its `content_hash` is the hash of the file that the commit wrote
+
+#### Scenario: A resend after a lost supersede reply and a later edit
+
+- **WHEN** a supersede commit lands, the writer loses its reply, and another writer then edits the successor
+- **AND** the caller resends the supersede under the same key
+- **THEN** the reply carries `already_committed: true` and the hash of the file that the commit wrote
+- **AND** its `current_content_hash` is the successor's hash after the edit
+
+#### Scenario: A reply that the writer could not store
+
+- **WHEN** a commit lands and the writer then fails to store its reply
+- **THEN** the call answers `MUTATION_COMMITTED_ACKNOWLEDGEMENT_UNCERTAIN`
+- **AND** the caller resends once with the same key and arguments, and the resend rebuilds the reply
+
+#### Scenario: A lost reply that the vault no longer proves
+
+- **WHEN** a caller resends a commit whose reply was lost, and the vault no longer proves that reply
+- **THEN** the resend answers `MUTATION_COMMITTED_ACKNOWLEDGEMENT_UNCERTAIN`
+- **AND** the caller reads the note with `notes.read` and does not resend again
 
 ### Requirement: The guarded read returns the state of one note
 
@@ -103,18 +122,18 @@ A write reply SHALL hold exactly its closed reply fields on MCP, REST and CLI. I
 
 ### Requirement: Each write reply carries the hash for the next write
 
-A create or supersede reply SHALL carry `content_hash`, the hash of the draft's own output from the frozen draft bytes. A draft replay SHALL also carry `current_content_hash` when the note's current hash differs. A `notes.set_status` reply SHALL carry the hash of the file that its edit wrote. A caller SHALL bind its next write to `content_hash`, not to a read-back. Under a view in store mode, a just-written note SHALL stay absent from view reads until its derivation runs.
+A create or supersede reply SHALL carry `content_hash`, the hash of the draft's own output from the frozen draft bytes. A draft replay SHALL also carry `current_content_hash` when the note's current hash differs. A `notes.set_status` reply SHALL carry the hash of the file that its edit wrote. A caller SHALL bind its next write to `content_hash`, not to a read-back. Under a view in store mode, the note operations SHALL admit a note from its path and bytes, also before its derivation runs.
 
 #### Scenario: A create and then a status transition
 
 - **WHEN** a caller commits `notes.create` and then sends `notes.set_status` with the reply's `content_hash`
 - **THEN** the status transition passes the hash guard
 
-#### Scenario: A read under a view right after a create
+#### Scenario: A read under a view before the derivation runs
 
-- **WHEN** in store mode a caller creates a note under `owner_memory` and its derivation is still pending
-- **THEN** `notes.read` of that note under `owner_memory` refuses as a missing note
-- **AND** the create reply already carried the note's `content_hash`
+- **WHEN** in store mode a note in the view scope and a note outside it commit, and their derivations are still pending
+- **THEN** `notes.read` of the inside note under `owner_memory` returns its `content_hash`
+- **AND** `notes.read` of the outside note under `owner_memory` refuses as for a path that does not exist
 
 #### Scenario: A draft replay after another writer's edit
 
@@ -210,7 +229,7 @@ After its field checks, each write SHALL run target admission first: the predece
 
 - **WHEN** a caller commits a write without a view, and then sends the same key and arguments under `owner_memory`
 - **AND** the target is outside the view
-- **THEN** the service refuses as for an unavailable target
+- **THEN** `notes.set_status` refuses with `NOT_FOUND`, `notes.supersede` with `OLD_NOT_FOUND`, and `notes.create` with `WRITE_REFUSED`
 - **AND** the reply carries nothing from the first result
 
 #### Scenario: A stale hash and an equal status
@@ -262,7 +281,7 @@ A status transition that moves a retired or draft note back to a live status SHA
 
 ### Requirement: Guarded writes never queue and keep no input
 
-`notes.create`, `notes.supersede` and `notes.set_status` SHALL NOT queue in the write intake and SHALL keep no input for redeem. A busy cell SHALL refuse with `MUTATION_BUSY` or `MUTATION_WARMING`. A write whose outcome is unknown SHALL answer `MUTATION_OUTCOME_UNKNOWN`.
+`notes.create`, `notes.supersede` and `notes.set_status` SHALL NOT queue in the write intake and SHALL keep no input for redeem. A busy cell SHALL refuse with `MUTATION_BUSY` or `MUTATION_WARMING`. A write whose outcome is unknown SHALL answer `MUTATION_OUTCOME_UNKNOWN`. A write that committed and lost its reply SHALL answer `MUTATION_COMMITTED_ACKNOWLEDGEMENT_UNCERTAIN`.
 
 #### Scenario: A busy cell
 
@@ -293,7 +312,7 @@ Each of the four operations SHALL declare `read_views`, apply the `read-views` r
 
 ### Requirement: Each note operation has a fixed bound
 
-`notes.read` SHALL read one page and one history page of at most 50 entries. `notes.create` and `notes.supersede` SHALL refuse a note text over `guarded_note_text_bytes` with `CONTENT_TOO_LARGE` before the leaf runs.
+`notes.read` SHALL make two bounded reads of the page and read one history page of at most 50 entries. `notes.create` and `notes.supersede` SHALL refuse a note text over `guarded_note_text_bytes` with `CONTENT_TOO_LARGE` before the leaf runs.
 
 #### Scenario: A text over the bound
 

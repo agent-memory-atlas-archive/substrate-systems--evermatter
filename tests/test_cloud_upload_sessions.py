@@ -1106,19 +1106,22 @@ def test_a_changed_kept_sender_is_not_run_and_a_refused_fetch_keeps_the_upload(s
 
 
 @needs_shell
-def test_a_bare_or_conflicting_refusal_of_the_check_keeps_the_kept_upload(sandbox, tmp_path):
+def test_a_refusal_of_the_check_keeps_the_kept_upload_and_says_run_again_only_when_that_can_help(sandbox, tmp_path):
+    """Catches a refusal that every rerun repeats, such as a 403, sold as one that running the line again fixes."""
     file = tmp_path / "recording.bin"
     file.write_bytes(DATA)
     line, folder, state = sandbox.cut_send(file)
     sender = (folder / upload_handoff.KEPT_SENDER).read_bytes()
 
-    for refusal in ((401, {}), (404, {}), (410, {}), (401, {
-            "Exomem-Upload-Refusal": upload_handoff.SESSION_AUTHORITY_ENDED,
-            "Evermatter-Upload-Refusal": upload_sessions.SESSION_GONE})):
+    passing = [(401, {}), (404, {}), (410, {}), (401, {
+        "Exomem-Upload-Refusal": upload_handoff.SESSION_AUTHORITY_ENDED,
+        "Evermatter-Upload-Refusal": upload_sessions.SESSION_GONE})]
+    # A 403 repeats on every rerun, so the line names a new upload instead of a rerun that cannot help.
+    for refusal, step in [*((answer, upload_handoff._RETRY_OPEN) for answer in passing),
+                          ((403, {}), upload_handoff._NO_RERUN)]:
         sandbox.gateway.answers[("HEAD", SESSION_ROUTE)] = refusal
         rc, output = sandbox.run(line)
-        assert rc == 1 and output == [
-            upload_handoff.SENT_UNKNOWN, upload_handoff._READ_STATUS, upload_handoff._RETRY_OPEN], (refusal, output)
+        assert rc == 1 and output == [upload_handoff.SENT_UNKNOWN, upload_handoff._READ_STATUS, step], (refusal, output)
         assert ((folder / "state").read_bytes(), (folder / upload_handoff.KEPT_SENDER).read_bytes()) == (
             state, sender), refusal
 

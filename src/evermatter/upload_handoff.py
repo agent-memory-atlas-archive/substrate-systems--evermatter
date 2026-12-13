@@ -755,6 +755,10 @@ _SENT_PART = ("Not sent: a part of the file could not be sent. The file is not k
 SENT_UNKNOWN = "Whether it was saved is not known yet."
 _SENT_OPEN = _NOT_KEPT % "the upload could not start"
 _RETRY_OPEN = "diagnostics: run the same line again to open or resume the upload"
+#: A save-bound upload's way out of a refusal that repeats on every rerun: the new ticket gets its own folder.
+_SAVE_ONCE_MORE = "call the same save once more for a new upload"
+_NO_RERUN = ("diagnostics: running the same line again gets the same answer; if the status read finds the file "
+             f"not saved, {_SAVE_ONCE_MORE}")
 _SENT_REFUSED = _NOT_KEPT % _REFUSED
 _SENT_NO_DIGEST = _NOT_KEPT % _NO_DIGEST
 _SENT_RUNNING = "This upload is already running; wait for it to finish."
@@ -895,10 +899,12 @@ def render_sender(*, cloud: bool = False) -> str:
         "STATE_ALREADY_SAVED": _sh(upload_sessions.STATE_ALREADY_SAVED), "STATE_HELD": _sh(upload_sessions.STATE_HELD),
         "STATE_KEPT": _sh(upload_sessions.STATE_KEPT), "CLOUD_SAVED": _sh(_CLOUD_SAVED),
         "CLOUD_ALREADY_SAVED": _sh(_CLOUD_ALREADY_SAVED), "CLOUD_RETAINED": _sh(_CLOUD_RETAINED),
-        "CLOUD_ENDED": _sh(_CLOUD_ENDED),
+        "CLOUD_ENDED": _sh(_CLOUD_ENDED), "NO_RERUN": _sh(_NO_RERUN),
         "GATEWAY_ANSWERS": _gateway_arms(lambda status, answer: f"{status}/{'?*' if answer.carried else '*'}",
                                          lambda answer: f" say {_sh(answer.sentence)} ", "\n    "),
         "ENDED": _ended_test('header {} "$2"', "$1"),
+        # A bare 401, 404 or 410 may be the gateway's for the moment, as may a "try later" status.
+        "RERUN_STATUSES": "|".join(map(str, _TERMINAL_REFUSALS)) + "|" + _RETRY_STATUSES,
     }
     script = files(__package__).joinpath(_SENDER_FILE).read_text(encoding="utf-8").rstrip("\n")
     for name, value in fills.items():
@@ -994,7 +1000,7 @@ _RUN = ("Run `shell` exactly as given in sh or bash, allowing it a long timeout.
         "only the final outcome and any refusal reason. After you read the status or save the held file, never "
         "repeat the first line or say that an earlier attempt was lost. Leave out the steps, the command, its "
         "output, and the file's hash and size. If the first line says the upload was not sent and diagnostics "
-        "`reason` says this upload is used, call the same save once more for a new upload and run its line. If "
+        f"`reason` says this upload is used, {_SAVE_ONCE_MORE} and run its line. If "
         "that line is refused too, tell the person the file was not sent.")
 #: The Cloud gateway relays a cell's refusal reason only in the JSON body, which a Cloud line prints in diagnostics.
 _REASON_IN_DIAGNOSTICS = (" The JSON in diagnostics may have a more specific refusal reason in its `outcome`; "

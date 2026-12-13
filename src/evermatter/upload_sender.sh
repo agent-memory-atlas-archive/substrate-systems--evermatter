@@ -49,6 +49,7 @@ C_SAVED=@@CLOUD_SAVED@@
 C_ALREADY=@@CLOUD_ALREADY_SAVED@@
 C_RETAINED=@@CLOUD_RETAINED@@
 C_ENDED=@@CLOUD_ENDED@@
+NO_RERUN=@@NO_RERUN@@
 
 say() { printf '%s\n' "$1"; }
 # The save's verdict sentence: a personal server sends its own; on Cloud the state names the Cloud line's.
@@ -235,10 +236,13 @@ case $CLOUD/$c in
   /404|/410) clean_upload; unknown ;;
   /*) unknown ;;
   # Cloud keeps this state through every refusal but the gateway's own end of the upload: its secret cannot be
-  # recovered once its file is gone, and the ticket cannot open a second session.
+  # recovered once its file is gone, and the ticket cannot open a second session. Only a bare 401, 404 or 410,
+  # which the gateway may give for the moment, and a "try later" status can change on a rerun.
   *) if ended "$c" "$D/y"; then say "$C_ENDED"; say "$READ_STATUS"; clean_upload; exit 1; fi
      gateway "$c" && exit 1
-     say "$SENT_UNKNOWN"; say "$READ_STATUS"; say "$REOPEN"; exit 1 ;;
+     say "$SENT_UNKNOWN"; say "$READ_STATUS"
+     case $c in @@RERUN_STATUSES@@) say "$REOPEN" ;; *) say "$NO_RERUN" ;; esac
+     exit 1 ;;
 esac
 o=$(header upload-offset "$D/y")
 [ -n "$o" ] || unknown

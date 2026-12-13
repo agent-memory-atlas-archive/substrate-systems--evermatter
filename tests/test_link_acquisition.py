@@ -949,7 +949,8 @@ def test_a_link_only_reply_says_plainly_only_the_link_was_kept_and_names_the_nex
     assert reply["outcome"] == "saved_link_only"
     assert reply["user_summary"].startswith("Only the link to Members post was kept")
     assert "not stored" in reply["user_summary"]
-    assert reply["next_step"]
+    # The agent repeats the summary to the person as it is, so the agent's own step stays out of it.
+    assert reply["next_step"].lower() not in reply["user_summary"].lower()
 
 
 def _job_check(monkeypatch, misses: int) -> None:
@@ -1305,4 +1306,6 @@ def test_read_page_follows_a_queued_write_to_its_final_state(
                             lambda *a, _view=views[state], **kw: {"queued_write": _view})
         follow = _read(upload_env, monkeypatch, tmp_path, first["ref"])
         assert follow["outcome"] == expected, state
+    # The queued write's own ref never names the fetch's outcome, so this reply sends the agent to the same ref.
+    assert follow["next_step"] == first["next_step"]
     assert reply["source"]["path"] == "Sources/notes-on-tides.md"

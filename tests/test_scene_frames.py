@@ -127,6 +127,7 @@ def test_write_creates_jpeg_and_sidecar(vault: Path) -> None:
     assert "extracted_by: pending" in content
     assert "parent_media: Knowledge Base/Evidence/Test/clips/demo.mp4" in content
     assert "frame_ts: 10.0" in content
+    assert "frame_clock: file" in content  # re-detection trusts a frame by its time only with this
     assert "scene-frame" in content  # tag
     assert "evidence_file: Knowledge Base/Evidence/Test/clips/demo.mp4.frames/" in content
     assert "01:15" in pairs[1][1].read_text(encoding="utf-8")  # mm:ss caption for 75s

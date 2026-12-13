@@ -54,6 +54,9 @@ JPEG_QUALITY = 80
 
 _FRAME_NAME_RE = re.compile(r"^scene-(\d{3,})-t(\d+)ms\.jpe?g$", re.IGNORECASE)
 _MAX_FRAME_TIMESTAMP_MS = 4_294_967_295
+# A frame page's `frame_clock`: the frame holds the picture of the time it names, on the file's clock.
+# Re-detection trusts a frame by its time only when its page carries this value.
+FRAME_CLOCK = "file"
 _JPEG_SPOOL_MEMORY_BYTES = 4 * 1024 * 1024
 
 
@@ -517,6 +520,7 @@ def prepare_scene_frames(
                 extracted_by="pending",
                 parent_media=video_rel,
                 frame_ts=timestamp_ms / 1000.0,
+                frame_clock=FRAME_CLOCK,
                 binary_sha256=artifact_sha256,
                 binary_size=artifact_size,
                 governance_artifact_path=artifact_rel,

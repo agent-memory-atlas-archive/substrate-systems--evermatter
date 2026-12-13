@@ -196,13 +196,20 @@ def _fake_pil(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, "PIL", types.SimpleNamespace(Image=object))
 
 
+def _decode_landing_on_each_time(path, ts_list, *, landed_out=None, **_):
+    """A fake exact read: each read lands on the time it asked for."""
+    if landed_out is not None:
+        landed_out.extend(ts_list)
+    return [_FakeImg(_GRAY) for _ in ts_list]
+
+
 def test_gate_off_uses_uniform_sampler(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("EVERMATTER_VIDEO_SCENE_FRAMES", raising=False)
     _fake_pil(monkeypatch)
     frames = [(float(t), _FakeImg(_GRAD)) for t in range(0, 40, 8)]
     called: dict[str, object] = {}
     monkeypatch.setattr(
-        embeddings, "_sample_video_keyframes", lambda p: called.setdefault("uniform", frames)
+        embeddings, "_sample_video_keyframes", lambda p, **_: called.setdefault("uniform", frames)
     )
     monkeypatch.setattr(
         embeddings,
@@ -224,7 +231,7 @@ def test_gate_on_embed_video_frames_returns_scene_vectors(
     series = [(float(t), 0 if t < 30 else _bits(20), FLAT) for t in range(0, 60, 2)]
     monkeypatch.setattr(embeddings, "_iter_iframe_metrics", lambda p: series)
     monkeypatch.setattr(
-        embeddings, "_decode_frames_at", lambda p, ts, **_: [_FakeImg(_GRAY) for _ in ts]
+        embeddings, "_decode_frames_at", _decode_landing_on_each_time
     )
     monkeypatch.setattr(embeddings, "get_clip_model", lambda: _FakeClip())
     out = embeddings.embed_video_frames(Path("v.mp4"))
@@ -239,7 +246,7 @@ def test_scene_sampling_falls_back_when_pass1_fails(monkeypatch: pytest.MonkeyPa
         lambda p: (_ for _ in ()).throw(RuntimeError("codec exploded")),
     )
     frames = [(float(t), _FakeImg(_GRAD)) for t in range(0, 40, 8)]
-    monkeypatch.setattr(embeddings, "_sample_video_keyframes", lambda p: frames)
+    monkeypatch.setattr(embeddings, "_sample_video_keyframes", lambda p, **_: frames)
     pairs = embeddings.sample_video_scenes(Path("v.mp4"))
     assert len(pairs) == 1  # identical frames → one scene
     assert pairs[0][0].rep_ts in {ts for ts, _ in frames}
@@ -254,7 +261,7 @@ def test_scene_sampling_falls_back_on_too_few_candidates(
     frames = [(float(t), _FakeImg(_GRAD)) for t in range(0, 40, 8)]
     called: dict[str, object] = {}
     monkeypatch.setattr(
-        embeddings, "_sample_video_keyframes", lambda p: called.setdefault("uniform", frames)
+        embeddings, "_sample_video_keyframes", lambda p, **_: called.setdefault("uniform", frames)
     )
     pairs = embeddings.sample_video_scenes(Path("v.mp4"))
     assert "uniform" in called
@@ -428,3 +435,30 @@ def test_real_two_scene_video_end_to_end(tmp_path: Path) -> None:
     pairs = embeddings.sample_video_scenes(path)
     assert len(pairs) == 2
     assert all(img is not None for _, img in pairs)
+
+
+def test_a_scene_whose_read_lands_elsewhere_gets_no_vector_or_frame(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A frame names its scene's time, so a read that landed on a neighbour would store the wrong picture there."""
+    series = [(float(t), 0 if t < 30 else _bits(20), FLAT) for t in range(0, 60, 2)]
+    monkeypatch.setattr(embeddings, "_iter_iframe_metrics", lambda p, **_: series)
+
+    def decode(path, ts_list, *, landed_out=None, **_):
+        # The first scene's read lands 2 s early; the second lands on its own time.
+        landed_out.extend([ts_list[0] - 2.0, ts_list[1]])
+        return [_FakeImg(_GRAY) for _ in ts_list]
+
+    monkeypatch.setattr(embeddings, "_decode_frames_at", decode)
+    pairs = embeddings.sample_video_scenes(Path("v.mp4"))
+    assert [scene.rep_ts for scene, _ in pairs] == [44.0]
+
+
+def test_a_read_without_a_time_counts_as_a_miss(monkeypatch: pytest.MonkeyPatch) -> None:
+    series = [(float(t), 0 if t < 30 else _bits(20), FLAT) for t in range(0, 60, 2)]
+    monkeypatch.setattr(embeddings, "_iter_iframe_metrics", lambda p, **_: series)
+
+    def decode(path, ts_list, *, landed_out=None, **_):
+        landed_out.extend([None, ts_list[1]])
+        return [_FakeImg(_GRAY) for _ in ts_list]
+
+    monkeypatch.setattr(embeddings, "_decode_frames_at", decode)
+    assert [scene.rep_ts for scene, _ in embeddings.sample_video_scenes(Path("v.mp4"))] == [44.0]

@@ -708,7 +708,7 @@ def _keyframe_at(container, stream, seconds: float, *, exact: bool):
 
 def _sample_video_keyframes(
     path: Path | BinaryIO, *, max_edge: int | None = None,
-    hashes: list[int | None] | None = None,
+    hashes: list[int | None] | None = None, timed_only: bool = False,
 ) -> list[tuple[float, object]]:
     """Seek-sample duration-scaled candidate keyframes → `(timestamp_seconds, PIL image)`.
 
@@ -718,7 +718,8 @@ def _sample_video_keyframes(
     falls back to first-N sequential decode when the duration is unknown.
     A seek lands on the keyframe at or before the sample time, so each frame reports its
     own time, and samples that share a keyframe yield one frame.
-    When requested, keep original hashes beside resized images.
+    When requested, keep original hashes beside resized images. A frame without a time is named
+    by its sample time or position; `timed_only` skips it instead.
     """
     try:
         import av
@@ -745,6 +746,8 @@ def _sample_video_keyframes(
                 try:
                     frame = _keyframe_at(container, stream, t, exact=False)
                     at = _seconds(stream, frame.pts)
+                    if at is None and timed_only:
+                        continue
                     ts = t if at is None else at
                     if frames and ts <= frames[-1][0]:
                         continue  # the same keyframe as the sample before
@@ -756,6 +759,8 @@ def _sample_video_keyframes(
             fallback = max(MIN_VIDEO_KEYFRAMES, min(CLIP_VIDEO_FRAMES, cap))
             for i, frame in enumerate(container.decode(stream)):
                 at = _seconds(stream, frame.pts)
+                if at is None and timed_only:
+                    continue
                 ts = float(i) if at is None else at
                 image = frame.to_image()
                 frames.append((ts, _retain_video_candidate(image, max_edge, hashes)))
@@ -964,13 +969,15 @@ def _iter_iframe_metrics(path: Path) -> list[tuple[float, int, np.ndarray]]:
 def _decode_frames_at(
     path: Path | BinaryIO, ts_list: list[float], *, max_edge: int | None = None,
     hashes: list[int | None] | None = None, exact: bool = False,
+    landed_out: list[float | None] | None = None,
 ) -> list[object]:
     """Pass 2 of scene detection: seek+decode ONE full-res frame per timestamp.
 
     Reads through `_keyframe_at`, as `_sample_video_keyframes` does. Returns one entry per
     requested timestamp; a failed seek/decode yields None at that position.
     When requested, keep original hashes beside resized images. Pass `exact=True` when
-    each time is a keyframe's own (`_keyframe_at`).
+    each time is a keyframe's own (`_keyframe_at`). `landed_out`, when given, receives the time
+    each read landed on, or None where it failed or the frame has no time.
     """
     try:
         import av
@@ -982,17 +989,24 @@ def _decode_frames_at(
         if not container.streams.video:
             if hashes is not None:
                 hashes.extend([None] * len(ts_list))
+            if landed_out is not None:
+                landed_out.extend([None] * len(ts_list))
             return [None] * len(ts_list)
         stream = container.streams.video[0]
         stream.thread_type = "AUTO"
         for t in ts_list:
             try:
-                image = _keyframe_at(container, stream, t, exact=exact).to_image()
+                frame = _keyframe_at(container, stream, t, exact=exact)
+                image = frame.to_image()
                 images.append(_retain_video_candidate(image, max_edge, hashes))
+                if landed_out is not None:
+                    landed_out.append(_seconds(stream, frame.pts))
             except Exception:  # noqa: BLE001 — best-effort; a bad seek skips one frame
                 images.append(None)
                 if hashes is not None:
                     hashes.append(None)
+                if landed_out is not None:
+                    landed_out.append(None)
     return images
 
 
@@ -1023,11 +1037,18 @@ def sample_video_scenes(path: Path) -> list[tuple[Scene, object]]:
         candidates = []
     if len(candidates) >= MIN_VIDEO_KEYFRAMES:
         scenes = detect_scenes(candidates)
-        images = _decode_frames_at(path, [s.rep_ts for s in scenes], exact=True)
-        pairs = [(s, img) for s, img in zip(scenes, images, strict=True) if img is not None]
+        landed: list[float | None] = []
+        images = _decode_frames_at(path, [s.rep_ts for s in scenes], exact=True, landed_out=landed)
+        # A frame names the time of its scene, so a read that landed elsewhere would store a neighbour's
+        # picture under that time: such a scene gets neither a vector nor a frame.
+        pairs = [
+            (s, img)
+            for s, img, at in zip(scenes, images, landed, strict=True)
+            if img is not None and at is not None and abs(at - s.rep_ts) <= _KEYFRAME_TIME_SLACK_SECS
+        ]
         if pairs:
             return pairs
-    frames = _sample_video_keyframes(path)
+    frames = _sample_video_keyframes(path, timed_only=True)
     if not frames:
         return []
     scenes = detect_scenes(_metrics_from_frames(frames))

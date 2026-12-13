@@ -1545,6 +1545,7 @@ def _render_sidecar(
     extracted_by: str | None = None,
     parent_media: str | None = None,
     frame_ts: float | None = None,
+    frame_clock: str | None = None,
     binary_sha256: str | None = None,
     binary_size: int | None = None,
     governance_artifact_path: str | None = None,
@@ -1692,6 +1693,8 @@ def _render_sidecar(
         lines.append(f"parent_media: {parent_media}")
     if frame_ts is not None:
         lines.append(f"frame_ts: {frame_ts}")
+    if frame_clock is not None:
+        lines.append(f"frame_clock: {frame_clock}")
     tags = [label.lower(), *family_tags(scope, category)]
     if parent_media:
         tags.append("scene-frame")

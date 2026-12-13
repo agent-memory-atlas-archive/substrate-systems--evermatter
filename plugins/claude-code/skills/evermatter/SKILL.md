@@ -2,7 +2,7 @@
 name: evermatter
 description: 'The user''s long-term memory (Evermatter). Use it when a turn touches the user''s own life or work: people they know, health, home, equipment, purchases, accounts, money, travel, plans, projects and past decisions, even mid-chat or in general terms. Before you recommend, ask the user for a fact, or write about one of these, load memory tools and call recall_context with the user''s request (or search_memory for a named thing); never write "unknown" for what memory may hold. Recall too before drafting anything the user will send as themselves, even a one-line text (a message, reply, email or post in their name, any language): their voice and the people involved live in memory. The engagement level a tool reports wins: at off, search memory only when asked. Also for KB, vault, Obsidian or notes (save, log, compile, "interesting, save it", "what did I conclude"), capture as allowed. A general question about nothing of the user''s own needs no recall; a job, purchase or booking under way for them is their own case.'
 metadata:
-  skill_contract: 9f94bc5df3f543884a8543de0242d1de154689177edd153b566ce62332d00a3b
+  skill_contract: ae7660de3adf9a2f952216b0266c0993466a781782c8d649a2ab3ae7eb76937d
   version: "0.32.0"
 ---
 
@@ -207,7 +207,7 @@ when you offer it after they repeat one:
 
 1. Look for an owner skill that already covers it, in `skills` or with `search_memory`; revise that one instead of adding a second.
 2. Write the body: what the method is for, when it applies, its steps in the owner's terms, and each destination by name. Name the workflow it builds on ("Builds on evermatter-ingest") instead of restating calls or rules. Link a skill the method reuses in the step that uses it, with a wiki link to its page path, as in "Run [[Skills/check-against-earlier-notes/SKILL]] on the result"; never copy its steps, because the link always reads the linked skill's current text. End the body with its done check: what must be true when the method has run.
-3. Save it with `manage_memory(operation="files.create", arguments={"path": "Skills/<name>/SKILL.md", "frontmatter": {"name": "<name>", "description": "<when it applies, in plain words>"}, "content": "<body>"})`. The description decides when the skill is picked, so say when, not only what.
+3. Save it with `manage_memory(operation="files.create", arguments={"path": "Skills/<name>/SKILL.md", "frontmatter": {"name": "<name>", "description": "<when it applies, in plain words>"}, "content": "<body>"})`. The description decides when the skill is picked, so say when, not only what, and name every kind of task it covers in its first sentence: a recall lists only that sentence. [references/skill-authoring.md](references/skill-authoring.md) says how to shape the rest.
 4. Revise it later with `edit_note(note="Skills/<name>/SKILL.md", action="replace_text", old_text=..., new_text=..., why=...)`.
 
 The next `recall_context` lists the new skill.

@@ -1980,6 +1980,20 @@ def _head_unrecorded_error() -> OpError:
     )
 
 
+def _raised_after_commit(error: BaseException, committed: bool, *, even_if_reported: bool = False) -> bool:
+    """Whether `error` came after the mutation's canonical commit without reporting that commit itself.
+
+    `committed` is the mutation's own mark that its commit ran. An error that already says `committed` is the
+    leaf's own answer and stays as it is, unless `even_if_reported`: a batch's earlier parts may have landed
+    whatever the error says, so a reported uncertain commit there is still one whose parts are unconfirmed.
+    """
+    if not committed:
+        return False
+    return getattr(error, "committed", None) is not True or (
+        even_if_reported and isinstance(error, _PostCommitOutcomeUncertain)
+    )
+
+
 @contextmanager
 def parts_unconfirmed() -> Iterator[None]:
     """Run a leaf that can commit some of its parts and not others, such as a batch that skips rejected rows.
@@ -1992,9 +2006,7 @@ def parts_unconfirmed() -> Iterator[None]:
     except _PartialResultLost:
         raise
     except Exception as error:
-        if _ACTIVE_MUTATION_COMMITTED.get() and (
-            isinstance(error, _PostCommitOutcomeUncertain) or getattr(error, "committed", None) is not True
-        ):
+        if _raised_after_commit(error, _ACTIVE_MUTATION_COMMITTED.get(), even_if_reported=True):
             raise _PartialResultLost(None) from error
         raise
 
@@ -8168,10 +8180,7 @@ class LeaseManager:
                 if isinstance(error, _HeadUnreported):
                     # The call's own identity names the receipt a settled retry returns, not a step's.
                     error.request_id = request_id
-                if (
-                    _ACTIVE_MUTATION_COMMITTED.get()
-                    and getattr(error, "committed", None) is not True
-                ):
+                if _raised_after_commit(error, _ACTIVE_MUTATION_COMMITTED.get()):
                     logger.warning(
                         "committed mutation raised after its canonical commit; the "
                         "terminal is committed-uncertain (%s)",
@@ -8950,7 +8959,7 @@ class LeaseManager:
                         ),
                     )
                 except Exception as error:
-                    if commit_state["observed"] and getattr(error, "committed", None) is not True:
+                    if _raised_after_commit(error, commit_state["observed"]):
                         raise _PostCommitOutcomeUncertain() from error
                     raise
 
@@ -11470,6 +11479,21 @@ def _collection_store_thread(func):
                         command.name, injected[0], kwargs, write=write
                     )
                 server = routing.server
+                if server is not None and read_only and routing.sql_profile:
+                    def sql_read():
+                        try:
+                            return func(command, *injected, **kwargs)
+                        except OpError as refusal:
+                            # A SQL refusal can suggest catalogue names. Release it under the same proof as rows.
+                            return refusal
+
+                    # SQL resolves and witnesses each derived source itself; the import-status census that
+                    # progress=True reads scans every open import, even for a statement naming no collection.
+                    answer = server.read_beside(sql_read, initial=routing.proof, borrow=False, progress=False,
+                                                sql_profile=routing.sql_profile)
+                    if isinstance(answer, OpError):
+                        raise answer
+                    return answer
                 # Every read that the store serves runs on one snapshot of its last commit, whether or not the
                 # store thread has work. A row list answers under the Records deadline, and under its release proof
                 # where it has one. An argument whose shape has no such proof yet keeps the list on the queue, and
@@ -11641,7 +11665,10 @@ def _worker_write_reply(
             return reply
         if committed is False:
             # The store could not release the refusal and nothing committed: a retry is safe.
-            refusal = store_connection.busy("the store could not release this write's reply; nothing was saved")
+            # A leaf that wrote nothing may have met input that was already kept (a reused capture), so it says
+            # nothing new was saved; "nothing was saved" would deny the file kept earlier.
+            kept_before = "nothing new was saved" if nothing_to_keep else "nothing was saved"
+            refusal = store_connection.busy(f"the store could not release this write's reply; {kept_before}")
             refusal.details.update(details)
             if nothing_to_keep:
                 # A leaf that wrote nothing leaves no input to save, and a resend of it writes nothing, so a kept

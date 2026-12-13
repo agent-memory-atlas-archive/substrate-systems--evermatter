@@ -263,12 +263,12 @@ _COMPAT_NEXT_ACTION = {'ambiguous': 'These candidates need a choice. Call `recal
  'slice_empty': 'Map and slice cover compiled material only. Use `search_memory` for captured '
                 'Sources; an empty slice is not proof of absence.',
  'slice_read': "Use `read_page` on the turn slice's leads first: the pages this message names, or "
-               'the candidates it may mean. Open a task-context lead only for what they leave out.',
+               'the candidates it may mean. They come before broader leads.',
  'task_read': 'Use `read_page` to open a read ref from the task context before relying on it. Read '
               'its scope and exclusions before applying it within existing authority.',
  'task_refresh': 'Recall ran out of time before it finished its context. Call `recall_context` '
                  'again with the same turn and `trigger` set to `task_refresh`.',
- 'task_then_search': 'No page is named by this message. Use `read_page` on a task-context lead '
+ 'task_then_search': 'The slice matched no page by name. Use `read_page` on a task-context lead '
                      'before relying on it; if none answers, use `search_memory`, which also '
                      'covers captured Sources.'}
 KIND_SKILL = 'skill'

@@ -104,6 +104,10 @@ def test_stance_whole_lines_and_withheld_prose_do_not_count(stance_vault):
         ({"abstention": {"reason": "unresolved"}, "related": [{"path": "example.md"}]}, "related"),
         # Slice candidates, ambiguous ones included, are read before broader leads; no anchor pick is implied.
         ({"map": {}, "turn_slice": {"state": "ready", "items": [{"match": "ambiguous"}]}}, "slice_read"),
+        # Unchecked leads name nothing: no move of their own, and beside task leads the search route stays.
+        ({"map": {}, "turn_slice": {"state": "ready", "items": [{"match": "related"}]}}, None),
+        ({"map": {}, "turn_slice": {"state": "ready", "items": [{"match": "partial"}]},
+          "task_context": {"candidates": [{"title": "Broader lead", "ref": "broad.md"}]}}, "task_then_search"),
     ],
 )
 def test_moves_follow_protocol_states(packet, state):
@@ -598,12 +602,21 @@ def test_move_search_miss_and_reduced_surface_keep_a_supported_route():
         assert empty["tool"] == "search_memory"
         assert "recall_context" not in empty["say"]
         assert read_next_action.move({"abstention": {"reason": "ambiguous"}}) is None
+    # The two-tool move never names a call the surface lacks: read alone gives the plain task read, search alone
+    # gives no move.
+    lead = {"map": {}, "turn_slice": {"state": "empty"}, "task_context": {"candidates": [{"ref": "broad.md"}]}}
+    read_only = ActiveSurfaceDescriptor(surface="test", profile="reduced", tier2_enabled=False,
+                                        product_commands=("bootstrap", "read_memory"))
+    with active_surface(read_only):
+        assert read_next_action.move(lead)["state"] == "task_read"
+    with active_surface(reduced):
+        assert read_next_action.move(lead) is None
 
 
 def test_the_pages_a_turn_names_are_read_before_broader_task_leads():
     # A reply can carry the named page in the slice beside off-subject task leads; pointing the agent at the task
     # leads first sends it to the wrong page.
-    named = {"map": {}, "turn_slice": {"state": "ready", "items": [{"title": "Named page", "ref": "named.md"}]},
+    named = {"map": {}, "turn_slice": {"state": "ready", "items": [{"title": "Named page", "ref": "named.md", "match": "resolved"}]},
              "task_context": {"candidates": [{"title": "Broader lead", "ref": "broad.md"}]}}
     assert read_next_action.move(named)["state"] == "slice_read"
     # With no page named, the task leads are only broader matches: the move reads them and keeps the search route.

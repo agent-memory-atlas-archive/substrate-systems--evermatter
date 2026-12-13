@@ -18,7 +18,7 @@ from test_activate_context_turn_slice import (
     full_compile_slices,
     postings_reads,
 )
-from test_context_activation_real_compiler import PASSING_TODAY
+from test_context_activation_real_compiler import PASSING_TODAY, RED_TODAY
 from test_governance_egress import _external
 
 from evermatter.governance import principal
@@ -140,12 +140,8 @@ def test_kept_postings_give_a_restricted_caller_the_full_rankings_slice_on_every
 #: the first `READ_FIRST` task leads. Each is a falsification target with its reason, as the audit's `RED_TODAY` is;
 #: when the product changes an outcome, this test flips and the entry is updated.
 READ_FIRST = 3
-GOLD_NOT_READ_FIRST: dict[str, str] = {
-    # The same three the audit records red (`RED_TODAY`), for the reasons it gives there.
-    "C1": "a page the turn names beside the resolved collection shares no word or link with it (recall breadth)",
-    "C2": "stays red by ruling R3: the page resolves only partially, and a shared tag is not corroboration",
-    "C3": "stays red by ruling R4: the turn relies on workspace context that a cold run lacks",
-}
+#: Their reasons are the audit's own (`RED_TODAY` in `test_context_activation_real_compiler.py`), not restated here.
+GOLD_NOT_READ_FIRST = frozenset({"C1", "C2", "C3"})
 
 
 def _read_first(packet: dict) -> list[str]:
@@ -164,5 +160,6 @@ def test_every_positive_fixture_puts_its_gold_where_the_agent_reads_first(slices
         for fixture in _fixtures(tree, passing=True, resolving=True) + _fixtures(tree, passing=False, resolving=True)
         if not _refs(tree, fixture.gold) <= set(_read_first(_PACKETS[fixture.case_id]))
     }
-    assert missed == set(GOLD_NOT_READ_FIRST), sorted(missed)
+    assert GOLD_NOT_READ_FIRST <= set(RED_TODAY)
+    assert missed == GOLD_NOT_READ_FIRST, sorted(missed)
 

@@ -8170,9 +8170,26 @@ def _find_semantic(
             ]
             listed = {page.rel_path: transcript_passages.cited_paths(_listed_sources(page)) for page in notes}
             wanted = {path for paths in listed.values() for path in paths if admissible(path)}
-            if wanted and bundle.score_listed is None:
-                # No calibrated chance (the disk-scoring profile, a building index): a listed recording
-                # qualifies only within the vector lane's first `limit` pages, as the step first shipped.
+            listed_scores = None
+            uncalibrated = False
+            if wanted and bundle.score_listed is not None:
+                if request_budget.skipped_at_deadline(_CITED_RECORDING_STAGE):
+                    cited_recording_skipped = True
+                else:
+                    try:
+                        recordings = _speech_pages(wanted, _ranking_metadata)
+                        listed_scores = bundle.score_listed(recordings) if recordings else None
+                        uncalibrated = bool(recordings) and listed_scores is None
+                    except Exception:  # noqa: BLE001 — the optional step must not fail the search
+                        # A failed read is its own outcome, never "none qualifies" (Honest values).
+                        log.warning("cited recording scoring unavailable", exc_info=True)
+                        cited_recording_failed = True
+            else:
+                uncalibrated = bool(wanted)
+            if uncalibrated and not cited_recording_skipped:
+                # No calibrated chance (the disk-scoring profile, a building index, a matrix without durable
+                # row proofs): a listed recording qualifies only within the vector lane's first `limit`
+                # pages, as the step first shipped (D2).
                 ranked = [path for path in vector_ranking[:limit] if path in wanted]
                 unbuilt = [path for path in ranked if path not in selected_paths and path not in extra_paths]
                 if unbuilt and request_budget.skipped_at_deadline(_CITED_RECORDING_STAGE):
@@ -8185,35 +8202,23 @@ def _find_semantic(
                 # finish() keeps only built speech pages; the lane's order stands for a score.
                 for rank, rel_path in enumerate(ranked):
                     cited_scores[rel_path] = -float(rank)
-            elif wanted:
-                if request_budget.skipped_at_deadline(_CITED_RECORDING_STAGE):
-                    cited_recording_skipped = True
-                else:
-                    try:
-                        recordings = _speech_pages(wanted, _ranking_metadata)
-                        listed_scores = bundle.score_listed(recordings) if recordings else None
-                    except Exception:  # noqa: BLE001 — the optional step must not fail the search
-                        # A failed read is its own outcome, never "none qualifies" (Honest values).
-                        log.warning("cited recording scoring unavailable", exc_info=True)
-                        listed_scores = None
-                        cited_recording_failed = True
-                    for note in notes if listed_scores is not None else ():
-                        # Each note is tested on its own recordings' rows: the fewer rows a best line is picked
-                        # from, the lower the level that chance reaches (D2).
-                        rows = {path: listed_scores.best[path] for path in listed[note.rel_path] & listed_scores.best.keys()}
-                        qualifying = chance_band.best_above_chance(rows, listed_scores.floor)
-                        if not qualifying or qualifying[0] in cited_scores:
-                            continue
-                        rel_path = qualifying[0]
-                        if rel_path not in selected_paths:
-                            row = selected_page(rel_path)
-                            if row is None:
-                                continue
-                            chunk_refs[rel_path] = rows[rel_path][1]
-                            selected.append(row)
-                            extra_paths.add(rel_path)
-                        # A selected recording is already a ranked hit: finish() moves it after its note.
-                        cited_scores[rel_path] = rows[rel_path][0]
+            for note in notes if listed_scores is not None else ():
+                # Each note is tested on its own recordings' rows: the fewer rows a best line is picked
+                # from, the lower the level that chance reaches (D2).
+                rows = {path: listed_scores.best[path] for path in listed[note.rel_path] & listed_scores.best.keys()}
+                qualifying = chance_band.best_above_chance(rows, listed_scores.floor)
+                if not qualifying or qualifying[0] in cited_scores:
+                    continue
+                rel_path = qualifying[0]
+                if rel_path not in selected_paths:
+                    row = selected_page(rel_path)
+                    if row is None:
+                        continue
+                    chunk_refs[rel_path] = rows[rel_path][1]
+                    selected.append(row)
+                    extra_paths.add(rel_path)
+                # A selected recording is already a ranked hit: finish() moves it after its note.
+                cited_scores[rel_path] = rows[rel_path][0]
 
         # Freeze the eligible prefix before proof checks. Missing selected text
         # reduces coverage; it must not pull lower fused rows into the answer.

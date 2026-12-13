@@ -50,7 +50,7 @@
 - [x] 7.2 Add recall's lead pass (D8a): score the leads' listed pages through the resident matrix, and attach the first qualifying recording to its lead.
 - [x] 7.3 Test both surfaces on a recording that many pages outrank, and on a listed recording that matches only by chance. Show that the outranked case fails on `main`.
 - [ ] 7.4 After the release installs, run questions that recall a recorded moment, and unrelated questions, on a real vault through search and recall. Pass: each recollection returns a passage from a cited recording after its note (search) and on its lead (recall); each unrelated question returns none.
-- [ ] 7.5 Include the lead pass in the paired latency run of 5.7.
+- [ ] 7.5 Include the lead pass and a reranked search whose selected compiled pages all list recordings in the paired latency run of 5.7.
 
 ## 6. Delivery
 

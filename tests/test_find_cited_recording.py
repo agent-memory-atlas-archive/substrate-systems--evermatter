@@ -351,6 +351,20 @@ def test_the_disk_scoring_profile_still_places_a_recording_that_the_vector_lane_
     assert _outcome(reply) in {"inserted", "already_shown"}
 
 
+def test_a_matrix_without_durable_row_proofs_keeps_the_shipped_placement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Catches a scanned matrix that cannot cite its rows (a generation-zero cache) dropping the shipped placement."""
+    _growers_vault(tmp_path)
+    _vector_lane(monkeypatch, tmp_path, [NOTE, RECORDING, *DISTRACTORS])
+    monkeypatch.setattr(embeddings.EmbeddingIndex, "best_chunks", lambda self, *args, **kwargs: None)
+
+    reply = _ask(tmp_path)
+
+    paths = [hit["path"] for hit in reply["hits"]]
+    assert paths[paths.index(NOTE) + 1] == RECORDING, paths
+
+
 def test_a_catalogue_that_cannot_be_read_is_named_as_a_failure_not_as_no_match(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

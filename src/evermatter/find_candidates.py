@@ -286,9 +286,10 @@ class CandidateBundle:
     #: The fused candidates in final order for a reader that walks them; `fused`
     #: when the whole list is already in final order.
     ranked: Iterable[tuple[str, float]] | None = None
-    #: The best row of each given page that the vector lane may rank, by path (`score_listed` in
-    #: `collect_candidates`); None when the vector lane did not run.
-    score_listed: Callable[[Collection[str]], ListedScores] | None = None
+    #: The best row of each given page that the vector lane may rank, by path, with the lane's chance
+    #: level (`score_listed` in `collect_candidates`); None when the lane scanned no resident matrix for
+    #: the cited-recording step, so chance is unknown.
+    score_listed: Callable[[Collection[str]], ListedScores | None] | None = None
 
     def in_order(self) -> Iterable[tuple[str, float]]:
         return self.fused if self.ranked is None else self.ranked
@@ -530,7 +531,7 @@ def collect_candidates(
 
     vector_ranking: list[str] = []
     #: Scores pages the vector lane may rank, for the cited-recording step; None when the lane did not run.
-    listed_scorer: Callable[[Collection[str]], ListedScores] | None = None
+    listed_scorer: Callable[[Collection[str]], ListedScores | None] | None = None
     chunk_text_by_path: dict[str, str | ChunkRef] = {}
     vector_score_by_path: dict[str, float] = {}
     if os.environ.get("EVERMATTER_DISABLE_EMBEDDINGS"):
@@ -650,19 +651,20 @@ def collect_candidates(
                         rows.extend(hits)
                     return rows
 
-                def score_listed(paths: Collection[str]) -> ListedScores:
+                def score_listed(paths: Collection[str]) -> ListedScores | None:
                     """Each of `paths` that the lane may rank, with its best row, and the lane's chance level.
 
                     The cited-recording step reads a note's listed pages here, so it sees exactly what
                     this lane would admit for the caller (D5): the same allowed set, page cut and matrix.
                     Rows are scored by bisection, never by a second scan. The bundle offers this only
-                    after a resident matrix scan scored the lane's population, so chance is known.
+                    after a resident matrix scan scored the lane's population, so chance is known; None when
+                    that matrix holds no durable row proofs, so no row can be cited.
                     """
                     allowed = set(paths) & semantic_paths
                     if shadow is not None:
                         allowed &= set(shadow(sorted(allowed)))
                     best = idx.best_chunks(query_vec, allowed, floor="named_pages") if allowed else {}
-                    return ListedScores(level, best or {})
+                    return None if best is None else ListedScores(level, best)
 
                 with _span(timings, "vector.search"):
                     incomplete: list[str] = []

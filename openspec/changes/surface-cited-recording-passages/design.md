@@ -35,7 +35,7 @@ The floor tests how far a recording's best line stands above what the query scor
 
 In search the population is every admitted row that the lane's scan scored; in recall it is every row that the dense reading scored (D8a). It is not the listed rows alone: rows of related recordings raise their own median, so a floor calibrated on them alone may fail to separate a question about a recorded moment from a question on the note's subject. The tests of task 7.3 pin the mechanism; the check after release (task 7.4) tests the floor on real questions through the shipped code.
 
-When no resident matrix scan scored the lane's population, chance is unknown. The step then keeps the rule it first shipped with: a listed recording qualifies when the vector lane ranks it within the call's `limit`. This covers the disk-scoring profile of a Cloud cell (`service-v1`), a building index and a stand-in provider, which keep the shipped behaviour; there a recording in another language than the question rarely ranks high enough.
+When no resident matrix scan scored the lane's population, or that matrix holds no durable row proofs, chance is unknown. The step then keeps the rule it first shipped with: a listed recording qualifies when the vector lane ranks it within the call's `limit`. This covers the disk-scoring profile of a Cloud cell (`service-v1`), a building index and a stand-in provider, which keep the shipped behaviour; there a recording in another language than the question rarely ranks high enough.
 
 The step reads a note's source fields with `epistemic_graph.source_links`, which `_cites_source` now shares for its front-matter half. A source field is a front-matter field that the core relation registry binds, from the page, to a relation with the `sources` behaviour, such as `sources` or `evidence` (`epistemic_graph.source_fields`). No field name is fixed in code. `_cites_source` also reads body wikilinks for the lift; the step does not. It matches the links with `transcript_passages.cites_path`. Links in the note's body do not count, because the source fields are where a note names its evidence. Only path-form links match: the vault path or the path under the managed root, with or without `.md`. The vault's link resolver could also match a bare file name. That resolver may need a build that reads every page, and it can be warming in a managed service, so the step does not use it.
 
@@ -75,10 +75,12 @@ When the step may run, `final_ordering.cited_recording.outcome` in the retrieval
 
 - `inserted`: a recording moved or entered the reply after its note, and that hit's ordering path names the step.
 - `already_shown`: a qualifying recording already ranks above its note or directly after it, so the order stays.
-- `cited_not_retrieved`: a candidate note lists pages, and none of them is a timed recording whose best line beats chance and that search could show.
+
+A recording qualifies under D2's rule for the profile: its best line beats chance where chance can be measured, and otherwise the vector lane ranks it within the call's `limit`. The outcomes are the same on both.
+- `cited_not_retrieved`: a candidate note lists pages, and none of them is a timed recording that qualifies and that search could show.
 - `none_listed`: no candidate note lists a page in a source field. This depends only on the notes' own fields.
 - `skipped_deadline`: the request deadline passed before the step's first read.
-- `read_failed`: reading the listed pages' stored rows, or scoring the listed recordings' rows, raised an error, for example while the catalogue warms. Search places no recording. Two other cases are not `read_failed`. A lane that scored no resident matrix leaves chance unknown, and the step takes the shipped rank rule (D2), with its own outcomes. A qualifying recording whose indexed segment cannot be read is not built; search reports incomplete retrieval, and the outcome is `cited_not_retrieved`.
+- `read_failed`: reading the listed pages' stored rows, or scoring the listed recordings' rows, raised an error, for example while the catalogue warms. Search places no recording. Two other cases are not `read_failed`. A lane that scored no resident matrix, or whose matrix holds no durable row proofs, leaves chance unknown, and the step takes the shipped rank rule (D2), with the same outcomes. A qualifying recording whose indexed segment cannot be read is not built; search reports incomplete retrieval, and the outcome is `cited_not_retrieved`.
 
 The retrieval explanation exists only for a call with `explain`. Ordinary calls do not build it (`RetrievalTrace`), so the outcome is a diagnostic and never reaches an agent's ordinary reply.
 
@@ -166,7 +168,7 @@ The step adds no `limits` sentence. The existing reasons `budget`, `lane_truncat
 
 ## Scale
 
-The store target is 20,000 pages. The bar is the public MCP latency bar on the `installed-live-warm` reference: p95 below one second. The step runs when a selected compiled page lists a page, which compiled notes often do. It then reads the listed pages' stored ranking rows in one batch. It scores the rows of the listed audio and video pages by bisection, and it takes the floor's median and MAD from the lane's own scan, one pass over its scores. It builds a hit for at most one recording for each of the three notes.
+The store target is 20,000 pages. The bar is the public MCP latency bar on the `installed-live-warm` reference: p95 below one second. The step runs when a selected compiled page lists a page, which compiled notes often do. It then reads the listed pages' stored ranking rows in one batch. It scores the rows of the listed audio and video pages by bisection, and it takes the floor's median and MAD from the lane's own scan, one pass over its scores. It builds a hit for at most one recording for each selected compiled page: up to `limit` pages without a reranker and up to three times `limit` with one, where the rule that first shipped built at most `limit`. The paired latency run (tasks 5.7 and 7.5) includes a reranked call whose selected pages all list recordings.
 
 A paired latency run, before and after, measures the cost on a reference where the step fires: notes that list timed recordings, with queries that reach them through the vector lane. A generated reference without cited timed recordings proves nothing about the step's cost. The goldens comparison reports how often the step fires.
 

@@ -23,28 +23,39 @@ Spike numbers stay in the owner's private evidence. Each task records its verdic
 - [ ] 1.6 Judge D2's six criteria for each candidate, and record the verdict for each one and D2's outcome here. Record whether each candidate's scores match the reference bit for bit.
   - Proof: this task lists each criterion per candidate with pass or fail, and names the private report that holds its numbers.
   - Not judged: 1.3 stopped group 1 before 1.5, so neither candidate has a verdict and D2 builds nothing. Bit for bit, both candidates' scores matched the reference in the parity check under 1.4.
-- [ ] 1.7 When 1.3 stops group 1, the numpy arm ships, or the native stage fails a criterion of 1.6, stop group 2. Before archive, remove the native-only requirements from the `context-activation` delta. If neither candidate ships, remove all candidate requirements. If the numpy arm ships, retain the shared requirements under 1.8. Drop every `software-release` requirement too: the companion wheels, the optional extra, the images' companion and the SQLite-link build check. Delete a delta file that keeps no requirement, and its line under Modified Capabilities. Group 3 continues.
+- [x] 1.7 When 1.3 stops group 1, the numpy arm ships, or the native stage fails a criterion of 1.6, stop group 2. Before archive, remove the native-only requirements from the `context-activation` delta. If neither candidate ships, remove all candidate requirements. If the numpy arm ships, retain the shared requirements under 1.8. Drop every `software-release` requirement too: the companion wheels, the optional extra, the images' companion and the SQLite-link build check. Delete a delta file that keeps no requirement, and its line under Modified Capabilities. Group 3 continues.
   - Proof: this change's proposal and design state the stop. At archive, its spec deltas carry no native lexical, companion or SQLite-link requirement.
-  - Trigger met: 1.3 stopped group 1, so group 2 stops. The proposal, design and spec-delta edits that this task names are not yet made.
+  - Trigger met: 1.3 stopped group 1, so group 2 stops.
+  - Done: neither candidate ships, so every requirement left the `context-activation` delta, the native-only ones included. They covered the native engine's scope, its GIL-released call, its contended bar, its admitted-page statistics, its ranking parity, its fallback and its background build. Every requirement left the `software-release` delta: the companion wheels, the optional extra, the images' companion and the SQLite-link build check. Neither file kept a requirement, so both files and their lines under Modified Capabilities are gone. The proposal and design state the stop.
 - [ ] 1.8 When 1.6 ships the numpy arm, move it from the diagnostic branch into production behind a setting that returns the Python admitted ranking. Express the shared `context-activation` requirements without naming an engine. Keep admission, exact ranking, the index update after commit, generation checks, fallback, engine reporting and the bounded background build.
   - Proof: the exact-ranking and withheld-page assertions pass against the numpy arm. The store-mode run clears D2's bar and beats the current ranking beyond the spread of the repeats. Cover an index that lags a pinned query and a request during the first build.
+  - Not run: 1.3 stopped group 1, so the numpy arm does not ship.
 
 ## 2. The native lexical stage in production (only when 1.6 keeps the native stage)
 
+1.3 stopped group 1, so this group does not start (1.7).
+
 - [ ] 2.1 Create the Rust workspace and the companion distribution as the `native` extra (D5). Build wheels for manylinux and musllinux on x86_64 and aarch64, win_amd64 and macOS arm64.
   - Proof: `uv lock` and `uv sync --frozen` without the extra run with no Rust toolchain. A musllinux image installs the extra from its wheel, and a Linux armv7 install serves the Python admitted ranking.
+  - Not run: 1.3 stopped group 1.
 - [ ] 2.2 Add a build check that fails when a native module for the serving process links SQLite.
   - Proof: the check fails on a test build that links rusqlite, and passes on the lexical module.
+  - Not run: 1.3 stopped group 1.
 - [ ] 2.3 Add `cargo test`, `clippy` and `cargo-deny` to CI. Build each platform's wheel once per workflow and pass it to every job that installs the extra. Reuse main's last build when the Rust source hash has not changed. Generate the licence notices into the wheel.
   - Proof: a pull request that changes no Rust source installs main's wheel without a build. The wheel holds a notice for each statically linked crate.
+  - Not run: 1.3 stopped group 1.
 - [ ] 2.4 Collect and attest the six platform wheels in release recovery, and qualify them with the Python distributions. Install them in every image target through `--find-links`, refusing a source build of the companion.
   - Proof: a release rehearsal fails qualification when one platform wheel is missing. Each image reports the qualified wheel hash, and `docker build .` without the wheels serves the Python admitted ranking.
+  - Not run: 1.3 stopped group 1.
 - [ ] 2.5 Add `EVERMATTER_NATIVE_LEXICAL` with `off` and `auto`, and make `auto` the default. Name the serving engine in the stage's span.
   - Proof: with `auto`, the admitted-ranking assertions pass and find's restricted results equal those with `off`. A span records the engine that served.
+  - Not run: 1.3 stopped group 1.
 - [ ] 2.6 Add the harness's store-mode contended arm to `latency-measurements.yml`, reported against criterion 1's bar.
   - Proof: a nightly run reports the native stage's contended p95, the Python admitted ranking's p95 on the same arm, and the bar.
+  - Not run: 1.3 stopped group 1.
 - [ ] 2.7 After the release is live, read the personal service's sub-spans for the lexical stage under background load.
   - Proof: the owner's private evidence shows the stage's p95 beside a running background pass within the bar of criterion 1.
+  - Not run: 1.3 stopped group 1.
 
 ## 3. Python interim: background work gives way to requests (D3)
 

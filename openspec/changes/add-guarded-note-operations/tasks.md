@@ -1,6 +1,6 @@
 ## 1. Changes below the service commands
 
-- [ ] 1.1 Add an optional `expected_hash` to `replace.replace`, not to `op_replace_memory` (design D3). When it is set, use it as the predecessor guard, and refuse a mismatch at the check and at the batch write with `STALE_EDIT`. Keep `STALE_SUPERSEDE` when it is unset. Verify: unit tests for a match, a change before the check and a change during the batch write; the generated schema of `op_replace_memory` is unchanged.
+- [x] 1.1 Add an optional `expected_hash` to `replace.replace`, not to `op_replace_memory` (design D3). When it is set, use it as the predecessor guard, and refuse a mismatch at the check and at the batch write with `STALE_EDIT`. Keep `STALE_SUPERSEDE` when it is unset. Verify: unit tests for a match, a change before the check and a change during the batch write; the generated schema of `op_replace_memory` is unchanged. Evidence: `uv run pytest tests/test_replace.py tests/test_mcp_schema_fidelity.py` passes 36 tests, including the four new `expected_hash` cases; `tests/fixtures/mcp_tool_schemas.json` is unchanged.
 - [ ] 1.2 Make an exact create replay return the note it made (design D5). Catch `DRAFT_ALREADY_COMMITTED` in the create path and return `already_committed: true` with the note's path and ref. Verify: a unit test that commits a draft, resends it, and finds one note and the reply.
 
 ## 2. Service commands

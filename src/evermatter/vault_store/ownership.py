@@ -288,7 +288,7 @@ def _walk(
             if relation_file or classify(rel, managed) is not Ownership.NONE:
                 report(Skipped(rel, SkipReason.UNREADABLE))
             continue
-        kind = entry_kind(entry.path, info)
+        kind = entry_kind(info)
         if kind is EntryKind.DIRECTORY:
             if _split(rel, managed) is not None and _claimed(rel, managed) is not Ownership.NONE:
                 yield from _walk(Path(entry.path), rel, report, include_relations, managed)

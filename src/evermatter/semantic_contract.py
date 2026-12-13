@@ -3215,7 +3215,7 @@ def _markdown_name(name: str) -> bool:
 _FileEntry = tuple[str, str, int, int, int, int, int, int]
 
 
-def _file_entry(rel: str, info: os.stat_result, path: str | os.PathLike[str]) -> _FileEntry:
+def _file_entry(rel: str, info: os.stat_result) -> _FileEntry:
     """The census entry of a Markdown file, from the one ``lstat`` that the walk takes of it.
 
     Size and mtime say that its bytes may have changed. The mode (type and permission bits), the link
@@ -3224,13 +3224,10 @@ def _file_entry(rel: str, info: os.stat_result, path: str | os.PathLike[str]) ->
     neither size nor mtime. An access-control list or a security label is in no stat result, so no entry
     carries it.
 
-    The link count is the one that the vault walk's rule reads (``lstat``). A directory entry's own stat
-    withholds it (zero) on Windows, so only there is the file stat'ed again, as ``semantic_census`` does
-    for the file id; on POSIX the entry costs no further stat. A walk and a patch then record the same
-    entry for the same file on every platform.
+    The link count is the one that the vault walk's rule reads (``lstat``), so a walk and a patch record
+    the same entry for the same file on every platform. A directory entry's own stat would not do: it
+    withholds the link count (zero) on Windows.
     """
-    if not info.st_nlink:
-        info = os.stat(path, follow_symlinks=False)
     return (rel, "f", info.st_size, info.st_mtime_ns, info.st_mode, info.st_nlink, info.st_uid, info.st_gid)
 
 
@@ -3242,18 +3239,6 @@ def _lstat_is_page_file(info: os.stat_result) -> bool:
     link to a copy with the same stats, which a build over the disk then leaves out.
     """
     return stat.S_ISREG(info.st_mode) and not vault._is_reparse(info)
-
-
-def _listing_is_reparse_folder(child: os.DirEntry) -> bool:
-    """Whether a listed folder is a reparse point, which the vault walk leaves out as it does a link.
-
-    ``DirEntry.is_dir(follow_symlinks=False)`` reads a Windows junction as a folder, and ``is_symlink()`` is false
-    for it, so the listing's type alone would enter it. Only Windows stat results carry ``st_file_attributes``
-    (``os.stat_result`` has no such field elsewhere), and the listing supplies them with no further call; a POSIX
-    folder is judged by the listing's type alone, with no stat. The rule is the one that the walk and the page
-    check apply (``vault._is_reparse``).
-    """
-    return hasattr(os.stat_result, "st_file_attributes") and vault._is_reparse(child.stat(follow_symlinks=False))
 
 
 def _disk_page_census(root: Path) -> frozenset[_FileEntry] | None:
@@ -3273,72 +3258,74 @@ def _disk_page_census(root: Path) -> frozenset[_FileEntry] | None:
     kb = vault.kb_root(root)
     owned = _store_census_owns(root)
 
-    def strict_walk(directory: Path, directory_rel: str) -> None:
+    def strict_name(entry: find_corpus.WalkEntry, directory: bool) -> bool:
         # Mirror of _build_identity_census: every canonical entry under KB,
         # alias-free. Closed runtime namespaces are never knowledge inputs.
-        at_kb_root = directory == kb
-        for child in os.scandir(directory):
-            request_budget.checkpoint()
-            rel = f"{directory_rel}/{child.name}"
-            if owned is not None and owned(rel):
-                continue
-            if _prune_identity_census_name(child.name, at_kb_root=at_kb_root):
-                continue
-            # Alias refusal comes first and applies to EVERY entry, exactly as
-            # in the walk this mirrors: an aliased subtree can hide or
-            # duplicate pages whatever its name looks like, so filtering by
-            # suffix ahead of this check would open a hole.
-            if child.is_symlink():
-                raise _CensusUnsafe
-            is_directory = child.is_dir(follow_symlinks=False)
-            # Filter BEFORE the stat -- the half of #528 that fixed
-            # `_build_identity_census` but never reached this mirror. The
-            # managed root also holds SQLite's transient sidecars
-            # (`.embeddings.sqlite-wal`, `-shm`), created and dropped as
-            # connections open and close. They are not census input, so
-            # statting them bought nothing and cost a race: one vanishing
-            # between the listing and the stat raised FileNotFoundError, which
-            # the handler below turns into a census of `None` -- degrading
-            # every caller to an uncached full build (#561).
-            if not is_directory and not _markdown_name(child.name):
-                continue
-            # A `.md` that vanishes in that same window still fails closed,
-            # unlike in `_build_identity_census`, which skips it. That walk
-            # reports a snapshot; this one is a cache key, and `None` costs
-            # one uncached build where silently omitting a page could vouch
-            # for a cached context the corpus no longer matches.
-            info = child.stat(follow_symlinks=False)
-            if vault._is_reparse(info):
-                raise _CensusUnsafe
-            if stat.S_ISDIR(info.st_mode):
-                strict_walk(Path(child.path), rel)
-                continue
-            if not stat.S_ISREG(info.st_mode):
-                raise _CensusUnsafe
-            entries.add(_file_entry(rel, info, child.path))
+        if owned is not None and owned(entry.rel):
+            return False
+        if _prune_identity_census_name(entry.name, at_kb_root=entry.top):
+            return False
+        # Filter a file BEFORE the stat -- the half of #528 that fixed
+        # `_build_identity_census` but never reached this mirror. The
+        # managed root also holds SQLite's transient sidecars
+        # (`.embeddings.sqlite-wal`, `-shm`), created and dropped as
+        # connections open and close. They are not census input, so
+        # statting them bought nothing and cost a race: one vanishing
+        # between the listing and the stat raised FileNotFoundError, which
+        # the handler below turns into a census of `None` -- degrading
+        # every caller to an uncached full build (#561). A folder entry, a
+        # link included, is always stat'ed, so an alias meets the kind test
+        # whatever its name looks like.
+        return directory or _markdown_name(entry.name)
 
-    def loose_walk(directory: Path, directory_rel: str) -> None:
-        # Mirror of vault.walk_vault_md: skip dirs and sync-conflict copies, and leave out every link or reparse
-        # point, a folder or a page, as its `lstat` rule does. The listing says a link is one with no stat on POSIX.
-        for child in os.scandir(directory):
-            request_budget.checkpoint()
-            rel = f"{directory_rel}/{child.name}" if directory_rel else child.name
-            if owned is not None and owned(rel):
-                continue
-            if child.is_dir(follow_symlinks=False):
-                if vault.in_excluded_scan_dir(rel) or _listing_is_reparse_folder(child):
-                    continue
-                loose_walk(Path(child.path), rel)
-            elif _markdown_name(child.name) and ".sync-conflict-" not in child.name:
-                try:
-                    info = child.stat(follow_symlinks=False)
-                except FileNotFoundError:
-                    # Same race, same answer as the strict walk above: a page
-                    # that vanished between the listing and the stat is not in
-                    # this snapshot.
-                    continue
-                if _lstat_is_page_file(info):
-                    entries.add(_file_entry(rel, info, child.path))
+    def strict_kind(_entry: find_corpus.WalkEntry, info: os.stat_result) -> str | None:
+        # Alias refusal applies to EVERY entry that the name rule admits, exactly as
+        # in the walk this mirrors: an aliased subtree can hide or duplicate pages.
+        if stat.S_ISLNK(info.st_mode) or vault._is_reparse(info):
+            raise _CensusUnsafe
+        if stat.S_ISDIR(info.st_mode):
+            return "dir"
+        if not stat.S_ISREG(info.st_mode):
+            raise _CensusUnsafe
+        return "md"
+
+    def loose_name(entry: find_corpus.WalkEntry, directory: bool) -> bool:
+        # Mirror of vault.walk_vault_md: skip dirs and sync-conflict copies.
+        if owned is not None and owned(entry.rel):
+            return False
+        if directory:
+            return not vault.in_excluded_scan_dir(entry.rel)
+        return _markdown_name(entry.name) and ".sync-conflict-" not in entry.name
+
+    def loose_kind(_entry: find_corpus.WalkEntry, info: os.stat_result) -> str | None:
+        # It leaves out every link or reparse point, a folder or a page, as the `lstat` rule of walk_vault_md does.
+        if stat.S_ISDIR(info.st_mode) and not vault._is_reparse(info):
+            return "dir"
+        return "md" if _lstat_is_page_file(info) else None
+
+    def refuse(_where: object, error: OSError) -> None:
+        raise error
+
+    def loose_stat_error(entry: find_corpus.WalkEntry, error: OSError) -> None:
+        # A `.md` that vanishes between the listing and the stat fails closed in the strict walk,
+        # unlike in `_build_identity_census`, which skips it: that walk reports a snapshot, and this
+        # one is a cache key, where `None` costs one uncached build but silently omitting a page
+        # could vouch for a cached context the corpus no longer matches. The loose walk has always
+        # left out a page that vanished in that window, and a folder that vanished fails closed.
+        if isinstance(error, FileNotFoundError) and not entry.folder:
+            return
+        raise error
+
+    def walk(anchor: Path, prefix: str, rule: find_corpus.EntryRule, on_stat_error) -> None:
+        for entry, info in find_corpus.walk_tree(
+            anchor,
+            rule,
+            prefix=prefix,
+            checkpoint=request_budget.checkpoint,
+            on_list_error=refuse,
+            on_stat_error=on_stat_error,
+        ):
+            entries.add(_file_entry(entry.rel, info))
 
     try:
         try:
@@ -3350,8 +3337,9 @@ def _disk_page_census(root: Path) -> frozenset[_FileEntry] | None:
             # census must refuse to vouch for that tree rather than mask it.
             if not stat.S_ISDIR(kb_info.st_mode) or vault._is_reparse(kb_info):
                 raise _CensusUnsafe
-            strict_walk(kb, kb.relative_to(root).as_posix())
-        loose_walk(root, "")
+            # The managed root's own path is "." in a `root` vault, and the strict entries have always been spelled from it.
+            walk(kb, kb.relative_to(root).as_posix(), find_corpus.EntryRule(strict_name, strict_kind), refuse)
+        walk(root, "", find_corpus.EntryRule(loose_name, loose_kind), loose_stat_error)
     except _CensusUnsafe:
         # A deliberate refusal: the tree holds an alias or a nonregular page.
         log.debug("corpus census refused an unsafe tree at %s", root)
@@ -3852,7 +3840,7 @@ def _patch_markdown_census(
         else:
             # What the walk does with the path: a link, a folder or another file type has no entry.
             if _lstat_is_page_file(info):
-                entries[rel_path] = _file_entry(rel_path, info, path)
+                entries[rel_path] = _file_entry(rel_path, info)
             else:
                 entries.pop(rel_path, None)
     return tuple(sorted(entries.values()))
@@ -6320,76 +6308,76 @@ def _build_identity_census(
     def unreadable(rel: str, path: Path) -> activation_manifest.ActivationManifestError:
         return _unreadable_identity_page(root, rel, path)
 
-    def walk(directory: Path) -> None:
-        try:
-            children = sorted(os.scandir(directory), key=lambda item: item.name.casefold())
-        except OSError as error:
+    def unsafe_entry() -> activation_manifest.ActivationManifestError:
+        return activation_manifest.ActivationManifestError(
+            "IDENTITY_CENSUS_UNSAFE_ENTRY",
+            "stable-identity census contains a filesystem alias",
+        )
+
+    def name(entry: find_corpus.WalkEntry, directory: bool) -> bool:
+        if _prune_identity_census_name(entry.name, at_kb_root=entry.top):
+            return False
+        # The store holds this path's pages; their files are projections it reads below.
+        if owned is not None and owned(entry.rel):
+            return False
+        # Filter a file BEFORE the stat. The managed root also holds
+        # SQLite's transient sidecars (`.embeddings.sqlite-shm`, `-wal`),
+        # created and dropped as embedding connections open and close.
+        # They are not census input, so statting them bought nothing and
+        # cost a race: the sidecar could vanish in the window between the
+        # listing and the stat, and the FileNotFoundError escalated into a
+        # hard census failure (#528). A folder entry, a link included, is
+        # always stat'ed, so an alias meets the kind test whatever its name.
+        return directory or Path(entry.name).suffix.casefold() == ".md"
+
+    def kind(entry: find_corpus.WalkEntry, info: os.stat_result) -> str | None:
+        # Alias refusal applies to EVERY entry that the name rule admits, exactly as
+        # before: an aliased subtree can hide or duplicate pages whatever its name.
+        if stat.S_ISLNK(info.st_mode) or vault._is_reparse(info):
+            raise unsafe_entry()
+        if stat.S_ISDIR(info.st_mode):
+            return "dir"
+        if Path(entry.name).suffix.casefold() != ".md":
+            return None
+        if not stat.S_ISREG(info.st_mode):
             raise activation_manifest.ActivationManifestError(
-                "IDENTITY_CENSUS_ENUMERATION_FAILED",
-                "could not enumerate the stable-identity census",
-            ) from error
-        for child in children:
-            request_budget.checkpoint()
-            if _prune_identity_census_directory(kb, directory, child.name):
-                continue
-            path = Path(child.path)
-            # The store holds this path's pages; their files are projections it reads below.
-            if owned is not None and owned(path.relative_to(root).as_posix()):
-                continue
-            # Alias refusal comes first and applies to EVERY entry, exactly as
-            # before: an aliased subtree can hide or duplicate pages whatever
-            # its name looks like, so filtering by suffix ahead of this check
-            # would open a hole. `is_symlink()` answers from the listing.
-            try:
-                if child.is_symlink():
-                    raise activation_manifest.ActivationManifestError(
-                        "IDENTITY_CENSUS_UNSAFE_ENTRY",
-                        "stable-identity census contains a filesystem alias",
-                    )
-                is_directory = child.is_dir(follow_symlinks=False)
-            except OSError as error:
-                raise activation_manifest.ActivationManifestError(
-                    "IDENTITY_CENSUS_ENTRY_UNREADABLE",
-                    "could not inspect a stable-identity census entry",
-                ) from error
-            # Filter BEFORE the stat. The managed root also holds
-            # SQLite's transient sidecars (`.embeddings.sqlite-shm`, `-wal`),
-            # created and dropped as embedding connections open and close.
-            # They are not census input, so statting them bought nothing and
-            # cost a race: the sidecar could vanish in the window between the
-            # listing and the stat, and the FileNotFoundError escalated into a
-            # hard census failure (#528).
-            if not is_directory and path.suffix.casefold() != ".md":
-                continue
-            try:
-                info = child.stat(follow_symlinks=False)
-            except FileNotFoundError:
-                # Deleted between the listing and the stat. The census is a
-                # snapshot, not a lock — a page that no longer exists is simply
-                # not in it, and change detection belongs to the freshness
-                # machinery. Every other OSError still fails closed below.
-                continue
-            except OSError as error:
-                raise activation_manifest.ActivationManifestError(
-                    "IDENTITY_CENSUS_ENTRY_UNREADABLE",
-                    "could not inspect a stable-identity census entry",
-                ) from error
-            if vault._is_reparse(info):
-                raise activation_manifest.ActivationManifestError(
-                    "IDENTITY_CENSUS_UNSAFE_ENTRY",
-                    "stable-identity census contains a filesystem alias",
-                )
-            if stat.S_ISDIR(info.st_mode):
-                walk(path)
-                continue
-            if path.suffix.casefold() != ".md":
-                continue
-            if not stat.S_ISREG(info.st_mode):
-                raise activation_manifest.ActivationManifestError(
-                    "IDENTITY_CENSUS_NONREGULAR_MARKDOWN",
-                    "stable-identity census contains nonregular Markdown",
-                )
-            rel = path.relative_to(root).as_posix()
+                "IDENTITY_CENSUS_NONREGULAR_MARKDOWN",
+                "stable-identity census contains nonregular Markdown",
+            )
+        # A file with another hard link is read, as it always was.
+        return "md"
+
+    def unlisted(_directory: str, error: OSError) -> None:
+        raise activation_manifest.ActivationManifestError(
+            "IDENTITY_CENSUS_ENUMERATION_FAILED",
+            "could not enumerate the stable-identity census",
+        ) from error
+
+    def unstatted(_entry: find_corpus.WalkEntry, error: OSError) -> None:
+        if isinstance(error, FileNotFoundError):
+            # Deleted between the listing and the stat. The census is a
+            # snapshot, not a lock — a page that no longer exists is simply
+            # not in it, and change detection belongs to the freshness
+            # machinery. Every other OSError still fails closed.
+            return
+        raise activation_manifest.ActivationManifestError(
+            "IDENTITY_CENSUS_ENTRY_UNREADABLE",
+            "could not inspect a stable-identity census entry",
+        ) from error
+
+    def walk(directory: Path) -> None:
+        prefix = directory.relative_to(root).as_posix()
+        for entry, _info in find_corpus.walk_tree(
+            directory,
+            find_corpus.EntryRule(name, kind),
+            prefix="" if prefix == "." else prefix,
+            sort_key=str.casefold,
+            checkpoint=request_budget.checkpoint,
+            on_list_error=unlisted,
+            on_stat_error=unstatted,
+        ):
+            path = Path(entry.path)
+            rel = entry.rel
             try:
                 source = _read_corpus_source(root, path)
             except FileNotFoundError:

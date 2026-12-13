@@ -113,6 +113,16 @@ A Cloud client SHALL discard its kept files and open no session only when the ga
 - **WHEN** the Cloud three-step open line's check of its kept session gets a status that HTTP does not define as "try later", such as 403
 - **THEN** the line keeps its kept files, sends no create, and names a new handoff run from another directory
 
+#### Scenario: A refusal of the sender's check that a rerun cannot change
+
+- **WHEN** the Cloud sender's check of its kept session gets a status that HTTP does not define as "try later", such as 403
+- **THEN** the sender keeps its kept files, sends no create, gives the `status` read and names the same save once more
+
+#### Scenario: The same save after a stranded send
+
+- **WHEN** a Cloud session for the same login, file digest and target is still receiving and the same save opens a new one
+- **THEN** the cell retires the older session and counts its room as free before it checks room for the new one
+
 #### Scenario: A cell without session routes
 
 - **WHEN** a cell whose session routes are off answers a session's `HEAD` with 404

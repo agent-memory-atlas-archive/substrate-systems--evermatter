@@ -1224,7 +1224,8 @@ def _session_steps(
         # handoff. Only its own refusal proves that a kept Cloud secret cannot work again. Its ticket was spent at
         # the open, so the line then drops the kept files and opens nothing.
         ended = _ended_test('printf %s "$r" | h {}', "$c")
-        closed = (f'401|404|410) if {ended}; then rm -f "$f" "$f.h"; echo {shlex.quote(SESSION_ENDED)} >&2; exit 1; '
+        terminal = "|".join(map(str, _TERMINAL_REFUSALS))
+        closed = (f'{terminal}) if {ended}; then rm -f "$f" "$f.h"; echo {shlex.quote(SESSION_ENDED)} >&2; exit 1; '
                   f"fi; {keep_open};; ")
     fill = "Replace <token> with this reply's `token`" + (" and <file> with the file's path" if filename is None else "")
     if lane in upload_tokens.UPLOAD_LANES:

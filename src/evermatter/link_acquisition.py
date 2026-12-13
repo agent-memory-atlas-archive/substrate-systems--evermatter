@@ -461,13 +461,10 @@ class Acquirer:
             log.warning("link acquisition job %s failed", job_id, exc_info=True)
             result = {"outcome": UNCLASSIFIED, "reason": "the fetch failed for a reason the service cannot name",
                       "fix": "try again later", "diagnostics": {"cause": "internal"}}
-        if result is not None and record.get("save_asked"):
+        if result is not None and record.get("save_asked") and result["outcome"] in (REFUSED, FAILED, UNCLASSIFIED):
             # An earlier run of this job sent the save and stopped before its answer, so the item can be stored and
             # nothing that this run was refused shows otherwise.
-            if result["outcome"] in (REFUSED, FAILED, UNCLASSIFIED):
-                result = _unconfirmed(last_reason=result["reason"])
-            elif result.get("queued_write") is not None:
-                result["unconfirmed"] = True
+            result = _unconfirmed(last_reason=result["reason"])
         if self._stop.is_set() and result is None:
             return  # the service is stopping: stop() releases the job's lease, and the next start adopts it at once
         record = _read(self.vault_root, job_id) or record
@@ -774,7 +771,8 @@ def _settled_write(
 ) -> dict[str, Any] | None:
     """The job's final result once its queued write settled, or None while the write is still open.
 
-    `unconfirmed` says that an earlier run sent the save too, so a refusal of this write does not settle the item.
+    `unconfirmed` says that an earlier call of the same save got no answer, so a refusal of this write does not
+    settle the item.
     """
     from . import write_intake, write_intake_access, write_intake_kept
 
@@ -905,6 +903,8 @@ class _Job:
         self.reservation: policy.Reservation | None = None
         self.row: link_providers.ProviderRow | None = None
         self.check_unready = False
+        #: Whether an earlier call of this job's save, in this run or before a restart, was left without an answer.
+        self.unsettled = bool(record.get("save_asked"))
 
     # ----- bookkeeping
 
@@ -944,6 +944,8 @@ class _Job:
                 result = {"outcome": FAILED, "reason": f"the save was refused: {error.message}", "fix": error.remediation}
             if result is not None and self.check_unready:
                 result.setdefault("diagnostics", {})["earlier_save_check"] = "unknown"
+            if result is not None and self.unsettled and result.get("queued_write") is not None:
+                result["unconfirmed"] = True
             return result
 
     def _stopped(self, principal: Any, stop: _Stop) -> dict[str, Any]:
@@ -1331,7 +1333,8 @@ class _Job:
                 if answer is False and not landed and unknown is None:
                     raise
                 landed = landed or answer is True
-                unknown = error if answer is None else unknown
+                if answer is None:
+                    unknown, self.unsettled = error, True
                 continue
             if filed.get("source") is not None or (filed.get("queued_write") is not None and not landed):
                 return filed

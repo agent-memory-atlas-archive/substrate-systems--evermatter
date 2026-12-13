@@ -1126,6 +1126,31 @@ def test_a_save_whose_outcome_stays_unknown_is_never_called_not_saved(upload_env
     assert "save the link again" in reply["next_step"]
 
 
+def test_a_refused_queued_save_does_not_settle_an_earlier_call_without_an_answer(
+        upload_env, origin, monkeypatch, tmp_path):
+    from evermatter import write_intake
+
+    answers = iter([OpError("MUTATION_ACKNOWLEDGEMENT_PENDING", "the store has not answered", "Send it again.",
+                            details={"committed": None}), {"queued_write": {"ref": "wr-1", "status": "accepted"}}])
+
+    def queued(*_args, **_kwargs):
+        answer = next(answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(write_intake, "invoke_in_background", queued)
+    monkeypatch.setattr(write_intake, "read", lambda *a, **kw: {"queued_write": {
+        "ref": "wr-1", "state": "failed", "error": {"message": "the store refused it", "committed": False}}})
+    origin.serve("/article", ARTICLE)
+    first = _save(upload_env, monkeypatch, tmp_path, {"title": "Notes on tides", "url": origin.url("/article")})
+    assert first["outcome"] == "still_working"
+
+    reply = _read(upload_env, monkeypatch, tmp_path, first["ref"])
+
+    assert reply["outcome"] == "unclassified" and reply["user_summary"].startswith("Not confirmed: ")
+
+
 @pytest.mark.parametrize(("stored", "hold_lives", "outcome", "summary"), [
     (True, False, "already_saved", "Already saved: "),
     (False, True, "saved", "Saved "),

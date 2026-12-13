@@ -1299,7 +1299,7 @@ async def _send_excerpt(vault_root: Path, capability: str, found: tuple, scope, 
                                retry_after=_RESTORING_RETRY_SECONDS)
         elif isinstance(cause, media_store.MediaStoreError):
             response = refusal(503, {"code": "ORIGINAL_UNAVAILABLE",
-                                     "reason": "the original is stored off this cell and the store is unreachable"})
+                                     "reason": "the recording is kept in its media store, which is unreachable now"})
         else:
             response = refusal(404, {"code": "ORIGINAL_UNAVAILABLE", "reason": "original recovery is unavailable"})
     except audio_read.AudioReadError as error:
@@ -1307,8 +1307,10 @@ async def _send_excerpt(vault_root: Path, capability: str, found: tuple, scope, 
     except disk_report.SpaceRefusal as error:
         # No room to restore the original. Retry-After only where eviction can free the room: else the reason
         # says what the person must free, and a retry would not help.
-        with principal_module.request_scope(who):  # the caller's view: a non-owner never sees the owner's disk
-            answer = error.as_public_dict()
+        # Rebuilt in the caller's view: a refusal keeps the figures of whoever was bound when it was built, and the
+        # hold builds it with no caller bound, so reading the old one under the caller's scope would still show them.
+        with principal_module.request_scope(who):
+            answer = error.renewed().as_public_dict()
         response = refusal(503, {"code": answer["code"], "reason": answer["message"]},
                            retry_after=_RESTORING_RETRY_SECONDS if answer.get("waiting_can_help") else None)
     except OpError as error:

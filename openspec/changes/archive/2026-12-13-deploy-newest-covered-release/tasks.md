@@ -10,4 +10,5 @@
 
 ## 2. First run
 
-- [ ] 2.1 Observe the first fallback in production. Verify in the `cloud-deploy` Actions log that the run prints `COVERED_RELEASE <tag>`, that the canary reaches the target, and that the platform alert stays active. This catches a fallback that tests on recorded answers cannot show, such as a tag missing from the checkout.
+- [x] 2.1 Observe the first fallback in production. Verify in the `cloud-deploy` Actions log that the run prints `COVERED_RELEASE <tag>`, that the canary reaches the target, and that the platform alert stays active. This catches a fallback that tests on recorded answers cannot show, such as a tag missing from the checkout.
+  Done on 2026-12-13: [the first production fallback](https://github.com/substrate-systems/evermatter/actions/runs/49169584707) passed all three checks.

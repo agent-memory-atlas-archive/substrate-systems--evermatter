@@ -2067,10 +2067,12 @@ def _usage(vault_root: Path, snapshot: vocabulary_registry.Snapshot) -> Any:
 
 
 def _require_owner_rule_change(vault_root: Path, previous: str | None, rendered: str) -> None:
-    """Admit a save that changes which relations carry a sensitivity class, under a class policy, only from the
-    owner or under the owner's exact approval of the rendered bytes: an alias, an extension or a bound field can
-    lift a class from every item that a claim reaches. In a v2 vault the owner holds no writing session, so the
-    exact approval is how such a change reaches the registry; a grant never covers it."""
+    """Admit a claim-rule change under a class policy only from the owner or its exact approval.
+
+    A save that changes which relations carry a sensitivity class can lift a class from every
+    item that a claim reaches, through an alias, an extension or a bound field. In a v2 vault
+    the owner holds no writing session, so the owner's exact approval of the rendered bytes is
+    how such a change reaches the registry; a grant never covers it."""
     from . import sensitivity_classes, vocabulary_gate
     from .vault_store import sensitivity_lineage
 
@@ -2088,14 +2090,17 @@ def _rule_change_refusal(request_id: str | None) -> Exception:
     from . import sensitivity_classes
 
     ask = (
-        f"ask the owner to approve vocabulary request {request_id} exactly and then retry this save unchanged"
-        if request_id else "ask the owner to make the change or to approve it exactly"
+        f"ask the owner to approve vocabulary request {request_id} exactly "
+        "and then retry this save unchanged"
+        if request_id
+        else "ask the owner to make the change or to approve it exactly"
     )
     return sensitivity_classes.SensitivityError(
         sensitivity_classes.REMOVAL_CODE,
-        "this save changes which relations carry a sensitivity class. Under the current policy only the vault "
-        "owner may change them, or a delegate whose save carries the owner's exact approval of these registry "
-        f"bytes; a vocabulary grant does not cover it. Leave those relations as they are, or {ask}",
+        "this save changes which relations carry a sensitivity class. Under the current policy "
+        "only the vault owner may change them, or a delegate whose save carries the owner's exact "
+        "approval of these registry bytes; a vocabulary grant does not cover it. Leave those "
+        f"relations as they are, or {ask}",
     )
 
 

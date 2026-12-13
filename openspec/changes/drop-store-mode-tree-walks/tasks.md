@@ -2,7 +2,7 @@
 
 Write these tests first. Each one fails on today's code where it says so, and passes after the group that it names.
 
-- [ ] 1.1 Extend `record_store_reads` (`tests/test_vault_store_graph_readers.py`) with `listings`, `entries` and `stats` events. Record each `os.scandir` and `os.listdir` call on a folder inside the vault and the number of entries it returns, each `os.stat` and `os.lstat` call on a path inside it, and each held-filesystem `children` or `enumerate` call, whatever the path's owner.
+- [x] 1.1 Extend `record_store_reads` (`tests/test_vault_store_graph_readers.py`) with `listings`, `entries` and `stats` events. Record each `os.scandir` and `os.listdir` call on a folder inside the vault and the number of entries it returns, each `os.stat` and `os.lstat` call on a path inside it, and each held-filesystem `children` or `enumerate` call, whatever the path's owner.
   - Proof: a test runs `vault.walk_vault_md` under the recorder and reads one `listings` event per folder that the walk entered, with each folder's entry count.
 - [ ] 1.1a Before group 3, use the recorder of 1.1 to measure the owned folders' share of today's walk on the synthetic vault: their listings and listed entries against the whole walk's.
   - Proof: the share sits in the owner's private evidence, citing the run, before group 3 starts. Go: group 3 starts when the owned folders hold at least half of the walk's listed entries. No-go: below half, group 3 stops, and this change is revised to cache the unowned subtrees too or is withdrawn.
@@ -20,16 +20,16 @@ Write these tests first. Each one fails on today's code where it says so, and pa
   - Proof: it yields the page files, before and after group 3.
 - [ ] 1.7 In the `windows-held-filesystem` job, run `ownership.iter_owned`, a sweep and the relayout inventory over a store-mode vault with a junction below the managed root, with the module added to that job's test file list in `ci.yml`. The job runs only Python 3.13, so a second case stands in for 3.11 by patching out `os.path.isjunction` inside the test.
   - Proof: in the patched case today's code enters the junction. After 2.2, both walks skip it as a junction, and the sweep keeps the stored pages below it.
-- [ ] 1.8 Add a file-mode test: find, activation and audit on a file-mode vault walk as today.
+- [x] 1.8 Add a file-mode test: find, activation and audit on a file-mode vault walk as today.
   - Proof: their `listings` events and results equal today's, except `_walk_kb`'s entry rule (D5).
 
 ## 2. The shared walker (D5)
 
-- [ ] 2.1 Add the shared walker to `find_corpus`, with an entry rule composed of a name rule, the reserved test and a kind test, and the `skip` test. Make `walk_md`, `walk_vault_md`, `_walk_kb` and both census walks use it, each with its own entry rule. Apply the name rule first, then `lstat` each folder entry and each admitted file entry.
+- [x] 2.1 Add the shared walker to `find_corpus`, with an entry rule composed of a name rule, the reserved test and a kind test, and the `skip` test. Make `walk_md`, `walk_vault_md`, `_walk_kb` and both census walks use it, each with its own entry rule. Apply the name rule first, then `lstat` each folder entry and each admitted file entry.
   - Proof: the baseline of 1.2 is unchanged for `walk_md`, `walk_vault_md` and both census walks, including the excluded folder, and the recorder shows no `lstat` of a plain file that the name rule refuses.
 - [ ] 2.2 Make `entry_kind` read `st_reparse_tag` from the `lstat` that it gets, on every supported Python version, and drop its `os.path.isjunction` call.
   - Proof: in the `windows-held-filesystem` job, with the test module on its file list, `walk_md` and `_walk_kb` refuse the junction at every level on Python 3.13 and with `os.path.isjunction` patched out inside the test, and test 1.7 passes.
-- [ ] 2.3 Give `_walk_kb` the shared reserved and kind tests and the conflict-copy test, and add the conflict-copy and reserved tests to `_kb_walk_member`.
+- [x] 2.3 Give `_walk_kb` the shared reserved and kind tests and the conflict-copy test, and add the conflict-copy and reserved tests to `_kb_walk_member`.
   - Proof: on the fixture, `_walk_kb` no longer yields the symlinked, hard-linked, conflict-copy or reserved entries, in both modes.
 
 ## 3. The listing cache (D1 to D4)

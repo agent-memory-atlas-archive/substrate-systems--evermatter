@@ -1016,8 +1016,12 @@ def run_setup(
                 "residency. (change anytime with `evermatter mode`)",
                 False,
             ):
-                mode_mod.write_mode("performance")
-                report("gpu", "[done] performance mode enabled")
+                try:
+                    mode_mod.write_mode("performance")
+                except ValueError as error:
+                    report("gpu", f"[skipped] {error}")
+                else:
+                    report("gpu", "[done] performance mode enabled")
             else:
                 report("gpu", "[skipped] staying on CPU (normal mode)")
 

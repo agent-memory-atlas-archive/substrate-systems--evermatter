@@ -20,6 +20,7 @@ from test_compiled_history import _correct
 from test_connector_boundary import PUBLIC, configured_boundary  # noqa: F401
 from test_observe_memory import PAGE as HISTORY_PAGE
 from test_observe_memory import _page_source, _write_page
+from test_rest_api import _client
 
 from evermatter import (
     capabilities,
@@ -33,6 +34,7 @@ from evermatter import (
     write_intake,
     writer_lease,
 )
+from evermatter.__main__ import main
 from evermatter.governance import principal
 
 pytestmark = pytest.mark.timeout(600)
@@ -41,6 +43,11 @@ pytestmark = pytest.mark.timeout(600)
 LINKED = "Knowledge Base/Notes/Insights/rrf-fusion-beats-score-normalization.md"
 TEXT = "## Observations\n\n- [finding] The harbour tide table shifts by an hour in spring.\n"
 REVIEW_REASON = "The note stands alone in this vault."
+#: The design's closed reply fields of each write commit (D1). A replay of a create or a supersede adds
+#: `current_content_hash` when the note changed after the commit.
+CREATE_REPLY = {"path", "ref", "content_hash", "already_committed", "warnings"}
+SUPERSEDE_REPLY = CREATE_REPLY | {"old_path", "old_ref"}
+STATUS_REPLY = {"path", "ref", "content_hash", "status", "warnings"}
 
 
 def _hash(vault: Path, rel: str) -> str:
@@ -314,27 +321,35 @@ def test_a_preview_writes_nothing(vault):
     assert _notes_named(vault, "Tide tables") == []
 
 
-def test_a_resent_draft_returns_its_note_and_its_own_hash_after_another_edit(vault):
-    """A lost reply whose resend makes a second note, or hands the caller a hash it did not write."""
+def test_a_create_reply_and_its_replays_carry_their_fields_and_the_hash_of_the_file_written(vault):
+    """A reply with fields outside its contract, a resend that makes a second note, or a hash the caller did not write."""
 
     async def scenario(call, client):
         preview, committed = await _create(call, "Tide tables")
-        _edit_on_disk(vault, committed["path"], "an hour", "two hours")
-        resent = await call("notes.create", {
+        written = _hash(vault, committed["path"])
+        commit = {
             "title": "Tide tables", "text": TEXT,
             **{name: preview[name] for name in ("draft_id", "draft_hash", "draft_token")},
             "relation_disposition": "reviewed_none", "relation_review_hash": preview["relation_review_hash"],
             "relation_review_reason": REVIEW_REASON,
-        }, key="another-key")
-        bound = await call("notes.set_status", {"path": committed["path"], "expected_hash": resent["content_hash"],
+        }
+        resent = await call("notes.create", commit, key="another-key")
+        _edit_on_disk(vault, committed["path"], "an hour", "two hours")
+        after_edit = await call("notes.create", commit, key="a-third-key")
+        bound = await call("notes.set_status", {"path": committed["path"], "expected_hash": after_edit["content_hash"],
                                                 "status": "draft", "why": "Park it."})
-        return committed, resent, bound
+        return committed, written, resent, after_edit, bound
 
-    committed, resent, bound = _serve(scenario)
-    assert resent["already_committed"] is True, resent
+    committed, written, resent, after_edit, bound = _serve(scenario)
+    assert set(committed) == CREATE_REPLY, committed
+    assert committed["content_hash"] == written and committed["already_committed"] is False
+    assert set(resent) == CREATE_REPLY, resent
+    assert resent["already_committed"] is True
     assert (resent["path"], resent["ref"], resent["content_hash"]) == (
-        committed["path"], committed["ref"], committed["content_hash"])
-    assert resent["current_content_hash"] == _hash(vault, committed["path"])
+        committed["path"], committed["ref"], written)
+    assert set(after_edit) == CREATE_REPLY | {"current_content_hash"}, after_edit
+    assert after_edit["content_hash"] == written
+    assert after_edit["current_content_hash"] == _hash(vault, committed["path"]) != written
     assert _code(bound) == "STALE_EDIT", bound
     assert len(_notes_named(vault, "Tide tables")) == 1
 
@@ -357,6 +372,8 @@ def test_a_resent_supersede_returns_its_successor_and_not_a_stale_refusal(vault)
         return first, again, retired
 
     first, again, retired = _serve(scenario)
+    assert set(first) == set(again) == SUPERSEDE_REPLY, (first, again)
+    assert first["content_hash"] == _hash(vault, first["path"]) and first["already_committed"] is False
     assert again["already_committed"] is True, again
     assert {key: again[key] for key in ("path", "ref", "content_hash", "old_path", "old_ref")} == {
         key: first[key] for key in ("path", "ref", "content_hash", "old_path", "old_ref")}
@@ -374,8 +391,43 @@ def test_a_status_change_resent_with_its_key_returns_the_first_reply(vault):
             "notes.set_status", arguments, key="k-status")
 
     first, again = _serve(scenario)
+    assert set(first) == STATUS_REPLY, first
     assert first["status"] == "draft" and first["content_hash"] == _hash(vault, LINKED), first
     assert again == first
+
+
+def test_rest_and_cli_write_replies_carry_only_their_contract_fields(vault, monkeypatch, capsys):
+    """A door that adds its own state to a write reply, so an integrator's closed reply parser breaks there."""
+    client = _client(vault, monkeypatch, EVERMATTER_REST_API_KEY="test-key")
+
+    def rest(command: str, body: dict) -> dict:
+        response = client.post(f"/api/{command}", json=body, headers={"Authorization": "Bearer test-key"})
+        assert response.status_code == 200, response.text
+        return response.json()["data"]
+
+    def cli(command: str, body: dict) -> dict:
+        argv = [command]
+        for name, value in body.items():
+            argv += [f"--{name.replace('_', '-')}"] + ([] if value is True else [value])
+        assert main([*argv, "--json"]) == 0
+        return json.loads(capsys.readouterr().out.strip().splitlines()[-1])["data"]
+
+    try:
+        for send, title in ((rest, "Tide tables"), (cli, "Harbour log")):
+            preview = send("create_guarded_note", {"title": title, "text": TEXT, "validate_only": True})
+            committed = send("create_guarded_note", {
+                "title": title, "text": TEXT, **{name: preview[name] for name in ("draft_id", "draft_hash", "draft_token")},
+                "relation_disposition": "reviewed_none", "relation_review_hash": preview["relation_review_hash"],
+                "relation_review_reason": REVIEW_REASON,
+            })
+            assert set(committed) == CREATE_REPLY, committed
+            assert committed["content_hash"] == _hash(vault, committed["path"])
+            parked = send("set_guarded_note_status", {"path": committed["path"], "expected_hash": committed["content_hash"],
+                                                      "status": "draft", "why": "Park it."})
+            assert set(parked) == STATUS_REPLY, parked
+            assert parked["content_hash"] == _hash(vault, committed["path"]) != committed["content_hash"]
+    finally:
+        writer_lease.reset_managers_for_tests()
 
 
 def test_a_note_that_needs_a_term_refuses_with_its_preparation(vault):

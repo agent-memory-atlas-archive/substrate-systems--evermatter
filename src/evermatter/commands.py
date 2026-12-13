@@ -19255,9 +19255,9 @@ def _build_product_commands() -> tuple[Command, ...]:
             if writes and meta.get("executor", "cell") == "cell"
             else None
         )
-        # A service write whose reply is a closed contract returns its leaf's fields: the compact
+        # A service write whose reply is a closed contract returns exactly its leaf's fields: the compact
         # projection would drop them, so the caller gets no detail level to choose.
-        fixed_reply = response_detail is not None and meta.get("leaf_reply", False)
+        fixed_reply = response_detail is not None and bool(meta.get("leaf_reply", False))
         if fixed_reply:
             response_detail = "legacy"
         if name == "edit_memory":
@@ -19379,6 +19379,7 @@ def _build_product_commands() -> tuple[Command, ...]:
                 takes_upload=bool(meta.get("takes_upload", False)),
                 prepare_arguments=meta.get("prepare_arguments"),
                 admit_before_replay=meta.get("admit_before_replay"),
+                leaf_reply=fixed_reply,
             )
         )
     return tuple(cmds)

@@ -8204,9 +8204,15 @@ class LeaseManager:
             """Keep derived graph health in the durable terminal payload."""
             if not isinstance(result, Mapping):
                 return result
+            # A closed leaf reply (`Command.leaf_reply`) carries only its contract's fields. A canonical terminal
+            # keeps the graph state beside it. A result that no canonical commit wrapped, such as a draft replay,
+            # is the leaf's reply itself and takes none.
+            leaf_reply = getattr(command, "leaf_reply", False)
+            if leaf_reply and not is_canonical_terminal(result):
+                return result
             terminal = {**result, **outcome}
             leaf = result.get("leaf_result")
-            if isinstance(leaf, Mapping) and not valid_collection_receipt(leaf):
+            if isinstance(leaf, Mapping) and not valid_collection_receipt(leaf) and not leaf_reply:
                 terminal["leaf_result"] = {**leaf, **outcome}
             return terminal
 
@@ -9185,7 +9191,7 @@ class LeaseManager:
         def present(terminal: Any) -> Any:
             projected = project_terminal(
                 terminal, response_detail, outcome_verb=outcome_verb_of(command, kwargs),
-                vault_root=projection_root,
+                vault_root=projection_root, leaf_reply=getattr(command, "leaf_reply", False),
             )
             return governance_scrubber._trusted_issuance_projection(
                 command.name,

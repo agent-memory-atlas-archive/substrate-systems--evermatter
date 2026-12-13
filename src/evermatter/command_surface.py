@@ -484,6 +484,9 @@ class Command:
     #: Admit the call's target, `(vault_root, kwargs)`, before the dispatcher's key replay, so a replay never
     #: answers for a page the caller may not write or see. It refuses by raising; it writes nothing.
     admit_before_replay: Callable[..., None] | None = field(default=None, compare=False, hash=False)
+    #: The reply is exactly the leaf's own fields, a closed service contract. The writer keeps its graph and advice
+    #: state in the stored terminal, not in the reply, and the caller chooses no detail level.
+    leaf_reply: bool = False
 
     def __post_init__(self) -> None:
         if self.renderings and self.argument_rules is None:
@@ -1030,9 +1033,7 @@ def _published_parameters(
         ]
     default_response_detail = getattr(command, "response_detail", None)
     # A command whose reply is its leaf's own fields has a fixed detail and publishes no argument for it.
-    if default_response_detail is not None and any(
-        param.name == "response_detail" for param in getattr(command, "params", ())
-    ):
+    if default_response_detail is not None and not getattr(command, "leaf_reply", False):
         response_detail_help = help_text["response_detail"]
         response_detail = inspect.Parameter(
             "response_detail",

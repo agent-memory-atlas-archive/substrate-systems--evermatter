@@ -2017,13 +2017,17 @@ def settle(root: Path, writer) -> str:
     inheriting relations, asks the registry pass for one; it derives every page again and sets the mark.
     Pending removals that wait for other saves answer `waiting`, so the store thread does not spin on them.
     """
+    from ..governance import policy
     from . import rederive
 
     conn = writer.connection
     state = pending(conn, root)
     if state != rederive.READY:
         return rederive.WAITING if state == rederive.WAITING else rederive.IDLE
-    with writer.handle.transaction() as tx:
+    # Without a class scope no release decision reads lineage, so the batch keeps every kept decision; with one,
+    # classes may spread to rows of any collection, and the batch drops them all.
+    current = policy.load(root)
+    with writer.handle.transaction(collection_free=not current.class_scope_ids and not current.blocked) as tx:
         rules = claim_rules(root)
         removals = _removals_waiting(tx)
         # Removals cannot resolve under stale claim rules, so moved rules ask for the registry pass first.

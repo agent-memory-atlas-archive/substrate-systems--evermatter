@@ -142,12 +142,11 @@ def recover_bound_session(
         if existing is None:
             return None
         session, _ = existing
-        sender = source_principal(vault_root, session.record)
+        # Rechecks the issuing login: a personal login's state, or on Cloud the proof that binds this request.
+        source_principal(vault_root, session.record)
     except SourceOriginBusy:
         raise
     except (upload_sessions.SessionError, ValueError, KeyError, TypeError):
-        return None
-    if cloud_cell.is_cloud_issuer_family(sender.issuer_family):
         return None
     return existing
 
@@ -777,6 +776,9 @@ _CLOUD_BUSY = "Evermatter Cloud is unavailable. Try again later."
 _CLOUD_SAVED = "Saved the file."
 _CLOUD_ALREADY_SAVED = "Already saved. This attempt added no details."
 _CLOUD_RETAINED = "Not saved. The file is still available."
+#: The gateway's own refusal ended a kept Cloud upload: its ticket cannot open another, and the status read on the
+#: next line says whether the file was saved.
+_CLOUD_ENDED = "This upload has ended, and it may have been saved. If it was not, save the file again."
 
 #: Where a personal server serves the sender; deployments already pass `GET /upload/sessions/*`.
 SENDER_PATH = upload_sessions.SESSIONS_PATH + "/sender"
@@ -784,6 +786,10 @@ SENDER_PATH = upload_sessions.SESSIONS_PATH + "/sender"
 #: file only when its SHA-256 is the one the line pins, so a login page, a portal or a changed sender never runs.
 SENDER_MARKER = "#evermatter"
 _SENDER_FILE = "upload_sender.sh"
+#: The sender's private folder for one upload is this prefix and the SHA-256 of its ticket, under `$TMPDIR`.
+UPLOAD_FOLDER = "evermatter-upload-"
+#: The copy of the sender that the Cloud form keeps in that folder for a rerun.
+KEPT_SENDER = "sender"
 #: The personal sender prints this whole JSON value without parsing it in the shell.
 RECEIPT_HEADER = "Exomem-Upload-Receipt"
 OUTCOME_HEADER = "Exomem-Upload-Outcome"
@@ -828,17 +834,21 @@ def personal_base(base_url: str | None = None) -> str:
     return (base_url if base_url is not None else os.environ.get("EVERMATTER_BASE_URL", "")).rstrip("/")
 
 
-def render_sender(base: str) -> str:
-    """The sender script with this server's base, caps and sentences filled in, exactly as the route serves it.
+def render_sender(*, cloud: bool = False) -> str:
+    """The sender script with this server's caps and sentences filled in, exactly as the route serves it.
 
-    It ends without a newline: the line reads it through `$(...)`, which strips trailing newlines, and hashes
-    what it read, so the served bytes are the hashed bytes.
+    It takes the server's base as an argument, so its bytes do not depend on a login's resource. `cloud` renders
+    the form a Cloud cell serves (add-cloud-upload-sessions D8). It ends without a newline: the line reads it
+    through `$(...)`, which strips trailing newlines, and hashes what it read, so the served bytes are the hashed
+    bytes.
     """
     from importlib.resources import files
 
     one, most = ticket_limit(), upload_sessions.max_bytes_from_env()
+    refusal, renamed = wire_headers.spellings(SESSION_REFUSAL_HEADER)
     fills = {
-        "BASE": _sh(base), "ONE_REQUEST_BYTES": str(one), "SESSION_BYTES": str(most),
+        "CLOUD": "1" if cloud else "''", "UPLOAD_FOLDER": _sh(UPLOAD_FOLDER), "KEPT_SENDER": _sh(KEPT_SENDER),
+        "ONE_REQUEST_BYTES": str(one), "SESSION_BYTES": str(most),
         "PART_BYTES": str(upload_sessions.PART_BYTES), "TUS_VERSION": _sh(upload_sessions.TUS_VERSION),
         "SECRET_HEADER": _sh(upload_sessions.SECRET_HEADER), "STATE_HEADER": _sh(upload_sessions.STATE_HEADER),
         "STATE_SAVED": _sh(upload_sessions.STATE_SAVED), "STATE_FAILED": _sh(upload_sessions.FAILED),
@@ -854,6 +864,13 @@ def render_sender(base: str) -> str:
         "RECEIPT_HEADER": _sh(RECEIPT_HEADER),
         "OUTCOME_HEADER": _sh(OUTCOME_HEADER),
         "RETRY_OPEN": _sh(_RETRY_OPEN),
+        "STATE_ALREADY_SAVED": _sh(upload_sessions.STATE_ALREADY_SAVED), "STATE_HELD": _sh(upload_sessions.STATE_HELD),
+        "STATE_KEPT": _sh(upload_sessions.STATE_KEPT), "CLOUD_SAVED": _sh(_CLOUD_SAVED),
+        "CLOUD_ALREADY_SAVED": _sh(_CLOUD_ALREADY_SAVED), "CLOUD_RETAINED": _sh(_CLOUD_RETAINED),
+        "CLOUD_TICKET_REFUSED": _sh(_CLOUD_TICKET_REFUSED), "CLOUD_TOO_LARGE": _sh(_CLOUD_TOO_LARGE),
+        "CLOUD_BUSY": _sh(_CLOUD_BUSY), "CLOUD_ENDED": _sh(_CLOUD_ENDED),
+        "REFUSAL_HEADER": _sh(refusal), "REFUSAL_HEADER_RENAMED": _sh(renamed),
+        "AUTHORITY_ENDED": _sh(SESSION_AUTHORITY_ENDED), "SESSION_GONE": _sh(upload_sessions.SESSION_GONE),
     }
     script = files(__package__).joinpath(_SENDER_FILE).read_text(encoding="utf-8").rstrip("\n")
     for name, value in fills.items():
@@ -863,37 +880,53 @@ def render_sender(base: str) -> str:
     return script
 
 
-def _personal_line(endpoint: str, path: str, credential: str) -> str:
+def _sender_line(endpoint: str, path: str, credential: str, *, cloud: bool) -> str:
     """Fetch the sender, and run it on the file only when the fetch succeeded and its SHA-256 is the sender's.
 
     Piping the fetch into a shell would run an empty script after a failed fetch and half a script after
     a cut one. The pinned digest keeps a page or a sender this server did not render from running with the
-    ticket. The line runs in a subshell, as the Cloud line does: its `exit` and its `x`, `s`, `h` and `m` stay out of
+    ticket. The line runs in a subshell, as the inline Cloud line does: its `exit` and its variables stay out of
     an agent's persistent shell. A failure prints `_NOT_KEPT` with its reason, then curl's exit code and the status
     read as diagnostics, and `! printf` fails the line.
+
+    The Cloud form first runs the copy a cut run kept in the upload's folder, once its digest matches: the gateway
+    refuses a fetch once the 900-second handoff has ended, while the session lives on. Otherwise it fetches with the
+    ticket, which curl reads from standard input, and passes the bytes as S for the sender to keep.
     """
     base = endpoint.removesuffix("/upload")
-    digest = hashlib.sha256(render_sender(base).encode("utf-8")).hexdigest()
+    digest = hashlib.sha256(render_sender(cloud=cloud).encode("utf-8")).hexdigest()
     # The case reads curl's exit and the fetched file's digest together: 0 with the pinned digest runs it (both
     # tools print "<digest>  -"), 0 with no digest is a sandbox with no hash tool, 127 is a shell with no curl,
     # and 6, 7, 28, 35 and 56 (a proxy that refuses the tunnel) got no answer from the server. Only an HTTP
     # refusal (22 under -f) or a page that is not this sender is Evermatter's refusal: any other exit, such as 60
-    # behind a proxy that inspects TLS, is the sandbox's request failing.
+    # behind a proxy that inspects TLS, is the sandbox's request failing. curl's `2>&1` costs 7 characters fewer
+    # than `2>/dev/null` in the 850-character personal line: `-s` prints nothing to stderr, and a shell's "not
+    # found" that lands in the fetched text fails the digest, so it never runs.
     report = _sh(_NOT_KEPT + r"\ndiagnostics: curl exit %s\n%s\n")
-    return (f"(x=0;s=$(curl -fsm60 {shlex.quote(base + SENDER_PATH)} 2>/dev/null)||x=$?;"
-            f"h=$(printf %s \"$s\"|(sha256sum||shasum -a 256)2>/dev/null)||h=;case $x/$h in "
-            f"0/{digest}*)T={_sh(credential)} sh -c \"$s\" s {_shell_path(path)};exit;;"
+    hashed = 'h=$(printf %s "$s"|(sha256sum||shasum -a 256)2>/dev/null)||h=;'
+    if cloud:
+        # The sender names this folder from the same ticket: the prefix and SHA-256 of the whole ticket string.
+        kept = f'"${{TMPDIR:-/tmp}}"/{UPLOAD_FOLDER}{hashlib.sha256(credential.encode()).hexdigest()}/{KEPT_SENDER}'
+        fetch = (f"T={_sh(credential)};k(){{ {hashed}}};s=$(cat {kept} 2>/dev/null);k;case $h in {digest}*);;*)"
+                 f"s=$(printf 'Authorization: Bearer %s\\n' \"$T\"|curl -fsm60 -H@- \"$b\"{SENDER_PATH} 2>&1)"
+                 "||x=$?;k;esac;")
+        run = f'S=$s T=$T sh -c "$s" s {_shell_path(path)} "$b"'
+    else:
+        fetch = f's=$(curl -fsm60 "$b"{SENDER_PATH} 2>&1)||x=$?;{hashed}'
+        run = f'T={_sh(credential)} sh -c "$s" s {_shell_path(path)} "$b"'
+    return (f"(b={_sh(base)};x=0;{fetch}case $x/$h in "
+            f"0/{digest}*){run};exit;;"
             f"0/)m={_sh(_NO_DIGEST)};;127/*)m={_sh(_NO_CURL)};;[67]/*|28/*|35/*|56/*)m={_sh(_NO_REACH)};;"
             f"0/*|22/*)m={_sh(_REFUSED)};;*)m={_sh(_UNFINISHED)};esac;"
             f"! printf {report} \"$m\" $x {_sh(_READ_STATUS)})")
 
 
 def _cloud_line(endpoint: str, path: str, cap: int, credential: str) -> str:
-    """The Cloud line: one request with the file, its outcome first, the gateway's own answers in sentences.
+    """The inline Cloud line: one request with the file, its outcome first, the gateway's own answers in sentences.
 
-    Delete this once the gateway routes GET /upload/sessions/sender by the ticket's capsule: Cloud then
-    takes the personal line. The subshell lets the line `exit` without closing the agent's shell. The gateway
-    validates the answer and relays the cell's upload verdict. A client without header write-out reads status.
+    Only a cell whose session switch is off serves it; a session cell serves the sender line. The subshell lets
+    the line `exit` without closing the agent's shell. The gateway validates the answer and relays the cell's
+    upload verdict. A client without header write-out reads status.
     """
     over = _NOT_KEPT % f"the file is $s bytes, over Evermatter Cloud's limit of {cap:,} bytes"
     # curl reads `"` and `\` inside a quoted form value as escapes; only a path holding one pays for the sed.
@@ -920,7 +953,7 @@ def _cloud_line(endpoint: str, path: str, cap: int, credential: str) -> str:
     )
 
 
-#: What the agent does with a bound upload's line. Only the personal sender resumes a cut send; the Cloud line
+#: What the agent does with a bound upload's line. Only the sender resumes a cut send; the inline Cloud line
 #: sends the whole file again, and a ticket that a save already spent is refused, so it never saves twice.
 _RUN = ("Run `shell` exactly as given in sh or bash, allowing it a long timeout. If your client blocks the shell "
         "command before it runs on a first send, answer only: 'I couldn't save the file because this client blocked "
@@ -931,7 +964,7 @@ _RUN = ("Run `shell` exactly as given in sh or bash, allowing it a long timeout.
         "When the file is still available, save it with the step that diagnostics `next` names. Tell the person "
         "only the final outcome and any refusal reason. Leave out the steps, the command, its output, and the "
         "file's hash and size.")
-_RUN_PERSONAL = _RUN + " If the line is cut, run it again; it resumes."
+_RUN_SENDER = _RUN + " If the line is cut, run it again; it resumes."
 _RUN_CLOUD = (_RUN + " The JSON in diagnostics may have a more specific refusal reason in its `outcome`; "
               "use that reason if the save remains refused. If the line is cut, run it once more. It sends the "
               "whole file again, and an upload already saved is refused, so it is never saved twice.")
@@ -941,11 +974,17 @@ def _bound_reply(
     lane: str, endpoint: str, filename: str, path: str, status: str, cap: int, ttl: int, *,
     credential: str, cloud: bool,
 ) -> dict:
-    """A bound upload's reply: the plain outcome first, the run instruction and line in `send`, the rest in diagnostics."""
-    line = _cloud_line(endpoint, path, cap, credential) if cloud else _personal_line(endpoint, path, credential)
+    """A bound upload's reply: the plain outcome first, the run instruction and line in `send`, the rest in diagnostics.
+
+    A personal server and a Cloud cell that serves sessions serve the sender line; any other Cloud cell serves the
+    inline one-request line, because it has no sender route and no session to send parts to.
+    """
+    inline = cloud and not cloud_origin.upload_sessions_enabled()
+    line = (_cloud_line(endpoint, path, cap, credential) if inline
+            else _sender_line(endpoint, path, credential, cloud=cloud))
     return {
         "outcome": outcome_sentence("The file is not kept yet."),
-        "send": {"run": _RUN_CLOUD if cloud else _RUN_PERSONAL, "shell": line},
+        "send": {"run": _RUN_CLOUD if inline else _RUN_SENDER, "shell": line},
         "diagnostics": {
             "status": status, "lane": lane, "upload_url": endpoint, "ttl_seconds": ttl, "max_bytes": cap,
             "filename": filename, "hold": True, "committed": False,
@@ -1047,8 +1086,14 @@ ALREADY_OPEN = "An upload of this file is already open here: run the send line t
 ALL_SENT = "That upload already has all its bytes: run the check line."
 
 
+#: The gateway's own refusal that ends a kept Cloud upload, with its two codes: an ended login on a 401, and on a
+#: 404 or 410 a session that the cell marked gone (add-cloud-upload-sessions D9). The gateway never relays a cell's.
 SESSION_REFUSAL_HEADER = "Exomem-Upload-Refusal"
 SESSION_AUTHORITY_ENDED = "UPLOAD_SESSION_AUTHORITY_ENDED"
+#: What a Cloud open line says when that refusal ends its kept upload. A Cloud upload in parts keeps no status, so
+#: the line names the check and the remedy itself.
+SESSION_ENDED = ("The upload open here has ended, so this line opens no new one. It may have been kept: check "
+                 "before you send the file again, and if it was not, ask upload_files for a new handoff.")
 
 
 def _session_steps(
@@ -1107,15 +1152,17 @@ def _session_steps(
                  'run this line again in a minute." >&2; exit 1')
     closed = "401|404|410) ;; "
     if cloud:
-        # A gateway that cannot reach the session might still answer 401 or 404.
-        # Only its explicit refusal proves that a kept Cloud secret cannot work again.
+        # A gateway that cannot reach the session might still answer 401, 404 or 410: retry rather than name a new
+        # handoff. Only its own refusal, with the code that goes with its status, proves that a kept Cloud secret
+        # cannot work again; a conflicting pair of spellings proves nothing. Its ticket was spent at the open,
+        # so the line then drops the kept files and opens nothing.
         legacy, renamed = (name.lower() for name in wire_headers.spellings(SESSION_REFUSAL_HEADER))
-        ended = SESSION_AUTHORITY_ENDED
+        gone = upload_sessions.SESSION_GONE
         closed = (
-            f'401) a=$(printf %s "$r" | h {legacy}); b=$(printf %s "$r" | h {renamed}); '
-            f'case "$a:$b" in {ended}:|:{ended}|{ended}:{ended}) ;; *) {keep_open};; esac;; '
-            # A bare 404 or 410 may be the gateway's, not the session's: retry rather than name a new handoff.
-            f"404|410) {keep_open};; "
+            f'401|404|410) a=$(printf %s "$r" | h {legacy}); b=$(printf %s "$r" | h {renamed}); '
+            '[ -z "$a" ] || [ -z "$b" ] || [ "$a" = "$b" ] || a=-; '
+            f'case "$c/${{a:-$b}}" in 401/{SESSION_AUTHORITY_ENDED}|404/{gone}|410/{gone}) '
+            f'rm -f "$f" "$f.h"; echo {shlex.quote(SESSION_ENDED)} >&2; exit 1;; esac; {keep_open};; '
         )
     fill = "Replace <token> with this reply's `token`" + (" and <file> with the file's path" if filename is None else "")
     if lane in upload_tokens.UPLOAD_LANES:
@@ -1137,8 +1184,9 @@ def _session_steps(
                   f"refusal leaves it unspent, so fix what its `reason` names and open again.{arrival}{instead}"),
          # A rerun after an interruption resumes: while the kept upload still answers, the line spends no token.
          # Only 401, 404 or 410 drop the kept files: 404 and 410 say the upload is gone, and a 401 refuses the kept
-         # secret itself, so it can never work again. On Cloud only a 401 with the gateway's own authority-ended
-         # marker drops them; a bare 401, 404 or 410 may be the gateway's. Every other answer keeps them, because a live upload's secret cannot be recovered once its file is gone.
+         # secret itself, so it can never work again. On Cloud only the gateway's own refusal that ends the upload
+         # drops them, and opens nothing; a bare 401, 404 or 410 may be the gateway's. Every other answer keeps
+         # them, because a live upload's secret cannot be recovered once its file is gone.
          # Only the statuses that HTTP defines as "try later" (RFC 9110, RFC 6585), and the 409 of a session that is
          # busy or committing, say to run the line again. Any other refusal repeats on every rerun, so it names a
          # new handoff run from another directory, where no kept upload stands in its way.
@@ -1817,8 +1865,9 @@ async def claim_upload(
                     raise _unavailable()
             elif "size_bytes" in record:
                 raise _unavailable()
-            if session and ("save" not in record or cloud_cell.is_cloud_issuer_family(who.issuer_family)):
-                # Only a save-bound ticket of a personal server also opens an upload in parts.
+            if session and "save" not in record:
+                # Only a save-bound ticket also opens an upload in parts. A Cloud cell routes one here only while it
+                # serves sessions, as its create is the only route that claims a session.
                 raise _unavailable()
             if (not math.isfinite(float(record["expires"])) or float(record["expires"]) <= _now()
                     or record["deployment"] != artifact_recovery.deployment(vault_root)

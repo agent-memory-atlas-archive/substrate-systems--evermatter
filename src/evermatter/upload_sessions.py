@@ -105,6 +105,11 @@ TUS_VERSION = "1.0.0"
 SECRET_HEADER = "Exomem-Upload-Secret"
 #: The response header that carries a session's state, so a reader needs no body (HEAD has none).
 STATE_HEADER = "Exomem-Upload-State"
+#: A Cloud cell's mark on a 404 or 410 that it answers because it knows the session is gone. A header, not a
+#: body field, because the rerun check is a HEAD. The gateway reads it, answers its own refusal with the same
+#: code, and never relays it (add-cloud-upload-sessions D9).
+CELL_REFUSAL_HEADER = "Exomem-Upload-Cell-Refusal"
+SESSION_GONE = "UPLOAD_SESSION_GONE"
 #: STATE_HEADER's verdicts for a save bound to the upload, the states its upload's status reads once the
 #: arrival save answered: `saved` when the save kept the file, `held` when it refused and the bytes are still
 #: held, `kept` when the save's input was kept to save later, `unknown` when its outcome is not known. None of
@@ -165,12 +170,16 @@ def retries_itself(code: str) -> bool:
 class SessionError(Exception):
     """A content-free refusal with the HTTP status the route answers, and the headers that it carries."""
 
-    def __init__(self, code: str, reason: str, status: int, headers: dict[str, str] | None = None) -> None:
+    def __init__(
+        self, code: str, reason: str, status: int, headers: dict[str, str] | None = None, *, gone: bool = False,
+    ) -> None:
         super().__init__(reason)
         self.code = code
         self.reason = reason
         self.status = status
         self.headers = headers or {}
+        #: Only `open_session` sets it, for a session it knows is gone; a Cloud cell marks that answer.
+        self.gone = gone
 
 
 class CommitFailed(Exception):
@@ -187,8 +196,8 @@ class CommitFailed(Exception):
         self.retryable = retryable
 
 
-def _not_found() -> SessionError:
-    return SessionError("UPLOAD_SESSION_NOT_FOUND", "no upload session answers this request", 404)
+def _not_found(*, gone: bool = False) -> SessionError:
+    return SessionError("UPLOAD_SESSION_NOT_FOUND", "no upload session answers this request", 404, gone=gone)
 
 
 def header_count(value: str) -> int | None:
@@ -402,10 +411,16 @@ def _session_lock(store: Path, session_id: str, *, timeout: float = 0) -> FileLo
     return FileLock(store / f"{session_id}{_SESSION_LOCK_SUFFIX}", timeout=timeout, thread_local=False)
 
 
-def _read_record_at(store: Path, session_id: str) -> dict | None:
+def _read_record_at(store: Path, session_id: str, *, strict: bool = False) -> dict | None:
+    """The session's record, or None. `strict` keeps None for a record file that does not exist: any other
+    failure to read it, such as `EIO` or `EMFILE` on a busy cell, raises a retryable refusal instead."""
     try:
         record = json.loads((store / f"{session_id}.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        if strict:
+            raise SessionError("UPLOAD_SESSION_UNREADABLE", "the upload session cannot be read right now", 503) from exc
         return None
     if not isinstance(record, dict) or record.get("id") != session_id:
         return None
@@ -414,10 +429,10 @@ def _read_record_at(store: Path, session_id: str) -> dict | None:
     return record
 
 
-def _read_record(store: Path, session_id: str) -> dict | None:
-    record = _read_record_at(store, session_id)
+def _read_record(store: Path, session_id: str, *, strict: bool = False) -> dict | None:
+    record = _read_record_at(store, session_id, strict=strict)
     if record is None and delegated_source(session_id):
-        return _read_record_at(store / _RECEIPTS_DIRNAME, session_id)
+        return _read_record_at(store / _RECEIPTS_DIRNAME, session_id, strict=strict)
     return record
 
 
@@ -455,10 +470,10 @@ def _expired(record: dict, now: float) -> bool:
     return expiry is None or expiry <= now
 
 
-def _expire(store: Path, session_id: str, vault_root: Path | None, now: float) -> dict | None:
+def _expire(store: Path, session_id: str, vault_root: Path | None, now: float, *, strict: bool = False) -> dict | None:
     """Clean up only when the part and commit are idle, after re-reading expiry."""
     with _session_lock(store, session_id):
-        record = _read_record(store, session_id)
+        record = _read_record(store, session_id, strict=strict)
         expiry = _expiry_timestamp(record)
         if expiry is None:
             return None
@@ -900,27 +915,32 @@ def find_bound_session(
 
 
 def open_session(vault_root: Path, session_id: str, secret: str | None) -> Session:
-    """The session this id and secret name; anything else is one `NOT_FOUND`."""
+    """The session this id and secret name; anything else is one `NOT_FOUND`.
+
+    Each refusal here knows the session is gone (`SessionError.gone`): no record, a secret that does not match,
+    or an expired session. A record that cannot be read is no such proof, so it answers a retryable 503.
+    """
     delegated = delegated_source(session_id)
     if not valid_session_id(session_id) or not valid_session_secret(secret or ""):
-        raise _not_found()
+        raise _not_found(gone=True)
     store = _store(vault_root, delegated=delegated)
-    record = _read_record(store, session_id)
+    record = _read_record(store, session_id, strict=True)
     if record is None or not hmac.compare_digest(
         str(record.get("secret_sha256")).encode(), _secret_hash(str(secret)).encode()
     ):
-        raise _not_found()
+        raise _not_found(gone=True)
     now = _now()
     expiry = _expiry_timestamp(record)
     if expiry is None:
-        raise _not_found()
+        raise _not_found(gone=True)
     if expiry <= now:
         try:
-            record = _expire(store, session_id, vault_root, now)
+            record = _expire(store, session_id, vault_root, now, strict=True)
         except Timeout:
-            record = None
+            # A part or the commit holds the session, so its expiry may still move: no proof that it is gone.
+            raise SessionError("UPLOAD_SESSION_EXPIRED", "this upload session has expired", 410) from None
         if record is None:
-            raise SessionError("UPLOAD_SESSION_EXPIRED", "this upload session has expired", 410)
+            raise SessionError("UPLOAD_SESSION_EXPIRED", "this upload session has expired", 410, gone=True)
     return Session(store, record, vault_root)
 
 

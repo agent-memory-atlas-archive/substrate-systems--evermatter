@@ -2494,7 +2494,9 @@ async def _serve_upload_session(
             wire_headers.read(request.headers.get, upload_sessions.SECRET_HEADER),
         )
     except upload_sessions.SessionError as exc:
-        return _tus_refusal(exc.code, exc.reason, exc.status)
+        # Behind the gateway a bare 404 or 410 proves nothing; the mark says this cell knows the session is gone.
+        gone = {upload_sessions.CELL_REFUSAL_HEADER: upload_sessions.SESSION_GONE} if cloud and exc.gone else {}
+        return _tus_refusal(exc.code, exc.reason, exc.status, **gone)
     who = None
     if upload_sessions.delegated_source(session.id):
         try:
@@ -2612,13 +2614,24 @@ async def _serve_upload_session(
     )
 
 
+def _session_ticket(token: str) -> bool | None:
+    """Whether `token` opens an upload in parts as a save-bound one-request ticket; None when it is no ticket.
+
+    A save-bound one-request ticket also opens an upload in parts; `claim_upload` refuses any other here.
+    """
+    if upload_handoff.parse_ticket(token, resumable=True) is not None:
+        return False
+    return True if upload_handoff.parse_ticket(token) is not None else None
+
+
 def register_cloud_upload_session_routes(mcp_app: FastMCP, *, vault_root: Path) -> None:
     """A Cloud cell's resumable session routes, behind the gateway's proofs (add-cloud-upload-sessions).
 
-    Creation takes the resumable cell ticket under `x-exomem-cloud-upload-ticket` and requires the
-    `upload` proof bound to sha256 of the full ticket, as `/upload` does. Every session request
-    requires the `upload-session` proof for the session id in its path before any body byte is
-    read; the cell secret the gateway forwards is then checked as on a personal server.
+    Creation takes a resumable or save-bound cell ticket under `x-exomem-cloud-upload-ticket` and
+    requires the `upload` proof bound to sha256 of the full ticket, as `/upload` does. The sender
+    route requires the `upload-sender` proof, which binds no ticket, and reads none. Every session
+    request requires the `upload-session` proof for the session id in its path before any body byte
+    is read; the cell secret the gateway forwards is then checked as on a personal server.
     """
     from . import cloud_cell, cloud_origin
 
@@ -2636,7 +2649,8 @@ def register_cloud_upload_session_routes(mcp_app: FastMCP, *, vault_root: Path) 
             return _tus_options(session_max_bytes)
         # Accepted under the `x-evermatter-` spelling too, as `/upload` reads it; a conflicting pair reads empty.
         ticket = wire_headers.read(request.headers.get, cloud_origin.TICKET_HEADER) or ""
-        if upload_handoff.parse_ticket(ticket, resumable=True) is None:
+        bound_ticket = _session_ticket(ticket)
+        if bound_ticket is None:
             return _handoff_unavailable()
         request_origin = cloud_origin.verify_request(request.headers, ticket=ticket)
         if request_origin is None:
@@ -2650,8 +2664,17 @@ def register_cloud_upload_session_routes(mcp_app: FastMCP, *, vault_root: Path) 
             return await _serve_session_create(
                 vault_root, request, token=ticket, delegated=True, lane=None,
                 credential_binding=None, session_max_bytes=session_max_bytes, precheck_commit_room=True,
-                supersede_older=True,
+                bound_ticket=bound_ticket, supersede_older=True,
             )
+
+    # Registered before the session route, whose `{session_id}` would otherwise take `sender`.
+    @mcp_app.custom_route(upload_handoff.SENDER_PATH, methods=["GET"])
+    async def _cloud_upload_sender(request: Request) -> Response:
+        """The sender in its Cloud form; the gateway admitted the login, and no ticket reaches a read."""
+        if cloud_origin.verify_request(request.headers, sender=True) is None:
+            return _handoff_unavailable()
+        script = await run_in_threadpool(upload_handoff.render_sender, cloud=True)
+        return PlainTextResponse(script, headers={"Cache-Control": "no-store"})
 
     @mcp_app.custom_route(
         f"{upload_sessions.SESSIONS_PATH}/{{session_id}}",
@@ -3007,10 +3030,9 @@ def register_transfer_routes(
             return _tus_options(session_max_bytes)
         authorization = request.headers.get("authorization", "")
         token = authorization.removeprefix("Bearer ") if authorization.startswith("Bearer ") else ""
-        resumable_ticket = upload_handoff.parse_ticket(token, resumable=True) is not None
-        # A save-bound one-request ticket also opens an upload in parts; `claim_upload` refuses any other here.
-        bound_ticket = not resumable_ticket and upload_handoff.parse_ticket(token) is not None
-        delegated = resumable_ticket or bound_ticket
+        kind = _session_ticket(token)
+        bound_ticket = kind is True
+        delegated = kind is not None
         if not delegated:
             if not config.enabled and local_ingress.current_grant() is None:
                 return _tus_refusal("UPLOAD_DISABLED", "uploads are off", 503)
@@ -3029,12 +3051,7 @@ def register_transfer_routes(
     @mcp_app.custom_route(upload_handoff.SENDER_PATH, methods=["GET"])
     async def _upload_sender(request: Request) -> Response:
         """The sender script a save's upload line runs: public, the same for every ticket, never cached."""
-        base = upload_handoff.personal_base()
-        if not base:
-            return JSONResponse({"outcome": "Not sent: this server has no public upload address.",
-                                 "code": "UPLOAD_HANDOFF_UNAVAILABLE"}, status_code=503,
-                                headers={"Cache-Control": "no-store"})
-        script = await run_in_threadpool(upload_handoff.render_sender, base)
+        script = await run_in_threadpool(upload_handoff.render_sender)
         return PlainTextResponse(script, headers={"Cache-Control": "no-store"})
 
     @mcp_app.custom_route(

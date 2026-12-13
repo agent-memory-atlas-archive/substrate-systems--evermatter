@@ -17,7 +17,8 @@ first row (OpenSpec publish-collection-creates-off-boundary, task 5.1). The load
 the new collection. The cell reports the create's answer and request time, each replica copy against the deadline
 that the code gave it, the write-ahead log's growth and the saves that committed during each copy, and the longest
 holds of the vault boundary against the mutation timeout. The workflow runs the same module on the merge base
-with main, where the create publishes under the boundary: that run is the "before".
+with main, or on the ref that its dispatch names, where the create publishes under the boundary: that run is the
+"before". After the last size, the report also times the service stop and its holds of the vault boundary.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ import json
 import os
 import random
 import statistics
+import struct
 import threading
 import time
 import uuid
@@ -68,6 +70,12 @@ NOT_MEASURED = {"status": "not_measured"}
 CONFIRM_PENDING_CREATE = getattr(admission, "confirm_pending_create", None)
 #: How often the create cell samples the write-ahead log and polls for the new collection.
 SAMPLE_SECONDS = 0.1
+#: The wal-index header at the start of a store's "-shm" file, in SQLite's documented format (walformat.html):
+#: native byte order, with the page size at byte 14, the frames in the log at byte 16 and the log's salt at byte 32.
+#: The same 48 bytes follow it as a second copy, and a reader trusts the header only when both copies match.
+WAL_INDEX_HEADER = struct.Struct("=14xHI12x8s8x")
+#: The bytes that each log frame adds before its page.
+WAL_FRAME_HEADER_BYTES = 24
 #: The pause before the create cell sends its create again after a refusal that committed nothing and asks for a
 #: retry, as an agent does.
 RETRY_SECONDS = 1.0
@@ -134,6 +142,71 @@ def outcome(error):
     return type(error).__name__
 
 
+def wal_log(store_path):
+    """The store log's frames, frame size and salt from its wal-index header, or None while none reads whole.
+
+    The log file's size alone undercounts: after a checkpoint SQLite writes the log again from its start, so frames
+    written into the reused part never grow the file.
+    """
+    try:
+        with open(f"{store_path}-shm", "rb") as index:
+            header = index.read(2 * WAL_INDEX_HEADER.size)
+    except FileNotFoundError:
+        return None
+    if len(header) < 2 * WAL_INDEX_HEADER.size or header[:WAL_INDEX_HEADER.size] != header[WAL_INDEX_HEADER.size:]:
+        return None  # a writer is between the two copies; the next reading sees the header whole
+    page, frames, salt = WAL_INDEX_HEADER.unpack_from(header)
+    return frames, WAL_FRAME_HEADER_BYTES + (65536 if page == 1 else page), salt  # 1 encodes 65,536
+
+
+def frames_written(logs):
+    """The frames written to the log across these readings in time order, or None with fewer than two.
+
+    A changed salt means the log started again from its start, so its frames then are all new. Frames written
+    between a reading and such a restart are missed, so the count is a lower bound at the sampling interval.
+    """
+    readings = [log for log in logs if log is not None]
+    if len(readings) < 2:
+        return None
+    return sum(after[0] - before[0] if after[2] == before[2] else after[0]
+               for before, after in itertools.pairwise(readings))
+
+
+def boundary_holds(manager, root, record):
+    """A patch that passes each outer hold of ``root``'s vault boundary to ``record`` as the lock times it."""
+    lock_path = manager._mutation_coordinator_for(root).lock_path
+    record_timing = mutation_lock._record_timing
+
+    def timed(coordinator, timing):
+        if coordinator.lock_path == lock_path:
+            record(timing)
+        return record_timing(coordinator, timing)
+
+    return mock.patch.object(mutation_lock, "_record_timing", timed)
+
+
+def timed_stop(service, rows, deadline_seconds):
+    """Stop the service, timing the stop and each of its holds of the vault boundary (the stop flush's hold).
+
+    It runs once, after the last size's cells and with no load, so every cell keeps its running service.
+    """
+    holds = []
+    started = time.monotonic()
+    with boundary_holds(service.manager, service.root,
+                        lambda timing: holds.append({"ms": timing["hold_ms"], "operation": timing["operation"]})):
+        try:
+            service.stop(deadline=started + deadline_seconds)
+        except Exception as error:  # noqa: BLE001 - every outcome is a measurement
+            stopped = outcome(error)
+        else:
+            stopped = "stopped"
+    return {
+        "rows": rows, "outcome": stopped, "stop_seconds": time.monotonic() - started,
+        "longest_hold_ms": max((hold["ms"] for hold in holds), default=None),
+        "longest_holds": sorted(holds, key=lambda hold: hold["ms"], reverse=True)[:5],
+    }
+
+
 def routed(root):
     """The collections that the vault's marker routes to the store. Main's tests lack the service tests' helper."""
     return {entry["collection_id"] for entry in json.loads(authority.read_marker(root))["collections"]}
@@ -152,8 +225,8 @@ class CreateProbe:
         self.lock = threading.Lock()
         self.local = threading.local()
         self.publications, self.holds, self.wal = [], [], []
-        self.boundary = cell.manager._mutation_coordinator_for(cell.root)
-        self.wal_path = Path(f"{connection.store_path(cell.root)}-wal")
+        self.store_path = connection.store_path(cell.root)
+        self.wal_path = Path(f"{self.store_path}-wal")
         self.request_ids = []  # one per attempt: a refused attempt committed nothing, so a resend is a new call
         self.refusals = Counter()  # the attempts refused before a commit, by code
         self.first_attempt_at = self.started_at = self.answered_at = self.served_at = self.waited_until = None
@@ -166,9 +239,9 @@ class CreateProbe:
             (replica, "publish_replica", self.timed_publication("publish_replica")),
             (replica, "publish_replica_concurrently", self.timed_publication("publish_replica_concurrently")),
             (snapshot, "_collection_fill", self.timed_fill),
-            (mutation_lock, "_record_timing", self.timed_hold),
         ):
             stack.enter_context(mock.patch.object(module, name, wrap(getattr(module, name))))
+        stack.enter_context(boundary_holds(self.cell.manager, self.cell.root, self.hold))
         if CONFIRM_PENDING_CREATE is not None:
             stack.enter_context(mock.patch.object(admission, "confirm_pending_create", CONFIRM_PENDING_CREATE))
         return stack
@@ -201,7 +274,8 @@ class CreateProbe:
             fill, publication = fill_for(source_path), getattr(self.local, "publication", None)
 
             def timed(destination, check, paced_check):
-                record = {"started_at": time.monotonic(), "wal_bytes_at_start": self.wal_bytes()}
+                record = {"started_at": time.monotonic(), "wal_bytes_at_start": self.wal_bytes(),
+                          "log_at_start": wal_log(self.store_path)}
                 if publication is not None:
                     publication["fills"].append(record)
                 try:
@@ -211,23 +285,20 @@ class CreateProbe:
                     raise
                 finally:
                     record["finished_at"], record["wal_bytes_at_end"] = time.monotonic(), self.wal_bytes()
+                    record["log_at_end"] = wal_log(self.store_path)
             return timed
         return timed_fill_for
 
-    def timed_hold(self, record_timing):
-        def timed(coordinator, timing):
-            if coordinator.lock_path == self.boundary.lock_path:
-                # The store thread runs a request's work in the caller's context, so this names the request
-                # on any thread. The create's step identity extends the call's own.
-                request = writer_lease.active_mutation_request_id()
-                with self.lock:
-                    self.holds.append({
-                        "released_at": time.monotonic(), "ms": timing["hold_ms"], "operation": timing["operation"],
-                        "holder_kind": timing["holder_kind"], "thread": threading.current_thread().name,
-                        "this_create": request is not None and any(map(request.startswith, self.request_ids)),
-                    })
-            return record_timing(coordinator, timing)
-        return timed
+    def hold(self, timing):
+        # The store thread runs a request's work in the caller's context, so this names the request
+        # on any thread. The create's step identity extends the call's own.
+        request = writer_lease.active_mutation_request_id()
+        with self.lock:
+            self.holds.append({
+                "released_at": time.monotonic(), "ms": timing["hold_ms"], "operation": timing["operation"],
+                "holder_kind": timing["holder_kind"], "thread": threading.current_thread().name,
+                "this_create": request is not None and any(map(request.startswith, self.request_ids)),
+            })
 
     def wal_bytes(self):
         try:
@@ -236,10 +307,11 @@ class CreateProbe:
             return None
 
     def sample(self, stop):
-        """Sample the log's size and the frames that a snapshot kept the store thread from copying."""
+        """Sample the log's size and header and the frames that a snapshot kept the store thread from copying."""
         while not stop.wait(SAMPLE_SECONDS):
+            reading = (time.monotonic(), self.wal_bytes(), self.cell.server._wal_pending, wal_log(self.store_path))
             with self.lock:
-                self.wal.append((time.monotonic(), self.wal_bytes(), self.cell.server._wal_pending))
+                self.wal.append(reading)
 
     def store_rows(self, sql, *parameters):
         with closing(connection.open_reader(connection.store_path(self.cell.root))) as reader:
@@ -283,23 +355,31 @@ class CreateProbe:
             "SELECT COUNT(*) FROM items WHERE collection_id = ?", self.collection_id)[0][0]
 
     def copy_summary(self, fill, saves):
-        """One snapshot copy: its lifetime, the log's growth meanwhile and the saves that committed inside it."""
+        """One snapshot copy: its lifetime, the log's growth meanwhile and the saves that committed inside it.
+
+        The log's growth is the frames written during the copy (``frames_written``): the rate that the disk budget
+        multiplies by a snapshot's lifetime. The log file's bytes show the disk that it took meanwhile.
+        """
         start, end = fill["started_at"], fill.get("finished_at")
         if end is None:
             return {"status": "still_running"}
         with self.lock:
             samples = [sample for sample in self.wal if start <= sample[0] <= end]
-        sizes = [size for _, size, _ in samples if size is not None] + [
-            size for size in (fill["wal_bytes_at_start"], fill["wal_bytes_at_end"]) if size is not None]
-        growth = (max(sizes) - fill["wal_bytes_at_start"]
-                  if sizes and fill["wal_bytes_at_start"] is not None else None)
+        logs = [fill["log_at_start"], *(log for *_, log in samples), fill["log_at_end"]]
+        frames = frames_written(logs)
+        written = None if frames is None else frames * next(log[1] for log in logs if log is not None)
+        # A log file that does not exist takes no disk.
+        sizes = [size or 0 for size in (fill["wal_bytes_at_start"], *(sample[1] for sample in samples),
+                                        fill["wal_bytes_at_end"])]
+        seconds = end - start
         return {
-            "snapshot_seconds": end - start, "stopped_by": fill.get("stopped_by"),
-            "wal_bytes_at_start": fill["wal_bytes_at_start"], "wal_bytes_peak": max(sizes, default=None),
-            "wal_growth_bytes": growth,
-            "wal_growth_bytes_per_second": growth / (end - start) if growth is not None and end > start else None,
+            "snapshot_seconds": seconds, "stopped_by": fill.get("stopped_by"),
+            "wal_frames_written": frames, "wal_written_bytes": written,
+            "wal_written_bytes_per_second": written / seconds if written is not None and seconds > 0 else None,
+            "wal_file_bytes_at_start": sizes[0], "wal_file_bytes_peak": max(sizes),
+            "wal_file_growth_bytes": max(sizes) - sizes[0],
             # Sampled every SAMPLE_SECONDS, so a copy shorter than that may show none.
-            "wal_frames_held_peak": max((frames for _, _, frames in samples), default=None),
+            "wal_frames_held_peak": max((sample[2] for sample in samples), default=None),
             "saves_started_and_committed_inside": sum(
                 save["outcome"] == "committed" and start <= save["started_at"] and save["finished_at"] <= end
                 for save in saves),
@@ -705,5 +785,6 @@ def test_records_contention_drill(service, monkeypatch, tmp_path):  # noqa: F811
             report["cells"].append(cell.summary())
         report_path.write_text(json.dumps(report, indent=2, default=str))
     assert report["cells"], "the drill measured nothing"
-    # Publishing the final large replica is cleanup. A larger mutation allowance would also change the timed job.
-    service.stop(deadline=time.monotonic() + 120)
+    # The stop publishes the final large replica. A larger mutation allowance would also change the timed job.
+    report["stop"] = timed_stop(service, have, deadline_seconds=120)
+    report_path.write_text(json.dumps(report, indent=2, default=str))

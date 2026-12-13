@@ -23,6 +23,8 @@
 # none. A dispatch on main records the "after" of S1 and the "before" of the later stages of
 # openspec/changes/serve-records-reads-from-the-last-commit (task 1.6). A dispatch on a branch also runs this
 # branch's drill module on the merge base with main, on the same runner, and uploads that report as the "before".
+# A dispatch that names `records_base`, on main too, runs that "before" on the named ref instead, such as the
+# released package's tag.
 name: Store load drill
 
 on:
@@ -40,6 +42,12 @@ on:
         description: Samples per cell. A dispatch with fewer than the store-load bars' min_samples is refused.
         type: number
         default: 3
+      records_base:
+        description: >-
+          The ref that the Records drill's "before" runs on, such as a release tag. Empty means the merge base with
+          main, and a dispatch on main then runs no "before".
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -198,18 +206,20 @@ jobs:
         run: >-
           uv run --frozen --python 3.13 python -m pytest tests/test_records_contention_drill.py
           -p no:randomly -q -rP --timeout 6600
-      - name: Add a worktree of the merge base with main
-        # Also after a failed branch run, so the base still measures; never after a cancel.
-        if: ${{ !cancelled() && github.ref != 'refs/heads/main' }}
-        # The base runs this branch's drill module on main's code, so both runs measure each cell the same way.
+      - name: Add a worktree of the "before" ref
+        # Also after a failed run, so the base still measures; never after a cancel.
+        if: ${{ !cancelled() && (github.ref != 'refs/heads/main' || inputs.records_base != '') }}
+        # The base runs this ref's drill module on the base's code, so both runs measure each cell the same way.
+        env:
+          BASE: ${{ inputs.records_base }}
         run: |
-          git worktree add --detach "${{ runner.temp }}/base" "$(git merge-base HEAD origin/main)"
+          git worktree add --detach "${{ runner.temp }}/base" "${BASE:-$(git merge-base HEAD origin/main)}"
           cp tests/test_records_contention_drill.py "${{ runner.temp }}/base/tests/"
-      - name: Run the same cells on the merge base
-        # Also after a failed branch run, so the base still measures; never after a cancel.
-        if: ${{ !cancelled() && github.ref != 'refs/heads/main' }}
+      - name: Run the same cells on the "before" ref
+        # Also after a failed run, so the base still measures; never after a cancel.
+        if: ${{ !cancelled() && (github.ref != 'refs/heads/main' || inputs.records_base != '') }}
         timeout-minutes: 110
-        # Main's code and lockfile with this branch's drill module (copied in the step above).
+        # The base's code and lockfile with this ref's drill module (copied in the step above).
         working-directory: ${{ runner.temp }}/base
         env:
           EVERMATTER_DISABLE_CLIP: "1"
@@ -231,8 +241,8 @@ jobs:
           path: ${{ runner.temp }}/records-contention-drill.json
           if-no-files-found: warn
           retention-days: 7
-      - name: Upload the merge base report
-        if: always() && github.ref != 'refs/heads/main'
+      - name: Upload the "before" report
+        if: always() && (github.ref != 'refs/heads/main' || inputs.records_base != '')
         uses: actions/upload-artifact@v4
         with:
           name: records-contention-drill-base

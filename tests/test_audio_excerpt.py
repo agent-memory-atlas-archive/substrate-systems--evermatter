@@ -288,6 +288,36 @@ def test_a_link_whose_issuer_lost_access_is_refused(vault, monkeypatch, tmp_path
 
 
 @codecs
+def test_a_link_whose_issuer_lost_access_starts_no_restore_of_an_evicted_recording(vault, selected_store, monkeypatch,
+                                                                                  tmp_path) -> None:
+    """Defect: a link whose holder lost access still setting a restore of the evicted original going."""
+    import threading
+
+    from test_governance_egress import _external, _reset_governance_caches, write_rule, write_scope
+    from test_media_store import _offload
+
+    from evermatter import media_store
+
+    client = _served(vault, monkeypatch)
+    path = _upload(client, tmp_path)
+    write_scope(vault, paths=path.removeprefix("Knowledge Base/"))
+    write_rule(vault, ceiling=6)
+    _reset_governance_caches()
+    with request_scope(_external()):
+        url = commands.op_read_media(vault, media="audio", path=path).structured_content["excerpt"]["url"]
+    with request_scope(owner_principal(surface="mcp")):
+        _offload(vault, vault / path)
+        assert media_store.evict(vault, vault / path)
+    write_rule(vault, ceiling=5)
+    _reset_governance_caches()
+
+    fetched = client.get(url)
+
+    assert fetched.status_code == 404 and fetched.json()["code"] == "ORIGINAL_UNAVAILABLE"
+    assert not [thread for thread in threading.enumerate() if thread.name == "media-background-restore"]
+
+
+@codecs
 def test_a_fetch_while_the_download_slots_are_taken_answers_excerpt_busy_at_once(vault, monkeypatch, tmp_path) -> None:
     """Defect: a second fetch waiting on a slot until its request dies, or answering that the original is gone."""
     client = _served(vault, monkeypatch)
@@ -333,3 +363,31 @@ def test_a_fetch_of_an_evicted_original_answers_restoring_and_restores_it(vault,
         thread.join(30)
     restored = client.get(url)
     assert restored.status_code == 200 and restored.headers["content-type"] == "audio/flac"
+
+
+@codecs
+def test_a_fetch_with_no_room_to_restore_answers_space_busy_not_a_server_error(vault, selected_store, monkeypatch,
+                                                                              tmp_path) -> None:
+    """Defect: a link opened while the disk has no room to restore its evicted recording failing with an internal
+    server error, so the person cannot tell that waiting helps."""
+    import shutil
+
+    from test_media_store import _configure, _offload, _volume
+
+    from evermatter import media_store
+
+    client = _served(vault, monkeypatch)
+    path = _upload(client, tmp_path)
+    url = _read(vault, path, start_sec=0.0, end_sec=2.0)["excerpt"]["url"]
+    _offload(vault, vault / path)
+    assert media_store.evict(vault, vault / path)
+    gib = 1 << 30
+    _configure(selected_store, vault, upload_floor_bytes=8 * gib, small_save_floor_bytes=2 * gib, small_save_bytes=0)
+    monkeypatch.setattr(shutil, "disk_usage", _volume(1 << 42, (1 << 42) - 4 * gib))
+
+    fetched = client.get(url)
+
+    assert fetched.status_code == 503, fetched.text
+    assert fetched.json()["code"] == "MEDIA_SPACE_BUSY"
+    # Nothing here can be evicted, so waiting cannot help and the answer asks for no retry.
+    assert "retry-after" not in fetched.headers

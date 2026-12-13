@@ -61,7 +61,7 @@ video hit names the time of the matching frame. To see it, call
 `inspect_memory(operation="media.video", arguments={"path": "<video>", "start_sec": 0, "end_sec": 30})`
 around that time, after one overview call, or pass `"at_sec"` for the one frame on screen then. A recording
 hit names the matched moment in `transcript_match_at`; `media.audio` measures the seconds around it and returns
-a link that plays them. To see an image, use `media.image`. To give the person the original, see
+a link that downloads them as a file the person can play. To see an image, use `media.image`. To give the person the original, see
 [tools](tools.md#recover-a-stored-original).
 
 ## Read what the packet leaves open

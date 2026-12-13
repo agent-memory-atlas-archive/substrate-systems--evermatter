@@ -12217,12 +12217,16 @@ def _audio_result(vault_root: Path, path: str, *, start_sec: float | None,
     if read.cut_by_cap:
         outcome += f" The range was cut to its first {audio_read.cap_seconds()} s; read on from {end:g} s for more."
     try:
+        if track.channels is not None and track.channels > audio_read.FLAC_MAX_CHANNELS:
+            raise ValueError(f"EXCERPT_UNAVAILABLE: the recording has {track.channels} channels and a lossless excerpt "
+                             f"holds at most {audio_read.FLAC_MAX_CHANNELS}")
         # The grant covers the effective range only, never more than the cap, whatever the rounding above.
         link = artifact_recovery.prepare_excerpt(vault_root, read.path,
                                                  (start, min(end, start + audio_read.cap_seconds())))
         excerpt = {"status": "available", **link,
-                   "note": "Give this link to the person to play the range. It expires; read again for a fresh one."}
-        outcome += " The excerpt link plays this range."
+                   "note": "Give this link to the person: it downloads the range as a lossless file they can play. "
+                           "It expires; read again for a fresh one."}
+        outcome += " The excerpt link downloads this range as a file the person can play."
     except ValueError as refused:  # Includes RecoveryUnavailable, with the reason download_files gives.
         excerpt = {"status": "unavailable", "reason": str(refused)}
         outcome += " No excerpt link can be made here; the reason is in `excerpt`."

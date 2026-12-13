@@ -81,6 +81,7 @@ class RecoveryBusy(RecoveryUnavailable):
 # same words for the same cause.
 NO_SIGNING_REASON = "ORIGINAL_RECOVERY_UNAVAILABLE: private signing authority is unavailable"
 NO_HTTPS_REASON = "ORIGINAL_RECOVERY_UNAVAILABLE: configure HTTPS for originals above the native response budget"
+NO_DOWNLOAD_REASON = "ORIGINAL_RECOVERY_UNAVAILABLE: this caller may measure the recording but not download it"
 
 
 class _CapabilityRedaction(logging.Filter):
@@ -604,6 +605,10 @@ def prepare_excerpt(root: Path, selected: str, time_range: tuple[float, float]) 
         path, metadata = _resolve(root, selected)
     except (reserved_paths.ReservedPathLeafError, vault.VaultPathError, OSError, UnicodeError) as error:
         raise RecoveryUnavailable from error
+    # The fetch releases the range only to a caller who may download the original: say so now, not with a dead link.
+    with request_scope(who):
+        if not egress.release_allows_download(root, path, principal=who):
+            raise ValueError(NO_DOWNLOAD_REASON)
     descriptor = _recorded_descriptor(path, metadata)
     start, end = time_range
     token, expires = upload_tokens.mint_artifact(

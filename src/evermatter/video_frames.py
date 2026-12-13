@@ -162,8 +162,11 @@ def _check_arguments(max_frames: int | None, start_sec: float | None, end_sec: f
 
 
 def _call(path: str, **arguments) -> str:
+    from . import capabilities
+
     shown = {"media": "video", "path": path, **{key: value for key, value in arguments.items() if value is not None}}
-    return "read_media(" + ", ".join(f"{key}={value!r}" for key, value in shown.items()) + ")"
+    # Spelled for the surface serving this call: a public surface lists no `read_media` tool.
+    return capabilities.active_call_text("read_media", shown)
 
 
 def _deadline() -> float:
@@ -406,8 +409,8 @@ def sample_stream(
 
 
 def _first_frames_count() -> int:
-    """The unknown-duration read's frame count, as `embeddings._sample_video_keyframes` sets its fallback."""
-    return max(embeddings.MIN_VIDEO_KEYFRAMES, min(embeddings.CLIP_VIDEO_FRAMES, embeddings._max_video_keyframes()))
+    """The unknown-duration read's frame count: the same fallback as `embeddings._sample_video_keyframes`."""
+    return embeddings.fallback_frame_count(embeddings._max_video_keyframes())
 
 
 def _window_stopped(read: frame_decode.WindowRead, rel_path: str) -> VideoFramesError:

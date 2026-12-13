@@ -173,6 +173,19 @@ def _missing(error: ImportError, purpose: str) -> str:
     return f"the {package} package is not installed, so the server cannot {purpose}; install the media extra"
 
 
+# Decoded samples are float32 per channel: the time cap alone leaves memory to the channel count and sample rate.
+_DECODE_MAX_BYTES = 512 * 1024 * 1024
+
+
+def _require_decode_room(track, start_sec: float, end_sec: float) -> None:
+    """Refuse a range whose decoded samples would not fit in memory, naming the longest range that would."""
+    per_second = (track.channels or 1) * (track.sample_rate or 0) * 4
+    if per_second and per_second * (end_sec - start_sec) > _DECODE_MAX_BYTES:
+        fits = _DECODE_MAX_BYTES // per_second
+        raise AudioReadError("BAD_RANGE", f"this recording has {track.channels} channels at {track.sample_rate} Hz; "
+                                          f"read at most {fits} s of it at once")
+
+
 def decode_range(source: BinaryIO, start_sec: float, end_sec: float, *, deadline: float | None = None,
                  path: str = "") -> DecodedRange:
     """The first audio track's samples from `start_sec` to `end_sec`, cut at the track's end, trimmed at the sample.
@@ -195,6 +208,7 @@ def decode_range(source: BinaryIO, start_sec: float, end_sec: float, *, deadline
             stream = container.streams.audio[0]
             origin = media_clock.origin(container, stream)
             track = _track(container, stream, origin)
+            _require_decode_room(track, start_sec, end_sec)
             if track.duration_sec is not None and start_sec >= track.duration_sec:
                 raise AudioReadError(
                     "BAD_RANGE", f"start_sec {start_sec:g} is at or past the end of the recording "
@@ -215,6 +229,8 @@ def decode_range(source: BinaryIO, start_sec: float, end_sec: float, *, deadline
 # FLAC encodes 32-bit input at 24 bits; float32 decoded samples carry 24 bits of precision, so none is lost.
 _FLAC_FULL_SCALE = 2**31
 _FLAC_FRAME_SAMPLES = 4096
+# The FLAC format's own channel limit: an excerpt of a recording with more channels cannot be encoded.
+FLAC_MAX_CHANNELS = 8
 
 
 def encode_flac(decoded: DecodedRange, *, deadline: float | None = None) -> bytes:

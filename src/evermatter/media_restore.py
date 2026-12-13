@@ -103,6 +103,7 @@ class _Restore:
 
     def _restore(self) -> None:
         deadline = time.monotonic() + mode.int_setting(RESTORE_WAIT_SETTING, DEFAULT_RESTORE_WAIT_SECONDS)
+        waits = 0
         while True:
             self.restored = 0
             self.first_byte = None
@@ -117,7 +118,9 @@ class _Restore:
                         "the hydration slots stayed busy for the whole restore wait; retry the read to restore again",
                     ) from None
                 self.waiting = True
-                time.sleep(min(SLOT_RETRY_SECONDS, left))
+                # Back off while the slots stay busy: every try writes the media ledger, and many restores may wait.
+                time.sleep(min(SLOT_RETRY_SECONDS * 2 ** min(waits, 4), left))
+                waits += 1
                 continue
             except media_store.HydrationSpaceRefused as error:
                 # The space refusal itself, with its figures, not the busy code that inline callers retry on.
@@ -199,10 +202,12 @@ def retry_answer(restoring: MediaRestoring, *, what: str, arguments: dict):
     `what` names the media in the outcome ("video", "recording"); `arguments` are the read's own, and those that are
     None are left out of the call to repeat.
     """
+    from . import capabilities
     from .cli_ops import OpError
 
     arguments = {key: value for key, value in arguments.items() if value is not None}
-    retry = "read_media(" + ", ".join(f"{key}={value!r}" for key, value in arguments.items()) + ")"
+    # Spelled for the surface serving this call: a public surface lists no `read_media` tool.
+    retry = capabilities.active_call_text("read_media", arguments)
     estimate = restoring.estimate_seconds
     when = ("how long it takes is not known yet" if estimate is None
             else f"it should be ready in about {estimate} seconds, judged from {restoring.estimate_basis}")
@@ -210,7 +215,7 @@ def retry_answer(restoring: MediaRestoring, *, what: str, arguments: dict):
         RESTORING_CODE,
         f"The {what} is being restored to this computer from its media store; {when}.",
         f"Retry {retry} later.",
-        details={"retry": {"tool": "read_media", "arguments": arguments},
+        details={"retry": capabilities.active_call_route("read_media", arguments),
                  "remaining_bytes": restoring.remaining_bytes,
                  "estimated_seconds": "unknown" if estimate is None else estimate,
                  "estimate_basis": restoring.estimate_basis or "unknown"},

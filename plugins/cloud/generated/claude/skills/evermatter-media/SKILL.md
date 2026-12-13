@@ -2,7 +2,7 @@
 name: evermatter-media
 description: 'Find, view, cite and keep media in Evermatter: PDFs, images, audio and video, with their transcripts, pages and frames. Use when the user asks about a recording, photo, scan or video, wants to look inside one, or shares media to keep.'
 metadata:
-  skill_contract: 8bfb20596b3e95a3f37ca3b26294fffc54ec3b491ebaf9363fb9c5ebfd567c41
+  skill_contract: ce809ab45ab3ee950203f1c868545dc5e1141693ac11e2cb47a9a0d31efa1f69
   version: "0.2.0"
 ---
 
@@ -43,7 +43,7 @@ For the frame on screen at one moment, call `media.video` with `"at_sec": <secon
 `inspect_memory(operation="media.audio", arguments={"path": ..., "start_sec": ..., "end_sec": ...})` reads at most a capped stretch and returns a spectrogram, peak and RMS levels and one-third-octave band energies. `effective` gives the seconds it actually read. A search hit on a recording names its matched moment in `transcript_match_at`; read the seconds around it. You cannot hear the audio: report what the numbers show, never what it sounds like. The measurement can show where energy sits and where it stops. It cannot settle what a lossy file lost near its band edge, or whether a lossless file was lossy at an earlier stage: repeat the reply's `lossy_note` when it matters.
 
 ## The excerpt link
-An audio read's `excerpt` holds a link that plays the range it read, as a lossless file. Pass the link to the person as it is; never fetch it, inline it or paste its bytes. It expires, so read again for a fresh one. When `excerpt` says the link is unavailable, give its `reason` and keep the measurement.
+An audio read's `excerpt` holds a link that downloads the range it read as a lossless file, which the person can play. Pass the link to the person as it is; never fetch it, inline it or paste its bytes. It expires, so read again for a fresh one. When `excerpt` says the link is unavailable, give its `reason` and keep the measurement.
 
 ## When an original is restoring
 An original that was moved to storage answers `MEDIA_RESTORING` while it comes back. The reply gives an estimate when it has one. Retry the same read after that time; the restore keeps running between calls. Never download or upload the file again to get around it.

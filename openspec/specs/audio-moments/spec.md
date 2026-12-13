@@ -2,7 +2,7 @@
 
 ## Purpose
 
-An agent reads a bounded range of a recording's audio as measurements it can report, and hands the person a link that plays that range, on a person's own service as on Cloud.
+An agent reads a bounded range of a recording's audio as measurements it can report, and hands the person a link that downloads that range as a lossless file, on a person's own service; a Cloud cell withholds the audio read.
 
 ## Requirements
 

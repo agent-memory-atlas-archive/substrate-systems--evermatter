@@ -125,7 +125,7 @@ def test_an_evicted_video_answers_restoring_at_once_and_starts_one_restore_for_r
     assert _code(again) == _code(third) == media_restore.RESTORING_CODE and again_seconds <= 2.0
     answer = first.as_public_dict()
     rel = path.relative_to(vault).as_posix()
-    assert answer["retry"] == {"tool": "read_media", "arguments": {"media": "video", "path": rel}}
+    assert answer["retry"] == {"tool": "read_media", "args": {"media": "video", "path": rel}}
     assert f"read_media(media='video', path='{rel}')" in answer["remediation"]
     assert len(reads) == 1
     assert isinstance(frames, video_frames.FramesResult) and frames.frames
@@ -512,7 +512,7 @@ def test_an_evicted_recording_answers_restoring_to_the_audio_read(vault: Path, s
 
     assert first.value.code == again.value.code == media_restore.RESTORING_CODE and seconds <= 2.0
     answer = first.value.as_public_dict()
-    assert answer["retry"] == {"tool": "read_media", "arguments": {
+    assert answer["retry"] == {"tool": "read_media", "args": {
         "media": "audio", "path": rel, "start_sec": 600.0, "end_sec": 630.0}}
     assert answer["message"].startswith("The recording is being restored")
     assert "read_media(media='audio', path=" in answer["remediation"] and "start_sec=600.0" in answer["remediation"]
@@ -536,3 +536,20 @@ def test_a_running_restore_estimates_from_its_own_rate_and_says_so(vault: Path, 
     assert (running.remaining_bytes, running.estimate_seconds, running.estimate_basis) == (8_000, 16, "this restore")
     assert media_restore.retry_answer(running, what="video", arguments={"media": "video"}).as_public_dict()[
         "estimate_basis"] == "this restore"
+
+
+def test_the_restoring_answer_names_the_call_the_serving_surface_lists() -> None:
+    """Catches a retry that names `read_media` on a public surface, which lists no tool of that name."""
+    from evermatter import capabilities
+
+    public = capabilities.ActiveSurfaceDescriptor(
+        surface="mcp", profile="product", tier2_enabled=True, product_commands=(), tool_shape="public"
+    )
+    with capabilities.active_surface(public):
+        answer = media_restore.retry_answer(media_restore.MediaRestoring(10, None), what="recording",
+                                            arguments={"media": "audio", "path": "Archive/a.flac", "start_sec": 3.0})
+
+    public_answer = answer.as_public_dict()
+    assert "inspect_memory(operation='media.audio'" in public_answer["remediation"]
+    assert public_answer["retry"] == {"tool": "inspect_memory", "args": {
+        "operation": "media.audio", "arguments": {"path": "Archive/a.flac", "start_sec": 3.0}}}

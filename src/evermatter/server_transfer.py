@@ -1234,16 +1234,23 @@ def _encode_excerpt(held: reserved_paths.GenericFileCopy, start: float, end: flo
 async def _send_excerpt(vault_root: Path, capability: str, found: tuple, scope, receive, send) -> None:
     """Serve a ranged claim: hold the original, verify it, decode the range and send it as FLAC (D6).
 
-    Nothing is filed in the vault. A restoring original and a busy download slot each answer 503 with their own code
-    and a `Retry-After`, never `ORIGINAL_UNAVAILABLE`.
+    Nothing is filed in the vault. A restoring original, a busy download slot and a disk without room to restore each
+    answer 503 with their own code, never `ORIGINAL_UNAVAILABLE`; each sends a `Retry-After` where waiting can help.
     """
-    from . import audio_read, media_restore
+    from . import audio_read, disk_report, media_restore
+    from .cli_ops import OpError
 
     descriptor, who, _, (start, end) = found
 
     def frames(copy: reserved_paths.GenericFileCopy) -> bool:
         # The audio read's own gate: audio, like frames, is a direct representation of the original.
         return egress.release_allows_frames(vault_root, copy.relative_path, principal=who, artifact_copy=copy)
+
+    def possible() -> bool:
+        # Before any restore starts: a holder who lost release must not set a restore of the original going.
+        with principal_module.request_scope(who):
+            return (egress.release_allows_download(vault_root, descriptor["path"], principal=who)
+                    and egress.release_allows_frames(vault_root, descriptor["path"], principal=who))
 
     def refusal(status: int, body: dict, retry_after: int | None = None) -> JSONResponse:
         headers = dict(_RECOVERY_HEADERS)
@@ -1256,7 +1263,7 @@ async def _send_excerpt(vault_root: Path, capability: str, found: tuple, scope, 
             raise artifact_recovery.RecoveryUnavailable
         deadline = artifact_recovery.request_deadline()
         async with artifact_recovery.staged(
-            vault_root, descriptor["path"], who, expected=descriptor, additional_release=frames,
+            vault_root, descriptor["path"], who, expected=descriptor, preflight=possible, additional_release=frames,
             restore=media_store.RESTORE_BACKGROUND,
         ) as (held, _, proofs):
             body = await run_in_threadpool(_encode_excerpt, held, start, end, deadline)
@@ -1282,6 +1289,15 @@ async def _send_excerpt(vault_root: Path, capability: str, found: tuple, scope, 
         response = refusal(404, {"code": "ORIGINAL_UNAVAILABLE", "reason": "original recovery is unavailable"})
     except audio_read.AudioReadError as error:
         response = refusal(503 if error.code == "AUDIO_TIMEOUT" else 422, {"code": error.code, "reason": error.reason})
+    except disk_report.SpaceRefusal as error:
+        # No room to restore the original. Retry-After only where eviction can free the room: else the reason
+        # says what the person must free, and a retry would not help.
+        answer = error.as_public_dict()
+        response = refusal(503, {"code": answer["code"], "reason": answer["message"]},
+                           retry_after=_RESTORING_RETRY_SECONDS if answer.get("waiting_can_help") else None)
+    except OpError as error:
+        # Any other refusal with a code is an answer for the person, never a server error.
+        response = refusal(422, {"code": error.code, "reason": error.message})
     else:
         name = artifact_recovery.excerpt_file_name(descriptor["file_name"], start, end)
         response = Response(body, media_type="audio/flac", headers={

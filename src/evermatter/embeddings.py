@@ -641,13 +641,14 @@ def _stream_seconds(stream, pts: int | None) -> float | None:
     return None if pts is None else float((pts - (stream.start_time or 0)) * stream.time_base)
 
 
-def _keyframe_at(container, stream, seconds: float, *, exact: bool = True):
+def _keyframe_at(container, stream, seconds: float, *, exact: bool):
     """The last keyframe at or before `seconds` on the stream's clock, or a trimmed clip's first shown frame.
 
     A seek can land on a neighbour of that keyframe: after it in a transport stream, which has no
-    index, and before it in a trimmed clip with reordered frames. The read then finds it among the
-    packets. With `exact` off an early landing is enough: the uniform sampler names the frame it
-    got, so it needs no walk through the rest of a long keyframe interval.
+    index, and before it in a trimmed clip with reordered frames. `exact` is for a keyframe's own
+    time: a read that misses it then finds it among the packets. A time between keyframes always
+    misses, and the walk would read the rest of a keyframe interval, so such a caller turns it off
+    and takes an early landing.
     """
     limit = seconds + _KEYFRAME_TIME_SLACK_SECS
 
@@ -678,8 +679,15 @@ def _keyframe_at(container, stream, seconds: float, *, exact: bool = True):
         # A trimmed clip's first keyframe lies before the cut and never shows.
         if wanted is None or _stream_seconds(stream, wanted.pts) < 0:
             return shown
-        stream.codec_context.flush_buffers()
-        return (wanted.decode() or stream.codec_context.decode(None))[0]
+        # Decode onward from it, not it alone: an interlaced frame can span two packets.
+        seek(back)
+        started = False
+        for packet in container.demux(stream):
+            started = started or packet.pts == wanted.pts
+            for frame in packet.decode() if started else ():
+                if frame.pts == wanted.pts:
+                    return frame
+        return shown
     raise ValueError(f"no frame at or before {seconds:g} s")
 
 
@@ -940,13 +948,14 @@ def _iter_iframe_metrics(path: Path) -> list[tuple[float, int, np.ndarray]]:
 
 def _decode_frames_at(
     path: Path | BinaryIO, ts_list: list[float], *, max_edge: int | None = None,
-    hashes: list[int | None] | None = None,
+    hashes: list[int | None] | None = None, exact: bool = False,
 ) -> list[object]:
     """Pass 2 of scene detection: seek+decode ONE full-res frame per timestamp.
 
     Reads through `_keyframe_at`, as `_sample_video_keyframes` does. Returns one entry per
     requested timestamp; a failed seek/decode yields None at that position.
-    When requested, keep original hashes beside resized images.
+    When requested, keep original hashes beside resized images. Pass `exact=True` when
+    each time is a keyframe's own (`_keyframe_at`).
     """
     try:
         import av
@@ -963,7 +972,7 @@ def _decode_frames_at(
         stream.thread_type = "AUTO"
         for t in ts_list:
             try:
-                image = _keyframe_at(container, stream, t).to_image()
+                image = _keyframe_at(container, stream, t, exact=exact).to_image()
                 images.append(_retain_video_candidate(image, max_edge, hashes))
             except Exception:  # noqa: BLE001 — best-effort; a bad seek skips one frame
                 images.append(None)
@@ -999,7 +1008,7 @@ def sample_video_scenes(path: Path) -> list[tuple[Scene, object]]:
         candidates = []
     if len(candidates) >= MIN_VIDEO_KEYFRAMES:
         scenes = detect_scenes(candidates)
-        images = _decode_frames_at(path, [s.rep_ts for s in scenes])
+        images = _decode_frames_at(path, [s.rep_ts for s in scenes], exact=True)
         pairs = [(s, img) for s, img in zip(scenes, images, strict=True) if img is not None]
         if pairs:
             return pairs

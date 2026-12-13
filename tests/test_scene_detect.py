@@ -222,7 +222,7 @@ def test_gate_on_embed_video_frames_returns_scene_vectors(
     series = [(float(t), 0 if t < 30 else _bits(20), FLAT) for t in range(0, 60, 2)]
     monkeypatch.setattr(embeddings, "_iter_iframe_metrics", lambda p: series)
     monkeypatch.setattr(
-        embeddings, "_decode_frames_at", lambda p, ts: [_FakeImg(_GRAY) for _ in ts]
+        embeddings, "_decode_frames_at", lambda p, ts, **_: [_FakeImg(_GRAY) for _ in ts]
     )
     monkeypatch.setattr(embeddings, "get_clip_model", lambda: _FakeClip())
     out = embeddings.embed_video_frames(Path("v.mp4"))
@@ -302,7 +302,7 @@ def test_frames_show_the_time_they_name(tmp_path: Path, name, codec, options, fi
 
     stored = [frame_timestamp_ms(ts) / 1000 for ts in shown]  # a frame file names whole milliseconds
     for times in (list(shown), stored):
-        shades = [shade_of(image) for image in embeddings._decode_frames_at(path, times)]
+        shades = [shade_of(image) for image in embeddings._decode_frames_at(path, times, exact=True)]
         assert shades == pytest.approx(list(shown.values()), abs=3)
 
     assert [ts for ts, _, _ in embeddings._iter_iframe_metrics(path)][0] == 0.0
@@ -345,7 +345,7 @@ def test_a_clip_trimmed_without_re_encoding_shows_the_right_frames(tmp_path: Pat
 
     times = [0.0] + [ts for ts, _, _ in embeddings._iter_iframe_metrics(trimmed)]
     assert times == pytest.approx([0, 2, 7, 12, 17], abs=0.01)
-    assert shades(embeddings._decode_frames_at(trimmed, times)) == pytest.approx([10, 50, 90, 130, 170], abs=4)
+    assert shades(embeddings._decode_frames_at(trimmed, times, exact=True)) == pytest.approx([10, 50, 90, 130, 170], abs=4)
 
 
 def test_samples_that_share_a_keyframe_yield_one_frame(tmp_path: Path) -> None:

@@ -572,11 +572,18 @@ def _release_staged(
             ))
         waiting = write_intake_pins.Waiting(
             artifact.reference, artifact.path, artifact.size, artifact.sha256,
-            artifact.content_type, artifact.filename, release, artifact.upload_status,
+            artifact.content_type, artifact.filename, release, artifact.upload_status, _hold_of(artifact),
         )
         if not stored and artifact.reference and write_intake_pins.defer(waiting):
             continue
         release()
+
+
+def _hold_of(artifact: StagedArtifact) -> str | None:
+    """The binding of the hold that an artifact was claimed from, if it was claimed from one."""
+    record = artifact.held.record if artifact.held is not None else None
+    binding = record.get("binding") if isinstance(record, Mapping) else None
+    return binding if isinstance(binding, str) else None
 
 
 def _release_one(vault_root: Path, artifact: StagedArtifact, receipt: dict[str, object] | None) -> None:
@@ -1000,14 +1007,15 @@ def store_busy_refusal(error: OpError, *, several: bool = True) -> OpError:
 
 
 @contextmanager
-def batch_refusal(files: object) -> Iterator[None]:
+def batch_refusal(files: object, adoption: object = None) -> Iterator[None]:
     """Answer a refusal of a capture batch the way its command does, for `capture_source` and `preserve_artifacts`.
 
     A store-busy refusal gets its resend answer (`store_busy_refusal`). Several files commit one by one, so one
     that fails after a commit leaves which of them it stored unconfirmed (`writer_lease.parts_unconfirmed`). That
     wrap stays outside the capture's own refusal, which the intake seam reads as its cause to keep the other files.
+    An adoption call sends the whole list but stores only the file it selects, so its list is never several parts.
     """
-    several = isinstance(files, list) and len(files) > 1
+    several = isinstance(files, list) and len(files) > 1 and adoption is None
     with parts_unconfirmed() if several else nullcontext():
         try:
             yield

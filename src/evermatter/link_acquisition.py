@@ -1274,7 +1274,7 @@ class _Job:
     def _capture(self, principal: Any, arguments: dict[str, Any]) -> dict[str, Any]:
         """File through the normal write path, as the owner who asked. The job's id is the identity, so a crash repeats it once."""
         from . import schema as schema_module
-        from . import write_intake, writer_lease
+        from . import write_intake, write_intake_kept, writer_lease
 
         if not self.acquirer.running(self.record["id"]) or not _record_open(
                 self.vault_root, self.record["id"], self.acquirer.token(self.record["id"])):
@@ -1284,20 +1284,29 @@ class _Job:
             (self.vault_root, schema_module.load_source_schema(self.vault_root)) if command.needs_schema
             else (self.vault_root,))
         descriptor = write_intake.restore_surface(self.record.get("surface"), command.name)
+        # The reply filter withholds a page that background work rewrites while it looks, and a reply can be lost after
+        # its commit, so a save that landed can name no Source. The same identity replays the stored result: asking
+        # again never saves twice, and nothing a repeat answers takes back that the save landed.
+        landed = False
         for attempt in range(_CAPTURE_REPLIES):
             if attempt:
                 time.sleep(_CAPTURE_REPLY_WAIT_SECONDS)
-            with writer_lease.as_background_work():
-                reply = write_intake.invoke_in_background(
-                    principal, descriptor, command, *injected, idempotency_key=f"link-acquire:{self.record['id']}",
-                    idempotency_principal_scope=principal.audience_id, mutation_request_id=str(uuid.uuid4()),
-                    **arguments)
-            filed = _filed(self.vault_root, reply)
-            # The reply filter withholds a page that background work rewrites while it looks, so a save that landed can
-            # name no Source. The same identity replays the stored result: asking again never saves twice.
-            if filed.get("queued_write") is not None or filed["source"] is not None:
-                break
-        return filed
+            try:
+                with writer_lease.as_background_work():
+                    filed = _filed(self.vault_root, write_intake.invoke_in_background(
+                        principal, descriptor, command, *injected, idempotency_key=f"link-acquire:{self.record['id']}",
+                        idempotency_principal_scope=principal.audience_id, mutation_request_id=str(uuid.uuid4()),
+                        **arguments))
+            except Exception as error:
+                if landed:
+                    break
+                if write_intake_kept.commit_answer(error) is not True:
+                    raise
+                filed = {"source": None}
+            if filed.get("source") is not None or (filed.get("queued_write") is not None and not landed):
+                return filed
+            landed = True
+        return {"source": None}
 
 
 def _staging(vault_root: Path) -> Path:
@@ -1362,6 +1371,8 @@ def _filed(vault_root: Path, reply: Any) -> dict[str, Any]:
     """
     from . import memory_refs, write_intake
 
+    if reply is None:
+        return {"source": None}  # the filter withholds the whole reply when it names a page the caller may not see
     if not isinstance(reply, Mapping):
         raise RuntimeError("the capture reply was not an object")
     queued = reply.get("queued_write")

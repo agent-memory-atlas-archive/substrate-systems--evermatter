@@ -998,8 +998,14 @@ class _Sandbox:
         return reply["send"]["shell"]
 
     def run(self, line: str) -> tuple[int, list[str]]:
-        done = subprocess.run(["sh", "-c", line], capture_output=True, text=True, timeout=120,
-                              env={"PATH": os.environ["PATH"], "TMPDIR": str(self.folder)})
+        try:
+            done = subprocess.run(["sh", "-c", line], capture_output=True, text=True, timeout=120,
+                                  env={"PATH": os.environ["PATH"], "TMPDIR": str(self.folder)})
+        except subprocess.TimeoutExpired as exc:
+            # The sender prints nothing while it polls a commit, so a bare timeout hides where it stopped: GETs that
+            # kept coming mean a commit that never ended, and a count that stopped means a request that never returned.
+            pytest.fail(f"the line ran past {exc.timeout} s; the gateway saw {dict(self.gateway.requests)}; "
+                        f"it printed {exc.stdout!r} {exc.stderr!r}")
         return done.returncode, (done.stdout + done.stderr).splitlines()
 
     def kept(self, line: str) -> Path:

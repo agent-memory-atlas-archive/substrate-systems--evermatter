@@ -20,6 +20,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -76,6 +77,21 @@ def _status(upload_env, name):  # noqa: F811
     vault, who, *_ = upload_env
     with principal.request_scope(who):
         return commands.op_transfer_artifact(vault, operation="status", status=name)
+
+
+def _released_status(upload_env, name):  # noqa: F811
+    """The status once a read releases its saved receipt.
+
+    A read that cannot prove the release within its read budget, as on a loaded host, withholds the receipt and names
+    no page; the record keeps the receipt whole, so a later read releases it. A receipt never released still fails.
+    """
+    for _ in range(100):
+        status = _status(upload_env, name)
+        receipt = status.get("receipt")
+        if status.get("state") != "saved" or not isinstance(receipt, dict) or "page" in receipt:
+            return status
+        time.sleep(0.1)
+    return status
 
 
 def _ticket(reply: dict) -> str:
@@ -578,7 +594,7 @@ def test_a_second_save_of_a_kept_file_answers_already_saved_as_the_kept_page(upl
     assert json.loads(withheld_diagnostics.removeprefix("diagnostics: ")) == {
         "status": later_name, "state": "already_stored",
     }
-    later = _status(upload_env, later_name)
+    later = _released_status(upload_env, later_name)
     assert later["state"] == "saved" and later["receipt"]["page"] == kept_page
     assert later["receipt"]["ref"] == named["ref"]
     status_name = second["diagnostics"]["status"]

@@ -10,7 +10,7 @@ The open tasks of that change mixed both steps, so the change could not archive 
 - Move the gates of public Stage 2 retrieval here: the outcome comparison of unit-level links (was 5.4) and the run of the outcome evaluation before public Stage 2 retrieval ships (the second half of 7.3).
 - Add the steps of D15 step 2 that had no task: the releases of `VAULT_STORE_FIRST_START_V1` and `VAULT_STORE_CLOUD_V1`, the release notes of condition 4, and the lift of `VAULT_STORE_WINDOWS_UNSUPPORTED` after Windows acceptance.
 - Hold the owner's read and save budgets that section 7 of `make-vault-store-canonical` continues after the switch.
-- `make-vault-store-canonical` keeps D15 step 1, its gates and its switch, and archives when they hold.
+- `make-vault-store-canonical` keeps D15 step 1, its gates and its switch. It archives when those gates hold, its task 5.7 closes, and its section 11 has moved to `derive-sensitivity-lineage`.
 
 ## Capabilities
 

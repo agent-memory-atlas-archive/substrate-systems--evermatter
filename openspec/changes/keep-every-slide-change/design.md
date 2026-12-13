@@ -277,4 +277,4 @@ No migration. The defaults keep today's detection, budget and hit fields. Commit
 ## Open Questions
 
 - **For the owner: tuning per client.** This design gives one detection setting per install. Is tuning per client wanted beyond that? "Client" can mean a customer, a vault, a source or a collection. Until the owner answers, the design keeps one value per install.
-- These wait for their own changes: default-on, a higher default ceiling, the linear frame commit, re-detection on exact-v4, scene frames in a Cloud cell, and an index join if the baseline shows a miss.
+- These wait for their own changes: default-on, a higher default ceiling, the linear frame commit, re-detection on exact-v4, scene frames in a Cloud cell (after Cloud image-search acceptance, under the scene-frame non-goal of `add-cloud-multimodal-processing`), and an index join if the baseline shows a miss.

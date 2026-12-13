@@ -442,6 +442,12 @@ def _show(vault_root: Path, session_id: str | None, *, more: str | None = None) 
         reply["hook_cadence"] = cadence
     if isinstance(lineage, dict):
         reply["sensitivity_lineage"] = lineage
+    from . import client_tool_lists
+
+    tool_list = client_tool_lists.status(vault_root)
+    if tool_list["state"] == "older_than_release":
+        # The person can refresh the connector; an agent with the old list cannot see this release's tools.
+        reply["tool_list"] = tool_list
     return reply
 
 

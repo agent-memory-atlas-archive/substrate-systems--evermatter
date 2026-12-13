@@ -1761,9 +1761,15 @@ def test_the_settings_tool_refuses_an_unreadable_config_with_its_own_code_and_no
     named the owner's absolute config path, or on Windows only its drive letter."""
     from evermatter import memory_settings
 
+    from evermatter import prominence_preferences
+
     sql_config.write_text('{"collections": {"sql_queries": false},}')
+    before = prominence_preferences.inspect(world.root)
     with pytest.raises(OpError) as error, request_scope(owner_principal()):
-        memory_settings.op_memory_settings(world.root, change={"link_suggestions": "off"})
+        # A setting kept in the vault comes first, so a late refusal would follow its write.
+        memory_settings.op_memory_settings(world.root, change={"involvement": "light", "link_suggestions": "off"},
+                                           context="coding")
     found = error.value.as_public_dict()
     assert found["code"] == "SETTINGS_CONFIG_UNREADABLE" and str(sql_config) not in json.dumps(found)
     assert "repairs" in found["message"]
+    assert prominence_preferences.inspect(world.root) == before, "the refusal said nothing changed, but it did"

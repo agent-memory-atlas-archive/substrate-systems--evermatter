@@ -1800,7 +1800,8 @@ def _prominence_main(argv: list[str]) -> int:
     try:
         path = prom_mod.write_prominence(args.level)
     except ValueError as e:
-        print(f"prominence: {e}", file=sys.stderr)
+        found = getattr(e, "path", None)  # an unreadable config names its file to the owner at the terminal
+        print(f"prominence: {e}" + (f" ({found})" if found else ""), file=sys.stderr)
         return 2
     canonical = prom_mod.normalize(args.level)
     print(f"Prominence set to '{canonical}'  ({path})")

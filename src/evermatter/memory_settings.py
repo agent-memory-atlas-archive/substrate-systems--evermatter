@@ -452,6 +452,12 @@ def _unreadable_config(error: Exception) -> OpError:
                    "retries the change.", details={"status": "refused", "committed": False})
 
 
+def _require_readable_config(names) -> None:
+    """Refuse before any write, so a refusal that says nothing changed holds for every setting in the call."""
+    if any(name in _ENVELOPE_SETTINGS for name in names) and mode.read_config_if_valid() is None:
+        raise _unreadable_config(mode.UnreadableConfig(mode.config_path()))
+
+
 def _apply_change(vault_root: Path, change: dict[str, Any], context: str | None, why: str | None) -> None:
     """Validate every name, family and value first; only then write anything."""
     from . import envelope, prominence, prominence_preferences, review_state
@@ -495,6 +501,7 @@ def _apply_change(vault_root: Path, change: dict[str, Any], context: str | None,
                 "INVALID_SETTINGS_ARGUMENTS",
                 f"unknown setting {name!r}. Settings are {list(SETTING_NAMES)}.",
             )
+    _require_readable_config(change)
 
     for name, value in change.items():
         if name == "involvement":
@@ -546,6 +553,7 @@ def _apply_reset(vault_root: Path, reset: list[Any], context: str | None, why: s
                 "INVALID_SETTINGS_ARGUMENTS",
                 f"unknown setting {name!r}. Settings are {list(SETTING_NAMES)}.",
             )
+    _require_readable_config(reset)
 
     for name in reset:
         if name == "involvement":

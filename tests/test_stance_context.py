@@ -599,6 +599,20 @@ def test_move_search_miss_and_reduced_surface_keep_a_supported_route():
         assert read_next_action.move({"abstention": {"reason": "ambiguous"}}) is None
 
 
+def test_the_pages_a_turn_names_are_read_before_broader_task_leads():
+    # A reply can carry the named page in the slice beside off-subject task leads; pointing the agent at the task
+    # leads first sends it to the wrong page.
+    named = {"map": {}, "turn_slice": {"state": "ready", "items": [{"title": "Named page", "ref": "named.md"}]},
+             "task_context": {"candidates": [{"title": "Broader lead", "ref": "broad.md"}]}}
+    assert read_next_action.move(named)["state"] == "slice_read"
+    # With no page named, the task leads are only broader matches: the move reads them and keeps the search route.
+    unnamed = {"map": {}, "turn_slice": {"state": "empty", "items": []},
+               "task_context": {"candidates": [{"title": "Broader lead", "ref": "broad.md"}]}}
+    move = read_next_action.move(unnamed)
+    assert move["state"] == "task_then_search"
+    assert "search_memory" in move["say"] and "tool" not in move
+
+
 def test_unattributed_read_stays_unknown_and_recording_does_not_change_heat(stance_vault):
     from evermatter import commands, working_set_heat
     from evermatter.writer_lease import invoke_command

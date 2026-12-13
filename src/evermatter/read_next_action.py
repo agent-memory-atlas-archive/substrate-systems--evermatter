@@ -23,6 +23,8 @@ def templates(activate: str, read: str, search: str) -> dict[str, str]:
         "method_selected": f"A saved skill or collection fits this turn: follow its contract in the returned methods where it fits, within existing authority; a skill's result says how to follow it. Use {read} on its read ref first when the contract is cut.",
         "skill_check": f"The owner's own skills and collections are listed in this recall. If one covers this turn, use {read} on it and follow it within existing authority before answering; a skill's result says how to follow it.",
         "task_read": f"Use {read} to open a read ref from the task context before relying on it. Read its scope and exclusions before applying it within existing authority.",
+        "slice_read": f"Use {read} on the turn slice's leads first: they are the pages this message names. Open a task-context lead only for what they leave out.",
+        "task_then_search": f"No page is named by this message. Use {read} on a task-context lead before relying on it; if none answers, use {search}, which also covers captured Sources.",
         "review_due": "Apply the served stance with its review caveat; its check date has passed, so verify it before relying on it.",
         "slice_empty": f"Map and slice cover compiled material only. Use {search} for captured Sources; an empty slice is not proof of absence.",
         # The text a REST or hook caller sees and the hook's fallback: it holds the hook's continuity itself, and the
@@ -257,9 +259,14 @@ def state(packet: Mapping[str, Any], *, search: bool = False, trigger: str | Non
     if catalogue.get("state") == "ready" and catalogue.get("items"):
         # The catalogue is served once per conversation; on that turn the agent checks it before reading leads.
         return "skill_check"
+    # The slice holds the pages the turn names; task leads are broader matches, so the slice is read first, and an
+    # empty slice keeps its search route even when task leads exist.
+    turn_slice = packet.get("turn_slice") or {}
+    if turn_slice.get("items"):
+        return "slice_read"
     if task.get("candidates") or (task.get("methods") or {}).get("items"):
-        return "task_read"
-    if (packet.get("turn_slice") or {}).get("state") == "empty":
+        return "task_then_search" if turn_slice.get("state") == "empty" else "task_read"
+    if turn_slice.get("state") == "empty":
         return "slice_empty"
     if "map" not in packet and (packet.get("abstention") or {}).get("reason") == "unresolved" and packet.get("related"):
         return "related"
@@ -272,7 +279,7 @@ def move(
     selected = state(packet, search=search, trigger=trigger)
     if selected is None:
         return None
-    command = {activation_result.INDEX_WARMING: "search_memory", "ambiguous": "activate_context", "slice_empty": "search_memory", "related": "read_memory", "task_read": "read_memory", "skill_check": "read_memory", "task_refresh": "activate_context", "refresh_cut": "search_memory"}.get(selected)
+    command = {activation_result.INDEX_WARMING: "search_memory", "ambiguous": "activate_context", "slice_empty": "search_memory", "related": "read_memory", "task_read": "read_memory", "slice_read": "read_memory", "skill_check": "read_memory", "task_refresh": "activate_context", "refresh_cut": "search_memory"}.get(selected)
     if command is not None and not _callable(command):
         return None
     if selected == "media_view":

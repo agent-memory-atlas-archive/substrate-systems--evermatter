@@ -65,5 +65,11 @@ def test_a_note_committed_under_the_view_answers_before_its_derivation_runs(vaul
 
     with principal.request_scope(principal.owner_principal(surface="mcp").with_read_view(VIEW)):
         _resend_create(vault, PENDING)
+        guarded_notes.admit_status_change(vault, {"path": PENDING})
+        guarded_notes.admit_supersede_target(vault, {"path": PENDING})
         with pytest.raises(ValueError, match="^WRITE_REFUSED"):
             _resend_create(vault, OUTSIDE)
+        with pytest.raises(ValueError, match="NOT_FOUND"):
+            guarded_notes.admit_status_change(vault, {"path": OUTSIDE})
+        with pytest.raises(ValueError, match="OLD_NOT_FOUND"):
+            guarded_notes.admit_supersede_target(vault, {"path": OUTSIDE})

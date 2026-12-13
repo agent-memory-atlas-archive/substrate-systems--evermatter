@@ -181,7 +181,7 @@ Every verdict cache and result cache that keys on the caller's ceiling or admiss
 
 ### Requirement: Writes under a view stay inside the view scope
 
-A view SHALL only narrow writes. Under a view, a write SHALL pass two checks. The caller could make it without the view. Its resulting page belongs to the view scope. A write that only the view scope check refuses SHALL refuse with `READ_VIEW_WRITE_OUTSIDE`, decided from the proposed page alone. A write that the caller could not make without the view SHALL keep its existing refusal. A write to an existing page outside the view SHALL refuse with the answer for a target that does not exist.
+A view SHALL only narrow writes: a write under it SHALL be one the caller could make without it, and its resulting page SHALL belong to the view scope. A write that only the view scope check refuses SHALL refuse with `READ_VIEW_WRITE_OUTSIDE`, decided from the proposed page alone. A write that the caller could not make without the view SHALL keep its existing refusal. A write to an existing page outside the view SHALL refuse as a missing target, and a create resend with `WRITE_REFUSED`.
 
 #### Scenario: A create resend whose note lies outside the view
 

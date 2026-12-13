@@ -125,11 +125,7 @@ def require_no_governance_catalog(vault_root: Path) -> None:
             "this vault's governance store has a schema newer than this build reads, so it may hold an "
             f"enrolled governance catalog that store mode cannot admit: start the build that wrote it, or "
             f"keep the pages in files ({ROLLBACK} on a store-mode vault)") from None
-    except (governance_store.GovernanceStoreContended, OpError) as error:
-        # A retryable MUTATION_BUSY from the store's scopes counts as a lock here only, which tolerant
-        # callers must not read as an absent store. The read itself takes no identity domain.
-        if isinstance(error, OpError) and error.code != "MUTATION_BUSY":
-            raise
+    except governance_store.GovernanceStoreContended:
         raise connection.CollectionStoreError(
             GOVERNANCE_BUSY,
             "this vault's governance store stayed locked while Evermatter read its schema, so it cannot tell "

@@ -193,6 +193,7 @@ def test_public_move_of_a_pending_original_meters_its_lineage_rewrite(
     original = "---\ntitle: Survey notes\n---\n\n" + "One survey observation.\n" * 800
     source = "Knowledge Base/Evidence/Tests/Minutes/survey.md"
     destination = "Knowledge Base/Evidence/Tests/Minutes/archived-survey.md"
+    note = "Knowledge Base/Evidence/Tests/Minutes/archived-survey-notes.md"
 
     def rename():
         with library_scope():
@@ -215,10 +216,11 @@ def test_public_move_of_a_pending_original_meters_its_lineage_rewrite(
         assert read.owned_bytes(served, source) == original.encode()
 
         free[0] = floor + 32 * floor
-        assert rename().new_path == destination
+        # Naming the original moves the pair: the original keeps its bytes and its note records the move.
+        assert rename().new_path == note
         moved = read.owned_bytes(served, destination)
-        assert moved != original.encode() and source.encode() in moved
-        assert b"One survey observation." in moved and not read.page_exists(served, source)
+        assert moved == original.encode() and not read.page_exists(served, source)
+        assert b"survey-notes.md" in read.owned_bytes(served, note)
         page_count = writer.connection.execute("PRAGMA page_count").fetchone()[0]
         free[0] = floor + page_count * page_size - database.stat().st_size
         assert projecting.run_pass().deferred[destination] == media_capacity.UPLOAD_SPACE_BUSY
@@ -559,9 +561,9 @@ def test_a_second_move_needs_room_for_the_pages_that_link_to_its_first_path(
         with library_scope(), writer_lease.active_manager().mutation_guard(served, operation="test_preserve"):
             preserve.preserve(served, scope="Tests", category="Minutes", filename=f"{name}.md",
                               content="---\ntitle: Gauge log\n---\n\nRaw readings.\n")
-        # The move records lineage in the frontmatter, and the title differs from the first stem, so the
-        # notes reach the original through its lineage alone.
-        body = "".join(f"- [rule] Check gauge {index} against [[{name}]].\n" for index in range(30))
+        # Moving the original moves its note, which records lineage in its frontmatter; the notes link
+        # the note's first stem, so they reach it through that lineage alone.
+        body = "".join(f"- [rule] Check gauge {index} against [[{name}-notes]].\n" for index in range(30))
         write.commit(writer, write.StoreChange(write.Origin.GOVERNED, "linking notes", puts=tuple(
             write.PagePut(f"Knowledge Base/Notes/Readings/{name}-{note:03}.md", f"# Note {note}\n\n{body}".encode())
             for note in range(200))))
@@ -592,6 +594,6 @@ def test_a_second_move_needs_room_for_the_pages_that_link_to_its_first_path(
 
         free[0] = floor + written - media_capacity._allocation_unit(served)
         move("kept-south-readings", "archived-south-readings")
-        south = f"{folder}/archived-south-readings.md"
+        south = f"{folder}/archived-south-readings-notes.md"
         assert read.page_exists(served, south)
         assert queued(writer, south) == [(derivation.NO_ROOM,)]

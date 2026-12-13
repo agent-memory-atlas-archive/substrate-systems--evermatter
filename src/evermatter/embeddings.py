@@ -657,15 +657,15 @@ def _keyframe_at(container, stream, seconds: float, *, exact: bool = True):
         ticks = round((limit - back) / float(stream.time_base))
         container.seek((stream.start_time or 0) + ticks, stream=stream, backward=True)
 
-    seek(0.0)
-    shown = next(container.decode(stream), None)
-    at = None if shown is None else _stream_seconds(stream, shown.pts)
-    if at is not None and at > limit:
-        shown = None
-    elif shown is not None and (not exact or at is None or at >= seconds - _KEYFRAME_TIME_SLACK_SECS):
-        return shown
-    # Packets, not frames: a decoder can return keyframes out of order when it skips the rest.
     for back in (0.0, 1.0, 10.0):
+        seek(back)
+        shown = next(container.decode(stream), None)
+        at = None if shown is None else _stream_seconds(stream, shown.pts)
+        if shown is None or (at is not None and at > limit):
+            continue
+        if at is None or at >= seconds - _KEYFRAME_TIME_SLACK_SECS or not (exact or back):
+            return shown
+        # Packets, not frames: a decoder can return keyframes out of order when it skips the rest.
         seek(back)
         wanted = None
         for packet in container.demux(stream):
@@ -676,12 +676,11 @@ def _keyframe_at(container, stream, seconds: float, *, exact: bool = True):
             if packet.is_keyframe and at is not None and at <= limit:
                 wanted = packet
         # A trimmed clip's first keyframe lies before the cut and never shows.
-        if shown is not None and (wanted is None or _stream_seconds(stream, wanted.pts) < 0):
+        if wanted is None or _stream_seconds(stream, wanted.pts) < 0:
             return shown
-        if wanted is not None:
-            stream.codec_context.flush_buffers()
-            return (wanted.decode() or stream.codec_context.decode(None))[0]
-    raise ValueError(f"no keyframe at or before {seconds:g} s")
+        stream.codec_context.flush_buffers()
+        return (wanted.decode() or stream.codec_context.decode(None))[0]
+    raise ValueError(f"no frame at or before {seconds:g} s")
 
 
 def _sample_video_keyframes(

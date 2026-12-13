@@ -12,6 +12,7 @@ from collections.abc import Mapping
 
 from .. import kbdir, vault
 from . import disclosure as disclosure_diff
+from .links import LinkEdit
 from .plan import CHOICES, Move, RelayoutPlan
 from .sampled import Sampled
 
@@ -65,12 +66,15 @@ def _disclosure_sentence(plan: RelayoutPlan) -> str:
             )
             if state == disclosure_diff.STATE_UNKNOWN
         ]
+        if found.authority.unresolved:
+            unknown.append(found.authority.unresolved)
         return f"Disclosure differences: unknown ({'; '.join(unknown)})."
+    authority_changes = f", {len(found.authority.changes)} path approvals or protections change" if found.authority.changes else ""
     return (
         f"Disclosure differences: {figures['differences']}"
         f" ({figures['scopes_changed']} scopes and {figures['tiers_changed']} access tiers change members,"
         f" {figures['broken_inheritance_edges']} inheritance edges break,"
-        f" {figures['untranslatable_selectors']} selectors cannot be translated)."
+        f" {figures['untranslatable_selectors']} selectors cannot be translated{authority_changes})."
     )
 
 
@@ -96,6 +100,13 @@ def outcome(plan: RelayoutPlan) -> str:
 
 def _move_row(move: Move) -> dict[str, object]:
     return dataclasses.asdict(move)
+
+
+def _link_row(edit: LinkEdit) -> dict[str, object]:
+    row = dataclasses.asdict(edit)
+    del row["start"]
+    del row["target_path"]
+    return row
 
 
 def _edits_per_page(plan: RelayoutPlan) -> list[dict[str, object]]:
@@ -127,7 +138,7 @@ def render(plan: RelayoutPlan, *, full: bool = False) -> dict[str, object]:
         "alternatives": plan.alternatives,
         "disclosure": disclosure_diff.report(plan.disclosure) if plan.disclosure else None,
         "moves": {"renamed": Sampled(renamed), "folder_only": Sampled(folder_only)},
-        "link_edits": Sampled([dataclasses.asdict(edit) for edit in links.edits]),
+        "link_edits": Sampled([_link_row(edit) for edit in links.edits]),
         "link_edits_per_page": Sampled(_edits_per_page(plan)),
         "links_left_as_written": {
             "unresolved": Sampled([dataclasses.asdict(note) for note in links.unresolved]),
@@ -137,7 +148,7 @@ def render(plan: RelayoutPlan, *, full: bool = False) -> dict[str, object]:
         "links_in_collection_and_part_pages": {
             "note": "Pages that the collection store and the part writer own; the plan lists their edits and writes none.",
             "pages_scanned": plan.collection_links.counts.pages_scanned,
-            "edits": Sampled([dataclasses.asdict(edit) for edit in plan.collection_links.edits]),
+            "edits": Sampled([_link_row(edit) for edit in plan.collection_links.edits]),
         },
         "to_retired_collection_paths": Sampled(
             [
@@ -145,7 +156,10 @@ def render(plan: RelayoutPlan, *, full: bool = False) -> dict[str, object]:
                 for note in (*links.retired_collection, *plan.collection_links.retired_collection)
             ]
         ),
-        "pointer_edits": Sampled([dataclasses.asdict(edit) for edit in plan.pointers.edits]),
+        "pointer_edits": Sampled([
+            {"page": edit.page, "field": edit.field, "old": edit.old, "new": edit.new}
+            for edit in (*plan.pointers.edits, *plan.collection_pointers)
+        ]),
         "pointers_left_as_written": Sampled(
             [dataclasses.asdict(note) for note in plan.pointers.left]
         ),
@@ -166,4 +180,6 @@ def render(plan: RelayoutPlan, *, full: bool = False) -> dict[str, object]:
             "leftover_schema_folders": list(plan.leftover_schema_folders),
         },
     }
+    if plan.preview_digest is not None:
+        report["preview_digest"] = plan.preview_digest
     return {key: _resolve(value, full=full) for key, value in report.items()}

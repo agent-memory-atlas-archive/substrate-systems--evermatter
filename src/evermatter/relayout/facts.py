@@ -62,6 +62,10 @@ class PageFact:
     declares_part_of: bool = False
     parent_media: str | None = None
     container_member: bool = False
+    project: str | None = None
+    domain: str | None = None
+    medium: str | None = None
+    source_type: object = None
 
 
 def _frontmatter_valid(frontmatter: dict, block: str | None, text: str) -> bool:
@@ -123,6 +127,7 @@ def read_fact(path: str, data: bytes | None) -> PageFact:
         frontmatter_valid=_frontmatter_valid(frontmatter, block, text),
     )
     subject = membership.markdown_subject(parsed)
+    project, domain, medium = (frontmatter.get(key) for key in ("project", "domain", "medium"))
     return PageFact(
         path,
         frontmatter.get("type"),
@@ -135,4 +140,8 @@ def read_fact(path: str, data: bytes | None) -> PageFact:
         PART_OF in frontmatter,
         parsed.parent_media,
         CONTAINER_MEMBER in frontmatter,
+        project=project if isinstance(project, str) else None,
+        domain=domain if isinstance(domain, str) else None,
+        medium=medium if isinstance(medium, str) else None,
+        source_type=frontmatter.get("source_type"),
     )

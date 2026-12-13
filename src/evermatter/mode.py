@@ -181,13 +181,21 @@ def _invalid_constant(value):
     raise ValueError(f"it holds the non-standard constant {value}")
 
 
+def _finite_number(text):
+    value = float(text)
+    if value in (float("inf"), float("-inf")):
+        # A writer cannot write it back, so a file holding one is unreadable here, not a late write failure.
+        raise ValueError(f"it holds the out-of-range number {text}")
+    return value
+
+
 def config_state() -> tuple[dict | None, str | None]:
     """The config as the strict reader sees it: its object, or None and the cause, never the file's path.
 
     An empty object is a new installation. A repeated key or a non-standard constant can hide an
     opt-out, so they make the file unreadable here; unrelated machine settings keep `read_config`.
     """
-    return _load_config(object_pairs_hook=_unique_settings, parse_constant=_invalid_constant)
+    return _load_config(object_pairs_hook=_unique_settings, parse_constant=_invalid_constant, parse_float=_finite_number)
 
 
 def read_config_if_valid() -> dict | None:

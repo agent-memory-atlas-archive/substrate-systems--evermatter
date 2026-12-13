@@ -936,7 +936,7 @@ def test_a_damaged_config_cannot_reopen_a_cached_query(world, sql_config):
     statement = "SELECT title FROM Diary"
     sql(world, statement)
     assert sql(world, statement)["sources"][0]["cached"]
-    for damaged in ('{"collections": {"sql_queries": false', '[]', '{"collections": null}',
+    for damaged in ('{"collections": {"sql_queries": false', '[]', '{"collections": null}', '{"other": 1e400}',
                     '{"collections":{"sql_queries":false},"collections":{}}',
                     '{"collections":{"sql_queries":false,"sql_queries":true}}', '{"other":NaN}'):
         sql_config.write_text(damaged)

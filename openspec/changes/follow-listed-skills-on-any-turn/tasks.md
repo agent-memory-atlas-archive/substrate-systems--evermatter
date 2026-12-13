@@ -4,7 +4,7 @@
 
 - [x] 1.1 Add the skill sentence to `SERVER_INSTRUCTIONS` within the first 512 characters, keeping the 900-character bound; reword other rules only as the proposal declares.
 - [x] 1.2 Tell owners, in the shipped authoring guide, to put every covered kind of task in the description's first sentence.
-- [ ] 1.5 Carry the first-sentence rule into the core skill's save steps, or link the authoring guide from them.
+- [x] 1.5 Carry the first-sentence rule into the core skill's save steps, or link the authoring guide from them.
 
 - [x] 1.3 Compile the skills listing before the turn stages, and add `turn_items` after them only for an overflowing listing.
 - [x] 1.4 Ship a skills instruction apart from the learning instruction; setup places it at every level, the guides give it first.

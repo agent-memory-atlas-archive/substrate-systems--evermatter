@@ -435,6 +435,48 @@ def test_planned_link_spans_repoint_live_links_and_keep_literal_occurrences(vaul
     ).encode()
 
 
+def test_a_rewritten_frontmatter_value_reads_back_as_planned_whatever_its_quoting(vault):
+    """A file name beyond the basic character range, or a new name with a quote, once left a page YAML could not read."""
+    from evermatter import vault as vault_module
+
+    pdf = f"{KB}/Evidence/Pricing/a/\N{PAGE FACING UP} scan.pdf"
+    (vault / f"{KB}/Evidence/Pricing/a/scan.pdf").rename(vault / pdf)
+    evidence = (vault / SCAN_A).read_text(encoding="utf-8")
+    (vault / SCAN_A).write_text(evidence.replace(f"{KB}/Evidence/Pricing/a/scan.pdf", pdf), encoding="utf-8")
+    (vault / f"{KB}/Notes/Insights/dont-panic.md").write_text(
+        "---\ntype: insight\ntitle: Don't panic\n---\n\nStay calm.\n", encoding="utf-8",
+    )
+    link = f"[[{KB}/Notes/Insights/dont-panic]]"
+    raw = f"---\nsingle: '{link}'\ndouble: \"see {link}\"\nplain: see {link}\n---\n\nBody.\n".encode()
+    (vault / LINK_LAB).write_bytes(raw)
+
+    draft = plan(vault)
+    assert draft.pointers.failures == []
+    for page, data in ((LINK_LAB, raw), (SCAN_A, (vault / SCAN_A).read_bytes())):
+        rewritten = repoint.page_bytes(
+            page, data,
+            links=[edit for edit in draft.links.edits if edit.page == page],
+            pointers=[edit for edit in draft.pointers.edits if edit.page == page],
+        )
+        fields, _, _ = vault_module.parse_frontmatter(rewritten.decode("utf-8"), strict=True)
+        if page == LINK_LAB:
+            new = next(edit.new for edit in draft.links.edits if edit.page == page)
+            assert "'" in new
+            assert fields == {"single": f"[[{new}]]", "double": f"see [[{new}]]", "plain": f"see [[{new}]]"}
+        else:
+            assert fields["evidence_file"] == "Evidence/Pricing/a/\N{PAGE FACING UP} scan.pdf"
+
+
+def test_a_frontmatter_value_that_cannot_read_back_as_planned_stops_the_plan(vault):
+    raw = b"---\nblock: |\n  [[Knowledge Base/Scratch]]\n---\n\nBody.\n"
+    edit = repoint.LinkEdit(LINK_LAB, "frontmatter", f"{KB}/Scratch", "Scratch\nInjected: yes", raw.index(b"[[") + 2)
+
+    with pytest.raises(OpError) as refused:
+        repoint.page_bytes(LINK_LAB, raw, links=[edit], pointers=())
+    assert refused.value.code == "RELAYOUT_FRONTMATTER"
+    assert "`block`" in str(refused.value)
+
+
 def test_links_to_a_markdown_original_and_to_its_md_md_page_each_keep_naming_their_own_file(
     vault, capsys
 ):

@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from .. import record_formats, vault
 from ..cli_ops import OpError
 from .facts import INGESTED_INTO
-from .links import LinkEdit
+from .links import _CLOSE, _OPEN, LinkEdit
 from .pointers import PointerEdit
 
 Locator = tuple[str | int, ...]
@@ -17,6 +17,45 @@ Locator = tuple[str | int, ...]
 
 def _changed(path: str) -> OpError:
     return OpError("RELAYOUT_PAGE_CHANGED", f"{path} differs from the plan. Run relayout --plan again.")
+
+
+def _unsafe(path: str, locator: Locator) -> OpError:
+    field = ".".join(str(part) for part in locator)
+    return OpError(
+        "RELAYOUT_FRONTMATTER",
+        f"{path}: the relayout cannot rewrite the frontmatter value `{field}` so that it still reads as planned. "
+        "Put that value in double quotes, then run relayout --plan again.",
+    )
+
+
+def _escaped(style: str, text: str) -> str:
+    """`text` as it must stand inside a YAML scalar of `style` to read back as itself."""
+    if style == "'":
+        return text.replace("'", "''")
+    if style == '"':
+        return json.dumps(text, ensure_ascii=False)[1:-1]
+    return text
+
+
+def _read_as(path: str, locator: Locator, style: str, text: str) -> str:
+    """The text that `text`, written inside a scalar of `style`, reads back as."""
+    if style not in "'\"" or not style:
+        return text
+    try:
+        value = vault.yaml.safe_load(f"{style}{text}{style}")
+    except vault.yaml.YAMLError:
+        value = None
+    if not isinstance(value, str):
+        raise _unsafe(path, locator)
+    return value
+
+
+def _quoted(old: str, value: str) -> str:
+    """A whole scalar as one double-quoted value, keeping the line ending that its old span held."""
+    new = json.dumps(value, ensure_ascii=False)
+    if old.endswith("\n"):
+        new += "\r\n" if old.endswith("\r\n") else "\n"
+    return new
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,7 +122,7 @@ def pointer_declarations(path: str, text: str, edits: Sequence[PointerEdit]) -> 
 
 def _pointers(
     path: str, text: str, edits: Sequence[PointerEdit], scalars: Sequence[ScalarEdit], restore: Mapping[Locator, TextEdit],
-) -> list[TextEdit]:
+) -> tuple[list[TextEdit], dict[Locator, str]]:
     header = vault._FM_PATTERN.match(text)
     if header is None:
         raise _changed(path)
@@ -91,6 +130,7 @@ def _pointers(
     spans = record_formats.frontmatter_string_spans(block)
     resolved = (*scalars, *_resolve_pointers(path, spans, edits))
     changes = {}
+    values = {}
     for edit in resolved:
         span = spans.get(edit.locator)
         if span is None or span[0] != edit.old:
@@ -99,12 +139,75 @@ def _pointers(
         old = block[start:end]
         recovered = restore.get(edit.locator)
         new = _restored_scalar(old, edit.new, recovered)
-        if new is None:
-            new = json.dumps(edit.new)
-            if old.endswith("\n"):
-                new += "\r\n" if old.endswith("\r\n") else "\n"
-        changes[start] = TextEdit(header.start(1) + start, old, new)
-    return list(changes.values())
+        changes[start] = TextEdit(header.start(1) + start, old, _quoted(old, edit.new) if new is None else new)
+        values[edit.locator] = edit.new
+    return list(changes.values()), values
+
+
+def _frontmatter_links(
+    path: str, text: str, links: Sequence[LinkEdit], whole: set[Locator],
+) -> tuple[list[TextEdit], dict[Locator, str]]:
+    """The edits for links inside frontmatter values, and the value each touched scalar must read as.
+
+    A link's new text is escaped for its scalar's quoting. A plain scalar in `whole` is rewritten as
+    one double-quoted value instead, because inserted text such as `: ` can change what a plain scalar means.
+    """
+    header = vault._FM_PATTERN.match(text)
+    if header is None:
+        raise _changed(path)
+    block, base = header.group(1), header.start(1)
+    spans = record_formats.frontmatter_string_spans(block)
+    grouped: dict[Locator, list[LinkEdit]] = {}
+    for edit in links:
+        offset = edit.start - base
+        locator = next((key for key, (_, start, end) in spans.items() if start <= offset < end), None)
+        if locator is None:
+            raise _changed(path)
+        grouped.setdefault(locator, []).append(edit)
+    edits: list[TextEdit] = []
+    values: dict[Locator, str] = {}
+    for locator, group in grouped.items():
+        value, start, end = spans[locator]
+        old = block[start:end]
+        raw_links = [base + start + match.start() + len(_OPEN) for match in vault.iter_body_wikilinks(old)]
+        read_links = list(vault.iter_body_wikilinks(value))
+        style = old[:1]
+        new_inner = {
+            edit.start: _read_as(path, locator, style, edit.new) if edit.recorded else edit.new for edit in group
+        }
+        if len(raw_links) != len(read_links) or not new_inner.keys() <= set(raw_links):
+            raise _unsafe(path, locator)
+        pieces, cursor = [], 0
+        for raw_start, match in zip(raw_links, read_links, strict=True):
+            pieces.append(value[cursor:match.start() + len(_OPEN)])
+            pieces.append(new_inner.get(raw_start, value[match.start() + len(_OPEN):match.end() - len(_CLOSE)]))
+            cursor = match.end() - len(_CLOSE)
+        pieces.append(value[cursor:])
+        values[locator] = "".join(pieces)
+        if style and style in "'\"|>":
+            if style in "|>" and any("\n" in edit.new for edit in group):
+                raise _unsafe(path, locator)
+            edits.extend(
+                TextEdit(edit.start, edit.old, edit.new if edit.recorded else _escaped(style, edit.new)) for edit in group
+            )
+        elif locator in whole:
+            edits.append(TextEdit(base + start, old, _quoted(old, values[locator])))
+        else:
+            edits.extend(TextEdit(edit.start, edit.old, edit.new) for edit in group)
+    return edits, values
+
+
+def _misread(text: str, values: Mapping[Locator, str]) -> set[Locator]:
+    """The planned scalars that the rewritten frontmatter does not read back as planned."""
+    header = vault._FM_PATTERN.match(text)
+    try:
+        if header is None:
+            return set(values)
+        vault.parse_frontmatter(text, strict=True)
+        spans = record_formats.frontmatter_string_spans(header.group(1))
+    except (vault.FrontmatterError, record_formats.FrontmatterSpliceError, vault.yaml.YAMLError):
+        return set(values)
+    return {locator for locator, value in values.items() if spans.get(locator, (None,))[0] != value}
 
 
 def _restored_scalar(old: str, value: str, recovered: TextEdit | None) -> str | None:
@@ -182,11 +285,24 @@ def prepare(
     if not links and not pointers and not scalars:
         return data, ()
     text = data.decode("utf-8")
-    edits = [TextEdit(edit.start, edit.old, edit.new) for edit in links]
+    front = [edit for edit in links if edit.region == "frontmatter"]
+    edits = [TextEdit(edit.start, edit.old, edit.new) for edit in links if edit.region != "frontmatter"]
+    values: dict[Locator, str] = {}
     if pointers or scalars:
-        edits.extend(_pointers(path, text, pointers, scalars, restore or {}))
-    rewritten, inverse = _splice(path, text, edits)
-    return rewritten.encode("utf-8"), inverse
+        changed, values = _pointers(path, text, pointers, scalars, restore or {})
+        edits.extend(changed)
+    whole: set[Locator] = set()
+    # Every rewritten frontmatter value must read back as planned; a plain one gets a second, quoted try.
+    while True:
+        linked, link_values = _frontmatter_links(path, text, front, whole) if front else ([], {})
+        rewritten, inverse = _splice(path, text, [*edits, *linked])
+        misread = _misread(rewritten, {**values, **link_values}) if values or link_values else set()
+        if not misread:
+            return rewritten.encode("utf-8"), inverse
+        retry = {locator for locator in misread if locator in link_values} - whole
+        if not retry:
+            raise _unsafe(path, min(misread, key=str))
+        whole |= retry
 
 
 def apply_inverse_plan(path: str, original: bytes, inverse: Sequence[TextEdit]) -> bytes:

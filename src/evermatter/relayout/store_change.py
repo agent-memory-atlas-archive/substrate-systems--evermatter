@@ -64,7 +64,10 @@ def land(
             pending = existing or journal.Pending.create(root, draft.current, draft.target, revision)
             if (pending.source, pending.target) != (draft.current, draft.target):
                 raise OpError("RELAYOUT_DIRECTION_CHANGED", "Resume the move named by the pending relayout record.")
-            prepared = build(root, draft, view, operation=pending.operation, reason=reason)
+            try:
+                prepared = build(root, draft, view, operation=pending.operation, reason=reason)
+            except pointer_write.PointerWriteError as error:
+                raise OpError(error.code, error.reason) from error
             try:
                 pointer_write.require_preview(
                     draft.moved, prepared.pointer_writes, preview_digest,
@@ -410,9 +413,9 @@ def _prove_repoints(
     original = before.decode("utf-8")
     path_values: dict[str, list[pointer_write.PathValue]] = defaultdict(list)
     for edit in repoint.pointer_declarations(current, original, pointers):
+        # A frontmatter locator starts at a mapping key, which YAML gives as text.
         field, *locator = edit.locator
-        assert isinstance(field, str)
-        path_values[field].append((tuple(locator), edit.old, edit.new))
+        path_values[str(field)].append((tuple(locator), edit.old, edit.new))
     return pointer_write.plan(
         root, current, original, after.decode("utf-8"),
         pointer_write.Declared(

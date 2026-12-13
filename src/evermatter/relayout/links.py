@@ -54,6 +54,7 @@ class LinkEdit:
 
     `region` is `body` or `frontmatter`. `start` locates the first inner character in the page.
     `full_path` says the new text is a full vault path because no shorter text is unique.
+    `recorded` says `new` is the exact text an audit recorded for this place, already written for its quoting.
     """
 
     page: str
@@ -64,6 +65,7 @@ class LinkEdit:
     full_path: bool = False
     attachment: bool = False
     target_path: str | None = None
+    recorded: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -383,7 +385,9 @@ class LinkRewriter:
             counts.frontmatter_edits += region == "frontmatter"
             counts.full_path_forms += full_path
             counts.attachment_edits += target.attachment
-            scan.edits.append(LinkEdit(page, region, inner, new, start, full_path, target.attachment, target.path))
+            scan.edits.append(LinkEdit(
+                page, region, inner, new, start, full_path, target.attachment, target.path, recorded=restore is not None,
+            ))
 
     def _self_check(self, scan: LinkScan, page: str, inner: str, target: Target, new: str) -> None:
         """Resolve a planned text again over the vault as it will be, and record it when it misses its page."""

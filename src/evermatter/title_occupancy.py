@@ -99,6 +99,19 @@ def page_index_source(vault_root: Path) -> Callable[[], WikilinkResolver] | None
     return functools.cache(lambda: find.writer_resolver_snapshot(root))
 
 
+def restricted_name_suffix(vault_root: Path, identity: str) -> str:
+    """The name suffix a restricted caller's page takes in a `root` vault, from the page's own identity.
+
+    A restricted caller cannot see every page, so a ` (2)` it was given would say that a withheld page
+    holds the name. Its page takes a suffix that no other page decides instead; anyone else takes none.
+    """
+    from .governance import egress
+
+    if egress.caller_restricted(Path(vault_root)):
+        return f" ({identity.replace('-', '')[-16:]})"
+    return ""
+
+
 class TitleCheck:
     """The title lookup for one write, and whether it could be answered.
 
@@ -205,11 +218,7 @@ class TitleCheck:
         """Use the new identity so a withheld page cannot choose the writer's suffix."""
         if self._identity is None or not self.vault_wide:
             return ""
-        from .governance import egress
-
-        if egress.caller_restricted(self._root):
-            return f" ({self._identity.replace('-', '')[-16:]})"
-        return ""
+        return restricted_name_suffix(self._root, self._identity)
 
     def unique_page_path(
         self, directory: Path, stem: str, suffix: str = ".md", *, date_prefix: str = ""

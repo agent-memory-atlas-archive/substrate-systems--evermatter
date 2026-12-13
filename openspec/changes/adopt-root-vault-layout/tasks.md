@@ -132,6 +132,7 @@ In a `root` vault, the stored scope pass follows the registry's area set through
 - [ ] 5.9 After `make-vault-store-canonical` archives, check in the rollback drill of 5.7 that its rollback keeps the relayout record in the vault. The record is a stored page, so the rollback exports it with the pages and this change adds no delta of `canonical-vault-store`. If the check finds the record outside what the rollback exports, add a MODIFIED delta of the requirement "Migration into the store is verified and reversible" that names it, with its scenario, and archive this change with the delta in place.
 - [x] 5.10 Give the store a name-key index (NFC-casefold) so that the vault-wide name check in a root vault is an indexed lookup.
   - Evidence: `tests/test_root_unique_names.py` and `tests/test_vault_store_case_fold.py`: the first root-vault create and a create after an independent store commit check names without reading the full path list. Opening an older store fills the new keys and preserves its existing case twins.
+- [ ] 5.11 Apply the restricted-writer name rule to the adoption planner (`adoption_plan`) and the relocation name allocator (`relocate.Names`), or show that no restricted caller reaches them. The trash restore follows the rule in this change's PR D.
 
 ## 6. Cloud
 

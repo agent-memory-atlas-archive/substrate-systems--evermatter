@@ -15,7 +15,7 @@ import pytest
 from test_artifact_census_publication import _withhold_from_external
 from test_vault_store_readers import EXTERNAL
 
-from evermatter import commands, find, title_occupancy, vault
+from evermatter import commands, find, memory_refs, title_occupancy, vault
 from evermatter.governance.principal import library_scope, request_scope
 from tests.conftest import FIXTURE_VAULT, bind_root_vault, initialize_vault_state_offline
 
@@ -164,6 +164,26 @@ def test_a_page_restored_from_trash_into_a_held_name_takes_a_number(root_vault: 
         recovered = commands.op_recover_from_trash(root_vault, trash_path=trashed["trash_path"])
 
     assert recovered["restored_path"] == "Procedures/Retry budget (2).md"
+    assert (root_vault / recovered["restored_path"]).is_file()
+
+
+@pytest.mark.parametrize("namesake", [False, True], ids=["alone", "beside-a-withheld-namesake"])
+def test_a_restricted_restore_names_the_page_the_same_whether_a_withheld_page_holds_its_name(
+    root_vault: Path, namesake: bool
+) -> None:
+    """A ` (2)` given to a restricted caller would say that a page it cannot see holds the name."""
+    with library_scope():
+        original = _write(root_vault, "Retry budget")
+        identity = memory_refs.identity_from_markdown((root_vault / original).read_text(encoding="utf-8"))
+        trashed = commands.op_delete(root_vault, path=original, confirm=True, force_orphan=True)
+        if namesake:
+            assert _write(root_vault, "Retry budget", note_type="insight") == "Insights/Retry budget.md"
+    _withhold_from_external(root_vault, "Insights/Retry budget.md")
+
+    with request_scope(replace(EXTERNAL, administrative_ingress=True)):
+        recovered = commands.op_recover_from_trash(root_vault, trash_path=trashed["trash_path"])
+
+    assert recovered["restored_path"] == f"Procedures/Retry budget ({identity.replace('-', '')[-16:]}).md"
     assert (root_vault / recovered["restored_path"]).is_file()
 
 

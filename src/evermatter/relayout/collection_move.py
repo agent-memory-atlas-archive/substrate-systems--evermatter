@@ -187,6 +187,8 @@ def plan_pointers(
         prior = history.get("file_manifests", {}).get(prior_path, {})
     restore = repoint.scalar_edits(prior.get("scalar_positions", ()), prior.get("inverse_edits", prior.get("inverse", ())))
     edits, _ = _scalars(root, before, data, target, _destination(before.storage.source, destination), destination, moved, restore)
+    # The plan refuses here what the apply would: a rewritten declaration must read back as planned.
+    repoint.prepare(path, data, links=(), pointers=(), scalars=edits, restore=restore)
     return [PointerEdit(path, ".".join(map(str, edit.locator)), edit.old, edit.new) for edit in edits]
 
 

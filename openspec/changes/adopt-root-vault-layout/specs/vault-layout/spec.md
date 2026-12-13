@@ -174,6 +174,11 @@ A page name derived under `title` style in a `root` vault SHALL be unique among 
 - **THEN** the restored page takes a suffix by the collision rule above
 - **AND** the page that holds the name keeps it
 
+#### Scenario: A restricted restore uses the restored page's identity
+- **WHEN** a restricted caller restores a page from the trash in a `root` vault
+- **THEN** the restored page takes the suffix from its own identity
+- **AND** its name is the same whether or not a page withheld from the caller holds its former name
+
 #### Scenario: A derived name yields to an original
 - **WHEN** a relayout plans a derived name that an Evidence original already holds, and the derived page's path sorts before the original's
 - **THEN** the derived page takes the suffix
@@ -319,6 +324,11 @@ Apply and revert SHALL preserve RAW and lifecycle protection. They SHALL refuse 
 - **WHEN** `--verify` compares each page after the relayout with its bytes before
 - **THEN** the two differ only in the planned link spans and pointer-field edits
 - **AND** every binary file keeps its content hash
+
+#### Scenario: A rewritten frontmatter value reads back as planned
+- **WHEN** the plan rewrites a link or a pointer inside a frontmatter value, in any quoting
+- **THEN** the page's frontmatter reads back with exactly the planned value, including characters outside ASCII and quotes in a new name
+- **AND** a value that cannot be written to read back as planned fails the plan with `RELAYOUT_FRONTMATTER`, naming the page and the field
 
 #### Scenario: An append-only page changes only in its pointers
 - **WHEN** the relayout moves a note that an `Evidence/` page links from its body

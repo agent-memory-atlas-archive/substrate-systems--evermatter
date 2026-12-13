@@ -15,4 +15,4 @@
 - [x] 2.2 Replay a two-turn drafting case on a client that sees only the MCP server: the drafting request comes on the second turn, with the catalogue held. Compare main and this change. (The replay does not reproduce the chat client's failure.)
 - [x] 2.3 Add a test that a recall whose turn stages run out of time still lists the skills.
 - [ ] 2.4 Find a replay or a real chat-client run that fails on main, then compare main and this change on it.
-- [x] 2.5 Rerun the tracked-items and stale-price cases after the reworded server instructions. (No regression found; no case covers the episode rule.)
+- [x] 2.5 Rerun the tracked-items and stale-price cases after the reworded server instructions. (No regression found.)

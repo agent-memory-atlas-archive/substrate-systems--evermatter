@@ -334,15 +334,16 @@ are not rehearsed.
 
 If a check fails, first read the server's own backend with the command of
 step 9 of [Switch the flannel backend](#switch-the-flannel-backend). If the
-server prints `vxlan`, a run from a checkout older than the switch reverted
-it. Converge the whole fleet again, with the agent in place:
+server prints `vxlan`, a run that passed the window flag, or a checkout that
+carries no guard, reverted it. Converge the whole fleet again, with the agent
+in place:
 
-1. Freeze deployments with [Freeze and thaw deployments](#freeze-and-thaw-deployments). Its step 10 applies here as before the switch.
+1. Freeze deployments with [Freeze and thaw deployments](#freeze-and-thaw-deployments). Run its steps 11 to 14, as before a rollback, in place of its step 10: a held cell must not keep pod traffic in clear.
 2. Record when that run changed the server to VXLAN, which is when it wrote flannel's configuration: `ssh exomem-admin@<server> 'sudo stat -c %y /etc/rancher/k3s/flannel-net-conf.json'`.
 3. In the checkout that you run the gate from, move to current `main` with the command of step 13 of [Switch the flannel backend](#switch-the-flannel-backend).
 4. There, run [Check the checkout](cloud-platform-deploy.md#check-the-checkout).
 5. There, generate the inventory and select the variables as step 3 of [Select the merged commit](#select-the-merged-commit) does.
-6. Converge every node with the backend change flag, without which the role refuses the run: `infra/scripts/ansible_with_sops.sh --inventory infra/ansible/inventory.yml "${fleet_vars[@]}" --k3s-flannel-backend-change`. *Rehearsed: k3s-link check 13.*
+6. Converge every node with the backend change flag, without which the role refuses the run: `infra/scripts/ansible_with_sops.sh --inventory infra/ansible/inventory.yml "${fleet_vars[@]}" --k3s-flannel-backend-change`. Pod traffic between the server and an agent stops until that agent's run ends. *Rehearsed: k3s-link check 13.*
 7. Repeat step 9 of [Switch the flannel backend](#switch-the-flannel-backend).
 8. When the server prints `wireguard`, record the server's time: `ssh exomem-admin@<server> date`. The VXLAN period runs from step 2's time to this one.
 9. Repeat steps 10 to 12 of [Switch the flannel backend](#switch-the-flannel-backend), then the checks of this section.
@@ -355,18 +356,22 @@ and the checks of this section pass.
 If the run cannot return the server to `wireguard`, roll the backend back.
 
 If the server prints `wireguard` and a check still fails, at the first read or
-after this recovery, take the new agent out first: cordon it and follow
+after this recovery, list every node's firewall rules with the command of step
+11 of [Switch the flannel backend](#switch-the-flannel-backend). A run from a
+checkout that carries no guard can rewrite them and stop before it changes the
+backend. If a node lacks a rule on 51830 for another node,
+[converge the fleet](cloud-platform-deploy.md#converge-the-fleet) from current
+`main` and repeat the checks.
+
+If the rules are right and a check still fails, take the new agent out: cordon it and follow
 [Remove the host](#remove-the-host) or
 [Remove a node](cloud-node-pool.md#remove-a-node). The server keeps WireGuard.
 After this recovery, keep its freeze until the agent is gone, then thaw. Roll
 the backend back only if traffic between nodes still fails after the agent is
 gone.
 
-If you roll back after this recovery, keep this freeze and its record. In place
-of the rollback's step 1, run only steps 11 to 14 of
-[Freeze and thaw deployments](#freeze-and-thaw-deployments). If K3s is stopped,
-skip those steps too, as the recovery of
-[Switch the flannel backend](#switch-the-flannel-backend) says. The VXLAN period
+If you roll back after this recovery, keep this freeze and its record, and skip
+the rollback's step 1. The VXLAN period
 then starts at step 2's time, not at the rollback.
 
 ### Select the merged commit

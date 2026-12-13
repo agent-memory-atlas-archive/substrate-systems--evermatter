@@ -963,7 +963,11 @@ class ReleasePosition:
 
 
 def release_positions(main, reader, schema, ids) -> dict[str, ReleasePosition]:
-    """Compare the inputs to target and assess in batches, without rebuilding each collection's plan."""
+    """Compare the inputs to target and assess in batches, without rebuilding each collection's plan.
+
+    These columns restate what ``target`` and ``assess`` read; a test records both functions' reads and fails
+    when one of them reads a column this position does not compare.
+    """
     from .. import request_budget
 
     if not ids:
@@ -987,8 +991,8 @@ def release_positions(main, reader, schema, ids) -> dict[str, ReleasePosition]:
         "SELECT i.key,c.derived,q.generation,q.plan_hash,t.generation,t.layout_hash,"
         "i.value,j.state,j.reason,j.checkpoint_json,"
         "(SELECT max(seq) FROM import_members WHERE collection_id=i.key),"
-        "(SELECT json_group_array(json_array(rollup_id,name,definition_json)) FROM "
-        "(SELECT rollup_id,name,definition_json FROM rollup_definitions WHERE collection_id=i.key ORDER BY name)) "
+        "(SELECT json_group_array(json_array(rollup_id,name,state,definition_json)) FROM "
+        "(SELECT rollup_id,name,state,definition_json FROM rollup_definitions WHERE collection_id=i.key ORDER BY name)) "
         "FROM json_each(?) i LEFT JOIN collections c ON c.collection_id=i.key "
         "LEFT JOIN query_projection_mappings q ON q.collection_id=i.key AND q.state='ready' "
         "LEFT JOIN typed_encoding_mappings t ON t.collection_id=i.key AND t.state='ready' "
@@ -1005,11 +1009,16 @@ def positions_current(main, store_path: Path, positions: dict[str, ReleasePositi
         return True
     found = path(store_path)
     try:
-        if not found.is_file():
-            return positions == release_positions(main, None, "main", positions)
-        with closing(sqlite3.connect(f"{found.resolve().as_uri()}?mode=ro", uri=True, timeout=0)) as reader:
-            reader.execute("BEGIN")
-            return _belongs_to(main, reader, "main") and positions == release_positions(main, reader, "main", positions)
+        if found.is_file():
+            with closing(sqlite3.connect(f"{found.resolve().as_uri()}?mode=ro", uri=True, timeout=0)) as reader:
+                reader.execute("BEGIN")
+                reader.execute("SELECT 1 FROM main.derived_collections LIMIT 1")
+                if _belongs_to(main, reader, "main"):
+                    return positions == release_positions(main, reader, "main", positions)
+    except sqlite3.DatabaseError:
+        pass  # As attach() reads it: an unreadable projection, or another layout's or store's, is absent.
+    try:
+        return positions == release_positions(main, None, "main", positions)
     except sqlite3.Error:
         return False
 

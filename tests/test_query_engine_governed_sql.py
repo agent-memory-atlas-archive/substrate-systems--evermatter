@@ -950,6 +950,47 @@ def test_a_config_symlink_with_a_missing_target_keeps_sql_off(world, sql_config)
     assert refused(world, "SELECT 1")["code"] == "QUERY_UNAVAILABLE"
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="The local Linux service can use a config symlink")
+def test_a_config_folder_symlink_with_a_missing_target_keeps_sql_off(world, sql_config, monkeypatch):
+    """Defect: a config folder that links to a missing target read as a new install, so SQL turned on by default
+    although the owner's file, with its opt-out, was only out of reach."""
+    folder = sql_config.parent / "linked"
+    folder.symlink_to(sql_config.parent / "unavailable")
+    monkeypatch.setenv("EVERMATTER_CONFIG_PATH", str(folder / "config.json"))
+    assert refused(world, "SELECT 1")["code"] == "QUERY_UNAVAILABLE"
+
+
+def test_an_unreadable_config_says_so_and_a_settings_write_cannot_erase_its_opt_out(world, sql_config):
+    """Defect: a mode or other settings write read a damaged config as empty and replaced it, dropping the owner's
+    SQL opt-out so SQL came back on; and the refusal told the owner to set a value the file already held."""
+    from evermatter import mode
+
+    damaged = '{"collections": {"sql_queries": false},}'
+    sql_config.write_text(damaged)
+    with pytest.raises(ValueError, match="cannot be read"):
+        mode.write_mode("quiet")
+    assert sql_config.read_text() == damaged
+    found = refused(world, "SELECT 1")
+    assert found["code"] == "QUERY_UNAVAILABLE" and "cannot be read" in found["message"]
+    assert "sets" not in found["repair"] and "repairs that file" in found["repair"]
+    assert governed_sql.setting()["unreadable"]
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="The local Linux service can use a config symlink")
+def test_a_settings_write_through_a_config_symlink_keeps_the_link(world, sql_config):
+    """Defect: a settings write replaced the config symlink with a regular file, so the owner's file was no longer
+    read and its later opt-out had no effect."""
+    from evermatter import mode
+
+    target = sql_config.with_name("owner.json")
+    target.write_text('{"collections": {"sql_queries": false}}')
+    sql_config.unlink()
+    sql_config.symlink_to(target)
+    mode.write_mode("quiet")
+    assert sql_config.is_symlink() and json.loads(target.read_text())["collections"] == {"sql_queries": False}
+    assert refused(world, "SELECT 1")["code"] == "QUERY_UNAVAILABLE"
+
+
 def test_a_statement_beside_a_collection_or_shaping_argument_is_refused_before_it_runs(world):
     command = next(command for command in commands.COMMANDS if command.name == "record_memory")
     for extra in ({"collection": DIARY}, {"limit": 5}):
@@ -1622,3 +1663,94 @@ def test_a_derived_rebuild_that_finishes_before_release_invalidates_an_unknown_c
                 fresh.execute("BEGIN")
                 assert store_connection.pin_commit(fresh) == snapshot.pinned_commit
                 assert not snapshot.release_contributors_current(fresh)
+
+
+#: Columns that target() or assess() read and the release position need not compare, each with its reason.
+_POSITION_EQUIVALENTS = {
+    # The position compares plan_hash, and target() refuses a plan_json whose hash differs.
+    ("query_projection_mappings", "plan_json"),
+    # The position compares layout_hash, which the published layout is verified against.
+    ("typed_encoding_mappings", "layout_json"),
+    # target() discards a rollup's flagged-row count; only its identity, name, state and definition matter.
+    ("rollup_definitions", "flagged"),
+    # An import log entry never changes once written, and the position compares the log's last sequence.
+    ("import_members", "row_count_after"),
+    ("import_members", "job_id"),
+    ("import_members", "member_sha256"),
+    ("import_members", "rows_digest"),
+    ("import_members", "accepted"),
+    ("import_members", "rejected"),
+}
+
+
+def test_the_release_position_compares_every_column_that_target_and_assess_read(derived):
+    """Defect: target() or assess() starts reading a column that the release position does not compare, so a
+    reply that column shaped is released after it changes without a row commit."""
+    from test_collection_store_derived import finish
+    from test_collection_store_importer import run as run_jobs
+
+    from evermatter.collection_store import derived_rows
+
+    def reads(conn, call):
+        seen = set()
+
+        def record(action, table, column, database, trigger):
+            if action == sqlite3.SQLITE_READ and column:
+                seen.add((table, column))
+            return sqlite3.SQLITE_OK
+
+        conn.set_authorizer(record)
+        try:
+            call()
+        finally:
+            conn.set_authorizer(None)
+        return seen
+
+    def unmatched(conn, cid):
+        goal = derived_rows.target(conn, cid)
+        contract = None if goal is None else goal.contract
+        read = reads(conn, lambda: derived_rows.target(conn, cid))
+        read |= reads(conn, lambda: actions.append(derived_rows.assess(conn, conn, "derived", cid, contract).action))
+        # The branches a settled fixture does not reach: a finished member and a revert to the row floor.
+        read |= reads(conn, lambda: derived_rows._logs(conn, cid, 1, {"job": "", "sha256": "", "tally": {
+            "rows_digest": "", "accepted": 0, "rejected": 0}}))
+        read |= reads(conn, lambda: derived_rows._rollups_ready(conn, cid))
+        return read - reads(conn, lambda: derived_rows.release_positions(conn, conn, "derived", [cid]))
+
+    writer, job = derived("position-inputs")
+    actions = []
+    for advance in (lambda: run_jobs(writer, max_batches=1), lambda: finish(writer, job)):
+        advance()
+        path = writer.handle.path
+        with closing(store_connection.open_query_reader(path)) as conn:
+            assert derived_rows.attach(conn, path)
+            [cid] = [row[0] for row in conn.execute("SELECT collection_id FROM collections WHERE derived=1")]
+            missing = unmatched(conn, cid)
+        assert missing <= _POSITION_EQUIVALENTS, missing - _POSITION_EQUIVALENTS
+    assert actions == ["live", "ready"]
+
+
+def test_a_foreign_derived_file_reads_as_absent_at_release_as_at_attach(derived):
+    """Defect: a derived file that another store wrote reads as absent when the query attaches it, but the release
+    check read it as a changed position, so every SQL answer was withheld until the writer replaced the file."""
+    from test_collection_store_derived import finish
+
+    from evermatter.collection_store import derived_rows
+
+    writer, job = derived("foreign-file")
+    assert finish(writer, job)["state"] == "complete"
+    path = writer.handle.path
+    writer.handle.close()
+    found = derived_rows.path(path)
+    for suffix in ("", "-wal", "-shm"):
+        found.with_name(derived_rows.FILENAME + suffix).unlink(missing_ok=True)
+    with closing(sqlite3.connect(found)) as foreign:
+        foreign.executescript("CREATE TABLE derived_collections(collection_id TEXT); "
+                              "CREATE TABLE derived_meta(key TEXT, value TEXT); "
+                              "INSERT INTO derived_meta VALUES ('store_id', 'another-store');")
+    with closing(store_connection.open_query_reader(path)) as conn:
+        assert not derived_rows.attach(conn, path)
+        [cid] = [row[0] for row in conn.execute("SELECT collection_id FROM collections WHERE derived=1")]
+        positions = derived_rows.release_positions(conn, None, "main", [cid])
+        conn.execute("BEGIN")
+        assert derived_rows.positions_current(conn, path, positions)

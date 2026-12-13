@@ -2473,8 +2473,9 @@ class OperationAuthorization:
             with closing(manifest_catalogue(self, ids, store_id=store_id, check=check)) as subjects:
                 for subject, _contract, _text, _scheme in subjects:
                     self.manifest_subjects[self._manifest_memo_key(subject.collection_id)] = subject
-        except (collections.CollectionError, sqlite3.Error, TypeError, ValueError):
-            # A damaged declaration must not prevent point reads of the rest of the page.
+        except (collections.CollectionError, sqlite3.Error, TypeError, ValueError,
+                authorization_session_lifecycle.AuthorizationSessionUnavailable):
+            # A damaged declaration or an ended session must not replace the refusal each point read decides.
             return
 
     def manifest_subject(self, cid: str) -> CanonicalSubject:

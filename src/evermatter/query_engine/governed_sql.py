@@ -56,33 +56,48 @@ def _default_enabled() -> bool:
     return sql_policy.STRICT_NAMES and sql_worker.ENFORCES_LIMITS and cloud_cell.store_identity()["kind"] == "personal"
 
 
-def enabled() -> bool:
-    """Honor the owner's choice, including an opt-out that a damaged config could hide."""
+def _state() -> tuple[bool, str | None]:
+    """Whether SQL is on, and why the owner's choice cannot be read when it cannot."""
     config = mode.read_config_if_valid()
     if config is None:
-        return False
+        return False, ("this machine's Evermatter config file cannot be read: it is not a JSON object with unique "
+                       "keys, or its symlink target is missing")
     section = config.get(_SECTION, {})
     if not isinstance(section, dict):
-        return False
+        return False, f"the {json.dumps(_SECTION)} entry in this machine's Evermatter config file is not an object"
     if _KEY not in section:
-        return _default_enabled()
+        return _default_enabled(), None
     value = section[_KEY]
-    return value is True or value == "on"
+    return value is True or value == "on", None
+
+
+def enabled() -> bool:
+    """Honor the owner's choice, including an opt-out that a damaged config could hide."""
+    return _state()[0]
 
 
 def setting() -> dict:
     """The SQL mode's setting as the contract states it: its name, its state and how to turn it on."""
     warning = ("" if sql_worker.ENFORCES_LIMITS else
                " This platform lacks verified resource limits. One SQL statement can exhaust the service's memory.")
-    return {"name": SETTING, "on": enabled(), "default": "on" if _default_enabled() else "off",
-            "turn_on": f"The machine's owner sets {json.dumps({_SECTION: {_KEY: True}})} in this machine's "
-                       f"Evermatter config file.{warning}"}
+    on, problem = _state()
+    found = {"name": SETTING, "on": on, "default": "on" if _default_enabled() else "off",
+             "turn_on": f"The machine's owner sets {json.dumps({_SECTION: {_KEY: True}})} in this machine's "
+                        f"Evermatter config file.{warning}"}
+    if problem is not None:
+        # Unknown stays visible: an unreadable file is not an owner's "off", and setting the key cannot repair it.
+        found["unreadable"] = problem
+        found["turn_on"] = (f"SQL stays off because {problem}. The machine's owner repairs that file; the setting "
+                            f"then applies.{warning}")
+    return found
 
 
 def availability_error() -> QueryError | None:
     """Return the SQL setting or runtime refusal without opening a store."""
-    if not enabled():
-        return QueryError("QUERY_UNAVAILABLE", f"the SQL mode is off: the setting {SETTING} turns it on",
+    on, problem = _state()
+    if not on:
+        reason = problem if problem is not None else f"the setting {SETTING} turns it on"
+        return QueryError("QUERY_UNAVAILABLE", f"the SQL mode is off: {reason}",
                           repair=f"Read with the JSON query grammar. {setting()['turn_on']}")
     if not sql_policy.STRICT_NAMES:
         return QueryError("QUERY_UNAVAILABLE", "the SQL mode needs Python 3.12 or later: this Python's SQLite reads "

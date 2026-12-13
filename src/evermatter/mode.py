@@ -191,8 +191,9 @@ def _load_config(**options) -> dict | None:
         try:
             data = json.loads(path.read_text("utf-8"), **options)
         except FileNotFoundError:
-            # A missing symlink target can hide an explicit opt-out.
-            return None if path.is_symlink() else {}
+            # A missing symlink target, of the file or of a folder above it, can hide an explicit opt-out.
+            hidden = any(link.is_symlink() and not link.exists() for link in (path, *path.parents))
+            return None if hidden else {}
     except Exception:  # noqa: BLE001 — callers must still work when the machine config cannot be read
         return None
     return data if isinstance(data, dict) else None
@@ -393,8 +394,14 @@ def write_config(data: dict) -> Path:
     `read_config` would read as `{}`.
     """
     path = config_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
-    durable_write.replace_text(path, json.dumps(data, indent=2))
+    # Callers read leniently, so a damaged file reads as {} and a rewrite would drop an opt-out it holds.
+    if read_config_if_valid() is None:
+        raise ValueError(f"{path} cannot be read: it is not a JSON object with unique keys, or its symlink target "
+                         "is missing. Repair that file, then retry; nothing was changed")
+    # Replace the link's target, not the link: a regular file in its place would leave the target unread.
+    target = path.resolve() if path.is_symlink() else path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    durable_write.replace_text(target, json.dumps(data, indent=2))
     return path
 
 

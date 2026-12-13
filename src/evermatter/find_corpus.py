@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 import yaml
 
-from . import freshness, privacy_log, request_budget
+from . import freshness, install_names, privacy_log, request_budget
 from .find_types import ParsedPage
 from .kbdir import managed_root, managed_split, outside_managed_root
 from .vault import _FM_PATTERN as FRONTMATTER_PATTERN
@@ -480,7 +480,7 @@ class StoreCorpus:
         The walk never stats the projected file of a stored page: the store decides that page, and
         its file may lag, be damaged or be absent.
         """
-        return self.disk(skip=self._owned)
+        return self.disk(skip=self._owned, **_reader(self.vault_root))
 
     def _owned(self, path: Path) -> bool:
         return _store_owned_path(path, self.vault_root)
@@ -569,6 +569,17 @@ def corpus_paths(
     )
 
 
+def _reader(vault_root: Path) -> dict[str, Any]:
+    """The `listings=` keyword of one store-mode walk: a corpus reader in a server process, nothing elsewhere.
+
+    Nothing at all outside a server process, so a CLI command's walk takes the keywords that it always took.
+    """
+    from . import listing_cache
+
+    reader = listing_cache.corpus_reader(vault_root)
+    return {} if reader is None else {"listings": reader}
+
+
 def _store_owned_path(path: Path, vault_root: Path) -> bool:
     from .vault_store import ownership
 
@@ -628,7 +639,7 @@ def corpus_sources(
                 request_budget.checkpoint()
                 if read.corpus_member(source.meta.path, scope):
                     yield CorpusSource(root / source.meta.path, root, source)
-        paths = disk_walk(skip=lambda path: _store_owned_path(path, root))
+        paths = disk_walk(skip=lambda path: _store_owned_path(path, root), **_reader(root))
     else:
         paths = disk_walk()
     for path in paths:
@@ -691,11 +702,6 @@ class EntryKind(StrEnum):
     OTHER = "other"
 
 
-#: The reparse tag that marks a Windows junction (a mount point). `stat` names it only on Windows; the value
-#: is the one that Windows documents, so `entry_kind` reads the same tag from any `lstat` result it is given.
-_JUNCTION_TAG = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
-
-
 def entry_kind(info: os.stat_result) -> EntryKind:
     """The entry rule that every managed root walk shares; ``info`` is the entry's ``lstat``.
 
@@ -704,7 +710,7 @@ def entry_kind(info: os.stat_result) -> EntryKind:
     """
     if stat.S_ISLNK(info.st_mode):
         return EntryKind.SYMLINK
-    if getattr(info, "st_reparse_tag", 0) == _JUNCTION_TAG:
+    if install_names.is_junction(info):
         return EntryKind.JUNCTION
     if stat.S_ISDIR(info.st_mode):
         return EntryKind.DIRECTORY
@@ -846,6 +852,7 @@ def walk_tree(
     checkpoint: Callable[[], None] | None = None,
     on_list_error: Callable[[str, OSError], None] | None = None,
     on_stat_error: Callable[[WalkEntry, OSError], None] | None = None,
+    listings: Any = None,
 ) -> Iterator[tuple[WalkEntry, os.stat_result]]:
     """Walk the tree below `anchor` by one entry rule, and yield each page that it admits with its `lstat`.
 
@@ -861,11 +868,24 @@ def walk_tree(
     listing and each entry. `on_list_error` hears of a folder that the walk could not list and `on_stat_error` of
     an entry that it could not stat; each returns to leave it out or raises to stop the walk. Without them the walk
     leaves such a folder or entry out silently.
+
+    `listings` is a store-mode corpus reader (`listing_cache.CorpusRead`), which only `corpus_paths`,
+    `corpus_sources` and the census walks pass, in a server process. The walk hands it each owned folder's
+    listing with the folder's stat from before the listing, and ends its pass when the walk ends. It changes no
+    entry that the walk yields.
     """
 
-    def judged(directory: str, base: str, top: bool) -> Iterator[tuple[WalkEntry, str, os.stat_result]]:
+    def judged(
+        directory: str, base: str, top: bool, info: os.stat_result | None,
+    ) -> Iterator[tuple[WalkEntry, str, os.stat_result]]:
         if checkpoint is not None:
             checkpoint()
+        owned = before = None
+        if listings is not None:
+            owned = listings.owned_folder(directory)
+            if owned is not None:
+                # A folder's `lstat` judged it as its parent's entry; the anchor is keyed by `stat`, as it is listed.
+                before = info if info is not None else _stat_or_none(directory)
         try:
             with os.scandir(directory) as listing:
                 items = list(listing)
@@ -873,6 +893,8 @@ def walk_tree(
             if on_list_error is not None:
                 on_list_error(directory, error)
             return
+        if before is not None:
+            listings.compare(directory, owned, before, items, info is None)
         if sort_key is not None:
             items.sort(key=lambda item: sort_key(item.name))
         for item in items:
@@ -884,23 +906,34 @@ def walk_tree(
             if kind is not None:
                 yield entry, kind, info
 
-    def walk(directory: str, base: str, top: bool) -> Iterator[tuple[WalkEntry, os.stat_result]]:
-        for entry, kind, info in judged(directory, base, top):
+    def walk(
+        directory: str, base: str, top: bool, folder: os.stat_result | None,
+    ) -> Iterator[tuple[WalkEntry, os.stat_result]]:
+        for entry, kind, info in judged(directory, base, top, folder):
             if kind == "dir":
-                yield from walk(entry.path, entry.rel, False)
+                yield from walk(entry.path, entry.rel, False, info)
             else:
                 yield entry, info
 
     if not stacked:
-        yield from walk(os.fspath(anchor), prefix, True)
-        return
-    stack = [(os.fspath(anchor), prefix, True)]
-    while stack:
-        for entry, kind, info in judged(*stack.pop()):
-            if kind == "dir":
-                stack.append((entry.path, entry.rel, False))
-            else:
-                yield entry, info
+        yield from walk(os.fspath(anchor), prefix, True, None)
+    else:
+        stack: list[tuple[str, str, bool, os.stat_result | None]] = [(os.fspath(anchor), prefix, True, None)]
+        while stack:
+            for entry, kind, info in judged(*stack.pop()):
+                if kind == "dir":
+                    stack.append((entry.path, entry.rel, False, info))
+                else:
+                    yield entry, info
+    if listings is not None:
+        listings.finish()
+
+
+def _stat_or_none(path: str) -> os.stat_result | None:
+    try:
+        return os.stat(path)
+    except OSError:
+        return None
 
 
 def _walk_md_entry(
@@ -961,6 +994,7 @@ def walk_md(
     *,
     on_error: Callable[[OSError], None] | None = None,
     skip: Callable[[Path], bool] | None = None,
+    listings: Any = None,
 ):
     """Yield every .md path under root, the managed root, skipping excluded subtrees.
 
@@ -974,9 +1008,10 @@ def walk_md(
     caller can tell an incomplete walk from a whole one; without it the walk
     stays best-effort. A file whose name the walk refuses is never stat'ed, so
     it never reaches `on_error`. `skip` is asked about each Markdown-named entry
-    before the walk stats it, and an entry that it takes is dropped unstatted.
+    before the walk stats it, and an entry that it takes is dropped unstatted. `listings` is the store-mode
+    corpus reader that `corpus_paths` and `corpus_sources` pass (`walk_tree`).
     """
-    for path, _info in walk_md_with_stat(root, on_error=on_error, skip=skip):
+    for path, _info in walk_md_with_stat(root, on_error=on_error, skip=skip, listings=listings):
         yield path
 
 
@@ -985,6 +1020,7 @@ def walk_md_with_stat(
     *,
     on_error: Callable[[OSError], None] | None = None,
     skip: Callable[[Path], bool] | None = None,
+    listings: Any = None,
 ):
     """`walk_md`, yielding `(path, lstat)`: the stat that admitted each page.
 
@@ -1001,6 +1037,7 @@ def walk_md_with_stat(
         checkpoint=foreground_priority.check_cancelled,
         on_list_error=report,
         on_stat_error=report,
+        listings=listings,
     ):
         yield Path(entry.path), info
 

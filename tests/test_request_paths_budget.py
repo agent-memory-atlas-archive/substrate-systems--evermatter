@@ -28,6 +28,7 @@ from evermatter import (
     dataset_values,
     embeddings,
     lexstore,
+    listing_cache,
     preserve,
     request_budget,
     writer_lease,
@@ -286,13 +287,13 @@ def test_the_deadline_refusal_reaches_the_caller_whole_in_a_governed_vault(
     write_rule(managed_vault, ceiling=0)
     artifact_census.clear()
     walked: list[object] = []
-    listing = artifact_census._list_directory
+    listing = listing_cache._list_directory
 
     def counted_listing(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
         walked.append(args)
         return listing(*args, **kwargs)
 
-    monkeypatch.setattr(artifact_census, "_list_directory", counted_listing)
+    monkeypatch.setattr(listing_cache, "_list_directory", counted_listing)
     rank = lexstore.LexicalStore._bm25_query
 
     def cold_bm25(self, conn, *args, **kwargs):  # noqa: ANN001, ANN202
@@ -320,7 +321,7 @@ def test_a_warming_refusal_reaches_the_caller_whole_in_a_governed_vault(
     write_rule(managed_vault, ceiling=0)
     artifact_census.clear()
     walked: list[object] = []
-    listing = artifact_census._list_directory
+    listing = listing_cache._list_directory
 
     def counted_listing(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
         walked.append(args)
@@ -329,7 +330,7 @@ def test_a_warming_refusal_reaches_the_caller_whole_in_a_governed_vault(
     def lock_held(self, conn, *args, **kwargs):  # noqa: ANN001, ANN202
         raise sqlite3.OperationalError("database is locked")
 
-    monkeypatch.setattr(artifact_census, "_list_directory", counted_listing)
+    monkeypatch.setattr(listing_cache, "_list_directory", counted_listing)
     monkeypatch.setattr(lexstore.LexicalStore, "_bm25_query", lock_held)
 
     with pytest.raises(find_module.RetrievalIndexWarming) as refused:

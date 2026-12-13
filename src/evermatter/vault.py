@@ -9284,6 +9284,7 @@ def relative_posix(path: Path, anchor: Path) -> str:
 def walk_vault_md(
     vault_root: Path, *, skip: Callable[[Path], bool] | None = None,
     on_unreadable: Callable[[Path], None] | None = None,
+    listings=None,
 ):
     """Yield every .md path under vault_root, skipping config/cruft dirs.
 
@@ -9291,6 +9292,7 @@ def walk_vault_md(
     wikilink scans and move/delete safety checks. ``skip`` is asked about each
     Markdown-named entry before the walk stats it, and an entry that it takes is
     dropped unstatted. The optional error callback receives unreadable entries and directories.
+    ``listings`` is the store-mode corpus reader that only the corpus reads pass (``find_corpus.walk_tree``).
     """
 
     from . import foreground_priority
@@ -9306,6 +9308,7 @@ def walk_vault_md(
         checkpoint=foreground_priority.check_cancelled,
         on_list_error=None if on_unreadable is None else unreadable_folder,
         on_stat_error=_unreadable_entry(on_unreadable),
+        listings=listings,
     ):
         yield Path(entry.path)
 

@@ -229,6 +229,7 @@ def iter_owned(
     on_skip: Callable[[Skipped], None] | None = None,
     include_relations: bool = False,
     managed: Managed | None = None,
+    on_listing: Callable[..., None] | None = None,
 ) -> Iterator[OwnedFile]:
     """Yield every regular file that the store owns below the managed root.
 
@@ -241,16 +242,29 @@ def iter_owned(
     ``managed`` is the vault's layout and unmanaged entries, as for ``classify``; the walk and the rule
     must read the same layout, so the walk reads it once, here, and without ``managed`` it reads the
     bound managed root without looking the layout up.
+    ``on_listing`` hears of each folder's listing as ``(folder, rel, stat_before, entries, anchor)``: the
+    folder's stat taken before the listing (the ``lstat`` that judged it, or the managed root's ``stat``)
+    and its entries. The listing cache compares a sweep's listings with what it holds (``listing_cache``).
     """
     report = on_skip or (lambda _skipped: None)
     chosen = _of(managed)
     in_root = chosen.layout is Layout.ROOT
+    top = managed_root(Path(vault_root), layout=chosen.layout)
+    before = None
+    if on_listing is not None:
+        try:
+            before = os.stat(top)
+        except OSError:
+            before = None
     yield from _walk(
-        managed_root(Path(vault_root), layout=chosen.layout),
+        top,
         "" if in_root else managed_root_rel(layout=chosen.layout),
         report,
         include_relations,
         chosen,
+        on_listing,
+        before,
+        anchor=True,
     )
 
 
@@ -269,6 +283,10 @@ def _walk(
     report: Callable[[Skipped], None],
     include_relations: bool,
     managed: Managed | None,
+    on_listing: Callable[..., None] | None = None,
+    before: os.stat_result | None = None,
+    *,
+    anchor: bool = False,
 ) -> Iterator[OwnedFile]:
     try:
         with os.scandir(directory) as scanned:
@@ -276,6 +294,8 @@ def _walk(
     except OSError:
         report(Skipped(rel_dir, SkipReason.UNREADABLE))
         return
+    if on_listing is not None and before is not None:
+        on_listing(os.fspath(directory), rel_dir, before, entries, anchor)
     for entry in entries:
         if _is_dot_name(entry.name):
             continue
@@ -291,7 +311,7 @@ def _walk(
         kind = entry_kind(info)
         if kind is EntryKind.DIRECTORY:
             if _split(rel, managed) is not None and _claimed(rel, managed) is not Ownership.NONE:
-                yield from _walk(Path(entry.path), rel, report, include_relations, managed)
+                yield from _walk(Path(entry.path), rel, report, include_relations, managed, on_listing, info)
             continue
         owner = Ownership.RELATIONS if relation_file else classify(rel, managed)
         if owner is Ownership.NONE:

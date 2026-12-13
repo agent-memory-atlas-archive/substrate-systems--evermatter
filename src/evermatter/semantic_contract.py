@@ -37,6 +37,7 @@ from . import (
     freshness,
     kind_move,
     lifecycle_statuses,
+    listing_cache,
     memory_refs,
     memory_schema,
     metrics,
@@ -3316,6 +3317,9 @@ def _disk_page_census(root: Path) -> frozenset[_FileEntry] | None:
             return
         raise error
 
+    # In a server process a store-mode census lists through the listing cache, as the corpus reads do.
+    listings = None if owned is None else listing_cache.corpus_reader(root)
+
     def walk(anchor: Path, prefix: str, rule: find_corpus.EntryRule, on_stat_error) -> None:
         for entry, info in find_corpus.walk_tree(
             anchor,
@@ -3324,6 +3328,7 @@ def _disk_page_census(root: Path) -> frozenset[_FileEntry] | None:
             checkpoint=request_budget.checkpoint,
             on_list_error=refuse,
             on_stat_error=on_stat_error,
+            listings=listings,
         ):
             entries.add(_file_entry(entry.rel, info))
 
@@ -6365,6 +6370,8 @@ def _build_identity_census(
             "could not inspect a stable-identity census entry",
         ) from error
 
+    listings = None if owned is None else listing_cache.corpus_reader(root)
+
     def walk(directory: Path) -> None:
         prefix = directory.relative_to(root).as_posix()
         for entry, _info in find_corpus.walk_tree(
@@ -6375,6 +6382,7 @@ def _build_identity_census(
             checkpoint=request_budget.checkpoint,
             on_list_error=unlisted,
             on_stat_error=unstatted,
+            listings=listings,
         ):
             path = Path(entry.path)
             rel = entry.rel

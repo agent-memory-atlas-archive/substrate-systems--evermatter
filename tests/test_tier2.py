@@ -516,6 +516,7 @@ def test_an_unreadable_markdown_original_keeps_the_vault_code_out_of_the_reason(
         move_module.move_file(vault, old_path=note, new_path=note.replace("garden/", "orchard/"), today=TODAY)
     assert refused.value.code == "MOVE_FAILED" and original in refused.value.reason
     assert refused.value.diagnostics and refused.value.diagnostics not in refused.value.reason
+    assert f"{original}, could not be read" in refused.value.reason and ",." not in refused.value.reason
 
 
 def test_a_markdown_original_that_is_no_text_stops_the_move_naming_it(vault: Path) -> None:

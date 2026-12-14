@@ -24,7 +24,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from contextlib import ExitStack, closing, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -1757,33 +1757,44 @@ def test_a_create_on_a_small_store_finishes_in_its_request(service):
     assert append(root, DAILY, "Daily row")["outcome"] == "committed"
 
 
-@pytest.mark.parametrize("turn", [1, 2], ids=["before its commit", "after its commit"])
-def test_a_create_waits_for_a_read_that_borrows_the_store(service, monkeypatch, turn):
+@contextmanager
+def a_read_out_for_a_moment(manager):
+    """A read that borrows the store before the block starts and returns 0.2 s later, while the block may wait."""
+    borrowed, leave = threading.Event(), threading.Event()
+
+    def read():
+        with manager._collection_store_checkout():
+            borrowed.set()
+            leave.wait(10)
+
+    reader = threading.Thread(target=read)
+    reader.start()
+    assert borrowed.wait(5)
+    threading.Timer(0.2, leave.set).start()
+    try:
+        yield
+    finally:
+        leave.set()
+        reader.join(10)
+
+
+@pytest.mark.parametrize(("routine", "turn"), [(True, 1), (True, 2), (False, 2)],
+                         ids=["before its commit", "after its commit", "not routine, after its commit"])
+def test_a_create_waits_for_a_read_that_borrows_the_store(service, monkeypatch, routine, turn):
     """Defect: a create retired the store's writer without waiting, so a read that borrowed the store at that
-    instant refused it as busy, and steady reads kept it from ever committing."""
+    instant refused it as busy, and steady reads kept it from ever committing. A create that is not routine
+    retires again after its commit, where its resume finishes it."""
     manager, original, retires = service.manager, admission._ProducerSession.runtime, []
+    if not routine:
+        monkeypatch.setattr(authority, "routine_create", lambda intent: False)
 
     def runtime_beside_a_read(self, *, retire=True, **kwargs):
         retires.extend([None] if retire else [])
         if not retire or len(retires) != turn:
             return original(self, retire=retire, **kwargs)
-        borrowed, leave = threading.Event(), threading.Event()
-
-        def read():
-            with manager._collection_store_checkout():
-                borrowed.set()
-                leave.wait(10)
-
-        reader = threading.Thread(target=read)
-        reader.start()
-        assert borrowed.wait(5)
         # The read is out when the create retires the writer, and returns while the create may still wait.
-        threading.Timer(0.2, leave.set).start()
-        try:
+        with a_read_out_for_a_moment(manager):
             return original(self, retire=retire, **kwargs)
-        finally:
-            leave.set()
-            reader.join(10)
 
     monkeypatch.setattr(admission._ProducerSession, "runtime", runtime_beside_a_read)
 
@@ -1791,6 +1802,49 @@ def test_a_create_waits_for_a_read_that_borrows_the_store(service, monkeypatch, 
 
     assert len(retires) >= turn
     assert operational(created)["status"] == "committed"
+
+
+def test_a_routine_create_stays_committed_and_cuts_over_beside_a_read(service, monkeypatch):
+    """Defect: a routine create whose request ended before its publication read its collection's refusal after
+    its commit without a guard, so a failed read turned a saved create's answer into an error. And the store
+    thread's cutover retired the writer at once, so a read that borrowed the store just then refused it as busy."""
+    root, manager = service.root, service.manager
+    late = [True]
+    monkeypatch.setattr(admission, "time", late_clock(late))  # the request's own attempt misses its deadline
+    create_refusal, failed_reads = admission.create_refusal, []
+
+    def unreadable_once(*args, **kwargs):
+        if not failed_reads:
+            failed_reads.append(None)
+            raise sqlite3.OperationalError("disk I/O error")
+        return create_refusal(*args, **kwargs)
+
+    cut_over, cutovers = admission.cut_over_local, []
+
+    def cutover_beside_a_read(*args, **kwargs):
+        if late[0]:
+            return None  # the store thread waits until the create's answer is checked
+        try:
+            with a_read_out_for_a_moment(manager) if not cutovers else nullcontext():
+                result = cut_over(*args, **kwargs)
+        except CollectionStoreError as error:
+            cutovers.append(error.code)
+            raise
+        cutovers.append("finished" if result is not None else "not covered")
+        return result
+
+    monkeypatch.setattr(admission, "create_refusal", unreadable_once)
+    monkeypatch.setattr(admission, "cut_over_local", cutover_beside_a_read)
+
+    created = create_daily(root)
+
+    assert failed_reads, "the read after the commit never ran"
+    assert operational(created)["status"] == "committed"
+    assert "need not be sent again" in created["warnings"][0], created["warnings"]
+    late[0] = False
+    _until(lambda: DAILY in routed(root) and authority.PENDING_CREATE not in store_meta(root), seconds=30)
+    assert "COLLECTION_STORE_BUSY" not in cutovers, cutovers
+    assert append(root, DAILY, "Daily row")["outcome"] == "committed"
 
 
 def test_a_late_attempt_is_skipped(service, monkeypatch):
@@ -3529,43 +3583,6 @@ def test_a_held_records_query_queues_when_policy_emptiness_cannot_be_proved(
             active.result(timeout=5)
 
 
-def test_a_held_records_query_refuses_oversized_access_before_loading_it(service, monkeypatch):
-    from concurrent.futures import ThreadPoolExecutor
-
-    from evermatter import access
-
-    root, server = service.root, runtime._server(service.root)
-    caller = threading.get_ident()
-    entered, release = threading.Event(), threading.Event()
-    path = access.access_config_path(root)
-    read_bytes = Path.read_bytes
-
-    def occupy():
-        entered.set()
-        assert release.wait(5)
-
-    def read_file(target):
-        if target == path and threading.get_ident() == caller:
-            pytest.fail("the detached caller tried an unbounded access policy read")
-        return read_bytes(target)
-
-    with ThreadPoolExecutor(max_workers=1) as worker:
-        active = worker.submit(server.call, occupy, wake_maintenance=False)
-        try:
-            assert entered.wait(2)
-            path.write_bytes(b"#" * (access.PUBLICATION_POLICY_MAX_BYTES + 1))
-            with monkeypatch.context() as guarded:
-                guarded.setattr(Path, "read_bytes", read_file)
-                guarded.setattr(service.manager, "_mutation_timeout_seconds", 0.3)
-                with pytest.raises(OpError) as refused:
-                    call(root, "record_memory", action="query", collection=CID, columns=["title"])
-            assert refused.value.code == "COLLECTION_STORE_BUSY"
-            assert not active.done()
-        finally:
-            release.set()
-            active.result(timeout=5)
-
-
 def test_a_queued_records_read_times_out_while_checkout_is_still_held(service, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
 
@@ -3925,7 +3942,10 @@ def test_only_a_move_of_the_lease_holds_or_ends_a_records_release(
     "    count: {type: integer}\n", "    target_path: {type: string}\n",
 ))], indirect=True)
 @pytest.mark.parametrize("change", ["retired-lease", "large-policy-tree"])
-def test_detached_records_refuses_when_final_receipt_proof_cannot_release(service, monkeypatch, change):
+def test_detached_records_withholds_the_page_when_final_receipt_proof_cannot_release(service, monkeypatch, change):
+    """A change inside the receipt's preparation fails the final proof, so the page decided before it is never
+    released. A retired lease refuses the read. A policy that grows past the bounded check's cap is read on the
+    read's one fresh snapshot (task 4.6), whose page is the only one with a receipt."""
     from concurrent.futures import ThreadPoolExecutor
 
     from evermatter.governance import policy, receipts
@@ -3954,6 +3974,8 @@ def test_detached_records_refuses_when_final_receipt_proof_cannot_release(servic
         if threading.get_ident() != caller:
             return target
         changed.append(True)
+        if len(changed) > 1:
+            return target
         if change == "retired-lease":
             retired = True
         else:
@@ -3983,14 +4005,20 @@ def test_detached_records_refuses_when_final_receipt_proof_cannot_release(servic
         holder = workers.submit(server.call, occupy, wake_maintenance=False)
         try:
             assert entered.wait(2)
-            with pytest.raises(OpError) as refused:
-                call(root, "record_memory", action="query", collection=CID, columns=["title", "target_path"])
-            assert refused.value.code in {
-                "WRITER_FENCED", "COLLECTION_STORE_BUSY", "COLLECTION_STORE_UNAVAILABLE", "QUERY_TIMEOUT",
-                "QUERY_RELEASE_CHANGED",
-            }
-            assert changed
-            assert not appended
+            query = dict(action="query", collection=CID, columns=["title", "target_path"])
+            if change == "retired-lease":
+                with pytest.raises(OpError) as refused:
+                    call(root, "record_memory", **query)
+                assert refused.value.code in {
+                    "WRITER_FENCED", "COLLECTION_STORE_BUSY", "COLLECTION_STORE_UNAVAILABLE", "QUERY_TIMEOUT",
+                    "QUERY_RELEASE_CHANGED",
+                }
+                assert changed
+                assert not appended
+            else:
+                fresh = call(root, "record_memory", **query)
+                assert [row["title"] for row in fresh["rows"] if row.get("target_path") == page] == ["Witnessed row"]
+                assert len(changed) == 2 and len(appended) == 1, "the page decided before the change was released"
         finally:
             retired = False
             if change == "retired-lease":
@@ -4041,7 +4069,7 @@ def test_records_receipt_admission_rechecks_the_page_after_filtering(service, mo
     emit = egress.emit_boundary_receipt
     append_event = receipts.append_event
     reader_thread = None
-    appended = []
+    appended, admitted = [], []
 
     def read():
         nonlocal reader_thread
@@ -4053,9 +4081,11 @@ def test_records_receipt_admission_rechecks_the_page_after_filtering(service, mo
         assert free_store.wait(10)
 
     def pause_emission(collector, **kwargs):
-        if kwargs.get("admit") is not None and threading.get_ident() == reader_thread and not prepared.is_set():
-            prepared.set()
-            assert deliver.wait(5)
+        if kwargs.get("admit") is not None and threading.get_ident() == reader_thread:
+            admitted.append(True)
+            if not prepared.is_set():
+                prepared.set()
+                assert deliver.wait(5)
         return emit(collector, **kwargs)
 
     def record_release(*args, **kwargs):
@@ -4134,8 +4164,9 @@ def test_records_receipt_admission_rechecks_the_page_after_filtering(service, mo
         finally:
             free_store.set()
             deliver.set()
-        if change in {"withhold-off-page", "access-after-proof"}:
-            # The ordinary release path decides the changed rules on the read's one fresh snapshot (task 4.2).
+        if change in {"withhold-off-page", "access-after-proof", "access-unreadable"}:
+            # The ordinary release path decides the changed rules on the read's one fresh snapshot (task 4.2), and
+            # Access rules that cannot be read decide there under the state the queue reads (task 4.6).
             fresh = reading.result(timeout=5)
         elif hide:
             try:
@@ -4147,15 +4178,15 @@ def test_records_receipt_admission_rechecks_the_page_after_filtering(service, mo
             # A host requirement that the reader sees but cannot read withholds the collection on that snapshot. A
             # marker that appears sends the read to the ordinary release path on its one fresh snapshot (task 4.4),
             # where the fixture's unverifiable marker fails the vault closed, as on the queue.
-            assert held.value.code == ("COLLECTION_NOT_FOUND" if change in {
-                "host-ceiling", "lifecycle-marker", "lifecycle-after-proof"} else "QUERY_RELEASE_CHANGED")
+            assert held.value.code == "COLLECTION_NOT_FOUND"
         else:
             # A publication step keeps the lease, so it never refuses the fresh snapshot.
             fresh = reading.result(timeout=5)
             assert len(appended) == 1
-    if change in {"withhold-off-page", "access-after-proof"}:
-        # Only the fresh snapshot's page has a receipt: the page decided under the earlier rules is withheld.
-        assert len(appended) == 1
+    if change in {"withhold-off-page", "access-after-proof", "access-unreadable"}:
+        # Only the fresh snapshot's page has a receipt: the page decided under the earlier rules reached its
+        # release and was withheld, so a second release was prepared.
+        assert len(admitted) == 2 and len(appended) == 1, "the page decided before the change was released"
         after = call(root, "record_memory", **query)
         assert (fresh["total_matched"], fresh["rows"]) == (after["total_matched"], after["rows"])
         if change == "withhold-off-page":

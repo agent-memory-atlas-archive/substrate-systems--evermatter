@@ -108,6 +108,9 @@ LEASE_REPLICA_ID = "rehearsal-service"
 #: test lease, which one operation on a real vault under load outlasts. A copy, because this
 #: process builds the run's environment before it may import product code (see "Isolation").
 LEASE_TTL = 30.0
+#: The lease the offline adoption retries on when the default term fenced it; the coordinator
+#: grants at most an hour.
+ADOPT_RETRY_LEASE_SECONDS = 1800.0
 
 
 class Refusal(Exception):
@@ -608,10 +611,16 @@ class Rig:
         return data
 
     def child(
-        self, program: str, payload: Any = None, timeout: float = 900.0, *, operator: bool = False
+        self,
+        program: str,
+        payload: Any = None,
+        timeout: float = 900.0,
+        *,
+        operator: bool = False,
+        env_extra: Mapping[str, str] | None = None,
     ) -> Any:
         """Run ``program`` in an interpreter set up as the served process is; return its JSON."""
-        env = dict(self.env)
+        env = {**self.env, **(env_extra or {})}
         if operator:
             env["EVERMATTER_LEASE_COORDINATOR_OPERATOR_TOKEN"] = self.settings.operator_token
         done = subprocess.run(
@@ -2598,22 +2607,42 @@ class Acceptance(Rehearsal):
         # The door's served process leaves its writer lease to expire, and the offline route refuses
         # with the owner command line's code until then; wait as `loop._owner_cli` does.
         term = float(self.rig.env.get("EVERMATTER_WRITER_LEASE_TTL") or loop._LEASE_TTL)
-        deadline = time.monotonic() + term * 3 + 10
         waits = 0
-        while True:
-            try:
-                found["offline_route"] = self.rig.child(
-                    _ADOPT_LOCAL_CHILD,
-                    {"why": "adopt a vault copy's store under a new coordinator"},
-                    operator=True,
-                )
-                break
-            except RuntimeError as refused:
-                if "COLLECTION_STORE_SERVICE_ACTIVE" not in str(refused) or time.monotonic() > deadline:
-                    raise
-                waits += 1
-                time.sleep(1.0)
+
+        def offline(lease_seconds: float | None) -> Any:
+            nonlocal waits
+            deadline = time.monotonic() + term * 3 + 10
+            while True:
+                try:
+                    return self.rig.child(
+                        _ADOPT_LOCAL_CHILD,
+                        {"why": "adopt a vault copy's store under a new coordinator"},
+                        self.args.long_step_seconds,
+                        operator=True,
+                        env_extra=None
+                        if lease_seconds is None
+                        else {"EVERMATTER_WRITER_LEASE_TTL": str(lease_seconds)},
+                    )
+                except RuntimeError as refused:
+                    if "COLLECTION_STORE_SERVICE_ACTIVE" not in str(refused):
+                        raise
+                    if time.monotonic() > deadline:
+                        raise
+                    waits += 1
+                    time.sleep(1.0)
+
         found["route"] = "offline route, called directly"
+        try:
+            found["offline_route"] = offline(None)
+        except RuntimeError as refused:
+            if "WRITER_FENCED" not in str(refused):
+                raise
+            # The offline owner step renews no lease while it works, so on a large store one step
+            # can outlast the default term. The run keeps that refusal and retries once on a longer
+            # lease: the adoption only sets the run up, and is not what the run accepts.
+            found["fenced_at_default_term"] = str(refused)[:600]
+            found["retry_lease_seconds"] = ADOPT_RETRY_LEASE_SECONDS
+            found["offline_route"] = offline(ADOPT_RETRY_LEASE_SECONDS)
         found["lease_waits"] = waits
         return found
 

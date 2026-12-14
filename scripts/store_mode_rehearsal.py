@@ -3222,7 +3222,9 @@ def synthesise(args: argparse.Namespace) -> int:
     from evermatter import memory_refs
     from evermatter.vault import parse_frontmatter
 
-    made = rig.cli("init", "--vault", str(layout.vault))
+    # The pages go under `Knowledge Base/`, the nested layout's managed root; a new vault's default
+    # layout is `root`, where the store enrolment's manifest path falls outside `Records/`.
+    made = rig.cli("init", "--vault", str(layout.vault), "--layout", "nested")
     if made.returncode != 0:
         raise Refusal(f"`exomem init` failed: {made.stderr[-500:]}")
     rng = random.Random(args.seed)

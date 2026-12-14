@@ -120,7 +120,7 @@ what it exercises.
 
 ## 9. The hook and the packaged copies
 
-- [ ] 9.1 Add the part to the hook's part list, tally and render lines. Render the lines in this order: the heading;
+- [x] 9.1 Add the part to the hook's part list, tally and render lines. Render the lines in this order: the heading;
   the part's header line with the part's count and the gap counts folded in; `move`; the part's first row; the dated
   lines; the part's second and third rows. Drop `move` when no part row is kept. Make the cut's marker line and
   `no_rows_shown` count row lines only, and name follow-ups apart from dated items. Proof: a hook test finds the
@@ -129,7 +129,7 @@ what it exercises.
   whenever a follow-up row shows and never alone; the not-shown count equals the row lines dropped plus the server's
   `cut.rows`. The two cuts measure different units, so the test asserts order, not equality. A short ceiling reports
   the dropped rows with follow-ups named apart from dated items.
-- [ ] 9.2 Extend the hook pin test in `tests/test_agenda.py` (the lines that compare `hook._AGENDA_PARTS` and
+- [x] 9.2 Extend the hook pin test in `tests/test_agenda.py` (the lines that compare `hook._AGENDA_PARTS` and
   `hook._AGENDA_ENDED` with the agenda's) to the new part. Proof: renaming the part in the agenda alone fails the
   test.
 - [ ] 9.3 In the build pull request, run `evermatter package-skills --plugin-root plugins/claude-code` and

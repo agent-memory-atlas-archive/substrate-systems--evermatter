@@ -509,8 +509,54 @@ def test_the_hook_renders_the_served_agenda_inside_its_own_ceiling(vault):
     assert hook._AGENDA_SHARE == agenda.RESERVE_SHARE
     # The hook runs without the package, so it keeps its own copy of the part names; a renamed part would vanish.
     assert hook._AGENDA_PARTS == agenda.PARTS and hook._AGENDA_ENDED == agenda.ENDED
+    assert hook._AGENDA_AGREED == agenda.AGREED_UNDATED
     narrow, *_ = hook._format_map_with_slice(packet, 200, "")
     assert len(hook._format_agenda_block(block, 50)) <= 50 and "- agenda" in narrow
+
+
+def test_the_hook_cuts_follow_ups_and_dated_lines_in_the_blocks_order_at_every_ceiling(vault):
+    """A hook client skips `recall_context`, so the hook is its only view: a cut that dropped the one follow-up before
+    the dated lines, kept `move` with no row, or miscounted what it dropped would hide or invent agreed work."""
+    import re
+
+    from evermatter._hooks import evermatter_retrieve_nudge as hook
+
+    root, writer = vault
+    follow_work(writer)
+    other_plan(writer, GARAGE, "Garage", "{owner: who}")
+    item(writer, GARAGE, 20, "Sort the tools", who="me", **AGREED)
+    for number in range(1, 5):
+        item(writer, CID, number, f"Dated errand {number}", who="me", window_start="2026-12-11", **AGREED)
+    for number in range(5, 8):
+        item(writer, CID, number, f"Agreed errand {number}", who="me", **AGREED)
+    block = recall(root, turn="What do I have on today?", max_chars=8000)["agenda"]
+    follow_ups = [row["id"] for row in block[agenda.AGREED_UNDATED]["rows"]]
+    dated = [row["id"] for row in block["today"]]
+    assert len(follow_ups) == 3 and len(dated) == 4 and "cut" not in block
+
+    lines = hook._format_agenda_block(block, 100000).splitlines()
+    header = [line for line in lines if "follow-ups for you: 3" in line]
+    assert len(header) == 1 and "not checked: 1 " in header[0]
+    # The gap rides in the header only: a separate gap line would be one more line for the cut to drop first.
+    assert [line for line in lines if "whose items" in line] == header
+    assert lines.index(header[0]) == 1 and lines[2].endswith(agenda.MOVE)
+    keep_order = [follow_ups[0], *dated, *follow_ups[1:]]
+    assert [ref for line in lines for ref in re.findall(r"\[([^\]]+)\]$", line)] == keep_order
+
+    named_apart = False
+    for cap in range(len("\n".join(lines)), -1, -1):
+        text = hook._format_agenda_block(block, cap)
+        assert len(text) <= cap
+        kept = [ref for line in text.splitlines() for ref in re.findall(r"\[([^\]]+)\]$", line)]
+        assert kept == keep_order[:len(kept)], (cap, kept)
+        assert (agenda.MOVE in text) == any(ref in follow_ups for ref in kept), cap
+        # Below the shortest count line the hook falls back to the heading alone, which counts nothing.
+        if kept or "not shown" in text:
+            not_shown = {noun: int(count) for count, noun in re.findall(r"(\d+) (follow-up|dated item)", text)}
+            assert not_shown.get("follow-up", 0) == len(follow_ups) - len(set(kept) & set(follow_ups)), cap
+            assert not_shown.get("dated item", 0) == len(dated) - len(set(kept) & set(dated)), cap
+            named_apart = named_apart or len(not_shown) == 2
+    assert named_apart
 
 
 def test_the_hook_says_when_the_agenda_could_not_be_read():

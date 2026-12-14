@@ -3093,6 +3093,17 @@ def _subject_records_lines(block: object) -> tuple[list[str], int]:
     return lines, max(0, omitted - sum(entry.get("state") == "omitted" for entry in entries))
 
 
+def _whole_lines_kept(lines: list[str], max_chars: int, marker_room: int) -> int:
+    """How many of ``lines``, from the first, fit whole under ``max_chars`` with ``marker_room`` left for a marker."""
+    kept = used = 0
+    for line in lines:
+        if used + len(line) + (1 if kept else 0) + marker_room > max_chars:
+            break
+        used += len(line) + (1 if kept else 0)
+        kept += 1
+    return kept
+
+
 def _cut_whole_lines(lines: list[str], unlisted: int, max_chars: int, *, leading: int, none_shown) -> str:
     """``lines`` cut to whole lines under ``max_chars``, with a last line counting what none shows.
 
@@ -3100,13 +3111,7 @@ def _cut_whole_lines(lines: list[str], unlisted: int, max_chars: int, *, leading
     the block's own state rather than items. When no whole line fits, ``none_shown`` spells one short line that says
     how many items there are (or "" for none).
     """
-    marker_room = len(f"- … {len(lines) + unlisted} more not shown.") + 1
-    kept, used = [], 0
-    for line in lines:
-        if used + len(line) + (1 if kept else 0) + marker_room > max_chars:
-            break
-        used += len(line) + (1 if kept else 0)
-        kept.append(line)
+    kept = lines[:_whole_lines_kept(lines, max_chars, len(f"- … {len(lines) + unlisted} more not shown.") + 1)]
     if not kept:
         count = none_shown(len(lines) - leading + unlisted)
         return count if count and len(count) <= max_chars else ""
@@ -3134,6 +3139,10 @@ _AGENDA_SHARE = 4
 #: so it keeps its own copy of `agenda.PARTS` and `agenda.ENDED`, which a test pins.
 _AGENDA_PARTS = ("today", "waiting", "overdue", "next_days")
 _AGENDA_ENDED = "ended_open"
+#: The part of agreed follow-ups with no date, which `agenda.AGREED_UNDATED` names; the same test pins it.
+_AGENDA_AGREED = "agreed_undated"
+#: What each line of the rendered agenda is, so the cut counts row lines only and names follow-ups apart.
+_AGENDA_HEAD, _AGENDA_MOVE, _AGENDA_FOLLOW, _AGENDA_DATED = "head", "move", "follow-up", "dated"
 
 
 def _agenda_row_text(row: dict) -> str:
@@ -3143,10 +3152,14 @@ def _agenda_row_text(row: dict) -> str:
     """
     title = json.dumps(str(row.get("title") or ""), ensure_ascii=False)
     place = f" in {json.dumps(str(row['in']), ensure_ascii=False)}" if row.get("in") else ""
-    facts = "; ".join(
-        f"{label} {row[key]}" for key, label in (("state", "state"), ("starts", "starts"), ("ends", "ends"), ("due", "due"))
-        if row.get(key))
-    return f"{title}{place}" + (f" ({facts})" if facts else "") + (f" [{row['id']}]" if row.get("id") else "")
+    facts = [
+        f"{label} {row[key]}" for key, label in (("state", "state"), ("starts", "starts"), ("ends", "ends"), ("due", "due"),
+                                                 ("deferred_until", "was put off until"))
+        if row.get(key)]
+    if row.get("deferral_note"):
+        facts.append(f"their words {json.dumps(str(row['deferral_note']), ensure_ascii=False)}")
+    return (f"{title}{place}" + (f" ({'; '.join(facts)})" if facts else "")
+            + (f" [{row['id']}]" if row.get("id") else ""))
 
 
 def _agenda_tally(block: dict) -> str:
@@ -3175,50 +3188,114 @@ def _agenda_heading(block: dict, *, compact: bool = False) -> str:
     return _packet_line("agenda", head + ". File collections unchecked.", "")
 
 
-def _agenda_lines(block: dict) -> tuple[list[str], int]:
-    """The agenda heading, each item on its own line, and the number of items the server did not include."""
-    lines = [_agenda_heading(block)]
+def _agenda_follow_up_header(block: dict, part: dict) -> str:
+    """The follow-ups' count with the gaps folded in: a hook client skips `recall_context`, so it sees a gap here."""
+    counts = block["counts"] if isinstance(block.get("counts"), dict) else {}
+    count = counts.get(_AGENDA_AGREED) if type(counts.get(_AGENDA_AGREED)) is int else 0
+    gaps = part["gaps"] if isinstance(part.get("gaps"), dict) else {}
+
+    def number(found: object) -> int:
+        """A gap's count: the block collapses a gap's names to this count under a short cap."""
+        if isinstance(found, dict):
+            return sum(value for value in found.values() if type(value) is int)
+        if isinstance(found, list):
+            return len(found)
+        return found if type(found) is int else 0
+
+    records = gaps.get("follow_ups_in_records")
+    unchecked = [f"{found} {noun if found == 1 else noun + 's'} {text}" for found, noun, text in (
+        (number(gaps.get("owner_not_declared")), "agreed item", "in plans that do not say whose items they are"),
+        (number(gaps.get("unknown_commitment")), "item", "with an unknown commitment value"),
+        (number(records.get("collections") if isinstance(records, dict) else records), "Records collection",
+         "keeping follow-ups in rows"),
+    ) if found]
+    if not count and not unchecked:
+        return ""
+    return _packet_line("agenda", f"follow-ups for you: {count}" + (
+        f"; not checked: {', '.join(unchecked)}" if unchecked else ""), "")
+
+
+def _agenda_lines(block: dict) -> tuple[list[str], list[str], int]:
+    """The agenda's lines, what each line is, and the number of dated items the server did not include.
+
+    The lines follow the block's cut order, so the hook's end-first cut drops what the server drops first: the
+    heading, the follow-ups' header and `move`, the first follow-up, the dated lines, then the other follow-ups.
+    """
+    lines, kinds = [_agenda_heading(block)], [_AGENDA_HEAD]
     if block.get("available") is False:
-        return lines, 0
-    for part in _AGENDA_PARTS:
-        for row in block.get(part) or ():
+        return lines, kinds, 0
+    part = block[_AGENDA_AGREED] if isinstance(block.get(_AGENDA_AGREED), dict) else {}
+    follow_ups = [_packet_line("agenda follow-up", _agenda_row_text(row), "")
+                  for row in part.get("rows") or () if isinstance(row, dict)]
+    header = _agenda_follow_up_header(block, part)
+    if header:
+        lines.append(header)
+        kinds.append(_AGENDA_HEAD)
+    if follow_ups and part.get("move"):
+        lines.append(_packet_line("agenda follow-up rule", str(part["move"]), ""))
+        kinds.append(_AGENDA_MOVE)
+    lines += follow_ups[:1]
+    kinds += [_AGENDA_FOLLOW] * len(follow_ups[:1])
+    for name in _AGENDA_PARTS:
+        for row in block.get(name) or ():
             if isinstance(row, dict):
-                lines.append(_packet_line(f"agenda {part.replace('_', ' ')}", _agenda_row_text(row), ""))
+                lines.append(_packet_line(f"agenda {name.replace('_', ' ')}", _agenda_row_text(row), ""))
+                kinds.append(_AGENDA_DATED)
     ended = [str(title) for title in block.get(_AGENDA_ENDED) or ()]
     if ended:
         lines.append(_packet_line("agenda ended but open", "; ".join(json.dumps(title, ensure_ascii=False) for title in ended), ""))
+        kinds.append(_AGENDA_DATED)
+    lines += follow_ups[1:]
+    kinds += [_AGENDA_FOLLOW] * len(follow_ups[1:])
     cut = block["cut"] if isinstance(block.get("cut"), dict) else {}
-    return lines, cut["rows"] if type(cut.get("rows")) is int else 0
+    return lines, kinds, cut["rows"] if type(cut.get("rows")) is int else 0
+
+
+def _agenda_not_shown(follow_ups: int, dated: int) -> str:
+    """The row lines a cut dropped, with follow-ups named apart from dated items (or "" for none)."""
+    return " and ".join(
+        f"{count} {noun if count == 1 else noun + 's'}"
+        for count, noun in ((follow_ups, "follow-up"), (dated, "dated item")) if count)
 
 
 def _format_agenda_block(block: object, max_chars: int) -> str:
-    """`_agenda_lines` cut to whole lines under ``max_chars``, with a last line counting what none shows.
+    """`_agenda_lines` cut to whole lines under ``max_chars``, with a last line counting the row lines none shows.
 
-    The server has already cut the block to its reserve; this is the hook's own render ceiling. When no whole line
-    fits, one short line still says the agenda holds items.
+    The server has already cut the block to its reserve; this is the hook's own render ceiling. `move` goes with the
+    first follow-up, since a rule for rows the reader cannot see is noise. When no whole line fits, one short line
+    still says the agenda holds items.
     """
     if not isinstance(block, dict):
         return ""  # no agenda in the packet: a caller that is not the owner, or an older service
-    lines, unlisted = _agenda_lines(block)
+    lines, kinds, unlisted = _agenda_lines(block)
 
-    def no_rows_shown(items: int) -> str:
-        heading = _agenda_heading(block, compact=True)
-        if items:
-            counted = heading + f" {items} dated {'item' if items == 1 else 'items'} not shown."
-            if len(counted) <= max_chars:
-                return counted
-        if len(heading) <= max_chars:
-            return heading
-        if block.get("available") is False:
-            return "- agenda: unavailable."
-        tally = _agenda_tally(block)
-        if tally:
-            brief = f"- agenda: {tally}. Check incomplete."
-            if len(brief) <= max_chars:
-                return brief
-        return "- agenda: check incomplete."
+    def unseen(kept: list[str]) -> str:
+        return _agenda_not_shown(kinds.count(_AGENDA_FOLLOW) - kept.count(_AGENDA_FOLLOW),
+                                 kinds.count(_AGENDA_DATED) - kept.count(_AGENDA_DATED) + unlisted)
 
-    return _cut_whole_lines(lines, unlisted, max_chars, leading=1, none_shown=no_rows_shown)
+    worst = unseen([])
+    kept = list(zip(lines, kinds, strict=True))[:_whole_lines_kept(lines, max_chars, len(f"- … {worst} not shown.") + 1)]
+    if _AGENDA_FOLLOW not in [kind for _, kind in kept]:
+        kept = [(line, kind) for line, kind in kept if kind != _AGENDA_MOVE]
+    if kept:
+        missing = unseen([kind for _, kind in kept])
+        return "\n".join([line for line, _ in kept] + ([f"- … {missing} not shown."] if missing else []))
+    heading = _agenda_heading(block, compact=True)
+    if worst:
+        counted = heading + f" {worst} not shown."
+        if len(counted) <= max_chars:
+            return counted
+    if len(heading) <= max_chars:
+        return heading
+    if block.get("available") is False:
+        return "- agenda: unavailable." if len("- agenda: unavailable.") <= max_chars else ""
+    tally = _agenda_tally(block)
+    if tally:
+        brief = f"- agenda: {tally}. Check incomplete."
+        if len(brief) <= max_chars:
+            return brief
+    last = "- agenda: check incomplete."
+    return last if len(last) <= max_chars else ""
 
 
 def _record_row_text(row: dict) -> str:

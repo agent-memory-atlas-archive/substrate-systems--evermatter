@@ -102,6 +102,7 @@ def create_file(
     relation_disposition: str | None = None,
     relation_review_hash: str | None = None,
     relation_review_reason: str | None = None,
+    _assign_identity: str | None = None,
 ) -> (
     CreateFileResult
     | semantic_writes.CreationPreflight
@@ -315,10 +316,11 @@ def create_file(
             .resolve(semantic_contract.normalized_compiled_type(fm.get("type")))
             .require()
         )
-        if definition is not None and note_types.compiled(definition):
+        # A pack tracks a created skill through moves even when the skill has no compiled note type.
+        if _assign_identity or (definition is not None and note_types.compiled(definition)):
             try:
                 full_text, identity = memory_refs.add_id_to_markdown(
-                    full_text, identity or memory_refs.new_id()
+                    full_text, identity or _assign_identity or memory_refs.new_id()
                 )
             except memory_refs.ReferenceError as error:
                 raise CreateFileError(error.code, error.reason) from error
@@ -334,7 +336,7 @@ def create_file(
             f"{date_iso}\0{rel_path}\0{full_text}".encode()
         ).hexdigest()
     )
-    log_body_parts = [f"Created via exomem Tier 2. {len(full_text):,} chars."]
+    log_body_parts = [f"Created via evermatter Tier 2. {len(full_text):,} chars."]
     if frontmatter is not None:
         log_body_parts.append(f"Frontmatter keys: {list(frontmatter.keys())}.")
     if curated and allow_curated:

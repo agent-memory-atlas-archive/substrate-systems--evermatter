@@ -70,7 +70,7 @@ from .kbdir import (
     managed_root_label,
     managed_split,
     managed_split_parts,
-    managed_state,
+    managed_splitter,
 )
 from .log_events import log_event
 
@@ -317,8 +317,8 @@ def governed_frontmatter_reason(
 #:
 #: A dot-directory, so it inherits the treatment every other non-note directory
 #: in the vault already gets -- from Obsidian, and from any other indexer the
-#: user runs -- instead of exomem having to ask each of them separately.
-#: `VAULT_SCAN_SKIP_DIRS` already excludes `_Schema` from exomem's own index, but
+#: user runs -- instead of Evermatter having to ask each of them separately.
+#: `VAULT_SCAN_SKIP_DIRS` already excludes `_Schema` from Evermatter's own index, but
 #: nothing else honours that, so 265 KB of shipped documentation sat in the note
 #: namespace and ranked above real notes in a second tool's search (#488).
 #:
@@ -365,7 +365,7 @@ VAULT_SCAN_SKIP_DIRS = CORPUS_EXCLUDED_DIR_NAMES | {
     # The shipped contract's new home (#488). It has to be skipped here for
     # the same reason `_Schema` is: `find(scope="vault")` reaches through
     # this walk, and moving 265 KB of product-owned markdown out of the note
-    # namespace would only relocate the pollution if exomem's own vault-wide
+    # namespace would only relocate the pollution if Evermatter's own vault-wide
     # search started indexing it at the new path.
     SHIPPED_SCHEMA_DIRNAME,
     # Holds only JSON receipts, which the Markdown-only corpus walk never yields.
@@ -641,7 +641,7 @@ def shipped_schema_root(vault_root: Path) -> Path:
 
 
 def _is_vault(path: Path) -> bool:
-    """Whether this directory is an exomem vault.
+    """Whether this directory is an Evermatter vault.
 
     Either sentinel counts. This function decides whether `resolve_vault`,
     `product_invoke`, `doctor` and the hosted runtime will speak to a directory
@@ -659,7 +659,8 @@ def _is_vault(path: Path) -> bool:
     from .vault_store import mode, readonly
 
     try:
-        # Through the read-only opener, so a backup Job's read-only clone is a vault, or its store is unknown.
+        # The backup Job calls this inside `readonly.clone_reads`, where both reads take the read-only opener:
+        # its read-only clone is a vault, or its store is unknown. Outside it, the mode read is the live one.
         return mode.store_mode_active(path) and readonly.holds_page(
             path, managed_join(f"_Schema/{_SCHEMA_SENTINEL}", layout=Layout.NESTED))
     except (ValueError, OSError, state_migration.StateMigrationManifestError):
@@ -694,14 +695,20 @@ def sanitize_title_filename(title: str, max_length: int = SLUG_MAX_LENGTH) -> st
     recover.
 
     Applies the union of platform restrictions, never the running host's -- see
-    `_RESERVED_FILENAME_CHARS`. NFC because that is what Obsidian and git expect;
-    HFS+ stores NFD and normalising at the boundary keeps one form on disk.
+    `_RESERVED_FILENAME_CHARS`. NFKC, which is also NFC, because Obsidian and git expect
+    NFC and a path check reads a name as NFKC: a full-width bracket or colon is a different
+    character from the one the check sees, and a full-width colon is a reserved colon to it.
+    HFS+ stores NFD; normalising at the boundary keeps one form on disk. NFKC also folds
+    other compatibility characters (superscripts, ligatures, circled digits, half-width
+    katakana) into their plain forms.
 
     Returns "" for a title that is entirely reserved characters, which the caller
     resolves by falling back to the slug style for that note rather than by
     failing the write.
     """
-    normalized = unicodedata.normalize("NFC", title)
+    # NFKC is a closed Unicode rule. It runs before the filter so that a full-width colon
+    # is read as the reserved colon it becomes.
+    normalized = unicodedata.normalize("NFKC", title)
     kept: list[str] = []
     for character in normalized:
         # Whitespace is classified BEFORE the category filter. A tab is category
@@ -716,7 +723,8 @@ def sanitize_title_filename(title: str, max_length: int = SLUG_MAX_LENGTH) -> st
             continue
         else:
             kept.append(character)
-    collapsed = " ".join("".join(kept).split())
+    # Dropping a character can join a base to a mark that follows it, so normalise again.
+    collapsed = " ".join(unicodedata.normalize("NFKC", "".join(kept)).split())
     if max_length and len(collapsed) > max_length:
         # Word boundary, matching what `slugify_title` does, so a truncated name
         # still ends on something readable.
@@ -1062,6 +1070,15 @@ def title_key_from_bytes(raw: bytes, path: Path | str) -> str | None:
     return title_key(title) if title else None
 
 
+def free_name_key(name: str) -> str:
+    """The key under which two file names count as one in a folder.
+
+    NFKC, not the vault's NFC `vault_name_key`: every door opens a path through its NFKC spelling and
+    refuses `AMBIGUOUS_PATH` when two names share one, so a name that NFKC folds onto a taken one is taken.
+    """
+    return vault_name_key(name, form="NFKC")
+
+
 def unique_path(
     directory: Path,
     stem: str,
@@ -1074,7 +1091,7 @@ def unique_path(
 ) -> Path:
     """Return a path that doesn't exist yet, appending -2, -3, ... on collision.
 
-    Collision is tested case-INSENSITIVELY on every platform, not with
+    Collision is tested case-INSENSITIVELY, and on the NFKC form, on every platform, not with
     `Path.exists()`. Windows and default macOS already answer that way, so a
     `Path.exists()` check produced a vault whose contents depended on where the
     write happened: on Linux `Budget Review.md` and `budget review.md` are two
@@ -1113,9 +1130,9 @@ def unique_path(
     if excluding is not None and vault_root is not None:
         own = PurePosixPath(excluding)
         if own.parent.as_posix() == relative_posix(directory, vault_root):
-            own_key, taken_elsewhere = vault_name_key(own.name), name_taken
+            own_key, taken_elsewhere = free_name_key(own.name), name_taken
             name_taken = lambda name: (  # noqa: E731
-                vault_name_key(name) != own_key and taken_elsewhere(name)
+                free_name_key(name) != own_key and taken_elsewhere(name)
             )
     return directory / _first_free_name(stem, suffix, name_taken, title_held)
 
@@ -1126,15 +1143,19 @@ def _names_taken(directory: Path, name: str, vault_root: Path | None) -> Callabl
     if vault_root is not None:
         from . import prior_claims
 
-        reserved = prior_claims.reserved_names(
-            vault_root, directory.relative_to(vault_root).as_posix()
+        # The claims hold NFC keys; fold them onto the key that `candidate` is tested by.
+        reserved = frozenset(
+            free_name_key(key)
+            for key in prior_claims.reserved_names(
+                vault_root, directory.relative_to(vault_root).as_posix()
+            )
         )
         stored = _stored_folder_names(vault_root, directory, name)
         if stored is not None:
-            held = {vault_name_key(held_name) for held_name in stored} | reserved
-            return lambda candidate: vault_name_key(candidate) in held
+            held = {free_name_key(held_name) for held_name in stored} | reserved
+            return lambda candidate: free_name_key(candidate) in held
     try:
-        taken = {vault_name_key(entry.name) for entry in directory.iterdir()} | reserved
+        taken = {free_name_key(entry.name) for entry in directory.iterdir()} | reserved
     except OSError:
         # Unlistable, most often because it does not exist yet. `exists()` is
         # the weaker test -- case-sensitive on Linux -- but it is the only one
@@ -1142,9 +1163,9 @@ def _names_taken(directory: Path, name: str, vault_root: Path | None) -> Callabl
         # assumed to pass, or an unlistable-but-populated directory would hand
         # back a path that already holds another note.
         return lambda candidate: (
-            (directory / candidate).exists() or vault_name_key(candidate) in reserved
+            (directory / candidate).exists() or free_name_key(candidate) in reserved
         )
-    return lambda candidate: vault_name_key(candidate) in taken
+    return lambda candidate: free_name_key(candidate) in taken
 
 
 def title_filename(title: str, date_prefix: str = "") -> tuple[str, bool] | None:
@@ -1303,10 +1324,10 @@ def _clear_inherited_setgid(directory: Path, info: os.stat_result) -> os.stat_re
         raise VaultLockError("VAULT_LOCK_DIRECTORY", "lock directory is unreadable") from error
 
 
-def _private_lock_directory() -> Path:
+def _private_lock_directory(*, parent: Path | None = None) -> Path:
     owner = os.getuid() if hasattr(os, "getuid") else None
     suffix = str(owner) if owner is not None else os.environ.get("USERNAME", "user")
-    directory = Path(tempfile.gettempdir()).resolve() / f"exomem-locks-{suffix}"
+    directory = (parent or Path(tempfile.gettempdir())).resolve() / f"exomem-locks-{suffix}"
     try:
         info = directory.lstat()
     except FileNotFoundError:
@@ -4443,7 +4464,7 @@ def _recheck_rollback_directory_guards(
 #: ERROR_ACCESS_DENIED (5) for a target already marked delete-pending. Both are
 #: *transient by nature*: the holder is a reader that closes microseconds later.
 #:
-#: exomem's own derived-index readers no longer pin canonical pages -- see
+#: Evermatter's own derived-index readers no longer pin canonical pages -- see
 #: `read_bytes_without_pinning` -- but this writer cannot assume it is the only
 #: process on a user's vault. Obsidian, OneDrive, a backup agent and an
 #: antivirus scanner all open Markdown files, and on Windows any one of them
@@ -4587,11 +4608,11 @@ def read_disk_bytes_without_pinning(path: Path) -> bytes:
 
 def _is_registered_internal_state_artifact(relative: str) -> bool:
     """Whether one full vault-relative entry is private Evermatter state."""
-    return _classified_reserved(relative, managed_state(), id(reserved_paths._REGISTRY))
+    return _classified_reserved(relative, reserved_paths.classification_state(), id(reserved_paths._REGISTRY))
 
 
 @functools.lru_cache(maxsize=65_536)
-def _classified_reserved(relative: str, _managed: tuple[str, tuple[str, ...]], _registry_id: int) -> bool:
+def _classified_reserved(relative: str, _managed: tuple[str, tuple[str, ...], str], _registry_id: int) -> bool:
     """Memoised on the whole input the classifier reads, so a changed registry or
     managed root (its name or its unmanaged entries) is a different key rather than a stale answer.
 
@@ -6235,13 +6256,17 @@ def _create_parent_dirs(parent: Path, created_dirs: list[Path | _CreatedDirector
 
 
 def sibling_name_variants(parent: Path, name: str) -> list[str]:
-    """Names in `parent` that share `name`'s `vault_name_key` but not its spelling.
+    """Names in `parent` that share `name`'s `free_name_key` but not its spelling.
 
-    Sorted, empty when `parent` is unreadable or absent.
+    The key is NFKC: a derived name is NFKC, and a path opens only one name with that spelling, so a
+    sibling that NFKC folds onto `name` is its twin. Sorted, empty when `parent` is unreadable or absent.
     """
+    key = free_name_key(name)
     try:
         with os.scandir(parent) as entries:
-            return held_fs.name_variants((entry.name for entry in entries), name)
+            return sorted(
+                entry.name for entry in entries if entry.name != name and free_name_key(entry.name) == key
+            )
     except OSError:
         return []
 
@@ -8514,7 +8539,7 @@ def resolve_under_vault(
     `must_be_under_kb` additionally refuses any target that resolves OUTSIDE
     the managed root (checked on the resolved path, so `<managed root>/../x`
     can't sneak a write to a vault-root sibling of KB). Governed content writers
-    (`create`/`append`) set it — exomem only ever authors under the managed root.
+    (`create`/`append`) set it — Evermatter only ever authors under the managed root.
 
     `refuse_withheld` is for write doors. A restricted writer's target is decided
     first, from scope sets alone, so a withheld, an absent and a read-only target
@@ -8709,7 +8734,185 @@ def _is_curated_top_level(vault_root: Path, head: str) -> bool:
         return False
 
 
-def in_append_only_tree(rel_path: str) -> str | None:
+def kb_folder_pages(rel_paths: Iterable[str]) -> dict[str, tuple[str, ...]]:
+    """The pages under each first folder of the managed root, by that folder's `free_name_key`.
+
+    `rel_paths` are vault-relative page paths. A page that sits directly in the managed root, or
+    outside it, belongs to no folder. The key, not the spelling, names a folder: the vault holds two
+    spellings that share a key as one folder, and `[[people/Kit Vale]]` reaches `People/`.
+    """
+    below = managed_splitter()
+    found: dict[str, list[str]] = {}
+    for rel in rel_paths:
+        rest = below(rel)
+        if rest is not None and "/" in rest:
+            found.setdefault(free_name_key(rest.split("/", 1)[0]), []).append(rel)
+    return {key: tuple(pages) for key, pages in found.items()}
+
+
+def candidate_folder_pages(
+    candidates_by_key: Mapping[str, Iterable[WikilinkCandidate]],
+) -> dict[str, tuple[str, ...]]:
+    """`kb_folder_pages` over the pages that resolver maps hold."""
+    return kb_folder_pages(
+        candidate.path for candidates in candidates_by_key.values() for candidate in candidates
+    )
+
+
+def slashed_path_check(
+    vault_root: Path,
+    folders: Callable[[], Mapping[str, Iterable[str]]],
+    visible: Callable[[str], bool] | None = None,
+    *,
+    names_type_folders: bool = True,
+) -> Callable[[str], bool]:
+    """Whether a slashed wikilink page part (`wikilink_page_key`) reads as a path, not a title.
+
+    A target written under a prefixed managed root (``Knowledge Base/People/x``) is a path. Otherwise
+    its first segment decides: one that names a curated sibling tree, or a folder of the managed root
+    that holds a page the caller may see, makes ``Projects/new-plan`` a path; anything else is a title
+    that happens to hold a slash, like ``Tidal / Ledger Works``.
+
+    The folders come from page paths, never from probing the directory, so a folder whose pages are
+    all withheld (`visible`) reads as absent and a link to it behaves as if those pages did not
+    exist. A curated tree is configuration (`_access.yaml`), not page data, so it names no page.
+    `folders` (`kb_folder_pages`) is read once, on the first target that it decides, and each first
+    segment is decided once: build one check per sweep or request, and a folder created later is
+    seen by the next one.
+
+    `names_type_folders` also reads a one-slash link into a folder that an entity type declares as a
+    path, for the callers that name an Entity from the link. A caller that rewrites the link's spelling
+    turns it off: such a folder sits below `Entities/`, so no managed-root path can address it.
+    """
+    pages: Mapping[str, Iterable[str]] | None = None
+
+    def in_folder(key: str) -> Iterable[str]:
+        nonlocal pages
+        if pages is None:
+            pages = folders()
+        return pages.get(key, ())
+
+    return _slashed_path_check(vault_root, in_folder, visible, names_type_folders)
+
+
+def indexed_slashed_path_check(
+    vault_root: Path,
+    entries: tuple[tuple[str, str], ...],
+    visible: Callable[[str], bool] | None,
+    *,
+    names_type_folders: bool = True,
+) -> Callable[[str], bool]:
+    """Use the corpus's path order to consider only pages under the requested folder.
+
+    The first folders are found by skipping from one to the next in the sorted paths, so the cost
+    follows the number of folders, not of pages; the pages of one folder are then read in place.
+    """
+    root = managed_join("")
+    folders: dict[str, list[tuple[str, int, int]]] | None = None
+
+    def folders_by_key() -> dict[str, list[tuple[str, int, int]]]:
+        nonlocal folders
+        if folders is None:
+            folders = {}
+            index = bisect.bisect_left(entries, root, key=operator.itemgetter(0))
+            while index < len(entries) and entries[index][0].startswith(root):
+                head, slash, _ = entries[index][0][len(root) :].partition("/")
+                if not slash:  # a page directly in the managed root belongs to no folder
+                    index += 1
+                    continue
+                # "0" is the character after "/", so this is the first path past the folder.
+                end = bisect.bisect_left(entries, root + head + "0", lo=index, key=operator.itemgetter(0))
+                folders.setdefault(free_name_key(head), []).append((head, index, end))
+                index = end
+        return folders
+
+    def in_folder(key: str) -> Iterator[str]:
+        for head, start, end in folders_by_key().get(key, ()):
+            # A root-layout vault can have unmanaged trees even when their paths are in the resolver.
+            if managed_split(managed_join(head + "/")) is not None:
+                for index in range(start, end):
+                    yield entries[index][0]
+
+    return _slashed_path_check(vault_root, in_folder, visible, names_type_folders)
+
+
+def _slashed_path_check(
+    vault_root: Path,
+    in_folder: Callable[[str], Iterable[str]],
+    visible: Callable[[str], bool] | None,
+    names_type_folders: bool,
+) -> Callable[[str], bool]:
+    held: dict[str, bool] = {}
+    # Only a prefixed managed root marks a path by its spelling: in `root` every path splits under it,
+    # so there the first folder decides, as it does for a link written without the prefix.
+    prefixed = bool(managed_join(""))
+
+    declared: frozenset[str] | None = None
+
+    def names_declared_type_folder(head: str) -> bool:
+        """Whether `head` is the folder of an entity type the vault's registry declares."""
+        nonlocal declared
+        if declared is None:
+            from . import semantic_contract
+
+            declared = frozenset(
+                free_name_key(definition.folder)
+                for definition in semantic_contract.entity_type_registry(vault_root).active_definitions
+            )
+        return free_name_key(head) in declared
+
+    def is_path(cleaned: str) -> bool:
+        if prefixed and managed_split(cleaned) is not None:
+            return True
+        head = cleaned.split("/", 1)[0]
+        # `[[People/Kai Brandt]]` reaches `Entities/People/` through the resolver's trailing-path step:
+        # a type folder sits below `Entities/`, so it is no top folder of the managed root. The registry
+        # declares it, so it is configuration like a curated tree and names no page.
+        # One slash only: `Type/Name` is the spelling an Entity link takes; a deeper link names a page.
+        if names_type_folders and head and cleaned.count("/") == 1 and names_declared_type_folder(head):
+            return True
+        if head not in held:
+            if not head:
+                held[head] = False
+            elif _is_curated_top_level(vault_root, head):
+                held[head] = True
+            else:
+                held[head] = any(visible is None or visible(rel) for rel in in_folder(free_name_key(head)))
+        return held[head]
+
+    return is_path
+
+
+def resolver_path_check(
+    resolver: Any, vault_root: Path, visible: Callable[[str], bool] | None
+) -> Callable[[str], bool]:
+    """`slashed_path_check` over the pages that `resolver`'s maps hold, kept on the resolver.
+
+    The resolver's `folder_memo` holds the folders and the last check, so a batch of links costs
+    one pass over the maps and one visibility decision per first segment, whoever `visible` is.
+    A patch to the maps drops the memo; a resolver without one pays that pass for each call.
+    """
+    memo = getattr(resolver, "folder_memo", None)
+    if memo is None:
+        memo = {}
+    held = memo.get("check")
+    # `==`, not `is`: a bound method such as `GraphView.allowed` is a new object on each attribute read.
+    if held is not None and held[0] == visible:
+        return held[1]
+
+    def folders() -> Mapping[str, Iterable[str]]:
+        if "folders" not in memo:
+            memo["folders"] = candidate_folder_pages(resolver.candidates_by_key)
+        return memo["folders"]
+
+    # The fallback promotes a link to `<managed root>/<link>`, which no type folder satisfies, so only a
+    # folder that holds a page the caller may see counts here.
+    check = slashed_path_check(vault_root, folders, visible, names_type_folders=False)
+    memo["check"] = (visible, check)
+    return check
+
+
+def in_append_only_tree(rel_path: str, *, layout: Layout | None = None) -> str | None:
     """Return the canonical subpath name ("Sources" or "Evidence") if matched.
 
     Matches both `<managed root>/Sources/...` and bare `Sources/...` —
@@ -8718,7 +8921,7 @@ def in_append_only_tree(rel_path: str) -> str | None:
     parts = rel_path.replace("\\", "/").split("/")
     if not parts:
         return None
-    below = managed_split_parts(parts, key=str.casefold)
+    below = managed_split_parts(parts, key=str.casefold, layout=layout)
     head = below[0] if below else parts[0]
     # Case-insensitive match returning the CANONICAL name: on a case-insensitive
     # filesystem (Windows/macOS) an uppercase `SOURCES/` aliases the real
@@ -8850,7 +9053,7 @@ def _construct_unique_mapping(
                 key_node.start_mark,
             ) from error
         if duplicate:
-            raise _DuplicateYamlKey("duplicate mapping key")
+            raise _DuplicateYamlKey("duplicate mapping key", key_node.start_mark)
         seen.add(key)
         result[key] = loader.construct_object(value_node, deep=deep)
     return result
@@ -8893,7 +9096,7 @@ class _UniqueAuthoredKeySafeLoader(_BoundedMergeSafeLoader):
                     key = self.construct_object(key_node)
                 try:
                     if key in seen:
-                        raise _DuplicateYamlKey("duplicate mapping key")
+                        raise _DuplicateYamlKey("duplicate mapping key", key_node.start_mark)
                     seen.add(key)
                 except TypeError as error:
                     raise yaml.YAMLError("unhashable mapping key") from error
@@ -8904,7 +9107,7 @@ class _UniqueAuthoredKeySafeLoader(_BoundedMergeSafeLoader):
                 key = self.construct_object(key_node)
                 # An override can replace the same key, but Python also equates keys of different YAML types.
                 if tags.setdefault(key, key_node.tag) != key_node.tag:
-                    raise _DuplicateYamlKey("merged keys have different YAML types")
+                    raise _DuplicateYamlKey("merged keys have different YAML types", key_node.start_mark)
 
 
 @dataclass
@@ -9052,13 +9255,15 @@ def parse_frontmatter(
     except _DuplicateYamlKey as error:
         if strict:
             raise FrontmatterError(
-                "DUPLICATE_FRONTMATTER_KEY", "frontmatter contains a duplicate key"
+                "DUPLICATE_FRONTMATTER_KEY",
+                f"frontmatter contains a duplicate key{_frontmatter_line(error.args[1])}",
             ) from error
         fm = {}
     except yaml.YAMLError as error:
         if strict or reject_invalid_values:
             raise FrontmatterError(
-                "INVALID_FRONTMATTER", "frontmatter is not valid safe YAML"
+                "INVALID_FRONTMATTER",
+                f"frontmatter is not valid safe YAML{_frontmatter_line(getattr(error, 'problem_mark', None))}",
             ) from error
         fm = {}
     except FRONTMATTER_PARSE_ERRORS as error:
@@ -9071,6 +9276,14 @@ def parse_frontmatter(
             raise FrontmatterError("INVALID_FRONTMATTER", "frontmatter root must be a mapping")
         fm = {}
     return fm, body, fm_text
+
+
+def _frontmatter_line(mark: yaml.Mark | None) -> str:
+    """The file line that a YAML error inside the frontmatter block points at, so a refusal names what to fix."""
+    if mark is None:
+        return ""
+    # The block starts on the line after the opening fence; the mark counts from 0.
+    return f" at line {mark.line + 2}"
 
 
 def serialize_frontmatter(fm: dict[str, Any]) -> str:
@@ -9111,15 +9324,19 @@ def _format_yaml_line(key: str, value: Any) -> str:
     return f"{key}: {_yaml_scalar(value)}"
 
 
+def scalar_loader(text: str) -> type:
+    """The loader that ``yaml_scalar`` reads a string with, so a check of what that read builds uses the same parser."""
+    # libyaml accepts tabs in plain scalars that the Python parser rejects.
+    # Keep the existing quoting for those strings and reuse the hot loader
+    # everywhere else, without retaining any rendered text.
+    return yaml.SafeLoader if "\t" in text else _YAML_SAFE_LOADER
+
+
 def yaml_scalar(value: Any) -> str:
     """Render a scalar, quoting if it contains YAML-special chars."""
     s = str(value)
     try:
-        # libyaml accepts tabs in plain scalars that the Python parser rejects.
-        # Keep the existing quoting for those strings and reuse the hot loader
-        # everywhere else, without retaining any rendered text.
-        loader = yaml.SafeLoader if "\t" in s else _YAML_SAFE_LOADER
-        parsed = yaml.load(s, Loader=loader)  # noqa: S506 - safe schema only
+        parsed = yaml.load(s, Loader=scalar_loader(s))  # noqa: S506 - safe schema only
     except (yaml.YAMLError, UnicodeError):
         parsed = None
     needs_quote = (
@@ -9146,31 +9363,66 @@ def yaml_flow_list(values: Iterable[Any]) -> str:
     return "[" + ", ".join(yaml_scalar(value) for value in values) + "]"
 
 
-def _walk_vault_md_entry(vault_root: Path, child: Path) -> str | None:
-    """Return the scanner protocol's "dir", "md", or None for one entry."""
+def is_markdown_name(name: str) -> bool:
+    """Whether a file name has the `.md` suffix in any letter case, as `Path(name).suffix` reads it: a name that is
+    only the suffix has none. A walk asks it of every listed name, so it builds no Path. A file extension is a
+    closed set that the format fixes."""
+    return len(name) > 3 and name[-3:].lower() == ".md"
+
+
+def _vault_walk_name(folder, name: str, directory: bool) -> bool:
+    """`walk_vault_md`'s name rule: a folder that no scan skips, or a Markdown file that is no sync conflict copy."""
+    if directory:
+        return not in_excluded_scan_dir(folder.below + name)
+    # Markdown extensions and Obsidian sync-conflict names are scanner protocol.
+    return is_markdown_name(name) and ".sync-conflict-" not in name
+
+
+def _vault_walk_kind(_entry, info: os.stat_result) -> str | None:
+    """`walk_vault_md`'s kind test: it leaves out every link and reparse point, and a file with another hard link."""
+    if stat.S_ISLNK(info.st_mode) or _is_reparse(info):
+        return None
+    if stat.S_ISDIR(info.st_mode):
+        return "dir"
+    return "md" if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 else None
+
+
+def _reserved_in_vault(rel: str) -> bool:
+    return reserved_paths.classify_logical(rel).blocked
+
+
+@functools.cache
+def _vault_walk_rule():
+    """`walk_vault_md`'s entry rule (`find_corpus.walk_tree`), built once: `find_corpus` imports this module."""
+    from .find_corpus import EntryRule
+
+    return EntryRule(_vault_walk_name, _vault_walk_kind, _reserved_in_vault)
+
+
+def _walk_vault_md_entry(
+    vault_root: Path, child: Path, *, on_unreadable: Callable[[Path], None] | None = None,
+) -> str | None:
+    """Return the scanner protocol's "dir", "md", or None for one entry, by `walk_vault_md`'s own rule."""
+    from .find_corpus import WalkEntry, judge_entry
+
     try:
         relative = relative_posix(child, vault_root)
     except ValueError:
         return None
-    if reserved_paths.classify_logical(relative).blocked:
+    # No listing says what kind of entry a lone path is, so it is judged as one that may be a folder.
+    entry = WalkEntry(os.fspath(child), child.name, relative, "/" not in relative, True)
+    return judge_entry(_vault_walk_rule(), entry, _unreadable_entry(on_unreadable))[0]
+
+
+def _unreadable_entry(on_unreadable: Callable[[Path], None] | None) -> Callable[[object, OSError], None] | None:
+    """A walker's stat error handler that hands `walk_vault_md`'s `on_unreadable` the entry's path."""
+    if on_unreadable is None:
         return None
-    try:
-        info = child.lstat()
-    except OSError:
-        return None
-    if stat.S_ISLNK(info.st_mode) or _is_reparse(info):
-        return None
-    if stat.S_ISDIR(info.st_mode):
-        return None if in_excluded_scan_dir(relative) else "dir"
-    # Markdown extensions and Obsidian sync-conflict names are scanner protocol.
-    if (
-        stat.S_ISREG(info.st_mode)
-        and info.st_nlink == 1
-        and child.suffix.lower() == ".md"
-        and ".sync-conflict-" not in child.name
-    ):
-        return "md"
-    return None
+
+    def report(entry, _error: OSError) -> None:
+        on_unreadable(Path(entry.path))
+
+    return report
 
 
 def walk_vault_md_admits(
@@ -9182,51 +9434,48 @@ def walk_vault_md_admits(
     return walk_entry_admits(vault_root, path, listings, _walk_vault_md_entry)
 
 
-def relative_posix(path: Path, anchor: Path) -> str:
+def relative_posix(path: Path | str, anchor: Path) -> str:
     """`path.relative_to(anchor).as_posix()`, cheaply for a path a walk built under `anchor`.
 
     `relative_to` builds every parent of `path` to test containment, which dominates
     a whole-vault walk. A walk's child spells its anchor exactly, so slicing the
-    string gives the same answer; any other path takes `relative_to` itself.
+    string gives the same answer; any other path takes `relative_to` itself. A walk's
+    `skip` hears the path as a string (`find_corpus.walk_tree`).
     """
     text, base = str(path), str(anchor)
     if base and not base.endswith(os.sep) and text.startswith(base + os.sep):
         relative = text[len(base) + 1 :]
         return relative if os.sep == "/" else relative.replace(os.sep, "/")
-    return path.relative_to(anchor).as_posix()
+    return Path(path).relative_to(anchor).as_posix()
 
 
-def walk_vault_md(vault_root: Path, *, skip: Callable[[Path], bool] | None = None):
+def walk_vault_md(
+    vault_root: Path, *, skip: Callable[[str], bool] | None = None,
+    on_unreadable: Callable[[Path], None] | None = None,
+):
     """Yield every .md path under vault_root, skipping config/cruft dirs.
 
     Walks the FULL vault, not just <managed root>/. Used by Tier 2 inbound-
     wikilink scans and move/delete safety checks. ``skip`` is asked about each
-    Markdown-named entry before the walk stats it, and an entry that it takes is
-    dropped unstatted.
+    Markdown-named entry, by its path string, before the walk stats it, and an entry
+    that it takes is dropped unstatted. The optional error callback receives unreadable entries and directories.
     """
 
     from . import foreground_priority
+    from .find_corpus import walk_tree
 
-    def walk(d: Path):
-        foreground_priority.check_cancelled()
-        try:
-            children = list(d.iterdir())
-        except OSError:
-            return
-        for child in children:
-            foreground_priority.check_cancelled()
-            if skip is not None and child.suffix.lower() == ".md" and skip(child):
-                continue
-            kind = _walk_vault_md_entry(vault_root, child)
-            if kind == "dir":
-                yield from walk(child)
-            elif kind == "md":
-                # Skip Obsidian sync-conflict duplicates — they aren't real
-                # notes; indexing/scanning them pollutes search and wikilink
-                # resolution.
-                yield child
+    def unreadable_folder(directory: str, _error: OSError) -> None:
+        on_unreadable(Path(directory))
 
-    yield from walk(vault_root)
+    for entry, _info in walk_tree(
+        Path(vault_root),
+        _vault_walk_rule(),
+        skip=skip,
+        checkpoint=foreground_priority.check_cancelled,
+        on_list_error=None if on_unreadable is None else unreadable_folder,
+        on_stat_error=_unreadable_entry(on_unreadable),
+    ):
+        yield Path(entry.path)
 
 
 def walk_vault_md_with_subtree(vault_root: Path, subtree: Path):
@@ -10801,15 +11050,21 @@ class WikilinkResolution:
         return {"status": self.status, count: len(witnesses), "witnesses": [item.path for item in witnesses]}
 
 
+def wikilink_key_stages(cleaned: str) -> list[tuple[str, str]]:
+    """The `(axis, key)` lookups that resolve the page key `cleaned` (`wikilink_page_key`), in order."""
+    stages = [("path", cleaned), ("path", managed_join(cleaned))]
+    if "/" not in cleaned:
+        stages.append(("stem", cleaned))
+    # A title may hold "/" ("Garden / greenhouse plan"), so a slashed name that names no path is
+    # tried as a title too; a file stem never holds one.
+    stages.append(("title", title_key(cleaned)))
+    return stages
+
+
 def wikilink_lookup_stages(target: str) -> list[tuple[str, str]]:
     """The `(axis, key)` lookups that resolve `target`, in precedence order; none for a blank one."""
     cleaned = wikilink_page_key(split_wikilink_target(target)[0])
-    if not cleaned:
-        return []
-    stages = [("path", cleaned), ("path", managed_join(cleaned))]
-    if "/" not in cleaned:
-        stages.extend((("stem", cleaned), ("title", title_key(cleaned))))
-    return stages
+    return wikilink_key_stages(cleaned) if cleaned else []
 
 
 def select_wikilink(
@@ -10867,11 +11122,11 @@ _MACHINERY_FOLDER_NAMES = tuple(
 #: The basename index of the machinery folders' loose Markdown files, by vault root. A walk of a trash or archive
 #: folder grows with use, so a writer reads it once and keeps it. Managed-page patches never change it, because a
 #: patch adds or drops a page of the corpus, which skips these folders. It is dropped when a resolver is built from
-#: disk, when an Exomem writer places or removes a file below such a folder (`machinery_changed`, called by
+#: disk, when an Evermatter writer places or removes a file below such a folder (`machinery_changed`, called by
 #: the lifecycle move and the generic file writer in `reserved_paths` and by `find.on_resolver_files_changed`), and
-#: on an event gap. An edit made outside Exomem below such a folder is seen at the next such drop only: the
+#: on an event gap. An edit made outside Evermatter below such a folder is seen at the next such drop only: the
 #: file watcher passes the resolver no event for these folders. The cost of the delay is a short link that Obsidian
-#: may resolve to the trashed file, while Exomem resolves the same link to the managed page.
+#: may resolve to the trashed file, while Evermatter resolves the same link to the managed page.
 _MACHINERY_ON_DISK: dict[Path, dict[str, list[str]]] = {}
 
 
@@ -11086,6 +11341,7 @@ class WikilinkResolver:
         self.stems: dict[str, tuple[str, ...]] = {}
         self.titles: dict[str, tuple[str, ...]] = {}
         self.candidates_by_key: dict[str, tuple[WikilinkCandidate, ...]] = {}
+        self.folder_memo: dict[str, Any] = {}
         # Obsidian's link index of the pages above (`obsidian_links.build_index`): the basename key of each
         # visible Markdown page, mapped to the sorted paths that hold it. Every patch keeps it in step, as it
         # keeps `stems`, and it persists the same way: a bucket is replaced and never edited, so a fork's copy
@@ -11119,7 +11375,7 @@ class WikilinkResolver:
         return resolver
 
     def _build(self) -> None:
-        from . import find_corpus
+        from . import find_corpus, runtime_resources
         from .vault_store import ownership, read
 
         root = self.vault_root
@@ -11134,21 +11390,34 @@ class WikilinkResolver:
             if isinstance(corpus, find_corpus.StoreCorpus)
             else contextlib.nullcontext()
         ) as view:
+            listed = []
             for md in sorted(corpus, key=lambda item: item.as_posix()):
-                request_budget.checkpoint()
                 try:
                     # The path's own spelling: the walk yields no link, and a stored page's file may
                     # be one, which `resolve()` would follow to another page.
                     rel = relative_posix(md, root)
                 except ValueError:
                     continue
-                if view is not None and ownership.classify(rel) is ownership.Ownership.PAGE:
-                    page = view.page(rel)
-                    if page is None:
-                        continue  # deleted since the corpus was listed
-                    self._add_entry(rel, *_keyed_title(display_title_from_bytes(page.body, rel)))
-                else:
-                    self._add_entry(rel, *_keyed_title(self.read_title(md)))
+                listed.append((md, rel, view is not None and ownership.classify(rel) is ownership.Ownership.PAGE))
+            # The bodies are read a window at a time in listing order: a query for each page hands the
+            # interpreter lock to every other thread once a page, and a large vault then waits on them.
+            with (
+                view.prefetch(
+                    [rel for _md, rel, stored in listed if stored],
+                    max_bytes=runtime_resources.SEMANTIC_SMALL_RESERVE_BYTES,
+                )
+                if view is not None
+                else contextlib.nullcontext()
+            ):
+                for md, rel, stored in listed:
+                    request_budget.checkpoint()
+                    if stored:
+                        page = view.page(rel)
+                        if page is None:
+                            continue  # deleted since the corpus was listed
+                        self._add_entry(rel, *_keyed_title(display_title_from_bytes(page.body, rel)))
+                    else:
+                        self._add_entry(rel, *_keyed_title(self.read_title(md)))
 
     @classmethod
     def from_maps(
@@ -11176,6 +11445,7 @@ class WikilinkResolver:
         resolver.stems = dict(stems)
         resolver.titles = dict(titles)
         resolver.candidates_by_key = dict(candidates_by_key)
+        resolver.folder_memo = {}
         resolver.link_index = (
             dict(link_index)
             if link_index is not None
@@ -11206,6 +11476,9 @@ class WikilinkResolver:
         copy.publication = self.publication
         copy._prior_claims = self._prior_claims
         copy.bound_claims = self.bound_claims
+        # The folders are never edited once built, so a fork shares them; its own patches drop them.
+        if "folders" in self.folder_memo:
+            copy.folder_memo["folders"] = self.folder_memo["folders"]
         return copy
 
     def prior_claims(self) -> Any:
@@ -11297,6 +11570,7 @@ class WikilinkResolver:
         self.publication = None
         self._link_names = None
         self._prior_claims = None
+        self.folder_memo = {}
         self.candidates_by_key[no_ext] = tuple(
             sorted(
                 (
@@ -11323,6 +11597,7 @@ class WikilinkResolver:
         self.publication = None
         self._link_names = None
         self._prior_claims = None
+        self.folder_memo = {}
         _discard_from_bucket(self.link_index, obsidian_links.basename_key(rel_path), rel_path)
         remaining = tuple(candidate for candidate in previous if candidate.path != rel_path)
         if remaining:
@@ -11488,25 +11763,33 @@ def _names_a_page(target: str) -> bool:
 
 
 def render_wikilink_target(
-    target: str, vault_root: Path, *, resolver: WikilinkResolver | None = None
+    target: str, vault_root: Path, *, resolver: WikilinkResolver | None = None, shorten: bool | None = None,
+    editor_uses_wrapper: bool | None = None,
 ) -> str:
     """Render a canonical target for the detected Obsidian vault root.
 
-    A `root` vault gets the shortest text that names the page alone (`WikilinkResolver.short_link`); a
-    `nested` vault keeps its vault-rooted or KB-relative form. `resolver` is the writer's own, which holds the
-    pages it is about to write; a `root` vault without it reads the process-shared resolver.
+    The default in a `root` vault is a full path for a restricted writer and the shortest unique text for an
+    unrestricted writer. A caller with a settled view can pass its decision in `shorten`. A `nested` vault
+    keeps its vault-rooted or KB-relative form. `resolver` supplies the writer's own pending pages when set.
     """
     if kbdir.bound().layout is Layout.ROOT:
-        if not _names_a_page(target):
+        if shorten is False or not _names_a_page(target):
             return target
         page, separator, anchor = target.partition("#")
+        if shorten is None:
+            from .governance import egress
+
+            if egress.caller_restricted(vault_root):
+                return obsidian_links.literal_page_text(page + obsidian_links.MARKDOWN_SUFFIX) + separator + anchor
         if resolver is None:
             from . import find
 
             resolver = find.shared_resolver(vault_root)
         short = resolver.short_link(page)
         return target if short is None else short + separator + anchor
-    if obsidian_uses_kb_root(vault_root) and managed_split(target) is not None:
+    if editor_uses_wrapper is None:
+        editor_uses_wrapper = obsidian_uses_kb_root(vault_root)
+    if editor_uses_wrapper and managed_split(target) is not None:
         return managed_relative(target)
     return target
 
@@ -11525,7 +11808,8 @@ def written_link_target(
 
 
 def render_wikilinks_for_vault(
-    text: str, vault_root: Path, *, resolver: WikilinkResolver | None = None
+    text: str, vault_root: Path, *, resolver: WikilinkResolver | None = None, shorten: bool | None = None,
+    editor_uses_wrapper: bool | None = None,
 ) -> str:
     """Render canonical wikilinks in generated Markdown for this vault root.
 
@@ -11534,20 +11818,34 @@ def render_wikilinks_for_vault(
     directory itself, and to its shortest unique text in a `root` vault, where the shared resolver is read once
     for the text, and only when a link names a page.
     """
+    rooted = kbdir.bound().layout is Layout.ROOT
+    if rooted:
+        if shorten is None:
+            from .governance import egress
+
+            shorten = not egress.caller_restricted(vault_root)
+        if not shorten:
+            return text
+    matches = _rewritable_wikilinks(text)
+    if matches and not rooted and editor_uses_wrapper is None:
+        editor_uses_wrapper = obsidian_uses_kb_root(vault_root)
     new_text = text
-    for match in reversed(_rewritable_wikilinks(text)):
+    for match in reversed(matches):
         full = match.group(0)
         inner = full[2:-2]
         target, separator, alias = inner.partition("|")
         if (
-            resolver is None
-            and kbdir.bound().layout is Layout.ROOT
+            shorten
+            and resolver is None
+            and rooted
             and _names_a_page(target.strip())
         ):
             from . import find
 
             resolver = find.shared_resolver(vault_root)
-        rendered = render_wikilink_target(target.strip(), vault_root, resolver=resolver)
+        rendered = render_wikilink_target(
+            target.strip(), vault_root, resolver=resolver, shorten=shorten, editor_uses_wrapper=editor_uses_wrapper,
+        )
         if rendered == target.strip():
             continue
         replacement = f"[[{rendered}|{alias}]]" if separator else f"[[{rendered}]]"
@@ -11711,12 +12009,14 @@ def _prior_path_claimants(
     *,
     targeted: bool,
     visible: Callable[[str], bool] | None,
+    claimants: Callable[[str], Iterable[str]] | None = None,
 ) -> list[WikilinkCandidate]:
     """The visible live pages that left the path `cleaned`, as written or under the managed root."""
-    claims = _current_claims(resolver, vault_root)
+    if claimants is None:
+        claimants = _current_claims(resolver, vault_root).claimants
     for key in (cleaned, managed_join(cleaned)):
         claimed = _live_claimants(
-            claims.claimants(key), resolver, contains, targeted=targeted, visible=visible
+            claimants(key), resolver, contains, targeted=targeted, visible=visible
         )
         if claimed:
             return claimed
@@ -11729,10 +12029,12 @@ def prior_path_pages(
     resolver: WikilinkResolver,
     *,
     visible: Callable[[str], bool] | None,
+    claimants: Callable[[str], Iterable[str]] | None = None,
 ) -> list[str]:
     """The live pages whose lineage names the path `value`, as a link to that path resolves it.
 
     A page that `visible` hides counts for nothing, so a hidden page reads as no page.
+    A caller may supply `claimants` from one indexed lookup for a batch of links.
     """
     cleaned = wikilink_page_key(split_wikilink_target(value)[0])
     if "/" not in cleaned:
@@ -11741,7 +12043,7 @@ def prior_path_pages(
         candidate.path
         for candidate in _prior_path_claimants(
             cleaned, vault_root, resolver, resolver.full_paths.__contains__,
-            targeted=False, visible=visible,
+            targeted=False, visible=visible, claimants=claimants,
         )
     ]
 
@@ -11881,6 +12183,13 @@ def _normalize_wikilink(
     def _selected(
         matches: list[WikilinkCandidate], kind: str,
     ) -> tuple[str, str | None, WikilinkCandidate | None]:
+        if strict and "/" in cleaned and kind in ("title", "obsidian rule"):
+            from .collection_store import aliases
+
+            # A row still owns its alias. Check only when a later match could turn it into a file.
+            reserved = retired(cleaned) if retired is not None else aliases.stored_link_targets(vault_root, (cleaned,))
+            if reserved:
+                raise UnresolvedWikilinkError(f"wikilink {target!r} does not resolve to a file in the vault")
         if len(matches) == 1:
             candidate = matches[0]
             return _wikilink_path_key(candidate.path) + anchor, None, candidate
@@ -11917,6 +12226,9 @@ def _normalize_wikilink(
 
     if not targeted:
         def prepared(axis: str, key: str) -> WikilinkMatches:
+            if axis == "title" and "/" in cleaned:
+                # The spec tries a slashed name's title after its prior and retired paths (below).
+                return WikilinkMatches((), True)
             return WikilinkMatches(tuple(_stage_candidates(resolver, contains, axis, key, visible=visible)), True)
 
         selected = select_wikilink(target, prepared)
@@ -11945,6 +12257,15 @@ def _normalize_wikilink(
         if found is not None:
             return _wikilink_path_key(found) + anchor, None, None
 
+    # A title that holds "/" comes after every path step, so a path that a page left or a collection
+    # retired is never taken by a page titled like it.
+    if not targeted and "/" in cleaned:
+        for axis, key in wikilink_lookup_stages(target):
+            if axis == "title":
+                titled = _stage_candidates(resolver, contains, axis, key, visible=visible)
+                if titled:
+                    return _selected(titled, axis)
+
     # 3. Bare name (no `/`): stem match first, then frontmatter title, then a prior stem,
     # which never wins over a live name.
     if "/" not in cleaned:
@@ -11965,8 +12286,9 @@ def _normalize_wikilink(
     # directly without prefix manipulation:
     # - already starts with the managed root → keep
     # - already starts with a read-only sibling tree (per _access.yaml) → keep
-    # - has a path separator → promote to `<managed root>/<rest>`
-    # - bare name → leave as-is (audit's bare-name lookup will try later)
+    # - a path under a folder that holds a page the caller may see → promote to `<managed root>/<rest>`
+    # - otherwise (a bare name, or a title that holds a slash) → leave as-is: it is a
+    #   forward reference to a title, which the title lookup tries later
     if strict:
         raise UnresolvedWikilinkError(
             f"wikilink {target!r} does not resolve to any file in the vault"
@@ -11975,10 +12297,13 @@ def _normalize_wikilink(
         fallback = cleaned
     elif "/" in cleaned and _is_curated_top_level(vault_root, cleaned.split("/", 1)[0]):
         fallback = cleaned
-    elif "/" in cleaned:
-        fallback = managed_join(cleaned)
     else:
         fallback = cleaned
+        # A targeted caller with no resolver holds no maps to say which folders hold a page it may see,
+        # and building them is the index cost the targeted path avoids: its forward reference stays as written.
+        if "/" in cleaned and resolver is not None:
+            if resolver_path_check(resolver, vault_root, visible)(cleaned):
+                fallback = managed_join(cleaned)
     return fallback + anchor, (f"wikilink {target!r} does not resolve to any file in the vault"), None
 
 
@@ -12128,10 +12453,9 @@ def normalize_body_wikilinks(
 #: A title that holds one of these cannot be written as a link: the link grammar reads `/` as a path,
 #: `#` as an anchor, `|` as an alias, the brackets as the link's own edge, and a line break ends it.
 #: A backtick opens a code span, which blanks the link, or the links up to the next backtick, for a writer.
-_LINK_TITLE_REFUSED = frozenset("/#|[]`\r\n")
-#: A filename that holds any of these cannot be linked as `[[Name]]`: the title characters above, plus `^`,
-#: which opens a block reference. A single set, derived from the title set, so the parser's grammar is read once.
-LINK_FILENAME_REFUSED = _LINK_TITLE_REFUSED | frozenset("^")
+_LINK_TITLE_REFUSED = obsidian_links.PAGE_TEXT_DELIMITERS | frozenset("/")
+#: The shared link delimiters, with the path separator also excluded from a filename.
+LINK_FILENAME_REFUSED = obsidian_links.LINK_FILENAME_DELIMITERS | frozenset("/")
 
 
 @dataclass(frozen=True, slots=True)
@@ -12444,11 +12768,11 @@ def append_frontmatter_list_item(text: str, key: str, value: str) -> str:
 def _find_log_separator(log_text: str) -> tuple[int, str]:
     """Locate the log's header separator whatever line endings the file carries.
 
-    exomem emits `log.md` with LF, but any Windows editor that rewrites the
+    Evermatter emits `log.md` with LF, but any Windows editor that rewrites the
     file leaves CRLF behind, and the separator then carries a CR before each
     LF. Both callers degrade silently when the lookup misses: `prepend_log_entry`
     appends the entry at the bottom instead of below the header, and
-    `_plan_log_content` stops rotating and lets the log grow unbounded, which
+    `plan_log_content` stops rotating and lets the log grow unbounded, which
     puts every write back to O(log size). Return the separator that actually
     matched so callers keep the file's own newlines.
     """
@@ -12507,8 +12831,12 @@ def prepend_log_entry(
 
 # ---- log.md rotation (scale-proper activity log) ---------------------------
 
-LOG_ROTATE_BYTES_DEFAULT = 2_000_000  # rotate when the live log exceeds ~2MB
-LOG_ROTATE_KEEP_ENTRIES = 200  # newest entries kept live (>= index.md's cap-50)
+# Rotate when the live log exceeds 128 KiB. Every write rewrites the whole live log, and a save that arrives
+# meanwhile waits for that rewrite, so the live log stays small.
+LOG_ROTATE_BYTES_DEFAULT = 128 * 1024
+# A rotation keeps the newest entries that fit in a quarter of the threshold, and at least this many, which
+# index.md's recent-activity list reads, while they fit in half the threshold.
+LOG_ROTATE_KEEP_ENTRIES = 50
 
 _LOG_ENTRY_START_RE = re.compile(r"^## \[", re.MULTILINE)
 
@@ -12534,40 +12862,77 @@ def _log_rotate_bytes() -> int:
     return LOG_ROTATE_BYTES_DEFAULT
 
 
-def _plan_log_content(
+def plan_log_content(
     vault_root: Path,
     *,
     log_text: str,
     live_guard: PathGuard,
-    operation_token: str,
+    operation_token: str | None = None,
+    required: bool = False,
 ) -> LogWritePlan:
-    """Plan deterministic rotation for already-final live-log bytes."""
+    """Plan writing already-final live-log bytes, with the deterministic rotation that their size calls for.
+
+    A writer of the live log plans through here, so its write rotates a log that has passed the threshold.
+    Without `operation_token` the final text names the archive, so a retry of the same write plans the same
+    archive. For a required audit, the publication gate checks every target, including the archive.
+    """
+    from .governance import connector_boundary
+
     root = Path(vault_root)
     log_file = kb_root(root) / "log.md"
-    token_hash = hashlib.sha256(operation_token.encode("utf-8")).hexdigest()
-    archive_path = kb_root(root) / "_archive" / "logs" / f"log-{token_hash[:20]}.md"
-    archive_rel = archive_path.relative_to(root).as_posix()
-    try:
-        current_archive, archive_guard = read_guarded_text(root, archive_path)
-        existing_archive = True
-    except FileNotFoundError:
-        current_archive = None
-        archive_guard = PathGuard.capture(root, archive_rel, leaf_policy="absent")
-        existing_archive = False
+    live_write = PlannedWrite(log_file, log_text, guard=live_guard)
+    live_plan = LogWritePlan((live_write,))
 
-    rotate = len(log_text.encode("utf-8")) > _log_rotate_bytes()
-    sep_idx, separator = _find_log_separator(log_text)
+    threshold = _log_rotate_bytes()
+    log_bytes = log_text.encode("utf-8")
+    sep_idx, separator = _find_log_separator(log_text) if len(log_bytes) > threshold else (-1, "")
+    keep = 0
     starts: list[int] = []
-    if rotate and sep_idx != -1:
-        head_end = sep_idx + len(separator)
-        starts = [match.start() for match in _LOG_ENTRY_START_RE.finditer(log_text[head_end:])]
-    if rotate and sep_idx != -1 and len(starts) > LOG_ROTATE_KEEP_ENTRIES:
+    if sep_idx != -1:
         head_end = sep_idx + len(separator)
         entries_text = log_text[head_end:]
-        cut = starts[LOG_ROTATE_KEEP_ENTRIES]
+        starts = [match.start() for match in _LOG_ENTRY_START_RE.finditer(entries_text)]
+        fit_quarter = fit_half = 0
+        if starts:
+            kept_bytes = len(log_text[: head_end + starts[0]].encode("utf-8"))
+            for start, end in zip(starts, [*starts[1:], len(entries_text)], strict=True):
+                kept_bytes += len(entries_text[start:end].encode("utf-8"))
+                if kept_bytes > threshold // 2:
+                    break
+                fit_half += 1
+                fit_quarter += kept_bytes <= threshold // 4
+        # The entry floor stops at half the threshold, so every rotation moves at least half of it.
+        keep = max(fit_quarter, min(LOG_ROTATE_KEEP_ENTRIES, fit_half))
+    rotate = len(starts) > keep
+    if operation_token is None:
+        if not rotate:
+            return live_plan
+        operation_token = "log-content:" + hashlib.sha256(log_bytes).hexdigest()
+    token_hash = hashlib.sha256(operation_token.encode("utf-8")).hexdigest()
+    archive_path = log_file.parent / "_archive" / "logs" / f"log-{token_hash[:20]}.md"
+    if not required and not connector_boundary.effect_admission(root)(archive_path):
+        # A writer can have permission to append the live log without permission to rotate it.
+        return live_plan
+    archive_rel = archive_path.relative_to(root).as_posix()
+    try:
+        try:
+            current_archive, archive_guard = read_guarded_text(root, archive_path)
+        except FileNotFoundError:
+            if not rotate:
+                return live_plan
+            current_archive = None
+            archive_guard = PathGuard.capture(root, archive_rel, leaf_policy="absent")
+    except (OSError, PathGuardError):
+        if required:
+            raise
+        # If the archive cannot be planned safely, keep the full log and its new entry.
+        return live_plan
+
+    if rotate:
+        cut = starts[keep]
         live_text = log_text[:head_end] + entries_text[:cut]
         tail = entries_text[cut:]
-        moved = len(starts) - LOG_ROTATE_KEEP_ENTRIES
+        moved = len(starts) - keep
         newline = document_newline(log_text)
         archive_text = (
             f"# log.md archive segment ({token_hash}){newline}{newline}"
@@ -12581,7 +12946,7 @@ def _plan_log_content(
                 PlannedWrite(
                     archive_path,
                     archive_text,
-                    create_only=not existing_archive,
+                    create_only=current_archive is None,
                     guard=archive_guard,
                 ),
                 PlannedWrite(log_file, live_text, guard=live_guard),
@@ -12592,11 +12957,8 @@ def _plan_log_content(
     # A completed partial semantic batch may already have rotated the live log.
     # Include its exact deterministic archive again so the auxiliary target set
     # and digest remain identical on retry.
-    writes: list[PlannedWrite] = []
-    if current_archive is not None:
-        writes.append(PlannedWrite(archive_path, current_archive, guard=archive_guard))
-    writes.append(PlannedWrite(log_file, log_text, guard=live_guard))
-    return LogWritePlan(tuple(writes))
+    assert current_archive is not None
+    return LogWritePlan((PlannedWrite(archive_path, current_archive, guard=archive_guard), live_write))
 
 
 @dataclass(frozen=True, slots=True)
@@ -12663,11 +13025,12 @@ def plan_log_entries(
             provenance=provenance,
             machine_generated=machine_generated,
         )
-    return _plan_log_content(
+    return plan_log_content(
         vault_root,
         log_text=updated,
         live_guard=live_guard,
         operation_token=operation_token,
+        required=required,
     )
 
 
@@ -12815,15 +13178,15 @@ def latest_operation_id(vault_root: Path, path: str) -> str | None:
 
 
 def operation_log_lines(
-    vault_root: Path, prefix: str, *, rotated_since: float | None = None, max_archives: int | None = None
+    vault_root: Path, prefix: str, *, rotated_since: float | None = None, max_archive_bytes: int | None = None
 ) -> tuple[list[str], bool]:
     """Every line that starts with `prefix` in the live log and its rotated archives, and whether that is all of them.
 
     Archives are read newest first by modification time. With `rotated_since` (a Unix time) an archive last
     written before it is skipped without losing a line: rotation writes an archive after every entry it holds,
-    so it holds nothing newer than that time. With `max_archives` the read stops after that many, and the second
-    value is False when older archives went unread. A store-held archive has no file time and counts as newest.
-    A log that is absent holds no line; one that cannot be read raises, so a count never reads part as the whole.
+    so it holds nothing newer than that time. `max_archive_bytes` bounds body reads and charges at least
+    half the default rotation size per attempted archive. The second value is False when archives went
+    unread. A store-held archive has no file time and counts as newest. An absent log holds no line.
     """
     live, *archives = _operation_log_paths(vault_root)
 
@@ -12834,22 +13197,36 @@ def operation_log_lines(
             return float("inf")
 
     chosen: list[Path] = []
-    complete = True
     for at, path in sorted(((rotated_at(path), path) for path in archives), key=lambda pair: pair[0], reverse=True):
         if rotated_since is not None and at < rotated_since:
             break
-        if max_archives is not None and len(chosen) >= max_archives:
-            complete = False
-            break
         chosen.append(path)
     lines: list[str] = []
-    for log_path in (live, *chosen):
+    archive_bytes = 0
+    min_archive_cost = LOG_ROTATE_BYTES_DEFAULT // 2
+    for index, log_path in enumerate((live, *chosen)):
         try:
-            text, _guard = read_guarded_text(vault_root, log_path)
+            if index and max_archive_bytes is not None:
+                remaining = max_archive_bytes - archive_bytes
+                if remaining <= 0:
+                    return lines, False
+                # Tiny segments still cost a file open. Charge the minimum that default rotation moves.
+                archive_bytes += min_archive_cost
+                data, _guard = read_bounded_guarded_bytes(
+                    vault_root, relative_posix(log_path, vault_root), limit=remaining,
+                )
+                archive_bytes += max(len(data) - min_archive_cost, 0)
+                text = data.decode("utf-8")
+            else:
+                text, _guard = read_guarded_text(vault_root, log_path)
         except FileNotFoundError:
             continue
+        except PathGuardError as error:
+            if index and max_archive_bytes is not None and error.code == PATH_GUARD_UNSAFE:
+                return lines, False
+            raise
         lines.extend(line for line in text.splitlines() if line.startswith(prefix))
-    return lines, complete
+    return lines, True
 
 
 def plan_log_writes_many(
@@ -12878,14 +13255,14 @@ def rotate_log_if_needed(vault_root: Path) -> str | None:
 
     Every write op reads + rewrites log.md WHOLE (append-only feed, newest
     first), so an unbounded log makes every write O(log size). Past
-    `EVERMATTER_LOG_ROTATE_BYTES` (default 2MB) the tail beyond the newest
-    `LOG_ROTATE_KEEP_ENTRIES` entries moves — byte-exact — to
-    `<managed root>/_archive/logs/log-<utc-stamp>.md`. `_archive/` is excluded
+    `EVERMATTER_LOG_ROTATE_BYTES` (default `LOG_ROTATE_BYTES_DEFAULT`) every entry older than the
+    newest ones that fit in a quarter of the threshold moves — byte-exact — to
+    `<managed root>/_archive/logs/log-<token-hash>.md`. `_archive/` is excluded
     from find/index walks AND from every incremental index path (the
     exclusion-parity guard), so archives are inert; nothing is ever deleted.
-    Keeping the newest 200 entries preserves index.md's cap-50
-    Recent-activity derivation and recent `get(include_history)` reads; older
-    history lives on in the archive files.
+    At least `LOG_ROTATE_KEEP_ENTRIES` stay while they fit in half the threshold; they
+    preserve index.md's cap-50 Recent-activity derivation and
+    recent `get(include_history)` reads; older history lives on in the archive files.
 
     Returns a one-line note when rotation ran (callers may surface it), None
     otherwise. Best-effort by contract: any failure logs and leaves log.md
@@ -12896,13 +13273,7 @@ def rotate_log_if_needed(vault_root: Path) -> str | None:
         if not log_file.exists() or log_file.stat().st_size <= _log_rotate_bytes():
             return None
         text, live_guard = read_guarded_text(vault_root, log_file)
-        plan = _plan_log_content(
-            vault_root,
-            log_text=text,
-            live_guard=live_guard,
-            operation_token="standalone-rotation:"
-            + hashlib.sha256(text.encode("utf-8")).hexdigest(),
-        )
+        plan = plan_log_content(vault_root, log_text=text, live_guard=live_guard)
         if plan.rotation_note is None:
             return None
         batch_atomic_write(plan.writes, vault_root=vault_root)

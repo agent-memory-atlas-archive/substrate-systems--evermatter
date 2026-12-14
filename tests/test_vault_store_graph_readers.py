@@ -219,6 +219,29 @@ def comparable_graph(root, value):
     return compare(value)
 
 
+class _ReadListing:
+    """A folder listing that the recorder read whole to count it: it iterates, and closes as a
+    context manager, as the iterator of `os.scandir` does."""
+
+    def __init__(self, entries):
+        self._entries = iter(entries)
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        return next(self._entries)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        return False
+
+    def close(self):
+        pass
+
+
 @contextlib.contextmanager
 def record_store_reads(root, monkeypatch, *, page_paths=None):
     """Record page filesystem reads, sidecar connections, repair and store snapshots.
@@ -230,10 +253,16 @@ def record_store_reads(root, monkeypatch, *, page_paths=None):
     `children` and `enumerate` calls of the class that the vault uses. On Linux the backend's own
     native calls are watched as well, which also sees a stat by name. Windows has no such seam, so
     a by-name check that its backend makes inside a single call is not measured there.
+
+    Walk work is recorded inside the vault whatever the path's owner. `listings` holds one
+    `(folder, entry count)` for each `os.scandir` or `os.listdir` call and each held `children` or
+    `enumerate` call, `entries` one vault-relative path for each entry that those calls returned,
+    and `stats` one `(call, path)` for each `os.stat` or `os.lstat` call. A directory entry's own
+    `stat()` makes no `os` call, so `stats` does not see it.
     """
     events = {name: [] for name in (
         "page_io", "sidecars", "snapshots", "snapshot_threads", "request_threads", "machinery",
-        "checkpoints", "protected_reads",
+        "checkpoints", "protected_reads", "listings", "entries", "stats",
     )}
 
     bases = (Path(root), Path(root).resolve())
@@ -270,9 +299,40 @@ def record_store_reads(root, monkeypatch, *, page_paths=None):
             rel = relative(path, keywords.get("dir_fd"))
             if page_owned(rel):
                 events["page_io"].append((operation, rel))
+            if rel is not None and operation in ("stat", "lstat"):
+                events["stats"].append((operation, rel))
             return real(path, *arguments, **keywords)
 
         return watched
+
+    def listed(folder, names):
+        events["listings"].append((folder, len(names)))
+        events["entries"].extend(PurePosixPath(folder, name).as_posix() for name in names)
+
+    def counting_scandir(real):
+        """`os.scandir`, read whole so that its entries can be counted; it iterates and closes as the
+        real iterator does."""
+        def scandir(path=".", *arguments, **keywords):
+            rel = relative(path)
+            if page_owned(rel):
+                events["page_io"].append(("scandir", rel))
+            with real(path, *arguments, **keywords) as scanned:
+                entries = list(scanned)
+            if rel is not None:
+                listed(rel, [entry.name for entry in entries])
+            return _ReadListing(entries)
+
+        return scandir
+
+    def counting_listdir(real):
+        def listdir(path=".", *arguments, **keywords):
+            names = real(path, *arguments, **keywords)
+            rel = relative(path)
+            if rel is not None:
+                listed(rel, [os.fsdecode(name) for name in names])
+            return names
+
+        return listdir
 
     def held_parent(real):
         def parent(self, relative, *arguments, **keywords):
@@ -295,10 +355,13 @@ def record_store_reads(root, monkeypatch, *, page_paths=None):
     def held_listing(operation, real):
         def listing(self, parent, *arguments, **keywords):
             held = real(self, parent, *arguments, **keywords)
-            for record in held.value if held.ok else ():
+            records = held.value if held.ok else ()
+            for record in records:
                 rel = PurePosixPath(folders.get(id(parent), ""), record.relative_path).as_posix()
                 if page_owned(rel):
                     events["page_io"].append((operation, rel))
+            if held.ok:
+                listed(folders.get(id(parent), "."), [record.relative_path for record in records])
             return held
 
         return listing
@@ -352,9 +415,10 @@ def record_store_reads(root, monkeypatch, *, page_paths=None):
                 lambda *a, _name=name, **k: events["machinery"].append(_name),
             )
         watched_calls = [
-            (os, "stat"), (os, "lstat"), (os, "open"), (os, "scandir"),
-            (builtins, "open"), (io, "open"),
+            (os, "stat"), (os, "lstat"), (os, "open"), (builtins, "open"), (io, "open"),
         ]
+        patch.setattr(os, "scandir", counting_scandir(os.scandir))
+        patch.setattr(os, "listdir", counting_listdir(os.listdir))
         if os.name != "nt":
             # The POSIX backend imports `posix`, so a module-level import would stop collection on
             # Windows.
@@ -1978,6 +2042,7 @@ def test_a_retired_collection_alias_cannot_supply_an_ordinary_family_endpoint(se
     """A legacy alias still resolves to its row but cannot qualify a unit through a removed item file."""
     from test_collection_store_migration import WORK
 
+    from evermatter import semantic_contract
     from evermatter.collection_store import aliases, conversion
 
     (retired,) = writer.connection.execute(
@@ -1987,12 +2052,19 @@ def test_a_retired_collection_alias_cannot_supply_an_ordinary_family_endpoint(se
     assert conversion.convert(served, WORK, why="Retire item files for a boundary check")["phase"] == "complete"
     assert not (served / retired).exists()
     assert aliases.retired(writer.connection, retired) is not None
+    title = retired.removesuffix(".md")
+    write.commit(writer, put("Knowledge Base/Notes/Retired title.md", (
+        f"---\ntitle: {title}\n---\n\n# Former item\n"
+    ).encode()))
     with read.request_snapshot(served):
         canonical, warning = vaults.normalize_wikilink(
-            retired.removesuffix(".md"), served,
-            resolver=vaults.WikilinkResolver.from_entries(served, ()),
+            title, served,
+            resolver=vaults.WikilinkResolver.from_entries(served, (("Knowledge Base/Notes/Retired title.md", title),)),
         )
-    assert (canonical, warning) == (retired.removesuffix(".md"), None)
+        corpus = semantic_contract.build_corpus_context(served)
+        resolved = semantic_contract.resolve_corpus_wikilinks(corpus, (title,))[title]
+    assert (canonical, warning) == (title, None)
+    assert (resolved.status, resolved.path) == ("retired", None)
     source = "Knowledge Base/Notes/Retired origin.md"
     write.commit(writer, put(source, (
         "# Retired origin\n\n## Claim\n- relations: derived_from: [[" + retired + "]]\n\n"
@@ -2158,6 +2230,38 @@ def test_relation_matching_keeps_units_symmetry_unavailable_instances_and_withhe
     assert answers() == before["owner"]
     with request_scope(EXTERNAL):
         assert answers() == before["external"]
+
+
+@pytest.mark.parametrize("twin_withheld", [True, False])
+@pytest.mark.parametrize("title", ["Garden greenhouse plan", "Garden / greenhouse plan"])
+def test_a_link_to_a_title_keeps_its_edge_for_a_reader_whether_or_not_a_withheld_page_shares_it(
+    vault, title, twin_withheld,  # noqa: F811
+):
+    """A restricted reader's graph answers as the vault without the withheld pages would.
+
+    The link resolves to the visible page for this reader either way, so the page that links it
+    stays a participant. A title that holds "/" must be read like any other title.
+    """
+    visible = "Knowledge Base/Notes/Greenhouse.md"
+    source = "Knowledge Base/Notes/Planner.md"
+    pages = {
+        visible: f'---\ntitle: "{title}"\ntype: note\n---\n# Plan\n\nThe visible plan.\n',
+        source: f"---\ntitle: Planner\ntype: note\n---\n# Planner\n\nSee [[{title}]].\n",
+    }
+    if twin_withheld:
+        pages["Knowledge Base/Notes/Hidden/Greenhouse.md"] = (
+            f'---\ntitle: "{title}"\ntype: note\ntags: [secret]\n---\n# Plan\n\nA withheld plan.\n'
+        )
+    write_pages(vault, pages)
+    restrict_external(vault, 'tags: ["secret"]')
+    build_indexes(vault)
+    index = epistemic_graph.EpistemicGraphIndex(vault)
+    with request_scope(EXTERNAL):
+        answer = index.relation_participants(
+            [], anchor=visible, keep=egress.edge_view(vault, None),
+            resolver=lambda: find.recall_resolver_snapshot(vault),
+        )
+    assert answer.paths == frozenset({source})
 
 
 @pytest.mark.parametrize("change", ["store commit", "policy", "caller"])
@@ -3061,6 +3165,11 @@ def test_a_store_commit_advances_the_resident_resolver_to_what_a_rebuild_holds(s
         "title shared with another page": put(beacon, b"---\ntitle: Rival Theory\n---\n# Beacon\n"),
         "stem shared with another page": put(twin, b"---\ntitle: Beacon twin\n---\n# Beacon\n"),
         "stem no longer shared": change(deletes=(write.PageDelete(twin),)),
+        # A title with "/" is a link name too: this one reads as the path of another page.
+        "title reads as another page's path": put(
+            beacon, b"---\ntitle: Knowledge Base/Notes/Tide\n---\n# Beacon\n"
+        ),
+        "title no longer reads as that path": put(beacon, b"---\ntitle: Beacon\n---\n# Beacon\n"),
         "move": change(moves=(write.PageMove(beacon, f"{INSIGHTS}/Beacon Moved.md"),)),
         "Unicode name": put(
             "Knowledge Base/Notes/Café Fähre.md",

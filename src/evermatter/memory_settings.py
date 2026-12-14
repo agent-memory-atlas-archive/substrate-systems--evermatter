@@ -14,6 +14,7 @@ from collections import OrderedDict
 from pathlib import Path
 from typing import Any
 
+from . import mode, time_zone_setting
 from .cli_ops import OpError
 
 #: The closed set of involvement levels and the one plain sentence each means.
@@ -72,8 +73,16 @@ _ENVELOPE_SETTINGS: dict[str, tuple[str, dict[str, str]]] = {
 #: The reverse map, for the `review.set_envelope` retry: action class -> setting.
 _CLASS_SETTINGS: dict[str, str] = {klass: name for name, (klass, _m) in _ENVELOPE_SETTINGS.items()}
 
+#: What an envelope setting follows, by `envelope.resolved()` provenance: the involvement level derives it,
+#: the person's own setting overrides it, or it is fixed. A closed set `envelope` owns.
+_FOLLOWS: dict[str, str] = {  # nosemgrep: ep-word-dict -- closed envelope provenance values.
+    "derived": "involvement",
+    "override": "your setting",
+    "fixed": "fixed",
+}
+
 #: The setting names `change` and `reset` accept.
-SETTING_NAMES: tuple[str, ...] = ("involvement", "notices", *_ENVELOPE_SETTINGS)
+SETTING_NAMES: tuple[str, ...] = ("involvement", "notices", *_ENVELOPE_SETTINGS, time_zone_setting.SETTING)
 
 _REVISION = re.compile(r"(?:missing|[0-9a-f]{64})\Z")
 
@@ -123,6 +132,7 @@ def _fingerprint(vault_root: Path) -> str:
     values = {
         "involvement": {name: levels[name]["level"] for name in CONTEXTS},
         "notices": notices,
+        time_zone_setting.SETTING: time_zone_setting.current(vault_root).name,
     }
     for name, (klass, _meaning) in _ENVELOPE_SETTINGS.items():
         values[name] = classes[klass]["disposition"]
@@ -206,12 +216,29 @@ def _settings_view(vault_root: Path, applied: str) -> list[dict[str, Any]]:
     notices = review_state.disposition_map(saved)
     classes = envelope.resolved()["classes"]
     others = {name: levels[name]["level"] for name in CONTEXTS if name != applied}
+    following = [
+        name for name, (klass, _meanings) in _ENVELOPE_SETTINGS.items()
+        if classes[klass]["provenance"] == "derived"
+    ]
     view = [
         {
             "name": "involvement",
             "value": levels[applied]["level"],
             "meaning": INVOLVEMENT_MEANING[levels[applied]["level"]],
             "choices": dict(INVOLVEMENT_MEANING),
+            # What picking each level changes: its contract summary, and the value each setting that follows
+            # involvement would take. A setting the person set themselves does not move with the level, so it is left out.
+            "choice_effects": {
+                level: {
+                    "summary": prominence.CONTRACTS[level].summary,
+                    "settings": {
+                        name: _ENVELOPE_SETTINGS[name][1].get(derived, derived)
+                        for name in following
+                        for derived in [envelope.derive_envelope(level)[_ENVELOPE_SETTINGS[name][0]]]
+                    },
+                }
+                for level in INVOLVEMENT_MEANING
+            },
             "applies": applied,
             "other_context": others,
         },
@@ -236,9 +263,24 @@ def _settings_view(vault_root: Path, applied: str) -> list[dict[str, Any]]:
                     for value in envelope.RANGES[klass]
                     if value in meanings
                 },
+                "follows": _FOLLOWS.get(classes[klass]["provenance"], classes[klass]["provenance"]),
                 "applies": "every context",
             }
         )
+    zone = time_zone_setting.current(vault_root)
+    view.append(
+        {
+            "name": time_zone_setting.SETTING,
+            "value": zone.name,
+            "meaning": (
+                f"Evermatter reads the agenda's days in {zone.name}."
+                if zone.name
+                else f"Evermatter reads the agenda's days by the UTC date, because {zone.why}."
+            ),
+            "choices": "any zone name from the IANA time zone database, such as Europe/Athens",
+            "applies": "every context",
+        }
+    )
     return view
 
 
@@ -246,15 +288,21 @@ def _count(n: int, one: str, many: str | None = None) -> str:
     return f"{n} {one if n == 1 else (many or one + 's')}"
 
 
-def _state_sentences(vault_root: Path) -> list[str]:
-    """Plain sentences for what Evermatter is doing, each naming the call that acts.
+def _state(vault_root: Path) -> tuple[list[str], int]:
+    """Plain sentences for what Evermatter is doing, each naming the call that acts, and how many parts went uncounted.
 
     A producer that cannot be read says so; nothing reports zero for something it
-    did not count (design decision 6).
+    did not count (design decision 6). Its sentence is not an item that needs attention,
+    so the count of those keeps it apart.
     """
     from . import capabilities
 
     sentences: list[str] = []
+    uncounted: list[str] = []
+
+    def not_counted(sentence: str) -> None:
+        sentences.append(sentence)
+        uncounted.append(sentence)
 
     try:
         from . import write_intake
@@ -262,7 +310,7 @@ def _state_sentences(vault_root: Path) -> list[str]:
         status = write_intake.status(vault_root)
         call = capabilities.active_call_text("review_memory", {"mode": "queued-write"})
         if status.get("state") == "unknown":
-            sentences.append(f"Saves waiting to be applied could not be counted; {call} checks them.")
+            not_counted(f"Saves waiting to be applied could not be counted; {call} checks them.")
         else:
             waiting = int(status.get("queued") or 0) + int(status.get("applying") or 0)
             failed = int(status.get("failed") or 0)
@@ -277,13 +325,28 @@ def _state_sentences(vault_root: Path) -> list[str]:
                     f"listed until dismissed; {call} shows {'it' if failed == 1 else 'them'}."
                 )
     except Exception:  # noqa: BLE001 - an unreadable part says so, never a zero
-        sentences.append("Saves waiting to be applied could not be counted.")
+        not_counted("Saves waiting to be applied could not be counted.")
 
     try:
-        from . import due_state
+        from . import due_state, request_budget
+        from .vault_store import read as store_read
 
-        served = due_state.served(vault_root)
         call = capabilities.active_call_text("review_memory", {"mode": "attention"})
+        served = None
+        budget = request_budget.current()
+        try:
+            # The proofs behind this count stop at the deadline only under a bound read checkpoint, as in
+            # bootstrap; without one they wait on a busy link index with no limit. The reserve keeps the rest.
+            with request_budget.leaving(request_budget.DELIVERY_RESERVE_SECONDS):
+                check = request_budget.nearest_checkpoint()
+                # A settings write still holds the writer. Keep the batched page metadata for the whole count.
+                with request_budget.checking(check), store_read.request_snapshot(vault_root, holder="memory_settings"):
+                    served = due_state.served(vault_root)
+        except request_budget.ReadBudgetExhausted:
+            if budget is None:
+                raise
+            budget.note_truncated("memory_settings.due_state")
+            not_counted(f"Items waiting for review could not all be counted in time; {call} lists them.")
         # `total` is the visible subset the named route lists; `outstanding_total`
         # counts dismissed and snoozed rows that list_review_items does not show.
         if served is not None and served.get("total"):
@@ -294,7 +357,7 @@ def _state_sentences(vault_root: Path) -> list[str]:
                 f"review; {call} lists {'it' if total == 1 else 'them'}."
             )
     except Exception:  # noqa: BLE001 - same unreadable-part rule
-        sentences.append("Items waiting for review could not be counted.")
+        not_counted("Items waiting for review could not be counted.")
 
     try:
         from . import held_operation
@@ -309,7 +372,7 @@ def _state_sentences(vault_root: Path) -> list[str]:
                 f"{'it' if total == 1 else 'them'}."
             )
     except Exception:  # noqa: BLE001 - same unreadable-part rule
-        sentences.append("Held items could not be counted.")
+        not_counted("Held items could not be counted.")
 
     try:
         from . import held_uploads
@@ -326,7 +389,7 @@ def _state_sentences(vault_root: Path) -> list[str]:
                 f"to be saved; finish {'it' if uploads == 1 else 'them'} with {call}."
             )
     except Exception:  # noqa: BLE001 - same unreadable-part rule
-        sentences.append("Uploads waiting to be saved could not be counted.")
+        not_counted("Uploads waiting to be saved could not be counted.")
 
     lagged = None
     try:
@@ -351,34 +414,43 @@ def _state_sentences(vault_root: Path) -> list[str]:
             "Indexing is behind: recent saves may not be searchable yet; "
             "recall_context reports it in `limits`."
         )
-    return sentences
+    return sentences, len(uncounted)
 
 
 def _show(vault_root: Path, session_id: str | None) -> dict[str, Any]:
     from . import prominence
 
     applied = prominence._applied_context(None)
-    state = _state_sentences(vault_root)
+    state, uncounted = _state(vault_root)
     if session_id:
         note_shown(session_id, _fingerprint(vault_root))
     level = prominence.levels()[applied]["level"]
-    attention = len(state)
+    attention = len(state) - uncounted
+    parts = []
+    if attention:
+        parts.append(f"{attention} {'thing needs' if attention == 1 else 'things need'} attention")
+    if uncounted:
+        parts.append(f"{_count(uncounted, 'part')} could not be checked")
     user_summary = (
-        f"Involvement is {level} in {applied}. Nothing needs attention."
-        if attention == 0
-        else f"Involvement is {level} in {applied}. "
-             f"{attention} {'thing needs' if attention == 1 else 'things need'} attention; see state."
+        f"Involvement is {level} in {applied}. "
+        + (f"{' and '.join(parts)}; see state." if parts else "Nothing needs attention.")
     )
     reply: dict[str, Any] = {
         "user_summary": user_summary,
         "settings": _settings_view(vault_root, applied),
         "state": state,
     }
-    # The standalone nudge hooks read the client machine, never the saved level, so a
-    # coding-context client is told what they read; a conversation client has no hooks.
+    # The standalone nudge hooks resolve from their environment, the saved level their own session fetch carried,
+    # then the client machine's config, so a coding-context client is told that; a conversation client has no hooks.
     cadence = prominence._hook_cadence_for_context(applied)
     if cadence is not None:
         reply["hook_cadence"] = cadence
+    from . import client_tool_lists
+
+    tool_list = client_tool_lists.status(vault_root)
+    if tool_list["state"] == "older_than_release":
+        # The person can refresh the connector; an agent with the old list cannot see this release's tools.
+        reply["tool_list"] = tool_list
     return reply
 
 
@@ -399,6 +471,18 @@ def _why_text(why: object) -> str:
     if code != review_state.DEFAULT_REASON:
         return text
     return f"intentional: {text}"
+
+
+def _unreadable_config(error: Exception) -> OpError:
+    """The settings file holds every machine setting, so a damaged one is refused, not replaced."""
+    return OpError("SETTINGS_CONFIG_UNREADABLE", str(error), "The machine's owner repairs the config file, then "
+                   "retries the change.", details={"status": "refused", "committed": False})
+
+
+def _require_readable_config(names) -> None:
+    """Refuse before any write, so a refusal that says nothing changed holds for every setting in the call."""
+    if any(name in _ENVELOPE_SETTINGS for name in names) and (problem := mode.config_state()[1]) is not None:
+        raise _unreadable_config(mode.UnreadableConfig(mode.config_path(), problem))
 
 
 def _apply_change(vault_root: Path, change: dict[str, Any], context: str | None, why: str | None) -> None:
@@ -430,6 +514,8 @@ def _apply_change(vault_root: Path, change: dict[str, Any], context: str | None,
                         "INVALID_SETTINGS_ARGUMENTS",
                         f"a notice family is one of {sorted(NOTICE_MEANING)}.",
                     )
+        elif name == time_zone_setting.SETTING:
+            time_zone_setting.validate(value)
         elif name in _ENVELOPE_SETTINGS:
             klass, _meanings = _ENVELOPE_SETTINGS[name]
             if value not in envelope.RANGES[klass]:
@@ -442,6 +528,7 @@ def _apply_change(vault_root: Path, change: dict[str, Any], context: str | None,
                 "INVALID_SETTINGS_ARGUMENTS",
                 f"unknown setting {name!r}. Settings are {list(SETTING_NAMES)}.",
             )
+    _require_readable_config(change)
 
     for name, value in change.items():
         if name == "involvement":
@@ -461,10 +548,14 @@ def _apply_change(vault_root: Path, change: dict[str, Any], context: str | None,
                         "INVALID_SETTINGS_ARGUMENTS",
                         f"the notice change was refused ({str(error).split(':', 1)[0]}).",
                     ) from error
+        elif name == time_zone_setting.SETTING:
+            time_zone_setting.set_zone(vault_root, value)
         else:
             klass, _meanings = _ENVELOPE_SETTINGS[name]
             try:
                 envelope.set_disposition(klass, value)
+            except mode.UnreadableConfig as error:
+                raise _unreadable_config(error) from error
             except ValueError as error:
                 raise OpError(
                     "INVALID_SETTINGS_ARGUMENTS",
@@ -484,11 +575,12 @@ def _apply_reset(vault_root: Path, reset: list[Any], context: str | None, why: s
                     "resetting involvement returns a context to its default; "
                     "say which context with `context`.",
                 )
-        elif name not in ("notices", *_ENVELOPE_SETTINGS):
+        elif name not in ("notices", time_zone_setting.SETTING, *_ENVELOPE_SETTINGS):
             raise OpError(
                 "INVALID_SETTINGS_ARGUMENTS",
                 f"unknown setting {name!r}. Settings are {list(SETTING_NAMES)}.",
             )
+    _require_readable_config(reset)
 
     for name in reset:
         if name == "involvement":
@@ -513,10 +605,14 @@ def _apply_reset(vault_root: Path, reset: list[Any], context: str | None, why: s
                             "INVALID_SETTINGS_ARGUMENTS",
                             f"the notice reset was refused ({str(error).split(':', 1)[0]}).",
                         ) from error
+        elif name == time_zone_setting.SETTING:
+            time_zone_setting.reset(vault_root)
         else:
             klass, _meanings = _ENVELOPE_SETTINGS[name]
             try:
                 envelope.reset_disposition(klass)
+            except mode.UnreadableConfig as error:
+                raise _unreadable_config(error) from error
             except ValueError as error:
                 raise OpError(
                     "INVALID_SETTINGS_ARGUMENTS",
@@ -630,7 +726,8 @@ def _prior_values(vault_root: Path, applied: str) -> dict[str, Any]:
         )
     except Exception:  # noqa: BLE001
         notices = {}
-    prior = {"involvement": level, "notices": notices}
+    prior = {"involvement": level, "notices": notices,
+             time_zone_setting.SETTING: time_zone_setting.current(vault_root).name}
     for name, (klass, _meanings) in _ENVELOPE_SETTINGS.items():
         prior[name] = (classes.get(klass) or {}).get("disposition")
     return prior

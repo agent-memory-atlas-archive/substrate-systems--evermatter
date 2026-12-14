@@ -31,6 +31,7 @@ import time
 from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
+from enum import StrEnum
 from typing import Any
 
 try:
@@ -38,7 +39,7 @@ try:
 except ImportError:  # Windows has no resource module, so spans there carry no thread_waits.
     resource = None
 
-from . import recall_timing
+from . import recall_timing, request_budget
 
 #: Unique per call, unlike the client-supplied request id, so concurrent calls
 #: sharing a request id can never cross-attribute their measurements.
@@ -51,10 +52,9 @@ log = logging.getLogger(__name__)
 _LOCK = threading.Lock()
 _SPANS: dict[str, dict[str, Any]] = {}
 _TTL_SECONDS = 300.0
-#: Distinct phase names kept for one call. Exceeding this means the caller is
-#: generating names, which is a caller bug; truncate rather than let one call
-#: grow without bound.
-MAX_NAMES_PER_CALL = 64
+#: Leave room for command and egress timings after a restricted activation's
+#: lexical stages while bounding the names each call can generate.
+MAX_NAMES_PER_CALL = 96
 #: The last of those slots. Spans under names past the bound are summed here, so
 #: a call that ran out of names reports how many calls and how much time it
 #: could not name instead of dropping them.
@@ -89,6 +89,13 @@ PROCESS_CPU_US = "process_cpu_us"
 #: platform does not count a thread's own waits.
 THREAD_WAITS = "thread_waits"
 CPU_FIELDS = frozenset({THREAD_CPU_US, PROCESS_CPU_US, THREAD_WAITS})
+#: Milliseconds of the span that ran after its call's request deadline had passed. Only spans timed
+#: by `span()`, recall stage spans and intervals closed by `record_span_since` measure it; on those,
+#: absence means the span ended in time or the call had no budget. Other recorded spans never
+#: carry it, so there its absence says nothing. `command.leaf` shows the command's whole overrun.
+PAST_DEADLINE_MS = "past_deadline_ms"
+#: Fixed fields every timed span may carry, outside the caller's five measurements.
+METADATA_FIELDS = CPU_FIELDS | {PAST_DEADLINE_MS}
 # RUSAGE_THREAD is Linux only; elsewhere the thread's waits are not counted.
 _RUSAGE_THREAD = getattr(resource, "RUSAGE_THREAD", None)
 # These fixed measurements describe projection I/O as integer counts and byte totals.
@@ -226,8 +233,8 @@ def _merge_fields_locked(
         if not FIELD_KEY_PATTERN.match(clean_key):
             _warn_rejected_field_key(clean_key)
             continue
-        measurements = len(totals.keys() - CPU_FIELDS)
-        if (clean_key not in CPU_FIELDS and clean_key not in totals
+        measurements = len(totals.keys() - METADATA_FIELDS)
+        if (clean_key not in METADATA_FIELDS and clean_key not in totals
                 and measurements >= MAX_FIELDS_PER_SPAN):
             continue
         try:
@@ -250,38 +257,52 @@ def _warn_rejected_field_key(key: str) -> None:
     )
 
 
-def _thread_waits() -> int | None:
+def thread_waits() -> int | None:
     """The executing thread's voluntary context switches so far; None where they are not counted."""
     if _RUSAGE_THREAD is None:
         return None
     return resource.getrusage(_RUSAGE_THREAD).ru_nvcsw
 
 
-def cpu_started() -> tuple[int, int, int | None] | None:
-    """The thread and process CPU clocks and the thread's waits at a span's start.
+def cpu_started() -> tuple[int, int, int | None, float] | None:
+    """The thread and process CPU clocks, the thread's waits and the monotonic time at span start.
 
     None outside an MCP call.
     """
     if MCP_CALL_TOKEN.get() is None:
         return None
-    return time.thread_time_ns(), time.process_time_ns(), _thread_waits()
+    return time.thread_time_ns(), time.process_time_ns(), thread_waits(), time.monotonic()
 
 
-def cpu_fields(started: tuple[int, int, int | None]) -> dict[str, int]:
-    """The CPU metadata fields for a span that began at `started`."""
-    thread_ns, process_ns, waits = started
+def cpu_fields(started: tuple[int, int, int | None, float]) -> dict[str, int]:
+    """The metadata fields for a span that began at `started`: CPU, waits, past deadline."""
+    thread_ns, process_ns, waits, began = started
     fields = {
         THREAD_CPU_US: (time.thread_time_ns() - thread_ns) // 1000,
         PROCESS_CPU_US: (time.process_time_ns() - process_ns) // 1000,
     }
-    if waits is not None and (now := _thread_waits()) is not None:
+    if waits is not None and (now := thread_waits()) is not None:
         fields[THREAD_WAITS] = now - waits
+    fields.update(past_deadline_fields(began))
     return fields
+
+
+def past_deadline_fields(began: float) -> dict[str, int]:
+    """`past_deadline_ms` for an interval from `began` (monotonic) to now; empty if in time."""
+    budget = request_budget.current()
+    if budget is None:
+        return {}
+    # The call's own deadline, not a part's nearer one (`leaving`, `capped`): the row asks
+    # which stage kept the caller waiting past the request budget.
+    past = time.monotonic() - max(began, budget.request.deadline)
+    return {PAST_DEADLINE_MS: int(past * 1000)} if past > 0 else {}
 
 
 @recall_timing.collect_span
 @contextmanager
-def span(name: str, fields: dict[str, Any] | None = None):
+def span(
+    name: str, fields: dict[str, Any] | None = None, *, observations: list[dict[str, Any]] | None = None,
+):
     """Time one named phase of the current MCP call.
 
     Records on the way out whatever happened, the exception path included: a
@@ -300,18 +321,22 @@ def span(name: str, fields: dict[str, Any] | None = None):
         yield fields
     finally:
         measured = {**(fields or {}), **cpu_fields(cpu)} if cpu is not None else fields
-        record_span(name, (time.perf_counter() - started) * 1000.0, measured)
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        record_span(name, elapsed_ms, measured)
+        # A REST activation has no MCP ledger token. Keep the same duration in its host log without caller fields.
+        if observations is not None:
+            observations.append({"name": name, "ms": round(elapsed_ms, 3)})
 
 
 @contextmanager
-def entered(name: str, manager: Any):
+def entered(name: str, manager: Any, *, observations: list[dict[str, Any]] | None = None):
     """Enter `manager` under it, recording only the time its entry took as `name`.
 
     For a guard whose acquisition is the question: the body's time stays with
     the enclosing span, so a slow acquisition and a slow body read apart.
     """
     with contextlib.ExitStack() as stack:
-        with span(name):
+        with span(name, observations=observations):
             value = stack.enter_context(manager)
         yield value
 
@@ -385,9 +410,25 @@ def record_span_since(name: str, mark_name: str) -> None:
             started = (entry or {}).get("marks", {}).get(str(mark_name)[:NAME_MAX_CHARS])
         if started is None:
             return
-        record_span(name, (time.monotonic() - float(started)) * 1000.0)
+        record_span(
+            name, (time.monotonic() - float(started)) * 1000.0, past_deadline_fields(float(started))
+        )
     except Exception:  # noqa: BLE001 - instrumentation must never break a call
         pass
+
+
+LEXICAL_QUERY = "lexical.query"
+
+
+class LexicalStage(StrEnum):
+    """The ranked stages that the service records and the latency harness attributes."""
+
+    ADMISSION = "lexical.query.admission"
+    CATALOGUE_ROWS = "lexical.query.catalogue_rows"
+    MATCH = "lexical.query.match"
+    STATISTICS = "lexical.query.statistics"
+    POSTINGS = "lexical.query.postings"
+    SCORING = "lexical.query.scoring"
 
 
 #: Measurement keys the shared read seams report into an open `meter`, so a
@@ -417,6 +458,10 @@ UNIT_PARENTS_INTERPRETED = "unit_parents_interpreted"
 #: decisions without kept hits.
 VIEWS_DECIDED = "views_decided"
 VIEWS_KEPT = "views_kept"
+# One store read can answer many paths. A later stage can replay those answers without deciding a view.
+STORE_READS = "store_reads"
+STORE_REPLAYS = "store_replays"
+SKILL_VIEW_FIELDS = (VIEWS_DECIDED, VIEWS_KEPT, STORE_READS, STORE_REPLAYS)
 
 #: The meter open on this thread of control, innermost first: the counts a
 #: span collects from code several calls below it. A ContextVar rather than a

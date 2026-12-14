@@ -1672,6 +1672,28 @@ def _activation_packet(
         packet["budget"]["used_chars"] = map_packet_chars(block)
         cached_leads = None
 
+        skills_listing = None
+        if vault_skills.enabled():
+            # The listing reads no turn data, so it compiles before every stage that does: a request that the turn
+            # stages run out of time still offers the skills. Compiled last, it was the first block a slow request
+            # dropped, and with no listing a client that loads no skills of its own is offered none. The block has
+            # its own bound, so it neither reduces `max_chars` nor counts as spent from it. The views that the
+            # skills' release decided afresh and those it served kept, so the request ledger shows when a read
+            # stops sharing them (design decision 16).
+            with (call_spans.meter(*call_spans.SKILL_VIEW_FIELDS) as views,
+                  find_types.timing_span(timings, "working_set.skills", measured=views)):
+                if working_set.budget_exhausted("working_set.skills"):
+                    # The request cannot afford the catalogue: the skills are unknown, not absent.
+                    packet["skills"] = skills_context._empty("unavailable")  # noqa: SLF001
+                else:
+                    try:
+                        skills_listing = skills_context.compile_listing(
+                            root, caller, native=native_skills, known_generation=known_skills, catalogue=catalogue,
+                        )
+                    except Exception:  # noqa: BLE001 - optional skills must leave the map, stance and turn context available
+                        log.warning("skills unavailable", exc_info=True)
+                        packet["skills"] = skills_context._empty("unavailable")  # noqa: SLF001
+
         def leads_once(caller):
             nonlocal cached_leads
             if cached_leads is None:
@@ -1749,41 +1771,45 @@ def _activation_packet(
                     try:
                         from . import vocabulary_topics
 
+                        subjects = vocabulary_topics.working_subjects(root, repository=repository, workspace=workspace)
                         with _profile_keyword_basis(root, caller, purpose, snapshot) as lexical:
                             # One reading serves the profiles and, below, the skills catalogue's overflow order.
                             reading = domain_profiles.read(
                                 root, caller, turn=turn, turn_vector=working_set_runtime.remembered_turn_vector(turn),
                                 catalogue=catalogue, lexical=lexical,
-                                subject_domains=vocabulary_topics.working_subject_topics(
-                                    root, repository=repository, workspace=workspace,
-                                ),
+                                subject_domains=tuple(dict.fromkeys(
+                                    topic for subject in subjects for topic in subject.topics
+                                )),
                             )
                             packet["domain_profiles"] = domain_profiles.compile_block(
                                 root, caller, turn=turn, catalogue=catalogue, known_generations=known_profiles, reading=reading,
+                                subjects=[
+                                    domain_profiles.Subject(subject.label, subject.how, frozenset(
+                                        vocabulary_resolution.resolve_topics(reading.taxonomy, subject.topics).resolved
+                                    ))
+                                    for subject in subjects
+                                ],
                             )
                     except Exception:  # noqa: BLE001 - optional profiles must leave the map, stance, skills and turn context available
                         log.warning("domain profiles unavailable", exc_info=True)
                         packet["domain_profiles"] = domain_profiles._empty("unavailable")  # noqa: SLF001
-        if vault_skills.enabled():
-            # The skills block has its own bound, so it neither reduces `max_chars` nor counts as spent from it. It
-            # compiles last among the blocks that read the turn: an overflowing catalogue leads with the domains the
-            # profiles selected and the pages the task context reached, and a catalogue that fits reads neither.
-            # The views that the skills' release decided afresh and those it served kept, so the request ledger
-            # shows when a read stops sharing them (design decision 16).
-            with (call_spans.meter(call_spans.VIEWS_DECIDED, call_spans.VIEWS_KEPT) as views,
-                  find_types.timing_span(timings, "working_set.skills", measured=views)):
-                if working_set.budget_exhausted("working_set.skills"):
-                    # The request cannot afford the catalogue: the skills are unknown, not absent.
+        if skills_listing is not None:
+            # Only an overflowing listing reads the turn: its `turn_items` name the unlisted skills of the domains
+            # the profiles selected and the pages the task context reached. A request with no time left for that
+            # still serves the listing, without `turn_items`.
+            with find_types.timing_span(timings, "working_set.skills_turn_items"):
+                try:
+                    domains_touched: Collection[str] = ()
+                    reached_paths: Collection[str] = ()
+                    if skills_context.overflows(skills_listing) and not working_set.budget_exhausted(
+                        "working_set.skills_turn_items"
+                    ):
+                        domains_touched = () if reading is None else reading.domains()
+                        reached_paths = () if reached is None else reached()
+                    packet["skills"] = skills_context.finish(skills_listing, domains=domains_touched, reached=reached_paths)
+                except Exception:  # noqa: BLE001 - optional skills must leave the map, stance and turn context available
+                    log.warning("skills unavailable", exc_info=True)
                     packet["skills"] = skills_context._empty("unavailable")  # noqa: SLF001
-                else:
-                    try:
-                        packet["skills"] = skills_context.compile_block(
-                            root, caller, native=native_skills, known_generation=known_skills, catalogue=catalogue,
-                            domains=() if reading is None else reading.domains(), reached=() if reached is None else reached(),
-                        )
-                    except Exception:  # noqa: BLE001 - optional skills must leave the map, stance and turn context available
-                        log.warning("skills unavailable", exc_info=True)
-                        packet["skills"] = skills_context._empty("unavailable")  # noqa: SLF001
         packet["abstained"] = False
         packet.pop("abstention", None)
         return packet

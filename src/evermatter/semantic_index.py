@@ -34,8 +34,10 @@ from .vocabulary import instances
 # v11 reads a fence behind repeated byte-order marks as ambiguous metadata, so a store that kept the
 # empty metadata of the earlier reading derives its page rows again.
 # v12 counts a rich body of unreserved `Label: text` rows as content, so such units index again.
-# v13 derives page rows again under the bounded YAML merge reader.
-PARSER_VERSION = 13
+# v13 derives page-admission facts again at facts version 3, whose project subjects
+# `find_corpus.all_projects` now reads item by item; this file's own `page_projects` is unchanged.
+# v14 derives page rows again under the bounded YAML merge reader, with facts version 4.
+PARSER_VERSION = 14
 # Keeps its bytes: stored or signed data derives from it, so the rename never changes it.
 _GENERATION_SCHEMA = "exomem.semantic-unit.parent-generation.v5"
 _ACTIVE_PARENT_STATES: ContextVar[Mapping[str, SemanticParentIndexState] | None] = ContextVar(
@@ -391,7 +393,7 @@ def build_parent_index_state(
         parser_version=PARSER_VERSION,
         document=document, body=body, frontmatter=frontmatter, candidates=candidates,
         prose_carriers=neutral.prose_carriers,
-        source_body_start=len(source.replace("\r\n", "\n")) - len(body),
+        source_body_start=neutral.source_body_start,
     )
 
 
@@ -548,6 +550,7 @@ def from_semantic_page_state(
         body=state.body, frontmatter=state.frontmatter, candidates=candidates,
         prose_carriers=getattr(state, "prose_carriers", None),
         audit_occurrence_keys=state.audit_occurrence_keys,
+        source_body_start=state.source_body_start,
     )
 
 

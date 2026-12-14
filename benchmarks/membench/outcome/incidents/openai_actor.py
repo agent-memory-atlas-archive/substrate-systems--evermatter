@@ -3,7 +3,9 @@
 It is the client class of a chat client that has MCP tools and the skill text but no hook surface, which is
 where an incident can happen that the Claude Code plugin's hooks would have prevented. The agent's instructions
 are the arm's Exomem skill files (the replay suite's, from the arm's scaffold) followed by the arm's server
-instructions, and nothing is injected before the turn. The server is the arm's own (``isolation.mcp_server``) on
+instructions, and nothing is injected before the turn. With ``skills=False`` (the ``openai-mcp`` client) the
+skill files are left out: a chat client that loads no skills of its own and sees only what the MCP server serves,
+plus what a case adds as the client's own (custom instructions, saved memories). The server is the arm's own (``isolation.mcp_server``) on
 the unit's own vault, so a tool call reaches nothing else. A case that names ``"transport": "http"`` is served as
 the Claude actor's is (``server.loopback_mcp``: the product's sign-in, one verified owner session), and this actor
 connects with the SDK's streamable-HTTP client, as a chat client does; only that session can hand a file's bytes
@@ -18,6 +20,7 @@ that has the product's dependencies> --with openai-agents`` so that it layers ov
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib.util
 import json
 import subprocess
@@ -296,6 +299,8 @@ def play(
     arm_env: Mapping[str, str] | None = None,
     withhold: dict | None = None,
     mint: Callable[[dict], str] | None = None,
+    skills: bool = True,
+    custom_instructions: str | None = None,
 ) -> dict:
     """Run the case's session on the seeded vault; returns it as ``__main__.play_claude`` documents.
 
@@ -307,16 +312,41 @@ def play(
     http one; the follow-up's does not.
 
     The skill files are read at run time from the arm that is run, and ``server_instructions`` come from its
-    own server, so neither can drift from what the arm's users have.
+    own server, so neither can drift from what the arm's users have. ``skills=False`` leaves the skill files out:
+    the instructions are ``server_instructions`` as the server sends them. ``custom_instructions`` (the arm's
+    learning instruction, for a case that sets ``custom_instructions``) goes first, as ChatGPT puts a user's
+    custom instructions into every conversation. A ``client_memory`` case lays the text last, under its own heading, as
+    a chat client's memory feature does; ``server_instructions: false`` leaves the server's section out, as a chat
+    client that does not show MCP server instructions does.
     """
-    # The repository's own skill reader, so this actor and the import-guidance suites show the same text.
-    from import_guidance.runner import skill_text
-    from import_guidance.scripted_replies import REPLAY_SUITE
+    shown = case.get("server_instructions", True)
+    memory = case.get("client_memory")
+    # One builder for both paths, as headed sections, so the client's own memory cannot read as the server's text
+    # and the unit record below never claims a section the agent did not get.
+    sections = []
+    if skills:
+        # The repository's own skill reader, so this actor and the import-guidance suites show the same text.
+        from import_guidance.runner import skill_text
+        from import_guidance.scripted_replies import REPLAY_SUITE
 
-    instructions = (
-        f"{skill_text(arm, REPLAY_SUITE)}\n\n# Exomem server instructions\n\n{server_instructions}"
-    )
+        sections.append(skill_text(arm, REPLAY_SUITE))
+    if custom_instructions is not None:
+        sections.append(f"# The user's custom instructions\n\n{custom_instructions}")
+    if shown:
+        # Unheaded when it is all the agent gets: the bytes the server sends, as admitted cases were run on.
+        alone = not sections and memory is None
+        sections.append(server_instructions if alone else f"# Exomem server instructions\n\n{server_instructions}")
+    if memory is not None:
+        sections.append(f"# Saved memories (from the client's own memory feature)\n\n{memory}")
+    instructions = "\n\n".join(sections)
     record["instructions_chars"] = len(instructions)
+    # The hash of the custom-instructions text alone, so a unit shows which text its arm laid.
+    record["custom_instructions_sha256"] = (
+        hashlib.sha256(custom_instructions.encode()).hexdigest() if custom_instructions is not None else None
+    )
+    record["client_memory_sha256"] = hashlib.sha256(memory.encode()).hexdigest() if memory is not None else None
+    record["server_instructions"] = shown
+    record["skill_text"] = skills
     http = case.get("transport", "stdio") == "http"
     record["transport"] = "http" if http else "stdio"
     if http and mint is None:

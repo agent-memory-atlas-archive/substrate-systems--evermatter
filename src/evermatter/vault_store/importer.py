@@ -343,7 +343,7 @@ class Importer:
             self._derive_media(report)
         return report
 
-    def sweep(self) -> ImportReport:
+    def sweep(self, *, on_listing: Callable[..., None] | None = None) -> ImportReport:
         """Hash every file that the store owns and settle what differs from the store's records.
 
         The hash is the only test for a page, so an edit that keeps a file's size and modification
@@ -351,7 +351,8 @@ class Importer:
         hashed (identity, size, modification and change time) is not read again: a binary can be
         large, and its change time moves with every write. A stored path with no file is judged
         missing only when the walk that looked for it was whole: a folder or file that the walk
-        could not read leaves its paths as they are.
+        could not read leaves its paths as they are. ``on_listing`` hears of each owned folder's listing
+        (``ownership.iter_owned``), which the listing cache compares with what it holds.
         """
         report = ImportReport()
         skipped: list[ownership.Skipped] = []
@@ -362,7 +363,9 @@ class Importer:
             seen: set[str] = set()
             clean: dict[str, tuple[held_fs.FileVersion, str]] = {}
             differing: list[str] = []
-            owned_files = ownership.iter_owned(self._root, on_skip=skipped.append, include_relations=True)
+            owned_files = ownership.iter_owned(
+                self._root, on_skip=skipped.append, include_relations=True, on_listing=on_listing
+            )
             # Inside a periodic sweep's bulk pass, give way to requests between files (file_watcher).
             for owned in foreground_priority.yielding_in_bulk(owned_files):
                 rel = owned.rel
@@ -699,23 +702,29 @@ class Importer:
     ) -> None:
         looks: dict[str, _Look] = {}
         pending = self._pending_endpoints(rels)
-        for rel in rels:
-            if rel in pending:
-                report.unjudged.setdefault(rel, RENAME_PENDING)
-            if rel in report.unjudged:
+        for chunk in _chunks(rels, APPLY_BATCH):
+            observed: dict[str, OnDisk | None] = {}
+            for rel in chunk:
+                if rel in pending:
+                    report.unjudged.setdefault(rel, RENAME_PENDING)
+                if rel in report.unjudged:
+                    continue
+                if not self.takes(rel):
+                    self._judge_unowned(filesystem, rel, report)
+                    continue
+                disk = self._observe(filesystem, rel, report)
+                if rel not in report.unjudged:
+                    observed[rel] = disk
+            if not observed:
                 continue
-            if not self.takes(rel):
-                self._judge_unowned(filesystem, rel, report)
-                continue
-            disk = self._observe(filesystem, rel, report)
-            if rel in report.unjudged:
-                continue
-            facts = projector.read_facts(self._root, rel)
-            verdict = judge(facts, disk)
-            if verdict is Verdict.OWN:
-                report.unchanged += 1
-            else:
-                looks[rel] = _Look(rel, facts, disk, verdict)
+            batch = projector.observed_facts(self._root, observed)
+            for rel, disk in observed.items():
+                facts = batch[rel]
+                verdict = judge(facts, disk)
+                if verdict is Verdict.OWN:
+                    report.unchanged += 1
+                else:
+                    looks[rel] = _Look(rel, facts, disk, verdict)
         renames = _pair_renames(
             {rel: look for rel, look in looks.items() if ownership.relation_source(rel) is None}, moves,
         )
@@ -733,11 +742,11 @@ class Importer:
             )
         )
         for chunk in _chunks(sorted(singles), APPLY_BATCH):
-            units: list[tuple[str, OnDisk | None]] = []
+            units: list[tuple[_Look, OnDisk | None]] = []
             for rel in chunk:
                 disk = self._bytes_to_keep(filesystem, looks[rel], report)
                 if rel not in report.unjudged:
-                    units.append((rel, disk))
+                    units.append((looks[rel], disk))
             self._apply(filesystem, units, report)
 
     def _case_only_renames(
@@ -987,26 +996,39 @@ class Importer:
     def _apply(
         self,
         filesystem: held_fs.HeldFilesystem,
-        units: list[tuple[str, OnDisk | None]],
+        units: list[tuple[_Look, OnDisk | None]],
         report: ImportReport,
     ) -> None:
-        def settle(writer: CollectionWriter, unit: tuple[str, OnDisk | None]) -> None:
+        def settle(writer: CollectionWriter, unit: tuple[_Look, OnDisk | None]) -> None:
             self._settle_one(writer, filesystem, *unit, report)
 
-        for rel, _disk in self._in_holds(units, settle):
-            report.unjudged[rel] = BOUNDARY_BUSY
+        for look, _disk in self._in_holds(units, settle):
+            report.unjudged[look.rel] = BOUNDARY_BUSY
 
     def _settle_one(
         self,
         writer: CollectionWriter,
         filesystem: held_fs.HeldFilesystem,
-        rel: str,
+        look: _Look,
         disk: OnDisk | None,
         report: ImportReport,
     ) -> None:
         """Decide one path inside the store thread's job, from facts read now: commit or hold."""
+        rel = look.rel
         facts = projector.read_facts(self._root, rel)
         verdict = judge(facts, disk)
+        # Rebuilding a relations block can scan every edge of a hub. Retry outside the writer hold
+        # if the queued rendering or the observed bytes changed since the first look.
+        if (
+            verdict is Verdict.ADOPT and facts.page is not None and facts.intent is not None
+            and facts.intent.operation == "write" and disk is not None
+            and (
+                facts != look.facts or look.disk is None or disk.version != look.disk.version
+                or disk.size != look.disk.size or disk.sha256 != look.disk.sha256
+            )
+        ):
+            report.deferred.append(rel)
+            return
         if verdict is Verdict.OWN:
             report.unchanged += 1
             return
@@ -1200,7 +1222,8 @@ class Importer:
 
     @staticmethod
     def _clear_held_delete(writer: CollectionWriter, rel: str) -> None:
-        with writer.handle.transaction() as tx:
+        # A hold is the vault store's own row: no collection's release reads it.
+        with writer.handle.transaction(collection_free=True) as tx:
             tx.execute("DELETE FROM store_held WHERE path = ? AND kind = ?", (rel, HELD_DELETE))
 
     def _hold(
@@ -1217,7 +1240,8 @@ class Importer:
         revision = stored.revision if stored is not None else None
         if ownership.relation_source(rel) is not None and facts.manifest is not None:
             revision = facts.manifest.revision
-        with writer.handle.transaction() as tx:
+        # A hold is the vault store's own row: no collection's release reads it.
+        with writer.handle.transaction(collection_free=True) as tx:
             projector.record_held(
                 tx,
                 rel,
@@ -1383,7 +1407,8 @@ class Importer:
         """
 
         def work(writer: CollectionWriter) -> None:
-            with writer.handle.transaction() as tx:
+            # The sweep's record is the vault store's own `store_meta` key: no collection's release reads it.
+            with writer.handle.transaction(collection_free=True) as tx:
                 row = tx.execute("SELECT revision FROM store_mode WHERE id = 1").fetchone()
                 record = {
                     "revision": None if row is None else row[0],

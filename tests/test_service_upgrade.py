@@ -35,13 +35,19 @@ def _wheel(
     hash_algorithm: str = "sha256",
     signature: bool = False,
     compatibility: bool = False,
+    requires: str = "",
+    files: dict[str, bytes] | None = None,
 ) -> Path:
     """Build the smallest installable local wheel of this package for staging tests."""
     dist_info = f"{name.replace('-', '_')}-{version}.dist-info"
     path.parent.mkdir(parents=True, exist_ok=True)
     members = {
         "evermatter/__init__.py": b"",
-        f"{dist_info}/METADATA": f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n".encode(),
+        f"{dist_info}/METADATA": (
+            f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n"
+            + (f"Requires-Dist: {requires}\n" if requires else "")
+        ).encode(),
+        **(files or {}),
         f"{dist_info}/WHEEL": b"Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
     }
     if compatibility:
@@ -64,6 +70,10 @@ def _wheel(
         for name, content in members.items():
             archive.writestr(name, content)
     return path
+
+
+#: A fake release interpreter's answer to staging's lock-file question: this release carries none.
+_NO_RELEASE_LOCK = "case \"$2\" in */install_info.py) echo; exit 0;; esac\n"
 
 
 def _operator(tmp_path: Path, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
@@ -234,6 +244,7 @@ def test_upgrade_stages_immutable_release_before_sending_target(tmp_path: Path) 
         "  mkdir -p \"$4/bin\"\n"
         "  cat > \"$4/bin/python\" <<'STUB'\n"
         "#!/bin/sh\n"
+        f"{_NO_RELEASE_LOCK}"
         "echo '{\"version\": \"0.2.0\", \"state_descriptors\": [\"claims-store\"]}'\n"
         "STUB\n"
         "  chmod +x \"$4/bin/python\"\n"
@@ -257,6 +268,7 @@ def test_upgrade_stages_immutable_release_before_sending_target(tmp_path: Path) 
     assert target["state_descriptors"] == ["claims-store"]
     assert requests[1]["decline_store_migration"] is True
     assert json.loads(result.stdout)["active"] == {**target, "stop_reservation_protocol": 1}
+    assert "resolved at staging" in result.stderr
     assert "pip install" in trace.read_text(encoding="utf-8")
     assert str(tmp_path / "launcher") not in trace.read_text(encoding="utf-8").splitlines()[-1]
 
@@ -273,6 +285,7 @@ def test_upgrade_result_carries_a_hook_refresh_report_without_failing(tmp_path: 
         "  mkdir -p \"$4/bin\"\n"
         "  cat > \"$4/bin/python\" <<'STUB'\n"
         "#!/bin/sh\n"
+        f"{_NO_RELEASE_LOCK}"
         "echo '{\"version\": \"0.2.0\", \"state_descriptors\": []}'\n"
         "STUB\n"
         "  chmod +x \"$4/bin/python\"\n"
@@ -467,6 +480,7 @@ def _staging_uv(tmp_path: Path, *, install_exit: int = 0) -> Path:
         "  mkdir -p \"$4/bin\"\n"
         "  cat > \"$4/bin/python\" <<'STUB'\n"
         "#!/bin/sh\n"
+        f"{_NO_RELEASE_LOCK}"
         "echo '{\"version\": \"0.2.0\", \"state_descriptors\": []}'\n"
         "STUB\n"
         "  chmod +x \"$4/bin/python\"\n"
@@ -757,6 +771,7 @@ def test_stage_success_is_unchanged_when_uv_writes_to_stderr(
         "  mkdir -p \"$4/bin\"\n"
         "  cat > \"$4/bin/python\" <<'STUB'\n"
         "#!/bin/sh\n"
+        f"{_NO_RELEASE_LOCK}"
         "echo '{\"version\": \"0.2.0\", \"state_descriptors\": []}'\n"
         "STUB\n"
         "  chmod +x \"$4/bin/python\"\n"
@@ -1043,6 +1058,122 @@ def test_a_local_version_wheel_stages(tmp_path: Path, monkeypatch: pytest.Monkey
     assert provenance["artifact_sha256"] == hashlib.sha256(wheel.read_bytes()).hexdigest()
 
 
+def test_a_release_with_a_lock_file_stages_its_locked_dependencies(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A release installs the dependency set its lock pins, not what its loose bounds resolve to today.
+
+    The wheel's metadata names a dependency no index serves, so resolving it fails;
+    only staging from the release's lock file, which pins nothing here, succeeds.
+    """
+    from evermatter import service_upgrade
+
+    lock = b'lock-version = "1.0"\ncreated-by = "test"\nrequires-python = ">=3.11"\npackages = []\n'
+    wheel = _wheel(
+        tmp_path / "exomem-9.9.9-py3-none-any.whl",
+        requires="evermatter-test-unpublished-dependency>=1",
+        files={"evermatter/_release_lock/pylock.lean.toml": lock},
+    )
+    monkeypatch.setenv("UV_CACHE_DIR", str(tmp_path / "uv-cache"))
+
+    target = service_upgrade.stage(tmp_path / "managed", sys.executable, "lean", "", wheel, "a" * 40)
+
+    dependencies = json.loads((Path(target["python"]).parents[2] / "dependencies.json").read_text(encoding="utf-8"))
+    assert dependencies == {
+        "profile": "lean", "source": "release lock", "lock_sha256": hashlib.sha256(lock).hexdigest(),
+    }
+
+
+def test_mirror_install_uses_the_hashed_export_instead_of_direct_downloads(tmp_path, monkeypatch, capsys):
+    from evermatter import service_upgrade
+
+    mirror = tmp_path / "mirror"
+    dependency = _wheel(mirror / "fixture_dep-1-py3-none-any.whl", name="fixture-dep", version="1")
+    digest = hashlib.sha256(dependency.read_bytes()).hexdigest()
+    lock = f"fixture-dep==1 --hash=sha256:{digest}\n".encode()
+    wheel = _wheel(
+        tmp_path / "exomem-9.9.9-py3-none-any.whl",
+        files={
+            "evermatter/_release_lock/pylock.lean.toml": b"unusable direct lock",
+            "evermatter/_release_lock/pylock.lean.txt": lock,
+        },
+    )
+    monkeypatch.setenv("UV_CACHE_DIR", str(tmp_path / "uv-cache"))
+    monkeypatch.setenv("UV_DEFAULT_INDEX", mirror.as_uri())
+    monkeypatch.setenv("UV_NO_INDEX", "1")
+    monkeypatch.setenv("UV_FIND_LINKS", str(mirror))
+
+    target = service_upgrade.stage(tmp_path / "managed", sys.executable, "lean", "", wheel, "a" * 40)
+
+    assert hashlib.sha256(lock).hexdigest() in capsys.readouterr().err
+    subprocess.run(
+        [target["python"], "-I", "-c", "from importlib.metadata import version; assert version('fixture-dep') == '1'"],
+        check=True,
+    )
+
+
+def test_a_mirror_set_only_in_uv_toml_installs_the_hashed_export(tmp_path, monkeypatch, capsys):
+    """An operator may configure the mirror in uv.toml alone, with no index variable set. Fails when staging
+    then picks the lock that downloads from public URLs, which a mirror-only network cannot reach."""
+    from evermatter import service_upgrade
+
+    mirror = tmp_path / "mirror"
+    dependency = _wheel(mirror / "fixture_dep-1-py3-none-any.whl", name="fixture-dep", version="1")
+    digest = hashlib.sha256(dependency.read_bytes()).hexdigest()
+    lock = f"fixture-dep==1 --hash=sha256:{digest}\n".encode()
+    wheel = _wheel(
+        tmp_path / "exomem-9.9.9-py3-none-any.whl",
+        files={
+            "evermatter/_release_lock/pylock.lean.toml": b"unusable direct lock",
+            "evermatter/_release_lock/pylock.lean.txt": lock,
+        },
+    )
+    config = tmp_path / "config"
+    (config / "uv").mkdir(parents=True)
+    (config / "uv" / "uv.toml").write_text(f"no-index = true\nfind-links = [{str(mirror)!r}]\n", encoding="utf-8")
+    for name in ("UV_DEFAULT_INDEX", "UV_INDEX", "UV_INDEX_URL", "UV_EXTRA_INDEX_URL", "UV_NO_INDEX", "UV_FIND_LINKS",
+                 "UV_CONFIG_FILE", "UV_NO_CONFIG"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(config))
+    monkeypatch.setenv("UV_CACHE_DIR", str(tmp_path / "uv-cache"))
+    monkeypatch.chdir(tmp_path)
+
+    target = service_upgrade.stage(tmp_path / "managed", sys.executable, "lean", "", wheel, "a" * 40)
+
+    assert hashlib.sha256(lock).hexdigest() in capsys.readouterr().err
+    subprocess.run(
+        [target["python"], "-I", "-c", "from importlib.metadata import version; assert version('fixture-dep') == '1'"],
+        check=True,
+    )
+
+
+def test_an_extra_source_that_cannot_serve_every_pin_keeps_the_direct_lock(tmp_path, monkeypatch):
+    """PyPI may stay the default while the operator adds an extra index or find-links that serves only some
+    packages. The hashed export carries no index, so it cannot reach the pinned CUDA torch. Fails when any
+    non-PyPI source alone selects the export, which breaks installs that worked with the direct lock."""
+    from evermatter import service_upgrade
+
+    direct = b'lock-version = "1.0"\ncreated-by = "test"\nrequires-python = ">=3.11"\npackages = []\n'
+    unservable = b"fixture-unserved==1 --hash=sha256:" + b"0" * 64 + b"\n"
+    wheel = _wheel(
+        tmp_path / "exomem-9.9.9-py3-none-any.whl",
+        files={
+            "evermatter/_release_lock/pylock.lean.toml": direct,
+            "evermatter/_release_lock/pylock.lean.txt": unservable,
+        },
+    )
+    partial_mirror = tmp_path / "partial-mirror"
+    partial_mirror.mkdir()
+    monkeypatch.setenv("UV_CACHE_DIR", str(tmp_path / "uv-cache"))
+    monkeypatch.setenv("UV_NO_INDEX", "1")
+    monkeypatch.setenv("UV_FIND_LINKS", str(partial_mirror))
+
+    target = service_upgrade.stage(tmp_path / "managed", sys.executable, "lean", "", wheel, "a" * 40)
+
+    dependencies = json.loads((Path(target["python"]).parents[2] / "dependencies.json").read_text(encoding="utf-8"))
+    assert dependencies["lock_sha256"] == hashlib.sha256(direct).hexdigest()
+
+
 def test_wheel_install_refuses_a_different_recorded_wheel_path(tmp_path: Path) -> None:
     from evermatter import service_upgrade
 
@@ -1074,7 +1205,7 @@ def test_wheel_snapshot_mutation_after_install_refuses_provenance(
         "#!/bin/sh\n"
         "if [ \"$1\" = venv ]; then\n"
         "  mkdir -p \"$4/bin\"\n"
-        "  touch \"$4/bin/python\"\n"
+        f"  printf '#!/bin/sh\\n%s' '{_NO_RELEASE_LOCK}' > \"$4/bin/python\"\n"
         "  chmod +x \"$4/bin/python\"\n"
         "fi\n",
         encoding="utf-8",

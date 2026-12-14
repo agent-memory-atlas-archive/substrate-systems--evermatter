@@ -59,11 +59,11 @@ if TYPE_CHECKING:
 
 #: The shipped traversal profile whose relation families the member walk follows.
 PROFILE = "brief"
-#: The brief's own metric series. A brief read is also a `read_page` call that `exomem_tool_*` already counts, so a series
+#: The brief's own metric series. A brief read is also a `read_page` call that `evermatter_tool_*` already counts, so a series
 #: of its own, not a second `tool` label on that one, keeps a sum over `tool` equal to the calls served.
-READS = "exomem_brief_reads_total"
-FAILURES = "exomem_brief_failures_total"
-DURATION = "exomem_brief_read_duration_ms"
+READS = "evermatter_brief_reads_total"
+FAILURES = "evermatter_brief_failures_total"
+DURATION = "evermatter_brief_read_duration_ms"
 
 #: Resource bounds of the brief contract (spec: "Brief members are bounded"), not vault vocabulary.
 MAX_HOPS = 2
@@ -394,10 +394,7 @@ def _resolve_subject(root: Path, subject: str) -> str:
     """Resolve the same titles within the request's remaining time."""
     from .find import shared_resolver
 
-    check = request_budget.current_checkpoint()
-    if check is None and (budget := request_budget.current()) is not None:
-        check = request_budget.ReadCheckpoint(budget)
-    with request_budget.checking(check):
+    with request_budget.checking(request_budget.nearest_checkpoint()):
         request_budget.checkpoint()
         path = page_names.resolve_page(
             root, subject, serve_stale=True,

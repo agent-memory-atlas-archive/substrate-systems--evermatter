@@ -1,6 +1,6 @@
 """Owner findings about vault skills: a broken link, a shared name, a name or description outside the Agent Skills format,
-a folder past the skills extension's or a Claude client's limits, a skill the extension cannot serve exactly and a page
-that is no skill; and the skills the status filter hides.
+a page longer than the format's authoring guidance, a folder past the skills extension's or a Claude client's limits, a
+skill the extension cannot serve exactly and a page that is no skill; and the skills the status filter hides.
 
 An audit reads the catalogue's rows of `SKILL.md` pages in one native filter that opens no page (it scans the
 catalogue's rows once, so that read grows with the catalogue), and opens only the live skills' pages, to read their
@@ -46,6 +46,7 @@ MISSING_FIELDS = "missing_fields"
 INVALID_FRONTMATTER = "invalid_frontmatter"
 INVALID_NAME = "invalid_name"
 LONG_DESCRIPTION = "long_description"
+LONG_CORE = "long_core"
 LARGE_FOLDER = "large_folder"
 WITHHELD = "withheld"
 CLIENT_LIMIT = "client_limit"
@@ -96,6 +97,7 @@ def check(vault_root: Path) -> tuple[list[AuditFinding], str, dict[str, Any] | N
             **_page_findings(root, (path for path, name, _class in rows if not name), behind),
             DUPLICATE_NAME: _duplicate_names(live),
             LONG_DESCRIPTION: _long_descriptions(root, live),
+            LONG_CORE: _long_cores(root, live),
             **_folder_limits(root, live, behind),
             BROKEN_LINK: _broken_links(root, live, {path: lifecycle_class for path, _name, lifecycle_class in skills}),
         }
@@ -137,7 +139,7 @@ def _page_findings(root: Path, paths: Iterable[str], behind: set[str]) -> dict[s
                 detail, fix = _WITHHELD_TEXT[skill_serving.FRONTMATTER_LIMIT]
             found[INVALID_FRONTMATTER].append(AuditFinding(
                 category=CATEGORY, severity="warn", path=path,
-                detail=f"{detail}, so the client does not list the skill.",
+                detail=f"{detail}, so it is no skill: no turn offers it and the client does not list it.",
                 proposed_fix=fix,
                 meta=meta,
             ))
@@ -208,6 +210,37 @@ def _long_descriptions(root: Path, live: list[tuple[str, str]]) -> list[AuditFin
             ),
             proposed_fix="Shorten the description to what the skill does and when to use it, and move the rest into its steps.",
             meta={"class": LONG_DESCRIPTION, "chars": len(skill.description)},
+        ))
+    return found
+
+
+def _long_cores(root: Path, live: list[tuple[str, str]]) -> list[AuditFinding]:
+    """One finding per live skill whose `SKILL.md` body passes the provider's authoring limit in lines.
+
+    What it prevents: a skill that costs every use its whole length because nothing told the owner to move its sections
+    into files. The audit already opened these pages for `_long_descriptions`, so the check adds no read. It only
+    reports, so a wrong finding costs the owner one look at a skill.
+    """
+    limit = claude_skill_limits.load().core_body_lines
+    found: list[AuditFinding] = []
+    for path, _name in live:
+        request_budget.checkpoint()
+        page = find_corpus.CACHE.get(root / path, root)
+        lines = 0 if page is None else len(page.body.splitlines())
+        if lines <= limit:
+            continue
+        found.append(AuditFinding(
+            category=CATEGORY, severity="warn", path=path,
+            detail=(
+                f"The skill's page has {lines:,} lines, more than the {limit:,} the Agent Skills authoring guidance "
+                "advises, so an agent reads all of them each time it uses the skill."
+            ),
+            proposed_fix=(
+                "Keep the steps every use needs in the page, move each section into its own file in the skill's "
+                "references/ folder, and link each file from the page. The core skill's "
+                "references/skill-authoring.md says how."
+            ),
+            meta={"class": LONG_CORE, "lines": lines, "limit": limit},
         ))
     return found
 
@@ -340,7 +373,8 @@ _WITHHELD_TEXT = {
         "Make the file readable to the server, or move it out of the skill's folder.",
     ),
     skill_serving.FRONTMATTER_LIMIT: (
-        "The skill's front matter exceeds the size, nesting, or merge limit",
+        "The skill's front matter exceeds the size, nesting, or merge limit; the size limit charges each byte "
+        "at its longest escaped form, so about 10 KB of front matter is the practical limit",
         "Shorten the front matter and simplify its aliases and nested values.",
     ),
 }
@@ -369,8 +403,8 @@ def _client_findings(
     These limits hold only on a connector the client scans, such as a Directory connector on claude.ai; a server
     added with `claude mcp add` is not scanned and loads the skill. So each finding is information, not a warning.
 
-    Open each manifest file and sniff its prefix to check readability and text. Unscanned types and dependency
-    lock files contribute no bytes to the client limits. `SKILL.md` itself counts as a scanned text file.
+    Open each manifest file and sniff its prefix to check readability and text. The audit excludes unscanned
+    types and estimates which names identify dependency lock files. It counts `SKILL.md` as scanned text.
     """
     over: list[str] = []
     refused: list[str] = []

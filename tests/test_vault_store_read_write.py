@@ -480,7 +480,7 @@ def test_a_page_in_a_vault_with_no_wrapper_folder_still_reads_from_the_store(
     """A byte reader that finds the vault by a wrapper folder in the path serves the lagging
     projection of a vault whose pages sit at the vault root."""
     # Only the ownership rule changes for such a vault: a Markdown file below the root is a page.
-    monkeypatch.setattr(ownership, "classify", lambda rel: ownership.Ownership.PAGE)
+    monkeypatch.setattr(ownership, "classify", lambda rel, managed=None: ownership.Ownership.PAGE)
     flat = "Notes/Flat.md"
     (stored / "Notes").mkdir(exist_ok=True)
     (stored / flat).write_bytes(b"the projection, which lags\n")
@@ -579,7 +579,9 @@ def test_skill_inspection_reads_canonical_references_even_when_their_projections
         ),
     ))
     (stored / reference).mkdir(parents=True, exist_ok=True)
-    _built(stored).close()
+    # Pin only the fixture build. Otherwise each catalogue path opens a new store reader.
+    with read.request_snapshot(stored):
+        _built(stored).close()
 
     owner = principal.owner_principal(surface="library")
     (skill,) = skills_extension.list_skills(stored, owner, None)["skills"]

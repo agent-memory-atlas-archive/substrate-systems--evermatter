@@ -110,6 +110,21 @@ def test_a_description_past_the_format_length_is_reported_and_one_at_the_length_
     assert (found.path, found.meta["chars"]) == (CHECK, 1025)
 
 
+def test_a_skill_page_whose_body_passes_the_authoring_limit_is_reported_and_its_frontmatter_does_not_count(skills_vault):
+    """An agent reads the whole page on each use, so the owner learns when its sections belong in files."""
+    limit = claude_skill_limits.load().core_body_lines
+    _write(skills_vault, CHECK, "---\nname: check-earlier-notes\ndescription: Use it.\n---\n\n" + "step\n" * (limit + 1))
+    # A long frontmatter with a body at the limit: the guidance counts the body only.
+    padding = "".join(f"field{number}: x\n" for number in range(40))
+    _write(skills_vault, MEETING, "---\nname: meeting\ndescription: Use it.\n" + padding + "---\n" + "step\n" * limit)
+    _refresh(skills_vault)
+
+    (found,) = _of(skills_vault, skill_findings.LONG_CORE)
+
+    assert (found.path, found.severity, found.meta["limit"]) == (CHECK, "warn", limit)
+    assert found.meta["lines"] > limit
+
+
 def test_a_skill_folder_past_the_extension_limits_is_reported(skills_vault, monkeypatch):
     """The extension leaves such a skill out of the client's list, so the owner learns why it is missing there."""
     monkeypatch.setattr(skill_files, "SERVED_MAX_FILES", 3)
@@ -322,15 +337,16 @@ def test_a_skill_within_every_client_limit_is_not_reported(skills_vault):
     assert _of(skills_vault, skill_findings.CLIENT_LIMIT) == []
 
 
-def test_an_unscanned_file_a_scanned_connector_passes_is_not_reported(skills_vault, monkeypatch):
-    """The types `claude_skill_limits.json` lists as unscanned are not scanned or counted, nor are dependency lock
-    files, even past the text limit that a scanned file of the same size would break."""
-    _client_limits(monkeypatch, text_file_bytes=16)
+def test_the_audit_explains_estimated_lock_file_exemptions_without_flagging_the_files(skills_vault, monkeypatch):
+    _client_limits(monkeypatch, text_file_bytes=16, skill_bytes=600)
     _put_file(skills_vault, f"{KB}/Skills/zeta/assets/map.png", b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 4)
-    _put_file(skills_vault, f"{KB}/Skills/zeta/package-lock.json", b'{"lockfileVersion": 3, "packages": {}}\n')
+    _put_file(skills_vault, f"{KB}/Skills/zeta/package-lock.json", b'{"lockfileVersion": 3, "packages": {}}\n' + b" " * 700)
     _refresh(skills_vault)
 
-    named = [path for finding in _of(skills_vault, skill_findings.CLIENT_LIMIT) for path in finding.paths or ()]
+    report = _report(skills_vault)
+    assert report["metadata"]["skill_scan_estimate"] == claude_skill_limits.load().lock_file_estimate
+    assert not any(f.get("meta", {}).get("limit") == "skill_bytes" for f in report["findings"])
+    named = [path for finding in report["findings"] for path in finding.get("paths") or ()]
 
     assert "SKILL.md" in named  # the shrunk limit does bite a scanned file
     assert "assets/map.png" not in named and "package-lock.json" not in named

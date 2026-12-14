@@ -29,6 +29,14 @@ The served `SKILL.md` SHALL be the page, its frontmatter written from the listed
 - **WHEN** an agent writes a new skill page and a client then sends `skills/list`
 - **THEN** the list holds the new skill
 
+### Requirement: A skills list sent while the catalogue warms is empty and uncached
+
+Until the context catalogue finishes a fold under its current fold basis, the server SHALL answer an unrestricted caller's `skills/list` with an empty list that the client does not cache (`ttlMs` 0), so the client's next list after the fold holds the skills.
+
+#### Scenario: A client that lists during warm-up sees the skills on its next list
+- **WHEN** an unrestricted caller sends `skills/list` before the context catalogue has finished its first fold
+- **THEN** the list is empty with `ttlMs` 0, and a list sent after the fold holds the visible, live skills
+
 ### Requirement: A skill the extension cannot serve exactly is withheld alone and reported
 
 The skills extension SHALL withhold a skill with front matter it cannot serve or a released file it cannot read. It SHALL still list the caller's other eligible skills.
@@ -44,7 +52,7 @@ Inspection SHALL report a front-matter problem or a file it cannot open once per
 
 #### Scenario: An ordinary catalogue parse exceeds the merge budget
 - **WHEN** a skill header's YAML merges exceed the common reader's merge budget
-- **THEN** catalogue and lexical refresh continue with the other pages, the extension still lists the other eligible skills, and inspection reports the affected skill's front matter limit
+- **THEN** catalogue and lexical refresh continue with the other pages, the affected page is no skill, the extension still lists the other eligible skills, and inspection reports the affected skill's front matter limit
 
 #### Scenario: A skill with a file the server cannot read is withheld and reported
 - **WHEN** the vault's file layer refuses to read one file of a live skill's folder
@@ -82,6 +90,12 @@ It SHALL also report, each as an owner finding naming the limit and the fix, a d
 
 Inspection SHALL warn when its estimate exceeds the client's limit of 100 skills per server. It SHALL exclude skills it finds unlistable by name, front matter, folder limits, or unreadable files.
 It SHALL report a skill over a scanned connector's limits — 100 KB a text file, 400 KB a skill, a refused file type — as owner information, naming the limit, that a server added with `claude mcp add` loads the skill, that recall and `read_page` still offer it, and the fix.
+
+#### Scenario: An estimated lock file exemption leaves no size finding
+
+- **WHEN** a skill has an otherwise oversized file whose name matches the audit's list of dependency lock files
+- **THEN** inspection excludes the file from both size limits and raises no size finding for it
+- **AND** the report metadata explains that inspection estimates which lock filenames qualify
 
 #### Scenario: A skill over a scanned connector's limit is reported
 

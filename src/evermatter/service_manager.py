@@ -28,6 +28,23 @@ from . import managed_runtime, managed_stop
 
 log = logging.getLogger(__name__)
 _LEGACY_WORKER_BOOTSTRAP = Path(__file__).with_name("_legacy_worker_bootstrap.py")
+# A target probe imports a freshly installed release from a cold page cache, often while staging
+# loads the machine, so a limit sized for an idle machine fails a sound upgrade. Admission runs two
+# probes under the supervisor lock, so a hung release holds it for twice this; keep it bounded.
+COLD_RELEASE_PROBE_SECONDS = 60.0
+#: glibc's heap-arena cap for every child this manager owns (`_owned_child_environment`).
+MALLOC_ARENA_ENV = "MALLOC_ARENA_MAX"
+MALLOC_ARENA_DEFAULT = "2"
+
+
+class TargetProbeTimeout(TimeoutError):
+    """A probe of a release's interpreter did not answer within its limit."""
+
+    def __init__(self, timeout: float) -> None:
+        super().__init__(
+            f"the new release did not answer a check within {timeout:.0f} s; "
+            "the machine may be busy or the release may hang"
+        )
 
 
 class StopRepairTargetError(ValueError):
@@ -1114,6 +1131,8 @@ class Supervisor:
                     self._migration_declared(target)
             except StopRepairTargetError as error:
                 return {"ok": False, "error": str(error)}
+            except TargetProbeTimeout as error:
+                return {"ok": False, "error": f"{error}; current admission unchanged"}
             except Exception as error:  # noqa: BLE001 - reject candidate failures before changing admission
                 log.warning("refusing managed upgrade target: %s", error)
                 return {
@@ -2126,6 +2145,9 @@ class WorkerRuntime:
                 inherited = {**(os.environ if inherited is None else inherited), **overlay}
             environment = cuda_containment.hide_from_worker(os.environ if inherited is None else inherited)
             environment.pop(managed_stop.EXPECTED_PLACEMENT_ENV, None)
+        # Set the cap before exec, when glibc reads it. Busy threads can otherwise retain
+        # separate heaps long after a burst. Preserve the deployment's own tuning.
+        environment.setdefault(MALLOC_ARENA_ENV, MALLOC_ARENA_DEFAULT)
         from .server_runtime import STORE_MIGRATION_OWNER_ENV
 
         if self.store_migration_owner:
@@ -2200,7 +2222,9 @@ class WorkerRuntime:
                 isinstance(path, str) and Path(path).is_absolute() for path in paths
             ):
                 raise ValueError("invalid placement proof")
-        except (OSError, ValueError, TimeoutError) as error:
+        except TargetProbeTimeout as error:
+            raise StopRepairTargetError(f"could not prove the replacement's vault and state directory: {error}") from error
+        except (OSError, ValueError) as error:
             if target.get("stop_reservation_protocol") is None:
                 raise StopRepairTargetError(
                     "could not prove the legacy replacement's vault and state directory; "
@@ -2240,7 +2264,7 @@ class WorkerRuntime:
 
     @staticmethod
     async def _interpreter_probe(
-        interpreter: str, code: str, *, env: dict[str, str] | None = None, timeout: float = 10,
+        interpreter: str, code: str, *, env: dict[str, str] | None = None, timeout: float = COLD_RELEASE_PROBE_SECONDS,
     ) -> bytes | None:
         probe = await asyncio.create_subprocess_exec(
             interpreter, "-I", "-c", code,
@@ -2251,10 +2275,12 @@ class WorkerRuntime:
         )
         try:
             output, _ = await asyncio.wait_for(probe.communicate(), timeout)
-        except BaseException:
+        except BaseException as error:
             if probe.returncode is None:
                 probe.kill()
                 await probe.wait()
+            if isinstance(error, TimeoutError):
+                raise TargetProbeTimeout(timeout) from error
             raise
         return output if probe.returncode == 0 else None
 

@@ -17,7 +17,7 @@ Today it is less capable than a client's own skill in two ways:
 - **Malformed front matter.** The common YAML reader limits merge expansion. If the reader reaches its limit or rejects a value, catalogue and lexical refresh continue with the other pages. The extension and inspection also limit the work of representing a skill's front matter.
 - **Use evidence.** The use report counts reads of skill pages as `extension_reads`. The installed check observes whether the client loads and follows a skill.
 
-The catalogue, the skill leads and the hook's render are unchanged.
+The skill leads and the hook's render are unchanged. The catalogue records the fold basis that built it (`context_catalogue.FOLD_BASIS`), kept apart from the search index's parser version, so only a change to how a fold reads page bytes refolds it. This change bumps the fold basis once, and the page-admission facts and parser versions once each.
 
 No per-turn model judgment is added. The judgment's recorded results are in the archived change `deliver-session-context-and-skills`, and the latency bar is in the design, D6.
 
@@ -30,8 +30,14 @@ No per-turn model judgment is added. The judgment's recorded results are in the 
 
 ## Impact
 
+The change also reaches governance and store reads, which reviewers treat as fragile surfaces:
+
+- `page_admission.scope_reading` refuses a page whose front matter the bounded reader cannot read, on every caller's path.
+- `egress` takes the tombstone snapshot once per decision pass instead of once per page.
+- The trusted `store_pages_meta` view exposes each page's row id, and inspection reads a bounded prefix of a stored body by that row id through a read-only blob handle on the same pinned connection.
+
 The extension and inspection share the front-matter checks in `skill_serving`. Inspection uses bounded reads from `skill_files`. The two front-matter parsers in `vault` and `find_corpus` handle YAML construction errors at the parser boundary. The extension, skill block, and use report keep their existing registration and evidence paths.
 
 The change adds no model call, ranker or threshold for deciding fit. The author's description stays the only text that decides fit, and the agent decides, as it does for a client's own skill. The client limits, with the file types a scanned connector passes and the dependency lock-file names, live in one data file, `claude_skill_limits.json`; the lock-file names go beyond what the client documentation lists.
 
-Undo: revert the change. It migrates no stored data. The invocation rows it adds are additive, and a reverted build leaves them unread (design, D7).
+Undo: revert the change. It changes no stored schema, and the invocation rows it adds are additive; a reverted build leaves them unread (design, D7). Applying it makes an installed store derive its page rows again and the catalogue refold once, and a revert does both once more. While the catalogue refolds, map, domain, topic and profile views abstain and the extension lists no skills.

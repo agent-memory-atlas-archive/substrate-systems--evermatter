@@ -59,9 +59,14 @@
           "type": "json",
           "path": "server.json",
           "jsonpath": "$.packages[0].version"
+        },
+        {
+          "type": "json",
+          "path": "gemini-extension.json",
+          "jsonpath": "$.version"
         }
       ]
     }
   },
-  "last-release-sha": "8dd85c566d3db90b9d9a7ec7e5d546e653b13925"
+  "last-release-sha": "c5caf55f8aa343b2491417dd73401a1f7f2f26a7"
 }

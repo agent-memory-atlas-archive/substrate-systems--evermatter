@@ -59,7 +59,7 @@ from . import (
     find as find_module,
 )
 from .cli_ops import target_unavailable
-from .kbdir import managed_form, managed_relative, managed_split
+from .kbdir import is_in_managed_root, managed_form, managed_relative, managed_split
 from .mutation_timings import MutationTimings, mutation_timing_span
 from .vault_store import read
 
@@ -2303,6 +2303,17 @@ def _preflight_existing(
     # Evaluate the logical text so CRLF alone never looks like semantic drift.
     # The PathGuard and the transition token bind the exact bytes instead.
     before_source = exact_before_source.replace("\r\n", "\n").replace("\r", "\n")
+    try:
+        # The identity census reads a managed page whose frontmatter does not parse as holding no identity, so a
+        # write must not keep or make one there. A write that repairs it passes.
+        if is_in_managed_root(path):
+            vault.parse_frontmatter(after_source, strict=True)
+    except vault.FrontmatterError as error:
+        raise SemanticWriteError(
+            error.code,
+            f"the frontmatter of {path} does not parse: {error.reason}. "
+            "Fix that line in the page's frontmatter, then retry.",
+        ) from error
     lineage_change = page_lineage.changed_field(before_source, after_source)
     if lineage_change is not None:
         raise SemanticWriteError(

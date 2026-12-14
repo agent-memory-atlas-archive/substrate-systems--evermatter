@@ -4197,6 +4197,19 @@ def _check_frontmatter_compliance(
     for page in pages:
         request_budget.checkpoint()
         fm = page.frontmatter
+        if not page.frontmatter_valid and (problem := _frontmatter_problem(vault_root, page.rel_path)):
+            findings.append(
+                AuditFinding(
+                    category="frontmatter_compliance",
+                    severity="error",
+                    path=page.rel_path,
+                    detail=(
+                        f"The frontmatter does not parse ({problem}), so the page holds no fields and no "
+                        "identity. Writes to other pages go on without it; writes to it are refused."
+                    ),
+                    proposed_fix="Fix that line of the frontmatter, for example by quoting a value that holds ': '.",
+                )
+            )
         excluded = vault_module.first_excluded_field(fm)
         if excluded is not None:
             field, _reason = excluded
@@ -4352,6 +4365,22 @@ def _check_frontmatter_compliance(
 
 
 @call_spans.timed("audit.unregistered_project_keys")
+def _frontmatter_problem(vault_root: Path, rel_path: str) -> str | None:
+    """Why the strict parse refuses this page's frontmatter, naming the line; None when it parses.
+
+    Only a page whose lenient parse already failed comes here, so the second read is rare.
+    """
+    try:
+        text = reserved_paths.read_generic_bytes(vault_root, rel_path).data.decode("utf-8")
+    except (OSError, ValueError, reserved_paths.ReservedPathLeafError):
+        return None
+    try:
+        vault_module.parse_frontmatter(vault_module.markdown_lf(text), strict=True)
+    except vault_module.FrontmatterError as error:
+        return error.reason
+    return None
+
+
 def _check_unregistered_project_keys(
     vault_root: Path, pages: list[find_module.ParsedPage]
 ) -> list[AuditFinding]:

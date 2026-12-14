@@ -8972,7 +8972,7 @@ def _construct_unique_mapping(
                 key_node.start_mark,
             ) from error
         if duplicate:
-            raise _DuplicateYamlKey("duplicate mapping key")
+            raise _DuplicateYamlKey("duplicate mapping key", key_node.start_mark)
         seen.add(key)
         result[key] = loader.construct_object(value_node, deep=deep)
     return result
@@ -9118,16 +9118,26 @@ def parse_frontmatter(
     except _DuplicateYamlKey as error:
         if strict:
             raise FrontmatterError(
-                "DUPLICATE_FRONTMATTER_KEY", "frontmatter contains a duplicate key"
+                "DUPLICATE_FRONTMATTER_KEY",
+                f"frontmatter contains a duplicate key{_frontmatter_line(error.args[1])}",
             ) from error
         fm = {}
     except yaml.YAMLError as error:
         if strict:
             raise FrontmatterError(
-                "INVALID_FRONTMATTER", "frontmatter is not valid safe YAML"
+                "INVALID_FRONTMATTER",
+                f"frontmatter is not valid safe YAML{_frontmatter_line(getattr(error, 'problem_mark', None))}",
             ) from error
         fm = {}
     return fm, body, fm_text
+
+
+def _frontmatter_line(mark: yaml.Mark | None) -> str:
+    """The file line that a YAML error inside the frontmatter block points at, so a refusal names what to fix."""
+    if mark is None:
+        return ""
+    # The block starts on the line after the opening fence; the mark counts from 0.
+    return f" at line {mark.line + 2}"
 
 
 def serialize_frontmatter(fm: dict[str, Any]) -> str:

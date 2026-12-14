@@ -13854,7 +13854,19 @@ def op_connect_memory(
             if not value
         ]
         if missing:
-            raise ValueError("INVALID_LINK: create-entity requires " + ", ".join(missing))
+            named = ", ".join(missing)
+            message = f"create-entity requires {named}."
+            if not entity_type:
+                # The registry that this creation would select, so the list names the types it accepts.
+                instance = link_module.entity_instance(
+                    vault_root, project=project, tags=tags, registry_scope=registry_scope
+                )
+                active = entity_types_module.load_entity_types(vault_root, registry_scope=instance).active_ids
+                message += " The active entity types are " + ", ".join(active) + "."
+            from .cli_ops import OpError
+
+            # The code's default remediation points at a command line; this one says what to add.
+            raise OpError("MISSING_ARGUMENT", message, remediation=f"Add {named} and call again.")
         return op_link(
             vault_root,
             entity_type=entity_type or "",
@@ -17727,6 +17739,25 @@ def _note_type_value_refusal(
     return ValueError(_leaf_error_message(note_module.NoteError("INVALID_NOTE", ["note_type"], refusal)))
 
 
+def _note_value_refusal(vault_root: Path, arguments: Mapping[str, Any], budget: Any) -> Exception | None:
+    """The refusal a `remember` save gets from its note type: the type itself, then the fields that the type
+    requires (`note.type_field_refusal`, which the commit's validation runs too)."""
+    if (refusal := _note_type_value_refusal(vault_root, arguments, budget)) is not None:
+        return refusal
+    leaf = _arguments_with_defaults(op_remember, arguments)
+    note_type = leaf["note_type"]
+    try:
+        definition = note_types.Basis(vault_root).resolve(note_type).require()
+    except note_types.NoteTypeUnavailable:
+        return None
+    refusal = note_module.type_field_refusal(
+        note_type, definition, project=leaf["project"], domain=leaf["domain"], medium=leaf["medium"],
+        started=leaf["started"], duration=leaf["duration"], severity=leaf["severity"],
+        pattern_type=leaf["pattern_type"],
+    )
+    return None if refusal is None else ValueError(_leaf_error_message(refusal))
+
+
 def _preview_remember(vault_root: Path, arguments: Mapping[str, Any]) -> None:
     """Run the preview of a `remember` save: its own `validate_only` leaf, with nothing logged."""
     _call_note(vault_root, {**_arguments_with_defaults(op_remember, arguments), "validate_only": True})
@@ -18056,7 +18087,7 @@ _DECLARED_VALUE_REFUSALS = MappingProxyType({
     operation_entries.RECORDS.command: record_memory_module.value_refusal,
     operation_entries.PLANS.command: plan_memory_module.value_refusal,
     # The registry's own command names whose `note_type` argument the declared check resolves.
-    "remember": _note_type_value_refusal,  # nosemgrep: ep-word-dict -- a registered command name.
+    "remember": _note_value_refusal,  # nosemgrep: ep-word-dict -- a registered command name.
     "replace_memory": _note_type_value_refusal,  # nosemgrep: ep-word-dict -- a registered command name.
 })
 

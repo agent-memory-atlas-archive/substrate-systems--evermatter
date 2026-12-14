@@ -1136,17 +1136,9 @@ def _validate(
         missing.append("status")
         reasons.append(f"{note_type} status must be one of {list(definition.statuses)}, got {status!r}")
 
-    # The closed partition kinds fix which identity a type's filing needs. A project partition
-    # files by the one `project`, so a `projects` list does not stand in for it.
-    if definition.partition == "project" and not project and "project" not in missing:
-        missing.append("project")
-        reasons.append(f"project is required for {note_type}")
-    elif definition.partition == "domain" and not domain and "domain" not in missing:
-        missing.append("domain")
-        reasons.append(f"domain is required for {note_type} (becomes the subfolder)")
-    elif definition.partition == "medium" and not medium and "medium" not in missing:
-        missing.append("medium")
-        reasons.append(f"medium is required for {note_type} (becomes the subfolder)")
+    _partition_needs(
+        note_type, definition, project=project, domain=domain, medium=medium, missing=missing, reasons=reasons
+    )
 
     registry = project_registry or _load_keys(vault_root)
     valid_keys = registry.project_to_folder
@@ -1192,14 +1184,90 @@ def _validate(
                     ),
                 )
 
-    # A type's typed fields: each value is checked against the type's own accepted list,
-    # a start date is an ISO date, and a required field must be named.
     given = {
         "started": started,
         "duration": duration,
         "severity": severity,
         "pattern_type": pattern_type,
     }
+    if (invalid := _typed_field_needs(note_type, definition, given, missing=missing, reasons=reasons)) is not None:
+        return invalid
+
+    if missing:
+        return _Err(
+            code="INVALID_NOTE",
+            missing=missing,
+            reason="; ".join(reasons),
+        )
+    if adjust is not None and reasons:
+        adjust["warnings"] = reasons
+    return None
+
+
+def type_field_refusal(
+    note_type: str,
+    definition: note_types.NoteType,
+    *,
+    project: str | None,
+    domain: str | None,
+    medium: str | None,
+    started: str | None,
+    duration: str | None,
+    severity: str | None,
+    pattern_type: str | None,
+) -> NoteError | None:
+    """The refusal that a note type's own field requirements give a new note, or None.
+
+    The same checks as the commit's `_validate`: the field the type files by, each typed value against the
+    type's accepted list, and each required field. A save that is about to queue asks here first.
+    """
+    missing: list[str] = []
+    reasons: list[str] = []
+    _partition_needs(
+        note_type, definition, project=project, domain=domain, medium=medium, missing=missing, reasons=reasons
+    )
+    given = {"started": started, "duration": duration, "severity": severity, "pattern_type": pattern_type}
+    invalid = _typed_field_needs(note_type, definition, given, missing=missing, reasons=reasons)
+    if invalid is not None:
+        return NoteError(invalid.code, invalid.missing, invalid.reason)
+    return NoteError("INVALID_NOTE", missing, "; ".join(reasons)) if missing else None
+
+
+def _partition_needs(
+    note_type: str,
+    definition: note_types.NoteType,
+    *,
+    project: str | None,
+    domain: str | None,
+    medium: str | None,
+    missing: list[str],
+    reasons: list[str],
+) -> None:
+    # The closed partition kinds fix which identity a type's filing needs. A project partition
+    # files by the one `project`, so a `projects` list does not stand in for it.
+    if definition.partition == "project" and not project and "project" not in missing:
+        missing.append("project")
+        reasons.append(f"project is required for {note_type}")
+    elif definition.partition == "domain" and not domain and "domain" not in missing:
+        missing.append("domain")
+        reasons.append(f"domain is required for {note_type} (becomes the subfolder)")
+    elif definition.partition == "medium" and not medium and "medium" not in missing:
+        missing.append("medium")
+        reasons.append(f"medium is required for {note_type} (becomes the subfolder)")
+
+
+def _typed_field_needs(
+    note_type: str,
+    definition: note_types.NoteType,
+    given: Mapping[str, str | None],
+    *,
+    missing: list[str],
+    reasons: list[str],
+) -> _Err | None:
+    """Add each required typed field that `given` lacks; an invalid value refuses at once."""
+    started = given.get("started")
+    # A type's typed fields: each value is checked against the type's own accepted list,
+    # a start date is an ISO date, and a required field must be named.
     for field_name in definition.fields:
         value = given.get(field_name)
         allowed = definition.values_of(field_name)
@@ -1223,15 +1291,6 @@ def _validate(
     if definition.stem == "started" and not started and "started" not in missing:
         missing.append("started")
         reasons.append("started (YYYY-MM-DD) is required (the type names by start month)")
-
-    if missing:
-        return _Err(
-            code="INVALID_NOTE",
-            missing=missing,
-            reason="; ".join(reasons),
-        )
-    if adjust is not None and reasons:
-        adjust["warnings"] = reasons
     return None
 
 

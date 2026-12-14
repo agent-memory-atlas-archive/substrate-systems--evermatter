@@ -376,7 +376,7 @@ The first output line SHALL state in plain words that the command filed the give
 
 ### Requirement: Links are fetched on the person's device
 
-`evermatter save <link>` SHALL resolve and download the media on the machine that runs it, unless given `--file`. It SHALL read a browser login only through the resolver's own cookie option on that machine. No cookie, token for the link's site or signed media address SHALL reach the service. The service SHALL NOT fetch a link for a caller. The command SHALL ship as the optional extra `evermatter[link]` and SHALL leave every other command unchanged when the extra is absent.
+`evermatter save <link>` SHALL resolve and download the media on the machine that runs it, unless given `--file`. It SHALL read a browser login only through the resolver's own cookie option on that machine. No cookie, token for the link's site or signed media address SHALL reach the service. The command SHALL NOT ask the service to fetch the link. The command SHALL ship as the optional extra `evermatter[link]` and SHALL leave every other command unchanged when the extra is absent.
 
 #### Scenario: A paid video post is saved with the person's login
 - **WHEN** a person runs `evermatter save <link> --browser <name>` for a video that needs their login
@@ -442,7 +442,7 @@ Without `--file`, the command SHALL check the container of the downloaded file. 
 
 ### Requirement: A read-only operation finds a link that is already saved
 
-`inspect_memory` SHALL offer one read-only operation, `sources.by_url`. It SHALL return the Sources that the caller may see for a canonical URL, at most five, including raw-protected Sources for the owner, and the largest file that the service accepts. It SHALL add no public tool. The command SHALL call it before any download. Without `--file`, a match SHALL stop the command with "already saved". Identical bytes SHALL still dedupe by hash. A matching URL SHALL NOT make two Sources duplicates.
+`inspect_memory` SHALL offer one read-only operation, `sources.by_url`. It SHALL return the Sources that the caller may see for a canonical URL, at most five, including the owner's raw-protected ones, and the largest accepted file. It SHALL add no public tool. The command SHALL call it before any download. Without `--file`, only a Source that holds the content SHALL stop it with "already saved". Identical bytes SHALL dedupe by hash. A matching URL SHALL NOT make two Sources duplicates.
 
 #### Scenario: A rerun finds the earlier save
 - **WHEN** a person saves a link that an owner-only Source already holds under its canonical URL

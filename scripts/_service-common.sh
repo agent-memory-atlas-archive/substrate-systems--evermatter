@@ -1209,9 +1209,22 @@ evermatter_release_lock_probe() {
         && "$scratch/lock-probe/bin/python" -I "$EXOMEM_INSTALL_INFO_TOOL" "$profile"
 }
 
+# Install a release, then the lock its artifact carries ($3; empty for a release without locks).
+# A release without locks installs once with the caller's flags, so `--upgrade` still refreshes its dependencies.
+evermatter_install_release() {
+    local python="$1" requirement="$2" lock="$3"
+    shift 3
+    if [[ -z "$lock" ]]; then
+        uv pip install "$@" --python "$python" "$requirement" --compile-bytecode
+        return
+    fi
+    uv pip install "$@" --python "$python" --no-deps "$requirement" --compile-bytecode || return 1
+    evermatter_install_lock "$python" "$lock"
+}
+
 # Install a release with the lock its own artifact carries. The lock is read before the target changes.
 evermatter_install_managed() {
-    local python="$1" profile="$2" requirement="$3" scratch lock status
+    local python="$1" profile="$2" requirement="$3" scratch lock status=0
     shift 3
     scratch="$(mktemp -d)" || return 1
     if ! lock="$(evermatter_release_lock_probe "$python" "$profile" "$requirement" "$scratch")"; then
@@ -1219,13 +1232,8 @@ evermatter_install_managed() {
         rm -rf -- "$scratch"
         return 1
     fi
-    uv pip install "$@" --python "$python" --no-deps "$requirement" --compile-bytecode \
-        && if [[ -n "$lock" ]]; then
-            evermatter_install_lock "$python" "$lock"
-        else
-            uv pip install --python "$python" "$requirement" --compile-bytecode
-        fi
-    status=$?
+    # `|| status=$?` keeps a caller's errexit from leaving the scratch venv behind.
+    evermatter_install_release "$python" "$requirement" "$lock" "$@" || status=$?
     rm -rf -- "$scratch"
     return "$status"
 }

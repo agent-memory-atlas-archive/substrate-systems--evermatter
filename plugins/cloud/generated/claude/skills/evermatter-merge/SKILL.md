@@ -1,25 +1,25 @@
 ---
-name: evermatter-defrag
-description: 'Reconcile duplicate, stale or conflicting memory in Evermatter while keeping history: merge, supersede or leave alone. Use when the user asks to defrag, reconcile or deduplicate notes, or asks what is stale or contradictory on a topic.'
+name: evermatter-merge
+description: 'Merge duplicate, stale or conflicting notes in Evermatter while keeping history: fold together, supersede or leave alone. Use when the user asks to merge, reconcile, deduplicate or defrag notes, or asks what is stale or contradictory on a topic.'
 metadata:
-  skill_contract: 3f83e3dcc4f20812b6a09765c660346ac12b89810dc690e418552979b206995b
+  skill_contract: b3e6a21daef6e73f6a7912ae74102d907e43c3f5b50c7c2ded24d58871be1e62
   version: "0.2.0"
 ---
 
-# evermatter-defrag
+# evermatter-merge
 
 This workflow builds on the `evermatter` skill. Its rules apply here and are not
 repeated. If that skill is not loaded, load it; a client that cannot load it calls
 `read_instructions(profile="compact")` for the portable rules. Before the first
-compiled-note write of the session, read [the authoring contract](references/semantic-authoring.md);
+compiled-note write of the session, read [the authoring contract](../evermatter/references/semantic-authoring.md);
 the same file sits in the `evermatter` skill's folder, and `read_instructions(section="authoring")` serves it too.
 Each call's fields are in the tool's description and in `read_instructions(topic=<tool or operation>)`.
 
 ## Purpose
-Reconcile duplicate, stale or conflicting memory without losing history.
+Merge duplicate, stale or conflicting memory without losing history.
 
 ## When to use
-The user asks to defrag or reconcile a topic, find what is stale, or resolve notes that disagree.
+The user asks to merge or reconcile notes on a topic, find what is stale, or resolve notes that disagree.
 
 ## Workflow
 1. Check the `skills` that `recall_context` returned for an owner skill that covers this task. If one does, read it with `read_page` and follow its method through the steps below: it decides what to keep and where it goes.

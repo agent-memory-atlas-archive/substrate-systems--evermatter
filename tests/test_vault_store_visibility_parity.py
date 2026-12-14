@@ -511,6 +511,8 @@ def view_answers(root, samples, written=None):
 
     from test_read_views import _serve
 
+    from evermatter import graph_sync
+
     written = [] if written is None else written
 
     async def scenario(call):
@@ -532,6 +534,9 @@ def view_answers(root, samples, written=None):
                     await asyncio.sleep(1)
                     reply, meta = await call(door, arguments)
                 replies[(operation, index)] = (comparable(reply), meta.get("io.exomem/read_view"))
+        # A resend sample's write starts a graph rebuild on its own thread. Joined only after the server stops, that
+        # rebuild is cancelled, and the next `build_indexes` re-raises the stop, so it is joined while the server runs.
+        await asyncio.to_thread(graph_sync.await_active_rebuild, root)
         return replies
 
     clear_reader_caches(root)

@@ -8,11 +8,11 @@ what it exercises.
 
 ## 0. Rebase after the prerequisite archive
 
-- [ ] 0.1 Confirm that `main` holds the archive of `serve-the-whole-agenda-to-scripts`, whose tasks 7.2 to 7.4
-  are open today. Rebase this branch on `main`. Run `openspec validate surface-agreed-follow-ups-in-recall
+- [x] 0.1 Archive `serve-the-whole-agenda-to-scripts` once its release ships, as this branch's first change on
+  top of `main`. Rebase this branch on `main`. Run `openspec validate surface-agreed-follow-ups-in-recall
   --strict`, then the strict gate. Proof: both pass, and every `MODIFIED` header matches a requirement in
   `openspec/specs`.
-- [ ] 0.2 Re-read each `MODIFIED` requirement in `openspec/specs` and refresh any text that the archive or later
+- [x] 0.2 Re-read each `MODIFIED` requirement in `openspec/specs` and refresh any text that the archive or later
   work changed. Keep requirements that later work added. Keep each requirement under 500 characters. Proof: the
   validate step of 0.1 passes after the refresh.
 

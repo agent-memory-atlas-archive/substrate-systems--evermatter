@@ -2,12 +2,12 @@
 
 ### Requirement: An unrestricted full release of an ordinary path writes no receipt row under an empty policy
 
-In a vault whose collection store routes at least one path, under an empty policy, a receipt-ordinary path that a request releases in full to an unrestricted principal SHALL NOT append a receipt row or have its bytes read for one. The principal is the one the decision is made for. A receipt-ordinary path is not RAW-marked, not in a payload tree, not in a collection layer and not read under a bound writer. Every other row SHALL record as before.
+In a vault whose collection store routes at least one path, under an empty policy, a receipt-ordinary path that a request releases in full to an unrestricted principal SHALL NOT append a receipt row or have its bytes read for one. The principal is the one the decision is made for. A receipt-ordinary path is not RAW-marked, not in a payload tree, not in a collection layer and not read under a bound writer. No other row is dropped.
 
 #### Scenario: A cold and a warm request write no row for an ordinary path
 
 - **WHEN** an unrestricted caller in a vault whose collection store routes at least one path, under an empty policy, runs a request that releases ordinary Markdown pages and ordinary binaries in full, once with every cache cleared and once again warm
-- **THEN** neither request appends an outcome row for an ordinary path, including a page that the request serves
+- **THEN** neither request appends an outcome row for an ordinary path decided for the unrestricted principal, including a page that the request serves
 - **AND** neither request reads an ordinary path to hash it for a receipt
 
 #### Scenario: The admitted set and the verdicts do not change
@@ -27,13 +27,15 @@ In a vault whose collection store routes at least one path, under an empty polic
 
 #### Scenario: A restricted principal keeps every row
 
-- **WHEN** a principal under a connector ceiling, in a vault whose collection store routes at least one path, receives an ordinary path in full under an empty policy
+- **WHEN** a principal other than the owner, in a vault whose collection store routes at least one path, receives an ordinary path in full under an empty policy
 - **THEN** its full-release outcome row is recorded as before
 
 #### Scenario: A provider decided for inside an owner's request keeps its rows
 
 - **WHEN** an owner's request, in a vault whose collection store routes at least one path, under an empty policy, decides an ordinary path for a context provider's audience and releases it in full
 - **THEN** the provider's full-release outcome row is recorded, and the request's boundary receipt is appended with it
+- **AND** the page's bytes are read for that row, as before
+- **AND** a provider row that the dedup hid before, because the owner's row claimed the key first, may now record
 
 #### Scenario: A decision with no bound principal keeps its row
 
@@ -43,11 +45,12 @@ In a vault whose collection store routes at least one path, under an empty polic
 #### Scenario: A failed restriction check keeps the row
 
 - **WHEN** the check of whether the decided principal is restricted cannot complete
-- **THEN** the outcome row is recorded as before and the request is not refused for the failed check
+- **THEN** the principal is treated as restricted for the rest of the request, so the outcome row is recorded as before and the check is not tried again
+- **AND** the request is not refused for the failed check
 
 #### Scenario: A withheld row still records
 
-- **WHEN** a caller, in a vault whose collection store routes at least one path, under an empty policy, is refused an ordinary path by a content floor, such as a connector ceiling
+- **WHEN** a caller, in a vault whose collection store routes at least one path, under an empty policy, is refused an ordinary path by a content floor, such as a read view that the empty policy does not serve
 - **THEN** a withheld outcome row is recorded for it
 
 #### Scenario: An unavailable read stays visible

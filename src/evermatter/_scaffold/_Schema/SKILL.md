@@ -2,7 +2,7 @@
 name: evermatter
 description: 'The user''s long-term memory (Evermatter). Use it when a turn touches the user''s own life or work: people they know, health, home, equipment, purchases, accounts, money, travel, plans, projects and past decisions, even mid-chat or in general terms. Before you recommend, ask the user for a fact, or write about one of these, load memory tools and call recall_context with the user''s request (or search_memory for a named thing); never write "unknown" for what memory may hold. Recall too before drafting anything the user will send as themselves, even a one-line text (a message, reply, email or post in their name, any language): their voice and the people involved live in memory. The engagement level a tool reports wins: at off, search memory only when asked. Also for KB, vault, Obsidian or notes (save, log, compile, "interesting, save it", "what did I conclude"), capture as allowed. A general question about nothing of the user''s own needs no recall; a job, purchase or booking under way for them is their own case.'
 metadata:
-  skill_contract: 7eab87d83cbb720edf137fe60154d51d406d3eb5884cda62211cff1aca4d932f
+  skill_contract: ae785fc2bdfa51592fdd5534b8cc4f3942c57102e29daaa0cf3492ac5e8a0bdc
   version: "0.32.0"
 ---
 
@@ -139,9 +139,14 @@ the structured error. For warming, busy, pending, or
 and unchanged payload; wait/reconcile/retry only as instructed, never with a new
 identity after an uncertain commit.
 
-Relay user_summary with the vault name. Give codes, ids, hashes, retries and
-sync state only if asked. Name blockers. Working on Evermatter does not make an
-unrelated conversation diagnostic.
+Tell the user the user_summary. Give codes, ids, hashes, retries and sync state
+only if asked. State a blocker plainly. Working on Evermatter does not make an unrelated
+conversation diagnostic.
+
+Bootstrap's `store` names the Evermatter this connector reaches. When the user asks for a
+different Evermatter, use the connector they named; if it is unavailable, say so plainly and
+write nothing elsewhere. Never tell the user a write landed in a store other than the
+one `user_summary` names.
 
 `recall_context` also returns `task_context`: source-bound leads and reusable methods.
 Read a lead before treating it as a fact or an ongoing commitment.
@@ -165,14 +170,6 @@ true, discard held method projections before using this response.
 Without method continuity, freshly read a method before reusing it.
 An unchanged map does not certify method freshness. Refresh when the task, evidence
 or uncertainty changes materially; ordinary memory reads alone do not trigger refresh.
-
-## Memory connectors
-
-Each result's `store` block names the Evermatter that answered. When the user names a different Evermatter, use the connector they named; if it is unavailable, say so plainly and write nothing elsewhere. When you confirm a save, name the vault shown in `user_summary`.
-If the user names no destination, try the default connector first, even if it is read-only. Only a `VAULT_READ_ONLY` refusal with `error.primary` can redirect the save.
-Check `read_instructions` on candidate connectors. Send the refused call once, only where `store.vault_id` matches `error.primary.vault_id` and `store.read_only` is absent or false. Never guess by name. If none matches, tell the user and write nothing elsewhere.
-Report every other failed write, a failure at the primary included. Never send its content through another memory connector.
-Without a choice or default, check each connector's `store`. If writable connectors show different `store.vault_id` values, ask which to use before writing.
 
 ## When Evermatter is unreachable
 
@@ -420,8 +417,8 @@ Every new, replaced, or activated compiled note needs at least one valid, non-em
 New governed pages and evidence sidecars carry an immutable `evermatter_id`, and
 write responses name the page by its `title` and a short `id`, and search hits
 carry the same `title` and `id` with a canonical `evermatter://memory/<uuid>` reference
-(`detail="full"` adds the vault path). Older pages carry `exomem_id`, and older references
-begin `exomem://`; both are read, so keep what a page already holds. Every tool that takes a
+(`detail="full"` adds the vault path). Older pages carry a legacy identity key, and older references
+begin with a legacy scheme; both are read, so keep what a page already holds. Every tool that takes a
 page path also takes a title or that `id`. In normal user-facing prose, show the
 note title by default and do not expose the raw canonical ref by default. Add the
 current vault-relative path (`read_page` returns it, and `detail="full"` shows
@@ -433,7 +430,7 @@ machine-readable automation so identity survives moves and renames. Show the
 raw ref only when the user explicitly asks for it or the identifier itself is
 being inspected or debugged. Do not embed the canonical ref as a Markdown link
 target; use a plain title-first citation. Never invent, copy, or edit an
-`evermatter_id` or `exomem_id` by hand.
+`evermatter_id` or a legacy identity key by hand.
 
 Legacy pages are not rewritten automatically. To add IDs, first run
 `inspect_memory(operation="maintenance.backfill_ids")` in its default dry-run mode, inspect the

@@ -134,12 +134,18 @@ def busy(message: str, *, admission: str | None = None, lead: str | None = None)
 BASIS_MOVED = "COLLECTION_STORE_BASIS_MOVED"
 
 
-def settling_busy():
-    """The refusal of a read that waited for a writer takeover's settlement until its own deadline:
-    for the drain of the reads beside the writer, or at the reader gate that an adoption closed
-    (design D15). Retryable, nothing committed."""
-    return busy("the store was settling a writer takeover until this read's deadline; "
-                "send the same read again")
+#: What a drain of the reads beside the writer makes way for, as a read that it holds past its deadline hears it:
+#: a writer takeover's settlement (design D15), a collection create, or a collection import's hold or finish.
+TAKEOVER_SETTLEMENT = "settling a writer takeover"
+CREATE_DRAIN = "making way for a collection create"
+IMPORT_DRAIN = "making way for a collection import"
+
+
+def settling_busy(cause: str = TAKEOVER_SETTLEMENT):
+    """The refusal of a read that waited until its own deadline for a drain of the reads beside the
+    writer, or at the reader gate that an adoption closed (design D15). ``cause`` names what the
+    drain made way for, so the read is told the real cause. Retryable, nothing committed."""
+    return busy(f"the store was {cause} until this read's deadline; send the same read again")
 
 
 #: What the caller of a refused store read does next, by code. The query route's refusals
@@ -1097,10 +1103,11 @@ def reader_snapshot(path: Path, *, busy_timeout_ms: int = BUSY_TIMEOUT_MS):
         conn.close()
 
 
-# What every schema version keeps unchanged: the store's metadata and the columns of its commit chain.
+# What every schema version keeps unchanged: the store's metadata and the columns of its commit chain,
+# with its key, so a pending create's commit sequence reads by its transaction id.
 _HEAD_COLUMNS = {
     "store_meta": frozenset({"key", "value"}),
-    "txns": frozenset({"commit_seq", "event_hash", "store_head_hash"}),  # nosemgrep: ep-word-set -- chain columns
+    "txns": frozenset({"txn_id", "commit_seq", "event_hash", "store_head_hash"}),  # nosemgrep: ep-word-set -- chain columns
 }
 _HEAD_ACTIONS = frozenset({sqlite3.SQLITE_SELECT, sqlite3.SQLITE_TRANSACTION, sqlite3.SQLITE_FUNCTION})
 

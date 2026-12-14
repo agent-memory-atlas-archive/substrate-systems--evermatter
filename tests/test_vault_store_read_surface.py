@@ -43,6 +43,7 @@ from evermatter import (
     find,
     freshness,
     lexstore,
+    listing_cache,
     plan_progress,
     record_formats,
     schema,
@@ -74,6 +75,7 @@ PLANNING = manifest_path("planning")
 # operational status and lookups of absent control-plane state may legitimately refuse.
 SAMPLES = {
     "served_context": {},
+    "read_agenda": {},
     "configure_memory:inspect": {"action": "inspect"},
     "coordination_status": {},
     "inspect_captured_sources": {"system": "archive"},
@@ -114,6 +116,10 @@ SAMPLES = {
     "list_trash": {},
     "memory_settings": {},
     "manage_faces:status": {"action": "status"},
+    # A pack preview names a stored zip; this one is absent, so both modes prove the same refusal. The preview's reads
+    # of a real pack through the store are proved by test_domain_packs_surface.
+    "manage_packs:list": {"action": "list"},
+    "manage_packs:preview": {"action": "preview", "source": {"zip": "Knowledge Base/Evidence/packs/absent.zip"}},
     "list_inbound_links": {"target": CLAIM},
     "schema_memory:infer": {"operation": "infer", "subject": "categories"},
     "schema_memory:validate": {"operation": "validate", "subject": "categories"},
@@ -311,6 +317,7 @@ PATH_POLICY_SAMPLES = frozenset({
 # store-routed collections and the vocabulary authority answer with their refusal here.
 # Every caller may see the untagged CSV dataset collection; structured-files refuses it as non-Markdown storage.
 OWNER_REFUSALS = {
+    "manage_packs:preview": "PACK_SOURCE_NOT_FOUND:",
     "get_video_frames": "NOT_A_VIDEO:",
     "read_media": "NOT_A_VIDEO:",
     "adoption_studio:status": "RUN_NOT_FOUND:",
@@ -499,13 +506,16 @@ def comparable(value, *, inbound_links=False, prospective_relationships=False, g
     backend snapshots; budget.serialized_chars includes their variable-length encoding.
     Only minted_ns, thread, thread_ns and mac vary per call in the decoded continuity.
     A reason's meta.scanned_at dates the scan behind it, and a store read after migration scans
-    again (`without_scan_time`).
+    again (`without_scan_time`). A store status's listing cache as_of dates the status call.
     """
     result = without_scan_time(copy.deepcopy(value))
     if not isinstance(result, dict):
         return result
     result.pop("observed_at", None)
     result.pop("served_context_id", None)
+    store = result.get("vault_store")
+    if isinstance(store, dict) and isinstance(store.get("listing_cache"), dict):
+        store["listing_cache"].pop("as_of", None)
     token = result.get("continuity")
     if token:
         payload = json.loads(base64.urlsafe_b64decode(token + "=" * (-len(token) % 4)))
@@ -587,6 +597,9 @@ def prepare_sample(root, monkeypatch, request, sample):
     if sample == "schema_memory:census":
         from evermatter import relation_census
         monkeypatch.setattr(relation_census, "_cohort_now", lambda: datetime(2026, 1, 1, tzinfo=UTC))
+    if sample == "read_agenda":
+        from evermatter import agenda_census
+        monkeypatch.setattr(agenda_census, "_now", lambda: datetime(2026, 1, 1, tzinfo=UTC))
     if sample == "maintain_memory:fix":
         # The fix plan backfills a missing date with today, and its audit ages sources from today.
         # Both answers read one today, so a run that crosses midnight compares them.
@@ -756,7 +769,9 @@ def test_each_registered_read_uses_the_store(vault, monkeypatch, record_property
             revision = snapshot.revision
         for value in expected.values():
             value["graph_sync"] = {"state": "current", "generation": None}
-            value["vault_store"] = {"state": "available", "revision": revision}
+            # Store mode also reports this process's listing cache, and a test process takes none (design D4).
+            no_cache = comparable({"vault_store": {"listing_cache": listing_cache.status(vault, None)}})
+            value["vault_store"] = {"state": "available", "revision": revision, **no_cache["vault_store"]}
     if sample == "schema_memory:census":
         # Canonical-vault-store graph reads identify the store revision, not the sidecar counter.
         with read.snapshot(vault) as snapshot:

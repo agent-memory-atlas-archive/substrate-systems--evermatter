@@ -1334,3 +1334,230 @@ def test_an_identical_records_edit_closes_its_not_confirmed_row_with_no_second_c
     rows = test_write_intake._send(record, vault, {"action": "query", "collection": collection})["rows"]
     assert [row["status"] for row in rows] == ["published"], reply
     assert _not_confirmed(vault, sender) == []
+
+
+def _fail_long_ago(vault: Path, ref: str, days: float) -> None:
+    """Move a save's failure back in time, as a week of waiting would."""
+    then = time.time() - days * 86400
+    conn = sqlite3.connect(write_intake.store_path(vault))
+    try:
+        conn.execute("UPDATE intake SET finished_at = ?, updated_at = ? WHERE id = ?",
+                     (then, then, ref.rsplit("/", 1)[1]))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _stored_state(vault: Path, ref: str) -> str | None:
+    conn = sqlite3.connect(write_intake.store_path(vault))
+    try:
+        row = conn.execute("SELECT state FROM intake WHERE id = ?", (ref.rsplit("/", 1)[1],)).fetchone()
+    finally:
+        conn.close()
+    return None if row is None else row[0]
+
+
+def test_a_save_that_failed_over_a_week_ago_is_no_longer_announced_but_stays_in_review(
+    vault: Path, managers, drainer, signed_logins,
+) -> None:
+    """Defect: every failure was announced on every reply until the owner dismissed it, so a backlog nobody could
+    clear in one sitting taxed every reply for ever. The owner chose to stop announcing a failure a week old;
+    the data must not go with it, so the kept input and its review entry stay."""
+    sender = _login("login-a")
+    old = _keep_as(vault, sender, "Old notes")
+    young = _keep_as(vault, sender, "Young notes")
+    _end_every_grace(vault)
+    _fail_long_ago(vault, old, 8)
+    _fail_long_ago(vault, young, 6)
+
+    notice = _notice_for(vault, sender)
+
+    assert _counts(notice) == "1 save failed in the last 7 days; see review."
+    assert "Young notes" in notice and "Old notes" not in notice
+    # The row is still kept, so the owner can redeem or dismiss it; dismissing is never needed to quiet it.
+    assert _stored_state(vault, old) == kept.KEPT
+    write_intake.dismiss(vault, old)
+    assert _stored_state(vault, old) is None
+
+
+def test_a_save_passes_its_week_without_any_store_change_and_leaves_the_notice(
+    vault: Path, managers, drainer, signed_logins, monkeypatch,
+) -> None:
+    """Defect: the counts are cached until a commit, so a failure that turned a week old with no commit after it
+    would be announced until the next write."""
+    sender = _login("login-a")
+    ref = _keep_as(vault, sender, "Notes about to age")
+    _end_every_grace(vault)
+    _fail_long_ago(vault, ref, 7 - 5 / 86400)
+    assert _counts(_notice_for(vault, sender)) == "1 save failed; see review."
+
+    real = time.time
+    monkeypatch.setattr(write_intake_notice, "time", types.SimpleNamespace(
+        time=lambda: real() + 10, monotonic=time.monotonic, sleep=time.sleep))
+
+    assert _notice_for(vault, sender) is None
+
+
+def test_a_save_whose_outcome_is_unknown_is_never_retired_by_age(
+    vault: Path, managers, drainer, signed_logins,
+) -> None:
+    """Defect: retiring an unconfirmed save would hide the one failure that may have lost the person's data, or
+    would take a young failed save off the count in its place."""
+    sender = _login("login-a")
+    unknown = _keep_as(vault, sender, "Maybe lost notes", unknown=True)
+    _keep_as(vault, sender, "Recent refused notes")
+    old = _keep_as(vault, sender, "Old refused notes")
+    _end_every_grace(vault)
+    _fail_long_ago(vault, unknown, 30)
+    _fail_long_ago(vault, old, 30)
+
+    notice = _notice_for(vault, sender)
+
+    assert _counts(notice) == "1 save failed in the last 7 days, 1 save not confirmed; see review."
+    assert "Maybe lost notes" in notice and "Recent refused notes" in notice and "Old refused notes" not in notice
+
+
+def test_the_age_read_looks_only_at_the_newest_saves_so_an_old_backlog_does_not_slow_a_reply(
+    vault: Path, managers, drainer, signed_logins, monkeypatch,
+) -> None:
+    """Defect: reading the age of every failed save made a reply cost more as the owner's undismissed failures
+    grew. A save past the scan stays announced, which is the safe side of a count."""
+    monkeypatch.setattr(write_intake_notice, "_AGE_SCAN", 2)
+    sender = _login("login-a")
+    refs = [_keep_as(vault, sender, f"Old notes {number}") for number in range(4)]
+    _end_every_grace(vault)
+    for ref in refs:
+        _fail_long_ago(vault, ref, 30)
+
+    # The scan is full, so this scope retires none and its count stays whole and unmarked.
+    assert _counts(_notice_for(vault, sender)) == "4 saves failed; see review."
+
+
+def test_old_failures_do_not_push_a_recent_one_out_of_the_names(
+    vault: Path, managers, drainer, signed_logins,
+) -> None:
+    """Defect: the five names were the newest by sequence, so six retired failures sent after a recent one left the
+    notice counting the recent save and naming nothing."""
+    sender = _login("login-a")
+    recent = _keep_as(vault, sender, "Recent notes")
+    old = [_keep_as(vault, sender, f"Old notes {number}") for number in range(write_intake_notice.NAMED_LIMIT + 1)]
+    _end_every_grace(vault)
+    for ref in old:
+        _fail_long_ago(vault, ref, 30)
+
+    notice = _notice_for(vault, sender)
+
+    assert _counts(notice) == "1 save failed in the last 7 days; see review."
+    assert "Recent notes" in notice and "Old notes" not in notice
+    assert recent
+
+
+def test_a_scope_the_read_cannot_finish_keeps_the_whole_registrations_count_unlabelled(
+    vault: Path, managers, drainer, signed_logins, monkeypatch,
+) -> None:
+    """Defect: one sign-in's full scan kept its whole count while another's old save retired, so the line said
+    "in the last 7 days" over a count that held saves of every age."""
+    monkeypatch.setattr(write_intake_notice, "_AGE_SCAN", 3)
+    first, second = _login("login-a"), _login("login-b")
+    refs = [_keep_as(vault, first, f"Old notes {number}") for number in range(4)]
+    refs += [_keep_as(vault, second, "Older notes"), _keep_as(vault, second, "Recent notes")]
+    _end_every_grace(vault)
+    for ref in refs[:5]:
+        _fail_long_ago(vault, ref, 30)
+
+    assert _counts(_notice_for(vault, first)) == "6 saves failed; see review."
+
+
+# --------------------------------------------------------------------------- the unsettled list follows the same week
+
+
+def _reply_with_list(vault: Path, who) -> dict:
+    """A save reply of `who` with its `unsettled_writes` block, as the serving process renders it."""
+    block = write_intake._pending_unsettled(vault, write_intake._unsettled_scopes(who))  # noqa: SLF001
+    return write_intake.render_unsettled_writes(block, {"success": True, "user_summary": "Saved the note."})
+
+
+def test_the_unsettled_list_leaves_out_what_the_notice_retired_and_says_older_ones_are_in_review(
+    vault: Path, managers, drainer, signed_logins,
+) -> None:
+    """Defect: the notice stopped announcing a failure a week old, but every save and recall reply still listed it
+    as "Not saved earlier", so the person heard of it on every save for ever."""
+    sender = _login("login-a")
+    old = _keep_as(vault, sender, "Old notes")
+    young = _keep_as(vault, sender, "Young notes")
+    gone = write_intake.ref_for(_failed_in_the_replay(vault, sender, {"title": "Gone notes"}))
+    _end_every_grace(vault)
+    _fail_long_ago(vault, old, 8)
+    _fail_long_ago(vault, young, 6)
+    _fail_long_ago(vault, gone, 30)
+
+    reply = _reply_with_list(vault, sender)
+
+    listed = reply["unsettled_writes"]
+    assert [save["ref"] for save in listed["saves"]] == [young]
+    assert (listed["kept"], listed["failed"], listed["truncated"]) == (1, 0, False)
+    # The retired failure is the caller's own, never counted as another login's.
+    assert listed["diagnostics"] == {"next_step": "evermatter intake list"}
+    assert "Young notes" in reply["user_summary"] and "Old notes" not in reply["user_summary"]
+    assert reply["user_summary"].endswith(write_intake_notice.OLDER_IN_REVIEW)
+    # Once only old saves are left the list is silent, as the notice is, and nothing was deleted.
+    write_intake.dismiss(vault, young)
+    assert write_intake._pending_unsettled(vault, write_intake._unsettled_scopes(sender)) is None  # noqa: SLF001
+    assert (_stored_state(vault, old), _stored_state(vault, gone)) == (kept.KEPT, write_intake.FAILED)
+
+
+def test_the_unsettled_list_keeps_a_save_whose_outcome_is_unknown_however_old(
+    vault: Path, managers, drainer, signed_logins,
+) -> None:
+    """Defect: leaving an unconfirmed save out of the list by age would hide the one failure that may have lost the
+    person's data."""
+    sender = _login("login-a")
+    unknown = _keep_as(vault, sender, "Maybe lost notes", unknown=True)
+    old = _keep_as(vault, sender, "Old refused notes")
+    _end_every_grace(vault)
+    _fail_long_ago(vault, unknown, 30)
+    _fail_long_ago(vault, old, 30)
+
+    reply = _reply_with_list(vault, sender)
+
+    listed = reply["unsettled_writes"]
+    assert [save["ref"] for save in listed["saves"]] == [unknown] and listed["saves"][0]["committed"] is None
+    assert listed["failed"] == 1 and "kept" not in listed
+    assert "Maybe lost notes" in reply["user_summary"] and "Old refused notes" not in reply["user_summary"]
+
+
+def test_a_registration_whose_saves_the_age_read_cannot_all_reach_lists_every_one(
+    vault: Path, managers, drainer, signed_logins, monkeypatch,
+) -> None:
+    """Defect: the list retired a sign-in's old save by its own short read while the notice, whose read could not
+    reach another sign-in's backlog, still counted it, so the two told the person different things."""
+    monkeypatch.setattr(write_intake_notice, "_AGE_SCAN", 3)
+    first, second = _login("login-a"), _login("login-b")
+    refs = [_keep_as(vault, first, f"Old notes {number}") for number in range(4)]
+    refs += [_keep_as(vault, second, "Older notes"), _keep_as(vault, second, "Recent notes")]
+    _end_every_grace(vault)
+    for ref in refs[:5]:
+        _fail_long_ago(vault, ref, 30)
+
+    reply = _reply_with_list(vault, second)
+
+    listed = reply["unsettled_writes"]
+    assert [save["title"] for save in listed["saves"]] == ["Recent notes", "Older notes"]
+    assert listed["kept"] == 2 and write_intake_notice.OLDER_IN_REVIEW not in reply["user_summary"]
+    assert _counts(_notice_for(vault, second)) == "6 saves failed; see review."
+
+
+def test_another_sign_ins_old_save_leaves_a_list_with_nothing_old_as_it_was(
+    vault: Path, managers, drainer, signed_logins,
+) -> None:
+    """Defect: a list that took its sentence about older saves from the whole registration told a sign-in with
+    nothing old, on every save, that older ones were in review."""
+    first, second = _login("login-a"), _login("login-b")
+    _keep_as(vault, first, "Recent notes")
+    _end_every_grace(vault)
+    before = _reply_with_list(vault, first)
+    old = _keep_as(vault, second, "Old notes of another sign-in")
+    _end_every_grace(vault)
+    _fail_long_ago(vault, old, 30)
+
+    assert _reply_with_list(vault, first) == before

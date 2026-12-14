@@ -2,7 +2,7 @@
 name: evermatter-media
 description: 'Find, view, cite and keep media in Evermatter: PDFs, images, audio and video, with their transcripts, pages and frames. Use when the user asks about a recording, photo, scan or video, wants to look inside one, or shares media to keep.'
 metadata:
-  skill_contract: 7eab87d83cbb720edf137fe60154d51d406d3eb5884cda62211cff1aca4d932f
+  skill_contract: ae785fc2bdfa51592fdd5534b8cc4f3942c57102e29daaa0cf3492ac5e8a0bdc
   version: "0.2.0"
 ---
 
@@ -30,6 +30,12 @@ The user asks about, views or shares a PDF, image, audio recording or video.
 6. Cite the artifact with its timestamps, pages or frames. Write a note only for a durable finding, with the artifact in `sources`.
 7. For a set of recordings and documents to compile, follow the multi-source steps of the source compilation pass in [writing](references/writing.md).
 
+## Reading an image exactly
+A `media.image` view with a pixel `max_side` is a scaled JPEG: good for what a picture shows, not for small text or fine detail. Every view says `lossy` and why. For exact pixels, ask for `"max_side": "original"`. An image larger than one tile is refused with the calls that show it by tiles. Each tile in `tile_grid` is an exact PNG at full scale: call `media.image` with `"tile": [[column, row], ...]` and `"tile_side"` set to the grid's `side`, so a changed grid is refused instead of showing another box. One call stops when its images reach the client's limit, and `next_call` shows the tiles it left out. A tile reply carries `whole_original` only when the image's tiles could, at worst, overflow one call; for the whole image, give the person its `original_link` when there is one, or use `download_files`. Turn a sideways scan with `"rotate": 90`, `180` or `270`, clockwise; `tile_grid`, `tile` and `source_box` still count in the upright image before the turn. `read_instructions(topic="media.image")` says what this connection shows and the limits it uses.
+
+## When an operation seems missing
+If `read_instructions` says this client's tool list is older than this release, tell the person to refresh this connector, and do not say that the feature does not exist. If it says the list is not tracked, say only that you cannot find the operation here.
+
 ## Declaring the language
 When a recording's languages are unknown at ingest, ask the user once: "One language or several?" Several is slower, because the engine detects the language in every window. Declare it on the first processing with `manage_memory(operation="media.process", arguments={"path": ..., "language": <code>})`, or `"multilingual": true` for several.
 
@@ -40,6 +46,9 @@ When each audio stream or channel of a recording holds one microphone, as in man
 Check the sidecar's `asr_language`, `asr_language_probability`, `asr_language_source`, `asr_language_mode` and `asr_speech_seconds` before trusting a transcript. A transcript in the wrong language, or one that repeats a line, is a processing fault, not content: fix it with `manage_memory(operation="media.reprocess", arguments={"path": ..., "language": <code>})`, or `"multilingual": true`. The old extraction stays on a linked prior page.
 ## Speech results from the owner's machine
 An owner's agent that transcribed or diarised a recording on its own machine attaches the result with `manage_memory(operation="media.attach_speech", arguments={"path": ..., "binary_sha256": ..., "binary_size": ..., "segments": [...], "turns": [...], "engine": ...})`. The call binds to the original by SHA-256 and size, fills a pending or failed Source, and replaces an unlabelled result while it keeps the old one on a linked prior page. A labelled or named result is replaced only with `"replace_labelled": true`, which the person asks for. A repeat writes nothing. Rename the labels afterwards with `manage_memory(operation="media.rename_speakers", arguments={"path": ..., "renames": {"Speaker A": ...}})`; it enrols no voice, which is the owner's `enroll-speaker` action. Process a page whose turns are merged, with no timestamps, again with speaker labels before an attach, because names carry only by timed lines.
+
+## Readings of an image
+When you or the person read text in a region of an image, save it with `manage_memory(operation="media.attach_readings", arguments={"path": ..., "binary_sha256": ..., "binary_size": ..., "engine": ..., "reader": "client" or "person", "readings": [{"region": [left, top, width, height], "text": ..., "confidence": ..., "alternatives": [...]}]})`. The region is in fractions of the upright image. Search then finds the reading's text and no longer finds the OCR words inside its region; the reading stands beside the image's text, so a phrase that runs across a corrected word does not match. The reply says when the image's text has no word boxes, so the old words stay searchable too. Correct a reading with `"revises": <id>` and withdraw it with `"retract": [<id>]`; the page keeps every earlier reading, and attaching the same reading again restores a withdrawn one. Save what the person read as `"reader": "person"`. A plain read of the Source page leaves the readings out; a `media.image` view lists the readings that overlap the part it shows, with their boxes in pixels, and `include_raw` returns the whole page.
 
 ## Discussing a recording
 Keep four kinds of statement apart: what the presenter claims, what viewers say in comments, facts you checked against an independent Source, and your own interpretation. Attribute each claim to the Source it came from, follow the rule "Distinguish attributed accounts from established facts" in [semantic authoring](references/semantic-authoring.md), and give a checked claim its unit `verdict`. When the user asks or the capture disposition allows, record the discussion's conclusions with `save_episode`, so a later session can answer from them.
@@ -52,13 +61,6 @@ What the media shows or says, cited by timestamp, page or frame, and what was ke
 
 ## Save rules
 Media stays in Sources or Evidence. Notes cite it instead of pasting whole transcripts.
-
-## Memory connectors
-Each result's `store` block names the Evermatter that answered. When the user names a different Evermatter, use the connector they named; if it is unavailable, say so plainly and write nothing elsewhere. When you confirm a save, name the vault shown in `user_summary`.
-If the user names no destination, try the default connector first, even if it is read-only. Only a `VAULT_READ_ONLY` refusal with `error.primary` can redirect the save.
-Check `read_instructions` on candidate connectors. Send the refused call once, only where `store.vault_id` matches `error.primary.vault_id` and `store.read_only` is absent or false. Never guess by name. If none matches, tell the user and write nothing elsewhere.
-Report every other failed write, a failure at the primary included. Never send its content through another memory connector.
-Without a choice or default, check each connector's `store`. If writable connectors show different `store.vault_id` values, ask which to use before writing.
 
 ## Mistakes to avoid
 Do not claim visual or audio content from a file name. Do not discard media after extracting text. Read an extracted text in full before concluding from it.

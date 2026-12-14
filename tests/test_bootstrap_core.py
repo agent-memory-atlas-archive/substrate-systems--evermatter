@@ -82,9 +82,11 @@ SECTION_BYTE_CEILINGS = {
     "adoption": 7_200,
     "envelope": 2_200,
     "epistemics": 5_800,
-    # Raised from 2,200 to 2,450 for the `store` block's `vault_id` and read-only fields
-    # (name-the-serving-vault): 2,208 bytes with no id; a store id adds 38 and a read-only vault about 50.
-    "diagnostics_reading": 2_450,
+    # Raised from 2,200 to 2,300 for the mode block's `preload_reranker` flag: an operator reads
+    # it to tell a deferred reranker load from a failed one. Raised again to 2,550 for the `store`
+    # block's `vault_id` and read-only fields (name-the-serving-vault): a store id adds 38 bytes and a
+    # read-only vault about 50.
+    "diagnostics_reading": 2_550,
 }
 
 #: `cloud` is the reduced surface an Evermatter Cloud cell serves: the product surface
@@ -131,6 +133,25 @@ def test_bootstrap_keeps_its_instructions_when_the_due_read_stops_on_a_busy_stor
     assert limited["workflow"] == complete["workflow"]
     assert "due_state" not in limited
     assert limited["budget"]["truncated"] == ["bootstrap.due_state"]
+
+
+@pytest.mark.parametrize("after_the_deadline", [False, True])
+def test_bootstrap_says_the_due_list_is_unavailable_when_its_read_fails(monkeypatch, after_the_deadline) -> None:
+    """A due list lost to a failed read looked exactly like a vault with nothing due."""
+    from evermatter import due_state
+
+    def broken(*_args, **_kwargs):
+        if after_the_deadline:
+            budget.deadline = 0.0
+        raise OSError("due-state store unreadable")
+
+    monkeypatch.setattr(due_state, "served", broken)
+    with request_budget.bound_to(50) as budget:
+        limited = _bootstrap(monkeypatch, "balanced", None)
+
+    assert "due_state" not in limited
+    assert limited["due_state_unavailable"] == "read_failed"
+    assert "bootstrap.due_state" not in limited.get("budget", {}).get("truncated", [])
 
 
 def _root() -> pathlib.Path:

@@ -114,6 +114,7 @@ from . import find as find_module
 from . import foreground_priority as foreground_priority_module
 from . import freshness as freshness_module
 from . import get_page as get_page_module
+from . import guarded_notes as guarded_notes_module
 from . import held_operation as held_operation_module
 from . import hook_cadence_carrier as hook_cadence_carrier_module
 from . import import_filing as import_filing_module
@@ -231,6 +232,7 @@ from .governance import policy as governance_policy_module
 from .governance import principal as principal_module
 from .governance import projection_runtime as projection_runtime_module
 from .governance import projection_timing as projection_timing_module
+from .governance import read_view as read_view_module
 from .governance import tool as governance_tool_module
 from .kbdir import (
     is_in_managed_root,
@@ -2780,6 +2782,7 @@ def _require_supported_projected_find_request(
     graph_enrich: bool,
     include_timings: bool,
     explain: bool,
+    temporal: bool = True,
 ) -> None:
     """Refuse v4 features that do not yet have a projected implementation."""
 
@@ -2815,6 +2818,7 @@ def _require_supported_projected_find_request(
         or pack
         or graph_enrich
         or explain
+        or not temporal
     ):
         raise projection_runtime_module.ProjectionRuntimeUnavailable(
             "governed projected retrieval is unavailable"
@@ -2914,6 +2918,7 @@ def op_find(
     include_timings: bool = False,
     explain: bool = False,
     purpose: str | None = None,
+    temporal: bool = True,
 ) -> list[RetrievalHit] | FindEnvelope:
     """Search / find / look up / query / retrieve / recall pages in the Evermatter vault: notes, sources, insights, failures, patterns, experiments, entities. Hybrid semantic + keyword search, read-only. Deterministic entity cues may add an abstention-aware `referents` envelope block without changing hits. Filters are AND'd; tag/project lists are OR'd within.
 
@@ -3080,6 +3085,8 @@ def op_find(
             deterministic (a purpose-conditioned allowance does not fire), not
             a wildcard. Never affects ranking, and never enters the recall
             cache key.
+        temporal: When True (default), a query that reads as temporal adds a
+            recency lane and boost; False ranks it as any other query.
 
     Returns:
         With pack off (default): a list of {path, type, scope, title, updated,
@@ -3162,6 +3169,7 @@ def op_find(
             graph_enrich=graph_enrich,
             include_timings=include_timings,
             explain=explain,
+            temporal=temporal,
         )
     auto_rerank = rerank is None and find_module.auto_rerank_allowed_by_policy()
     # Everything computed from pages before any is decided is content, not a
@@ -3332,6 +3340,7 @@ def op_find(
                 prefer_active=prefer_active,
                 prefer_used=prefer_used,
                 widen_outside_kb=widen_outside_kb,
+                temporal=temporal,
                 timings=timings,
                 degraded_out=degraded,
                 failed_out=failed,
@@ -3486,12 +3495,18 @@ def op_find(
             withheld_paths=release.withheld_paths,
         )
         if restricted:
+            # Under a read view the vector lane admits inside selection, so no withheld page holds a
+            # candidate position and a vector search keeps its cosine (design D12 of the read views).
+            kept = ("vector_score",) if (
+                mode == "vector" and principal_module.effective_principal().read_view is not None
+            ) else ()
             for hit in hit_dicts:
                 signals = hit.get("signals")
                 if not isinstance(signals, dict):
                     continue
                 for name in _PRE_ADMISSION_SIGNALS:
-                    signals.pop(name, None)
+                    if name not in kept:
+                        signals.pop(name, None)
                 if not signals:
                     hit.pop("signals", None)
         if projection_runtime is None:
@@ -7444,6 +7459,7 @@ def op_ask_memory(
     explain: bool = False,
     purpose: str | None = None,
     pending_write_refs: list[str] | None = None,
+    temporal: bool = True,
 ) -> _RecallOutput:
     """Search compiled knowledge and originals for an evidence gap.
 
@@ -7489,7 +7505,13 @@ def op_ask_memory(
         purpose: Declared purpose; governance may widen or narrow visibility.
         pending_write_refs: Up to five refs from your earlier saves. The reply lists only those still
             waiting; a ref it leaves out may be saved or failed, so read that ref to check.
+        temporal: Let a query that reads as temporal add recency ranking.
     """
+    if principal_module.effective_principal().read_view is not None and (continuation is not None or deep):
+        # A continuation token and a packed context do not bind a view yet.
+        raise read_view_module.unsupported(
+            "search_memory", reason="search_memory does not accept more or deep under a read view"
+        )
     if result_level == "passage":
         from . import passage_evidence
 
@@ -7535,6 +7557,7 @@ def op_ask_memory(
                 include_timings=include_timings,
                 explain=explain,
                 purpose=purpose,
+                temporal=temporal,
             )
         from . import read_next_action
 
@@ -17476,7 +17499,7 @@ def invocation_is_read_only(command: Command, kwargs: dict[str, Any]) -> bool:
         if isinstance(operation, dict):
             return operation.get("validate_only") is True
         return False
-    if command.name in {"remember", "replace_memory"}:
+    if command.name in {"remember", "replace_memory", "create_guarded_note", "supersede_guarded_note"}:
         # A validate-only remember builds and returns an immutable draft and
         # writes nothing (note() returns its preflight before any commit), so
         # it needs neither writer authority nor the mutation boundary. Any
@@ -18617,7 +18640,8 @@ _PRODUCT_SPEC: tuple[tuple, ...] = (
         _MCRC,
         ("search", "find"),
         {"public_title": "Search saved knowledge", "preferred_name": "search_memory", "surface": "primary", "actions": ("ask",), "first_run_safe": True,
-         "mcp_meta": {capabilities_module.SERVICE_CAPABILITIES_META_KEY: ("passage_results",)}},
+         # Its page search accepts a read view; `op_ask_memory` refuses its continuation and packed context under one.
+         "mcp_meta": {capabilities_module.SERVICE_CAPABILITIES_META_KEY: ("passage_results", read_view_module.FEATURE)}},
     ),
     (
         "activate_context",
@@ -18713,6 +18737,42 @@ _PRODUCT_SPEC: tuple[tuple, ...] = (
         _MCRC,
         ("replace",),
         {"public_title": "Supersede a knowledge note", "preferred_name": "supersede_note", "surface": "primary", "actions": ("update",), "first_run_safe": False},
+    ),
+    (
+        "read_guarded_note",
+        guarded_notes_module.op_read_guarded_note,
+        1, False, False, None, _MCRC, ("get",),
+        # A direct read by path, as read_memory is: a restricted caller's refusal waits for the same floor.
+        {"public_title": "Read a note for a guarded write", "surface": "service", "actions": (), "first_run_safe": True,
+         "restricted_refusal_floor": True,
+         "mcp_meta": {capabilities_module.SERVICE_CAPABILITIES_META_KEY: (guarded_notes_module.FEATURE, read_view_module.FEATURE)}},
+    ),
+    (
+        "create_guarded_note",
+        guarded_notes_module.op_create_guarded_note,
+        1, True, False, None, _MCRC, (),
+        {"public_title": "Create a note from a previewed draft", "surface": "service", "actions": ("save",), "first_run_safe": False,
+         "mcp_meta": {capabilities_module.SERVICE_CAPABILITIES_META_KEY: (guarded_notes_module.FEATURE, read_view_module.FEATURE)}, "leaf_reply": True,
+         "admit_before_replay": guarded_notes_module.admit_create_target,
+         "recover_reply": guarded_notes_module.recover_create_reply},
+    ),
+    (
+        "supersede_guarded_note",
+        guarded_notes_module.op_supersede_guarded_note,
+        1, True, False, None, _MCRC, (),
+        {"public_title": "Supersede the note version you read", "surface": "service", "actions": ("update",), "first_run_safe": False,
+         "mcp_meta": {capabilities_module.SERVICE_CAPABILITIES_META_KEY: (guarded_notes_module.FEATURE, read_view_module.FEATURE)}, "leaf_reply": True,
+         "admit_before_replay": guarded_notes_module.admit_supersede_target,
+         "recover_reply": guarded_notes_module.recover_supersede_reply},
+    ),
+    (
+        "set_guarded_note_status",
+        guarded_notes_module.op_set_guarded_note_status,
+        1, True, False, None, _MCRC, (),
+        {"public_title": "Set the status of the note version you read", "surface": "service", "actions": ("update",), "first_run_safe": False,
+         "mcp_meta": {capabilities_module.SERVICE_CAPABILITIES_META_KEY: (guarded_notes_module.FEATURE, read_view_module.FEATURE)}, "leaf_reply": True,
+         "admit_before_replay": guarded_notes_module.admit_status_change,
+         "recover_reply": guarded_notes_module.recover_status_reply},
     ),
     (
         "reserve_source_capture",
@@ -19220,6 +19280,11 @@ def _build_product_commands() -> tuple[Command, ...]:
             if writes and meta.get("executor", "cell") == "cell"
             else None
         )
+        # A service write whose reply is a closed contract returns exactly its leaf's fields: the compact
+        # projection would drop them, so the caller gets no detail level to choose.
+        fixed_reply = response_detail is not None and bool(meta.get("leaf_reply", False))
+        if fixed_reply:
+            response_detail = "legacy"
         if name == "edit_memory":
             edit_parameters = inspect.signature(leaf).parameters
             params = tuple(
@@ -19227,7 +19292,7 @@ def _build_product_commands() -> tuple[Command, ...]:
                 for param in params
                 if edit_parameters[param.name].kind is not inspect.Parameter.VAR_KEYWORD
             )
-        if response_detail is not None:
+        if response_detail is not None and not fixed_reply:
             response_detail_help = (
                 "Success detail: full (default), compact, or legacy."
                 if response_detail == "full"
@@ -19338,6 +19403,9 @@ def _build_product_commands() -> tuple[Command, ...]:
                 sets_any_frontmatter_field=bool(meta.get("sets_any_frontmatter_field", False)),
                 takes_upload=bool(meta.get("takes_upload", False)),
                 prepare_arguments=meta.get("prepare_arguments"),
+                admit_before_replay=meta.get("admit_before_replay"),
+                leaf_reply=fixed_reply,
+                recover_reply=meta.get("recover_reply"),
             )
         )
     return tuple(cmds)

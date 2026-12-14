@@ -11,7 +11,11 @@ finding for the owner, never a failed job.
     EVERMATTER_READ_ENGINE_DRILL_REPEATS  pairs, 5 by default
     EVERMATTER_READ_ENGINE_DRILL_SECONDS  the measured window of one arm, 90 by default
 
-The oracle engine replays a tape that one extra `python` run records first, on its own copy of the vault.
+The oracle engine replays a tape that one extra `python` run records first, on its own copy of the vault. A run is
+INVALID, and the verdict neither meets nor misses the bar, when that recording captured no index operation of
+activation or find, or when an oracle arm answered under 90% of those operations from the tape: the arms would then
+run the same code. A stage serves a request when its reply is neither refused nor degraded (D13), read from the
+reply's own fields; the report names each unserved reason and each arm's tape counts by stage.
 The embedding and CLIP lanes stay off on hosted runners (no model), so the index stages measured here are the
 lexical ones that activation, find and the carry run: the vector and CLIP seams are covered by the seam tests.
 """
@@ -68,6 +72,13 @@ BOUND = 0.7
 SERVED_FLOOR = 0.95
 MEMORY_CEILING = 1.1
 STAGES = ("activation/owner", "activation/restricted", "find", "save")
+#: The stages whose index operations the tape records and replays: a save acknowledges and reads no index.
+INDEXED_STAGES = ("activation/owner", "activation/restricted", "find")
+#: A run whose oracle arm answers less than this share of its index operations from the tape compares python with
+#: python for the rest, so the verdict refuses it.
+TAPE_HIT_FLOOR = 0.9
+#: How long an arm waits, with no load yet, for both activations to serve before its window opens.
+READY_SECONDS = 900.0
 #: The engine operations whose time and served share the report names.
 INDEX_OPERATIONS = (
     "admitted_frequencies", "admitted_rank", "carry_statistics", "select_chunks", "search", "best_chunks",
@@ -102,13 +113,54 @@ def served_share(arm, stage):
     return None if not row or not row["requests"] else row["served"] / row["requests"]
 
 
-def verdict(arms, first, second, *, repeats):
+def tape_totals(arm, stages=INDEXED_STAGES):
+    """Tape outcomes (`recorded`, `hit`, `miss`) summed over the given stages of one arm. An arm without a tape sums to zero."""
+    totals = defaultdict(int)
+    for stage, operations in ((arm or {}).get("tape", {}).get("by_stage", {})).items():
+        if stage in stages:
+            for outcomes in operations.values():
+                for outcome, number in outcomes.items():
+                    totals[outcome] += number
+    return totals
+
+
+def tape_problems(arms, record, *, repeats):
+    """Why a run cannot be judged: its tape never carried the load it is meant to bound. Empty for a valid run.
+
+    The oracle's gain bound is the python run against a run that replays python's own answers. If the recording
+    captured nothing, or an oracle arm answered under 90% of its index operations from the tape, the arms ran the
+    same code and their ratio says nothing, so the verdict is neither MET nor MISSED.
+    """
+    problems, figures = [], {"record_captured": None, "oracle": {}}
+    captured = tape_totals(record)["recorded"] if record else 0
+    figures["record_captured"] = captured
+    if captured == 0:
+        problems.append("the record arm captured no index operation of activation or find")
+    for repeat in range(repeats):
+        arm = arms.get((repeat, "oracle"))
+        if arm is None:
+            continue
+        totals = tape_totals(arm)
+        hit, miss = totals["hit"], totals["miss"]
+        figures["oracle"][str(repeat)] = {"hit": hit, "miss": miss}
+        if hit + miss == 0 or hit / (hit + miss) < TAPE_HIT_FLOOR:
+            problems.append(
+                f"oracle arm {repeat} answered {hit} of {hit + miss} index operations of activation and find from the "
+                f"tape (floor {TAPE_HIT_FLOOR:.0%})"
+            )
+    return problems, figures
+
+
+def verdict(arms, first, second, *, repeats, record=None):
     """The bar of D13 for two engines: the median of the pairs, each figure computed from the arms alone.
 
-    `arms` maps `(repeat, engine)` to the arm's report. A figure that cannot be computed is None and fails the
-    bar that needs it: an unknown is never a pass.
+    `arms` maps `(repeat, engine)` to the arm's report; `record` is the recording arm's report when `oracle` runs.
+    A figure that cannot be computed is None and fails the bar that needs it: an unknown is never a pass. A run
+    whose tape did not carry the load is INVALID, which the bar does not judge.
     """
     figures = {"engines": [first, second], "repeats": repeats, "pairs": []}
+    problems, figures["tape"] = tape_problems(arms, record, repeats=repeats) if "oracle" in (first, second) else ([], {})
+    figures["invalid"] = problems
     ratios, memory = [], []
     for repeat in range(repeats):
         a, b = arms.get((repeat, first)), arms.get((repeat, second))
@@ -160,22 +212,41 @@ def verdict(arms, first, second, *, repeats):
         "no_withheld_path_released": figures["leaked_withheld_paths"] == 0,
     }
     figures["checks"] = checks
-    figures["met"] = all(checks.values())
+    figures["state"] = "INVALID" if problems else "MET" if all(checks.values()) else "MISSED"
+    figures["met"] = figures["state"] == "MET"
     owner = figures["median_p95_ratio"]["activation/owner"]
-    figures["line"] = (
-        f"READ ENGINE DRILL {'MET' if figures['met'] else 'MISSED'} the bar: {second}/{first} activation p95 "
-        f"{'unknown' if owner is None else f'{owner:.2f}'}x (bound {BOUND}x), "
-        + ", ".join(f"{name}={'ok' if ok else 'MISS'}" for name, ok in checks.items())
+    tape = figures["tape"]
+    tape_line = "" if not tape else (
+        f"; tape: record captured {tape['record_captured']}, oracle hit/miss "
+        + (", ".join(f"{repeat}={n['hit']}/{n['miss']}" for repeat, n in tape["oracle"].items()) or "none")
     )
+    if problems:
+        figures["line"] = (
+            f"READ ENGINE DRILL INVALID, not judged: {'; '.join(problems)}{tape_line}"
+        )
+    else:
+        figures["line"] = (
+            f"READ ENGINE DRILL {figures['state']} the bar: {second}/{first} activation p95 "
+            f"{'unknown' if owner is None else f'{owner:.2f}'}x (bound {BOUND}x), "
+            + ", ".join(f"{name}={'ok' if ok else 'MISS'}" for name, ok in checks.items()) + tape_line
+        )
     return figures
 
 
-def arm_fixture(ms_by_stage, *, served=None, rss=100.0, leaked=0):
+def tape_fixture(**outcomes):
+    """An arm's tape: `outcomes` (`recorded`, `hit`, `miss`) counted on one operation of the activation stage."""
+    return {"by_stage": {"activation/owner": {"carry_statistics": outcomes}}}
+
+
+def arm_fixture(ms_by_stage, *, served=None, rss=100.0, leaked=0, tape=None):
     return {
         "stages": {stage: {"ms": list(values), "requests": len(values), "served": len(values) if served is None else served}
                    for stage, values in ms_by_stage.items()},
-        "peak_rss_mb": rss, "leaked_withheld_paths": leaked,
+        "peak_rss_mb": rss, "leaked_withheld_paths": leaked, "tape": tape if tape is not None else tape_fixture(hit=20),
     }
+
+
+RECORD = {"tape": tape_fixture(recorded=20)}
 
 
 def paired(first_ms, second_ms, **second):
@@ -188,26 +259,55 @@ def paired(first_ms, second_ms, **second):
 
 
 def test_the_bar_is_met_only_when_every_figure_is_known_and_inside_it():
-    met = verdict(paired([100] * 20, [60] * 20), "python", "oracle", repeats=3)
+    met = verdict(paired([100] * 20, [60] * 20), "python", "oracle", repeats=3, record=RECORD)
     assert met["met"], met["line"]
     assert "MET the bar" in met["line"]
-    assert not verdict(paired([100] * 20, [90] * 20), "python", "oracle", repeats=3)["met"]
+    assert not verdict(paired([100] * 20, [90] * 20), "python", "oracle", repeats=3, record=RECORD)["met"]
     # A degraded stage is not served, so degrading cannot meet the bar.
-    assert not verdict(paired([100] * 20, [10] * 20, served=1), "python", "oracle", repeats=3)["checks"]["served_share"]
-    assert not verdict(paired([100] * 20, [60] * 20, rss=130.0), "python", "oracle", repeats=3)["checks"]["memory"]
-    assert not verdict(paired([100] * 20, [60] * 20, leaked=1), "python", "oracle", repeats=3)["checks"]["no_withheld_path_released"]
+    assert not verdict(paired([100] * 20, [10] * 20, served=1), "python", "oracle", repeats=3, record=RECORD)["checks"]["served_share"]
+    assert not verdict(paired([100] * 20, [60] * 20, rss=130.0), "python", "oracle", repeats=3, record=RECORD)["checks"]["memory"]
+    assert not verdict(paired([100] * 20, [60] * 20, leaked=1), "python", "oracle", repeats=3, record=RECORD)["checks"]["no_withheld_path_released"]
     # A missing pair is unknown, and unknown fails.
     missing = paired([100] * 20, [60] * 20)
     del missing[(2, "oracle")]
-    assert not verdict(missing, "python", "oracle", repeats=3)["met"]
+    assert not verdict(missing, "python", "oracle", repeats=3, record=RECORD)["met"]
 
 
 def test_the_slowest_repeat_of_the_second_engine_must_beat_the_fastest_of_the_first():
     arms = paired([100] * 20, [60] * 20)
     arms[(1, "oracle")] = arm_fixture({stage: [200] * 20 for stage in STAGES})  # one slow repeat, the median holds
-    figures = verdict(arms, "python", "oracle", repeats=3)
+    figures = verdict(arms, "python", "oracle", repeats=3, record=RECORD)
     assert figures["median_p95_ratio"]["activation/owner"] == pytest.approx(0.6)
     assert not figures["checks"]["slowest_second_beats_fastest_first"]
+
+
+def test_a_stage_serves_only_a_reply_that_is_neither_refused_nor_degraded():
+    ready = {"abstained": False, "map": {"state": "ready"}, "turn_slice": {"state": "ready"}}
+    assert activation_outcome(ready) is None
+    assert activation_outcome({"abstained": True, "abstention": {"reason": "index_warming"}}) == "abstained:index_warming"
+    assert activation_outcome({**ready, "turn_slice": {"state": "skipped"}}) == "turn_slice:skipped"
+    assert activation_outcome({**ready, "request_budget": {"applied": True}}) == "budget_limited"
+    assert find_outcome(["hit"], [], [], []) is None
+    assert find_outcome([], [], [], []) == "empty"
+    assert find_outcome(["hit"], ["embeddings"], [], []) == "degraded:embeddings"
+
+
+def test_a_run_whose_tape_did_not_carry_the_load_is_invalid_and_never_judged():
+    fast = paired([100] * 20, [60] * 20)
+    # Nothing recorded: every later figure compares python with python, so even a fast ratio is not a verdict.
+    empty = verdict(fast, "python", "oracle", repeats=3, record={"tape": tape_fixture()})
+    assert empty["state"] == "INVALID" and not empty["met"]
+    assert empty["line"].startswith("READ ENGINE DRILL INVALID") and "captured no index operation" in empty["line"]
+    assert verdict(fast, "python", "oracle", repeats=3)["state"] == "INVALID"  # no recording arm at all
+    # An oracle arm that answered 80% from the tape is invalid, 90% is not, and an arm that asked nothing is invalid.
+    for tape, state in ((tape_fixture(hit=9, miss=1), "MET"), (tape_fixture(hit=8, miss=2), "INVALID"), (tape_fixture(), "INVALID")):
+        arms = paired([100] * 20, [60] * 20)
+        arms[(1, "oracle")] = arm_fixture({stage: [60] * 20 for stage in STAGES}, tape=tape)
+        figures = verdict(arms, "python", "oracle", repeats=3, record=RECORD)
+        assert figures["state"] == state, figures["line"]
+    # The counts are in the verdict line, and an engine pair without the oracle needs no tape.
+    assert "oracle hit/miss 0=20/0, 1=0/0, 2=20/0" in figures["line"] and "record captured 20" in figures["line"]
+    assert verdict(paired([100] * 20, [60] * 20), "python", "python", repeats=3)["state"] != "INVALID"
 
 
 # --------------------------------------------------------------------------------------------------------------- #
@@ -265,6 +365,35 @@ def response_paths(value):
     return found
 
 
+def activation_outcome(packet):
+    """None when the activation served, else the reason it did not, read from the reply's own fields.
+
+    A served activation (D13) is neither refused (`abstained`, named by `abstention.reason`) nor degraded: each lane
+    that the drill reads is `ready`, and the reply carries no `request_budget` block, which appears only when the
+    request budget skipped or truncated a stage.
+    """
+    if not isinstance(packet, dict):
+        return "no_packet"
+    if packet.get("abstained") is not False:
+        abstention = packet.get("abstention")
+        return "abstained:" + str(abstention.get("reason") if isinstance(abstention, dict) else None)
+    for lane in ("map", "turn_slice"):
+        state = (packet.get(lane) or {}).get("state")
+        if state != "ready":
+            return f"{lane}:{state}"
+    if "request_budget" in packet:
+        return "budget_limited"
+    return None
+
+
+def find_outcome(hits, degraded, failed, partial):
+    """None when the find served: it found pages, and no lane was skipped, failed or cut short (D13)."""
+    for name, lanes in (("degraded", degraded), ("failed", failed), ("partial", partial)):
+        if lanes:
+            return f"{name}:{','.join(sorted(map(str, lanes)))}"
+    return None if hits else "empty"
+
+
 def activation(root, restricted):
     """One activation turn through the dispatcher, as the owner or as the restricted external caller."""
     import contextlib
@@ -276,15 +405,46 @@ def activation(root, restricted):
     with library_scope(), request_scope(EXTERNAL) if restricted else contextlib.nullcontext():
         packet = writer_lease.invoke_command(command, root, turn=RECALL_TURN, max_chars=8000)
     # A lane that did not run is a stage that did not serve: the drill never counts an abstention as an answer.
-    served = not packet["abstained"] and all(packet[lane]["state"] == "ready" for lane in ("map", "turn_slice"))
-    return served, packet
+    return activation_outcome(packet), packet
 
 
 def keyword_find(root):
     from evermatter import find
 
-    hits = find.find(root, query="lantern lighthouse", mode="keyword", scope="kb-only", limit=15)
-    return bool(hits), hits
+    degraded, failed, partial = [], [], []
+    hits = find.find(
+        root, query="lantern lighthouse", mode="keyword", scope="kb-only", limit=15,
+        degraded_out=degraded, failed_out=failed, partial_coverage_out=partial,
+    )
+    return find_outcome(hits, degraded, failed, partial), hits
+
+
+def await_served_activations(root, seconds=READY_SECONDS):
+    """Retry each activation, with no load yet, until it serves, and report what it waited on.
+
+    A managed service builds its private-identity inventory and its activation index in the background. Until
+    they finish, every activation abstains with `index_warming` after a wait of about a second and reads no index,
+    so a window that opens before then measures no engine. The report says whether both callers served in time.
+    """
+    began = time.monotonic()
+    waited_on, attempts = {}, 0
+    ready = True
+    for restricted in (False, True):
+        caller = "restricted" if restricted else "owner"
+        while True:
+            attempts += 1
+            try:
+                outcome, _packet = activation(root, restricted)
+            except Exception as failure:  # noqa: BLE001 - a failing activation is a reason to wait, then to report
+                outcome = "error:" + type(failure).__name__
+            if outcome is None:
+                break
+            waited_on[caller] = outcome
+            if time.monotonic() - began > seconds:
+                ready = False
+                break
+            time.sleep(2.0)
+    return {"ready": ready, "seconds": time.monotonic() - began, "attempts": attempts, "waited_on": waited_on}
 
 
 class Timings:
@@ -293,10 +453,17 @@ class Timings:
     def __init__(self):
         self.lock = threading.Lock()
         self.values = defaultdict(list)
+        #: Tape outcomes (`recorded`, `hit`, `miss`) by stage and operation: what the replay answered, per request kind.
+        self.tape = defaultdict(lambda: defaultdict(lambda: defaultdict(int)))
 
     def add(self, name, milliseconds):
         with self.lock:
             self.values[name].append(milliseconds)
+
+    def count_tape(self, operation, outcome):
+        # One foreground thread serves each stage, so the calling thread's stage names whose request asked.
+        with self.lock:
+            self.tape[getattr(THREAD, "stage", "background")][operation][outcome] += 1
 
     def wrap(self, name, function):
         def timed(*args, **kwargs):
@@ -309,11 +476,24 @@ class Timings:
         return timed
 
 
+#: The stage that the current thread serves; a thread that serves none is background load.
+THREAD = threading.local()
+
+
 class TimedEngine:
     """The engine of a vault with each index operation timed. Everything else passes through."""
 
     def __init__(self, engine, timings):
         self._engine, self._timings = engine, timings
+        if hasattr(engine, "count") and not getattr(engine, "counted_by_drill", False):
+            # A taped engine counts each operation's outcome in its own `count`; the drill keeps the stage with it.
+            engine.counted_by_drill, counted = True, engine.count
+
+            def count(operation, outcome):
+                timings.count_tape(operation, outcome)
+                counted(operation, outcome)
+
+            engine.count = count
 
     def __getattr__(self, name):
         attribute = getattr(self._engine, name)
@@ -340,24 +520,28 @@ def run_arm(root, output, kind, seconds, pages):
     originals = {}
     stop = threading.Event()
     peak = {"mb": rss_mb() or 0.0}
-    stages = {name: {"ms": [], "cpu_ms": [], "requests": 0, "served": 0, "errors": 0} for name in STAGES}
+    stages = {name: {"ms": [], "cpu_ms": [], "requests": 0, "served": 0, "errors": 0, "unserved": {}} for name in STAGES}
     leaked, background = [0], {"uploads": 0, "upload_refusals": 0, "drain_passes": 0, "warm_passes": 0}
     guard = threading.Lock()
 
     def request(stage, function):
         started, cpu = time.perf_counter(), time.thread_time()
         try:
-            served, reply = function()
+            outcome, reply = function()
             error = False
-        except Exception:  # noqa: BLE001 - a failed request is a stage that did not serve; the report counts it
+        except Exception as failure:  # noqa: BLE001 - a failed request is a stage that did not serve; the report counts it
             LOG.exception("%s failed", stage)
-            served, reply, error = False, None, True
+            outcome, reply, error = "error:" + type(failure).__name__, None, True
+        served = outcome is None
         elapsed, cpu_ms = (time.perf_counter() - started) * 1000, (time.thread_time() - cpu) * 1000
         with guard:
             row = stages[stage]
             row["requests"] += 1
             row["served"] += bool(served)
             row["errors"] += error
+            if outcome is not None:
+                # Why a request did not serve, by the reply's own words: the next run names its cause from this.
+                row["unserved"][outcome] = row["unserved"].get(outcome, 0) + 1
             row["ms"].append(elapsed)
             row["cpu_ms"].append(cpu_ms)
             if reply is not None:
@@ -367,6 +551,7 @@ def run_arm(root, output, kind, seconds, pages):
         return served
 
     def foreground(stage, function):
+        THREAD.stage = stage
         while not stop.is_set():
             request(stage, function)
 
@@ -378,7 +563,7 @@ def run_arm(root, output, kind, seconds, pages):
             number = index[0]
         now = time.perf_counter()
         row = save(root, Save("remember", "remember", remember(f"Engine drill {kind} {number}")), number, now, now, 0)
-        return row["committed"] is True, None
+        return (None if row["committed"] is True else "not_committed"), None
 
     def upload(number):
         local = 0
@@ -448,9 +633,9 @@ def run_arm(root, output, kind, seconds, pages):
             warm_half(root, (kind,), "read-engine-drill")
             service_warm_up(root)
             # One pass of the mix before the window, so every engine reads warm caches and a recording run has
-            # seen each query. The warm-up's own requests are not in the figures.
-            for restricted in (False, True):
-                activation(root, restricted)
+            # seen each query. The warm-up's own requests are not in the figures. The window opens only once both
+            # activations serve; an arm that never gets there reports it, and the verdict refuses the run.
+            readiness_report = await_served_activations(root)
             keyword_find(root)
             resolved = read_engine.resolve(root).as_dict()
             admitted_build = ("_admitted_corpus_statistics", "_request_admitted_paths")
@@ -484,15 +669,17 @@ def run_arm(root, output, kind, seconds, pages):
                 setattr(lexstore.LexicalStore, name, original)
             projections.stop()
     requests = sum(row["requests"] for row in stages.values())
-    taped = [engine for engine in read_engine.report()["engines"] if engine["engine"] == "oracle"]
+    tape_by_stage = {stage: {op: dict(outcomes) for op, outcomes in ops.items()} for stage, ops in timings.tape.items()}
     operations = {
         name.removeprefix("index."): {"calls": len(values), "p50_ms": percentile(values, 50), "p95_ms": percentile(values, 95)}
         for name, values in timings.values.items() if name.startswith("index.")
     }
     report = {
         "kind": kind, "engine": resolved, "seconds": wall, "stages": stages,
+        "ready_before_window": readiness_report,
         "index_operations": operations,
-        "oracle": taped[0] if taped else None,
+        # Every taped engine of this process: the recorder reports as `python`, the replay as `oracle`.
+        "tape": {"engines": read_engine.report()["engines"], "by_stage": tape_by_stage},
         "admitted_set_build_ms": {
             name.removeprefix("admitted_build."): {"calls": len(values), "total_ms": sum(values), "p95_ms": percentile(values, 95)}
             for name, values in timings.values.items() if name.startswith("admitted_build.")
@@ -573,7 +760,7 @@ def test_read_engine_contention_drill(stored, tmp_path, monkeypatch, coordinator
     stored.rename(seed / "vault")
     state.rename(seed / "state")
     tape = tmp_path / "oracle.tape"
-    arms = {}
+    arms, recording = {}, None
 
     def arm(label, kind, env, seconds):
         arm_dir = tmp_path / label.replace("/", "-")
@@ -595,8 +782,10 @@ def test_read_engine_contention_drill(stored, tmp_path, monkeypatch, coordinator
     try:
         if "oracle" in ENGINES:
             # The recording is a warm run of the python engine, on a copy of its own and never measured.
-            arm("record", "record", {"EVERMATTER_READ_ENGINE": "python", "EVERMATTER_READ_ORACLE_RECORD": str(tape)}, min(SECONDS, 60))
-        for repeat in range(REPEATS):
+            recording = arm("record", "record", {"EVERMATTER_READ_ENGINE": "python", "EVERMATTER_READ_ORACLE_RECORD": str(tape)}, min(SECONDS, 60))
+        # A recording that captured nothing leaves the oracle nothing to replay: the measured arms would compare
+        # python with python, so they do not run, and the verdict reports the run INVALID with its reasons.
+        for repeat in range(REPEATS if "oracle" not in ENGINES or tape_totals(recording)["recorded"] else 0):
             # A/B on even repeats and B/A on odd ones, so a slow runner minute reaches both engines alike.
             for engine in (ENGINES if repeat % 2 == 0 else ENGINES[::-1]):
                 env = {"EVERMATTER_READ_ENGINE": engine}
@@ -606,7 +795,7 @@ def test_read_engine_contention_drill(stored, tmp_path, monkeypatch, coordinator
     finally:
         (seed / "vault").rename(stored)
         (seed / "state").rename(state)
-    report["verdict"] = verdict(arms, first, second, repeats=REPEATS)
+    report["verdict"] = verdict(arms, first, second, repeats=REPEATS, record=recording)
     report["state"] = "measured"
     report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(report["verdict"]["line"])  # noqa: T201 - the drill's verdict line, read in the job's log

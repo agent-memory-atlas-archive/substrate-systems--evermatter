@@ -9334,6 +9334,33 @@ def _read_unit_page(vault_root: Path, resolved_path: str, unit_ref: str, *, reso
     return page, released, unit
 
 
+#: The budget stage a page read names when the request's deadline stopped the lookup of its page.
+_READ_PAGE_LOOKUP_STAGE = "read_memory.page_lookup"
+
+
+def _resolve_read_page(vault_root: Path, value: str) -> str:
+    """The path of the page a read names, looked up within the request's deadline.
+
+    Under a request budget the lookup runs with a read checkpoint bound, so its checkpoints and lock
+    waits stop a delivery reserve before the call's deadline; the read then refuses with the retryable
+    `PageTitlesWarming`, as it does when the title index is not ready. Without a budget it resolves
+    exactly as `page_names.resolve_page` does.
+    """
+    budget = request_budget_module.current()
+    if budget is None:
+        return page_names_module.resolve_page(vault_root, value, serve_stale=True)
+    try:
+        with (
+            request_budget_module.leaving(request_budget_module.DELIVERY_RESERVE_SECONDS),
+            request_budget_module.checking(request_budget_module.nearest_checkpoint()),
+        ):
+            return page_names_module.resolve_page(vault_root, value, serve_stale=True)
+    except request_budget_module.ReadBudgetExhausted:
+        # A BaseException: uncaught, the MCP middleware re-raises it for a call that bound no checkpoint.
+        budget.note_truncated(_READ_PAGE_LOOKUP_STAGE)
+        raise page_names_module.PageTitlesWarming() from None
+
+
 def read_memory_stored(
     vault_root: Path,
     path: str,
@@ -9460,7 +9487,7 @@ def read_memory_stored(
             if alias is not None:
                 def resolve(_document):
                     return unit_anchors.hidden(unit_ref)
-            path = page_names_module.resolve_page(vault_root, path, serve_stale=True)
+            path = _resolve_read_page(vault_root, path)
             resolved_path = _resolve_memory_identifier(vault_root, path, serve_stale=True)
             selected = _read_unit_page(vault_root, resolved_path, unit_ref, resolve=resolve)
         page, released, unit = selected
@@ -9502,7 +9529,7 @@ def read_memory_stored(
                 continuation=history_continuation,
             )
         return out
-    path = page_names_module.resolve_page(vault_root, path, serve_stale=True)
+    path = _resolve_read_page(vault_root, path)
     from .vault_store import read as store_read
 
     with store_read.request_snapshot(vault_root) if expand_embeds else nullcontext():
@@ -9678,7 +9705,7 @@ def _cited_by_continuation(vault_root: Path, page: str, token: str, *, conflicti
         raise context_views_module.invalid_continuation()
     ref = page if memory_refs_module.parse_memory_ref(page) is not None else next(iter(
         ref for ref in memory_refs_module.ReferenceIndex(vault_root).refs_for_paths(list(
-            get_page_module.spellings(page_names_module.resolve_page(vault_root, page, serve_stale=True)))).values()
+            get_page_module.spellings(_resolve_read_page(vault_root, page)))).values()
         if ref), None)
     try:
         answer = (_page_citations().without_page(vault_root, token) if ref is None

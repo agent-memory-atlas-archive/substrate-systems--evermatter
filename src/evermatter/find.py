@@ -5254,6 +5254,9 @@ RETRIEVAL_WARMING_SITES = (
     # managed reader must not build it on the request thread. The lexical
     # corpus already declines under `catalog_outcome`.
     "reference_sidecar",
+    # A page named by title or short id under a request budget, before the title resolver is ready
+    # (`page_names.PageTitlesWarming`): the request may not build it from every page.
+    "page_names",
 )
 
 
@@ -5274,6 +5277,8 @@ class RetrievalIndexWarming(cli_ops.OpError):
     CODE = "RETRIEVAL_INDEX_WARMING"
     fixed_terminal = True
     MESSAGE = "the maintained semantic recall index is still warming; retry the exact recall shortly"
+    #: None keeps the code's remediation; a subclass that asks for another action sets its own.
+    REMEDIATION: str | None = None
 
     def __init__(
         self,
@@ -5321,7 +5326,7 @@ class RetrievalIndexWarming(cli_ops.OpError):
             "n/a" if waited_ms is None else waited_ms,
             request_id or "unbound",
         )
-        super().__init__(self.CODE, self.MESSAGE, details=details)
+        super().__init__(self.CODE, self.MESSAGE, details=details, remediation=self.REMEDIATION)
 
 
 #: How long a caller waits before it asks again. The retry meets the same cold read, which the cut read
@@ -9582,18 +9587,22 @@ def _schedule_recall_resolver_rebuild(root: Path) -> None:
     )
 
 
-def _schedule_query_resolver_rebuild(root: Path, *, require_checkpoint: bool = False) -> None:
+def _schedule_query_resolver_rebuild(
+    root: Path, *, require_checkpoint: bool = False, optional: bool = True
+) -> None:
     """Start at most one background broad-resolver build per vault.
 
     The owner that restores the resolver a server's context pack borrowed and
     found missing (`borrow_query_resolver`). Nothing else rebuilds a broad
     resolver that was evicted or never primed, and the pack must not build it.
+    A caller that waits for the build passes `optional=False` (`await_query_resolver_build`).
     """
     _schedule_resolver_warm(
         root,
         _QUERY_RESOLVER_REBUILDS,
         lambda root: _get_query_resolver(root, require_checkpoint=require_checkpoint),
         "exomem-query-resolver-warm",
+        optional=optional,
     )
 
 
@@ -9836,6 +9845,27 @@ def borrow_query_resolver(
     if schedule_rebuild:
         _schedule_query_resolver_rebuild(root)
     return None
+
+
+def await_query_resolver_build(vault_root: Path, seconds: float) -> bool:
+    """Start the one background build of the broad resolver unless it runs, and wait up to `seconds` for it.
+
+    For a request that needs the resolver and may not build it on its own thread (`page_names`). The build is
+    required, not warming, so it runs where `EVERMATTER_DISABLE_RESOLVER_WARM` turns the optional warm threads
+    off. Returns whether no build of this vault's resolver still runs; the caller then borrows what it published.
+    """
+    root = Path(vault_root)
+    _schedule_query_resolver_rebuild(root, optional=False)
+    deadline = time.monotonic() + max(0.0, float(seconds))
+    # The build runs as a bulk pass, which would otherwise park for this foreground thread while it waits.
+    with foreground_priority.awaiting_bulk():
+        while True:
+            with _RECALL_REBUILD_LOCK:
+                if root not in _QUERY_RESOLVER_REBUILDS:
+                    return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.01)
 
 
 def writer_resolver_is_resident(vault_root: Path) -> bool:

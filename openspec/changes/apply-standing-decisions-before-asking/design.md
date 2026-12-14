@@ -2,7 +2,7 @@
 
 Claude Code calls `AskUserQuestion` when an agent wants the person to pick an option. A `PreToolUse` hook can match that tool. A real-client test showed the following: a hook that denies the call with a decision as its `permissionDecisionReason` stops the question before the person sees it. The model reads the reason in the same turn and applies the decision, even when the prompt told it to ask. The hooks reference adds `PreToolUse` `additionalContext` "alongside the tool result", so it arrives after the question; only a deny arrives before it.
 
-The recall-accuracy change adds the category trait `standing` to `decision`, `constraint` and `correction`, and ranks leads that carry a standing unit above incidental leads on the subject. That change defines the field this change reads. The two owners agreed the following shape. Each served lead in `turn_slice`, and each `task_context` item, gains `standing`: a list of `{text, date, ref, replaced}`, newest first, absent when none. `replaced` is `{text, date, ref}`, or `null`, or `"unchecked"` where cross-page supersession was not checked. This change depends on that change and is built after it merges. The recall-accuracy change also advertises the marker in the activation packet, so the hook knows whether the service it talks to serves it.
+The recall-accuracy change adds the category trait `standing` to `decision`, `constraint` and `correction`, and ranks leads that carry a standing unit above incidental leads on the subject. That change defines the field this change reads. The two owners agreed the following shape. Each served lead in `turn_slice`, and each `task_context` item, gains `standing`: a list of `{text, date, ref, replaced}`, newest first, absent when none. `replaced` is `{text, date, ref}`, or `null`, or `"unchecked"` where cross-page supersession was not checked. This change depends on that change and is built after it merges. The check also needs the activation packet to advertise the marker, so the hook knows whether the service serves it. That advertisement is requested of the recall-accuracy change and not yet confirmed; if that change does not add it, this change adds it to the activation packet. The hook keeps the advertised state for the session and changes it only when a later packet states it, so a packet answered as `unchanged` leaves it as it was.
 
 Sources read for this design, from the primary-source roster's pick-by-problem rows "Context is wrong, bloated, stale, or missing" and "programmatic control of agent CLIs: answer approvals and questions":
 
@@ -41,7 +41,7 @@ Both cases are measured on real models before release (task 3.3).
 
 ### 2. Fire only on standing units on the served leads
 
-The check fires only when a served lead carries a standing unit. Recall-accuracy ranks the leads for the question's subject, so the check does not fire on every decision that the vault holds on a reached page. Recorded positions do not trigger it: a position is weighed, not applied.
+The check fires only when a served `turn_slice` lead or `task_context` item carries a standing unit. A unit whose `replaced` is `"unchecked"` is named in the reason as one whose supersession was not checked, so the agent does not read it as certainly current. Recall-accuracy ranks the leads for the question's subject, so the check does not fire on every decision that the vault holds on a reached page. Recorded positions do not trigger it: a position is weighed, not applied.
 
 ### 3. At most one deny per user prompt
 
@@ -71,8 +71,8 @@ These start once that change has merged.
 ## Risks / Trade-offs
 
 - **Dependence.** The check is built after the recall-accuracy change merges, and it waits for nothing against a service that does not advertise the marker.
-- **Wrong fires.** The check fires when any served lead carries any standing unit, relevant to the question or not, and many compiled notes hold decision or constraint units. The real-model run measures it on a fixture that holds a dozen standing units on the subject: a wrong fire is a run of the open-question case in which the agent does not ask. More than one wrong fire in five runs fails the change. After release, the transcript reader counts denies and the share in which the agent asked again, and the same line holds. A wrong fire costs more than a model turn: the agent may act on the wrong decision before its note tells the person, so the person may have to undo that action.
-- **Latency.** Every question waits up to 6 s. Questions are rare beside prompts.
+- **Wrong fires.** The check fires when any served lead carries any standing unit, relevant to the question or not, and many compiled notes hold decision or constraint units. The real-model run measures it on a fixture that holds a dozen standing units on the subject: a wrong fire is a run of the open-question case in which the agent does not ask. More than one wrong fire in ten runs fails the change. After release, the transcript reader counts denies and the share in which the agent asked again; when more than one deny in ten is a wrong fire, the next release stops registering the entry. A wrong fire costs more than a model turn: the agent may act on the wrong decision before its note tells the person, so the person may have to undo that action.
+- **Latency.** Every question waits up to 7 s. Questions are rare beside prompts.
 
 ## Proof plan
 

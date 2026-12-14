@@ -14,7 +14,7 @@ The service SHALL read its connected providers from the shipped pack `connected-
 
 ### Requirement: A row declares its role's shape
 
-A source row SHALL name its cursor field and unit, cursor parameter, page size, overlap, request interval, page cap, collection template and import mapping. A destination row SHALL name its request fields, item limit, request interval and the answer fields that hold the link and its expiry. Code SHALL branch on the closed attributes `role`, `credential`, cursor unit and deployment state, and never on a provider's key.
+A source row SHALL name its cursor field and unit, cursor parameter, page size, overlap, request interval, page cap, collection template and import mapping. A destination row SHALL name its request fields, item limit and the answer fields that hold the link and its expiry. Code SHALL branch on the closed attributes `role`, `credential`, cursor unit and deployment state, and never on a provider's key.
 
 #### Scenario: A source row without a cursor
 - **WHEN** a source row omits its cursor field
@@ -49,12 +49,12 @@ The pack loader SHALL refuse a source row with `credential: none` that is `on` i
 - **THEN** the service creates the collection from the row's template, saves the import with its connection, and imports the fetched listens
 
 #### Scenario: An existing collection is adopted
-- **WHEN** a collection with the template's title and every mapped field already exists
+- **WHEN** a collection with the template's title, natural key and mapped field types already exists
 - **THEN** the service adds the saved import to that collection and imports into it, without a new collection
 
 ### Requirement: Connecting follows the capture setting
 
-A new collection and a manifest revision SHALL follow the vault's capture setting, as `record_memory` create and revise do. When the setting refuses, the call SHALL answer with the drafted call and write no row. A collection that lacks a mapped field SHALL refuse with the fields it lacks.
+A new collection and a manifest revision SHALL follow the vault's capture setting, as `record_memory` create and revise do. When the setting refuses, the call SHALL answer with the drafted call and write no row. A collection that lacks a mapped field SHALL refuse with the fields it lacks. A collection whose natural key or mapped field types differ from the template's SHALL refuse with `CONNECTED_SOURCE_FIELDS_MISMATCH`.
 
 #### Scenario: The capture setting refuses a new collection
 - **WHEN** the capture setting refuses automatic creation
@@ -98,7 +98,7 @@ A refresh SHALL stop at a page shorter than the page size, at the row's page cap
 
 ### Requirement: A refresh keeps the provider's answer
 
-When at least one fetched item is not stored yet, a refresh SHALL preserve the raw page answers, byte for byte, inside one JSON document `{"pages": [...]}`, as one Evidence file whose name is unique to the provider, the account and the UTC time. It SHALL then start one import of that file through the saved import, with invalid rows skipped and counted.
+When at least one fetched item is not stored yet, a refresh SHALL keep the fetched items, each once and oldest first, as one JSON document `{"items": [...]}` in one Evidence file named from the account, the newest item's time and a digest of the document. It SHALL then start one import of that file through the saved import, with invalid rows skipped and counted.
 
 #### Scenario: The answer is kept
 - **WHEN** a refresh imports new listens
@@ -116,6 +116,22 @@ When every fetched item is already stored, the refresh SHALL preserve nothing, i
 - **WHEN** the refresh's own import has not finished within the wait
 - **THEN** the reply is `importing` and carries the continuation that reads the import's progress
 
+### Requirement: A refresh sent again repeats its steps
+
+Each write of a refresh SHALL be keyed by the provider, the account and the kept document, so a refresh that fetches the same items repeats the same writes. When the import that such a refresh finds has stopped, the refresh SHALL start it again under a key of its own.
+
+#### Scenario: The import was lost
+- **WHEN** a refresh kept its file but its import start failed, and the agent refreshes again before any new listen
+- **THEN** the second refresh keeps no second file and imports the items
+
+### Requirement: A stopped import loses no item
+
+An import commits a prefix of its file, and the kept items run oldest first. So after an import stops part-way, every fetched item older than the newest stored item SHALL be stored, and the next refresh SHALL fetch the rest.
+
+#### Scenario: An import stops part-way
+- **WHEN** an import fails after its first batch
+- **THEN** the reply is `import_failed` with `more_available`, and the next refresh fetches every item the import missed
+
 ### Requirement: A refresh reaches only the provider's documented address
 
 The service SHALL build each request from the row's URL template, with the account percent-encoded with no safe characters. It SHALL refuse a built URL whose host or path prefix differs from the template's. It SHALL follow no redirect, send the Evermatter `User-Agent`, and read at most a fixed number of bytes per answer. It SHALL NOT read `robots.txt`, because the row is the policy for a documented API.
@@ -125,12 +141,12 @@ The service SHALL build each request from the row's URL template, with the accou
 - **THEN** the request names exactly one encoded path segment, and the provider sees no extra parameter
 
 #### Scenario: A redirect
-- **WHEN** the provider answers with a redirect
-- **THEN** the refresh stops with `CONNECTED_SOURCE_UNREADABLE` and follows nothing
+- **WHEN** the provider answers the first request with a redirect
+- **THEN** the refresh refuses with `CONNECTED_SOURCE_UNREADABLE` and follows nothing
 
 ### Requirement: Every outcome leads with a sentence the agent can repeat
 
-A reply of `refresh_source` or `deliver_list` SHALL lead with an `outcome` and one plain sentence for the person. Error codes, provider status, request counts and import job details SHALL sit in a `diagnostics` part. A refusal SHALL name what to change. The outcomes of `refresh_source` SHALL be `refreshed`, `importing`, `up_to_date` and the refusals.
+A reply of `refresh_source` or `deliver_list` SHALL lead with an `outcome` and one plain sentence for the person. Error codes, provider status, request counts and import job details SHALL sit in a `diagnostics` part. A refusal SHALL name what to change. The outcomes of `refresh_source` SHALL be `refreshed` (naming how many items were saved), `importing`, `up_to_date`, `retry_later`, `import_failed` and the refusals. `more_available` SHALL be true whenever paging stopped before the newest items.
 
 #### Scenario: A mistyped account
 - **WHEN** an agent connects an account that the provider does not know
@@ -138,11 +154,15 @@ A reply of `refresh_source` or `deliver_list` SHALL lead with an `outcome` and o
 
 ### Requirement: A rate limit keeps what was fetched
 
-A 429 SHALL stop paging. The reply SHALL keep the pages already fetched, start their import, and say how many seconds to wait before the next call.
+A 429 SHALL stop paging and the reply SHALL say how many seconds to wait. After at least one page, the refresh SHALL import what it fetched and set `more_available`. Before any page, the reply SHALL be `retry_later` and nothing SHALL be written.
 
 #### Scenario: The provider limits the rate
 - **WHEN** the provider answers 429 after two pages
-- **THEN** the reply imports the two pages and says how many seconds to wait
+- **THEN** the reply imports the two pages, sets `more_available` and says how many seconds to wait
+
+#### Scenario: The provider limits the rate at once
+- **WHEN** the provider answers 429 to the first request
+- **THEN** the reply is `retry_later` with the wait, and nothing is written
 
 ### Requirement: A refresh respects the collection's row ceiling
 
@@ -186,7 +206,7 @@ An import time basis SHALL accept `unix: seconds` or `unix: milliseconds` with a
 
 ### Requirement: The actions say what they never do
 
-The contract that the service publishes SHALL state that a refresh never removes a stored row when the provider deletes an item, that a refresh rewrites the mapped fields of rows inside the overlap window, and that `deliver_list` never learns which tracks the destination matched.
+The contract that the service publishes SHALL state that a refresh never removes a stored row when the provider deletes an item, that a refresh rewrites the mapped fields of rows inside the overlap window, that a refresh never fetches an item that reaches the provider more than the overlap after its own time, nor history older than the newest page on a first refresh, and that `deliver_list` never learns which tracks the destination matched.
 
 #### Scenario: A listen deleted at the provider
 - **WHEN** a person deletes a listen at the provider after it was imported

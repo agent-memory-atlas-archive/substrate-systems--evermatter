@@ -17,6 +17,7 @@ import hashlib
 import json
 import re
 import time
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,6 +35,9 @@ from . import client_artifacts as artifacts
 from .cli_ops import OpError
 
 REFRESHED, IMPORTING, UP_TO_DATE = "refreshed", "importing", "up_to_date"
+RETRY_LATER, IMPORT_FAILED = "retry_later", "import_failed"
+#: Why paging stopped before the newest items, so a later call has more to fetch.
+_STOPPED_SHORT = frozenset({"cap", "time", "rate_limited", "unreadable"})  # nosemgrep: ep-word-set -- _fetch's own stop reasons
 #: Where the kept answers live: Evidence/<scope>/<provider>/.
 EVIDENCE_SCOPE = "connected-sources"
 #: The longest a refresh spends on the network, whatever the call's own budget allows.
@@ -360,11 +364,16 @@ def _saved_import(row: connected_sources.Provider, account: str) -> dict[str, An
 
 
 def _create(vault_root: Path, row: connected_sources.Provider, account: str, key: str) -> _Connected:
+    from . import envelope
+
+    # The capture setting decides a create, so it is part of the key: a refusal kept under the key replays only
+    # while the setting that refused it holds. The id derives from the key, so a resend sends the same manifest.
+    key = f"{key}:create:{envelope.active().get('proactive_capture')}"
     schema = json.loads(json.dumps(row.item_schema))
     natural_key = schema["natural_key"]
     fields = {name: {k: v for k, v in spec.items() if k != "required"} for name, spec in schema["fields"].items()}
     front = automatic_collection._minimal_front(  # noqa: SLF001 - the one shape an automatic create may declare
-        row.collection_title, automatic_collection.memory_refs.new_id(),
+        row.collection_title, str(uuid.uuid5(uuid.NAMESPACE_URL, key)),
         automatic_collection.create_storage(vault_root), natural_key, fields,
         imports={row.key: _saved_import(row, account)})
     for name, spec in schema["fields"].items():
@@ -374,7 +383,7 @@ def _create(vault_root: Path, row: connected_sources.Provider, account: str, key
     text = automatic_collection.manifest_text(front)
     why = f"Connect {row.label} so new items can be refreshed into this collection"
     try:
-        created = _invoke("record_memory", vault_root, f"{key}:create", action="create", manifest_path=path,
+        created = _invoke("record_memory", vault_root, key, action="create", manifest_path=path,
                           manifest_text=text, why=why, automatic=True)
     except OpError as refusal:
         if refusal.code != "AUTOMATIC_CREATION_REFUSED":
@@ -402,14 +411,29 @@ def _adopt(vault_root: Path, row: connected_sources.Provider, account: str, entr
     if missing := sorted(name for name in targets if name not in declared):
         raise _refuse("CONNECTED_SOURCE_FIELDS_MISSING",
                       f"The {entry.get('title')} collection lacks fields that {row.label} fills.",
-                      "Add these fields to the collection with a revise, or name another collection.",
+                      "Add these fields to the collection with a revise, then refresh again.",
                       missing=missing, collection=entry["collection_id"])
+    template = row.item_schema
+    # The natural key must name one item as the template's does, or the overlap's refetch would merge distinct items.
+    wrong = sorted(name for name in targets if isinstance(declared.get(name), Mapping)
+                   and name in template["fields"]
+                   and declared[name].get("type") != template["fields"][name].get("type"))
+    natural = list((front.get("item_schema") or {}).get("natural_key") or ())
+    if natural != list(template["natural_key"]) or wrong:
+        raise _refuse("CONNECTED_SOURCE_FIELDS_MISMATCH",
+                      f"The {entry.get('title')} collection does not identify {row.label} items as the template does.",
+                      "Revise the collection so its natural key and these field types match the template, then "
+                      "refresh again.", natural_key=list(template["natural_key"]), declared_natural_key=natural,
+                      types={name: template["fields"][name].get("type") for name in wrong},
+                      collection=entry["collection_id"])
     revised = automatic_collection.with_saved_import(text, row.key, _saved_import(row, account))
     guards = _served(vault_root, lambda: record_memory(vault_root, "inspect", collection=entry["collection_id"]))[
         "lifecycle_guards"]
     why = f"Connect {row.label} so new items can be refreshed into this collection"
     try:
-        _invoke("record_memory", vault_root, f"{key}:connect", action="revise", collection=entry["collection_id"],
+        # The guards are arguments, so the key covers them: a revise after the manifest changed is a new step.
+        _invoke("record_memory", vault_root, f"{key}:connect:{guards.get('expected_manifest_hash', '')[:16]}",
+                action="revise", collection=entry["collection_id"],
                 manifest_text=revised, why=why, **guards)
     except OpError as refusal:
         raise OpError(refusal.code, refusal.message, refusal.remediation, details={
@@ -419,16 +443,32 @@ def _adopt(vault_root: Path, row: connected_sources.Provider, account: str, entr
     return _Connected(entry["collection_id"], entry["manifest_path"], account)
 
 
-def _preserve(vault_root: Path, row: connected_sources.Provider, account: str, pages: list[bytes],
+def _document(row: connected_sources.Provider, items: Sequence[Mapping[str, Any]]) -> bytes:
+    """The fetched items, oldest first, each once: the file that a refresh keeps and imports.
+
+    An import commits a prefix of its file. Oldest first, a stopped import leaves every fetched item older than the
+    newest stored one stored, so the next refresh's cursor passes no item it missed. Pages arrive newest first.
+    """
+    seen, ordered = set(), []
+    for item in sorted(items, key=lambda item: _at(item, row.cursor.item) or 0):
+        text = json.dumps(item, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        if text not in seen:  # a refetched tie across a page boundary
+            seen.add(text)
+            ordered.append(text)
+    return ('{"items":[' + ",".join(ordered) + "]}").encode("utf-8")
+
+
+def _preserve(vault_root: Path, row: connected_sources.Provider, account: str, document: bytes, newest: Any,
               key: str) -> str:
-    joined = b'{"pages":[' + b",".join(pages) + b"]}"
-    stamp = dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H%M%SZ")
+    # Every part of the name comes from the content, so a resend of the same fetch sends the same arguments.
+    stamp = (dt.datetime.fromtimestamp(newest / row.cursor.per_second, dt.UTC).strftime("%Y-%m-%dT%H%M%SZ")
+             if isinstance(newest, (int, float)) else "undated")
     slug = _SLUG.sub("-", account.lower()).strip("-")[:40] or "account"
-    digest = hashlib.sha256(joined).hexdigest()[:8]
     kept = _invoke(
         "preserve_evidence", vault_root, f"{key}:preserve", scope=EVIDENCE_SCOPE, category=row.key,
-        filename=f"{stamp}-{slug}-{digest}.json", content=joined.decode("utf-8"),
-        description=f"{row.label} answers for the account {account}, as received, kept by a refresh.")
+        filename=f"{stamp}-{slug}-{hashlib.sha256(document).hexdigest()[:8]}.json",
+        content=document.decode("utf-8"),
+        description=f"{row.label} items for the account {account}, oldest first, as a refresh fetched them.")
     return kept["path"]
 
 
@@ -439,6 +479,17 @@ _PUBLISHING = frozenset({"COLLECTION_NOT_FOUND", "COLLECTION_STORE_BUSY", "IMPOR
 
 def _start(vault_root: Path, connected: _Connected, row: connected_sources.Provider, source_ref: str,
            key: str) -> Mapping[str, Any]:
+    job = _start_once(vault_root, connected, row, source_ref, f"{key}:import")
+    for _ in range(2):
+        if job.get("state") in (None, "running", "complete"):
+            return job
+        # A resend replays an earlier job under the same key; one that stopped is started again under a key of its own.
+        job = _start_once(vault_root, connected, row, source_ref, f"{key}:import:after:{job.get('continuation')}")
+    return job
+
+
+def _start_once(vault_root: Path, connected: _Connected, row: connected_sources.Provider, source_ref: str,
+                key: str) -> Mapping[str, Any]:
     deadline = time.monotonic() + SERVED_WAIT_SECONDS
     for attempt in range(1_000):
         try:
@@ -521,16 +572,23 @@ def _refresh(vault_root: Path, row: connected_sources.Provider, connection: Mapp
     new = keys
     if target is not None and lower is not None and paths is not None and None not in keys:
         new = _unstored(vault_root, target["collection_id"], row, paths, keys)
-    key = f"source-refresh:{row.key}:{hashlib.sha256(b''.join(fetched.pages) + account.encode()).hexdigest()[:32]}"
+    diagnostics: dict[str, Any] = {"provider": row.key, "requests": fetched.requests, "pages": len(fetched.pages),
+                                   "items": len(fetched.items), "stopped": fetched.stopped}
+    if not fetched.items and fetched.stopped == "rate_limited":
+        # Nothing was fetched, so nothing is known about what is new.
+        return {"outcome": RETRY_LATER, "message": f"{row.label} asked to wait {fetched.wait_seconds} seconds; "
+                "nothing was fetched or saved.", "account": account, "more_available": True,
+                "retry_after_seconds": fetched.wait_seconds, "diagnostics": diagnostics}
+    document = _document(row, fetched.items)
+    key = f"source-refresh:{row.key}:{hashlib.sha256(document + account.encode()).hexdigest()[:32]}"
     if connected is None:
         connected = (_adopt(vault_root, row, account, target, key) if target is not None
                      else _create(vault_root, row, account, key))
-    diagnostics: dict[str, Any] = {"provider": row.key, "requests": fetched.requests, "pages": len(fetched.pages),
-                                   "items": len(fetched.items), "stopped": fetched.stopped,
-                                   "collection": connected.collection_id}
+    diagnostics["collection"] = connected.collection_id
     if not new or not fetched.items:
-        return _reply(UP_TO_DATE, f"{row.label} has nothing new since the last refresh.", connected, fetched,
-                      diagnostics)
+        sentence = (f"Nothing new from {row.label} since the last refresh." if fetched.stopped not in _STOPPED_SHORT
+                    else f"Nothing new in the part of {row.label} fetched so far.")
+        return _reply(UP_TO_DATE, sentence, connected, fetched, diagnostics)
     from .collection_store import writer
 
     room = writer.ITEMS_MODE_MAX_ROWS - (_count(vault_root, connected.collection_id) if target is not None else 0)
@@ -538,35 +596,44 @@ def _refresh(vault_root: Path, row: connected_sources.Provider, connection: Mapp
         raise _refuse("COLLECTION_ITEM_LIMIT", "The collection has no room for the new items, so nothing was saved.",
                       "Keep older items in another collection, or ask for help to summarise them, then refresh again.",
                       room=room, new=len(new), collection=connected.collection_id)
-    source_ref = _preserve(vault_root, row, account, fetched.pages, key)
+    newest = max((value for item in fetched.items if isinstance(value := _at(item, row.cursor.item), (int, float))),
+                 default=None)
+    source_ref = _preserve(vault_root, row, account, document, newest, key)
     job = _start(vault_root, connected, row, source_ref, key)
     status = _settled(vault_root, connected, job)
-    diagnostics["import"] = {name: status.get(name) for name in ("state", "continuation", "counts", "reason")
+    rows = status.get("rows") if isinstance(status.get("rows"), Mapping) else {}
+    diagnostics["import"] = {name: status.get(name) for name in ("state", "continuation", "reason", "rows")
                              if status.get(name) is not None}
     diagnostics["evidence"] = source_ref
-    if status.get("state") == "complete":
-        counts = status.get("counts") or {}
-        added = counts.get("inserted")
+    state = status.get("state")
+    if state == "complete":
+        added = rows.get("inserted")
         sentence = (f"Saved {added} new {row.label} items." if isinstance(added, int)
                     else f"Saved the new {row.label} items.")
         return _reply(REFRESHED, sentence, connected, fetched, diagnostics)
-    return _reply(IMPORTING, f"Saving the new {row.label} items; ask again in a minute to see them.", connected,
-                  fetched, diagnostics, continuation=job.get("continuation"))
+    if state == "running":
+        return _reply(IMPORTING, f"Still saving the new {row.label} items; refresh again in a minute to finish.",
+                      connected, fetched, diagnostics, continuation=job.get("continuation"))
+    return _reply(IMPORT_FAILED, f"Saving the new {row.label} items stopped ({status.get('reason') or state}); "
+                  "what was saved stays, and refreshing again retries the rest.", connected, fetched, diagnostics,
+                  continuation=job.get("continuation"), more=True)
 
 
 def _reply(outcome: str, sentence: str, connected: _Connected, fetched: _Fetched, diagnostics: dict[str, Any],
-           continuation: str | None = None) -> dict[str, Any]:
-    more = fetched.stopped in {"cap", "time"}
-    if more:
-        sentence += " More are waiting: refresh again to fetch them."
+           continuation: str | None = None, more: bool = False) -> dict[str, Any]:
+    more = more or fetched.stopped in _STOPPED_SHORT
     if fetched.stopped == "rate_limited":
-        sentence += f" The provider asked to wait {fetched.wait_seconds} seconds before the next refresh."
+        sentence += f" The provider asked to wait {fetched.wait_seconds} seconds before the rest."
+    elif fetched.stopped == "unreadable":
+        sentence += " The provider stopped answering part-way; refresh again later for the rest."
+    elif fetched.stopped in {"cap", "time"}:
+        sentence += " More are waiting: refresh again to fetch them."
     if fetched.stopped == "stuck":
         diagnostics["code"] = "CONNECTED_SOURCE_PAGE_STUCK"
         diagnostics["stuck_at"] = fetched.stuck_at
-        sentence += " Some items share one time and could not all be fetched."
+        sentence += " More items share one time than one page holds, so later items cannot be fetched."
     if fetched.stopped == "history":
-        sentence += " Older history comes from the provider's export file, if the person wants it."
+        sentence += " Only the newest page was fetched; earlier history is not fetched by a refresh."
     return {
         "outcome": outcome, "message": sentence, "collection": connected.manifest_path,
         "account": connected.account, "more_available": more,
@@ -582,15 +649,21 @@ def contract() -> dict[str, Any]:
         **connected_sources.contract("source"),
         "connection": "{provider, account?}. Send account once, on the first refresh; later calls leave it out.",
         "outcomes": {
-            REFRESHED: "the new items are saved; import names the job's counts",
-            IMPORTING: "the import is still running; poll records.import mode status with import.continuation",
-            UP_TO_DATE: "nothing new; nothing was written",
+            REFRESHED: "the new items are saved; the message says how many",
+            IMPORTING: "still saving; refresh again in a minute, or poll records.import status with "
+                       "import.continuation",
+            UP_TO_DATE: "nothing new in what was fetched; nothing was written",
+            RETRY_LATER: "the provider asked to wait retry_after_seconds; nothing was fetched or saved",
+            IMPORT_FAILED: "saving stopped part-way; what was saved stays, and refreshing again retries the rest",
         },
         "more_available": "true when the call stopped before the newest items: refresh again",
         "never": [
             "stores a password or token: the account is a public username",
             "removes a stored item when the source deletes one",
             "keeps a window between calls: the next call starts from the newest stored item, less the overlap",
+            "fetches an item that reaches the source more than the overlap after its own time, such as a late "
+            "back-fill",
+            "fetches history older than the newest page on a first refresh",
         ],
         "overlap": "each call fetches again from shortly before the newest stored item, so a late item is kept and "
                    "an item that the source changed there is updated",

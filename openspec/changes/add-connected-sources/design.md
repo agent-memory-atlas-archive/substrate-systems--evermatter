@@ -18,19 +18,19 @@ A write command's leaf runs on the store writer's thread. A Cloud cell has no ou
 - the manifest create or revise;
 - the import start.
 
-Each step's idempotency key derives from the provider, the collection and the SHA-256 of the preserved bytes, so a resend of the same fetch replays its steps.
+Each step's idempotency key derives from the provider, the account and the SHA-256 of the kept document. Every argument of a step comes from that content, so a resend of the same fetch replays its steps. The create key adds the capture setting, which decides the create. The connect key adds the manifest hash, which its guards carry. An import that a resend finds stopped starts again under a key named after the stopped job.
 
 `deliver_list` writes nothing to the vault, so `commands.invocation_writes_outside_writer` lists it.
 
 ### D2: The cursor comes from the data
 
-The refresh reads `max(cursor field)` through the query engine and subtracts the overlap. It keeps no window between calls. A refresh that stops early, fails, or loses its import leaves the stored maximum where the last completed import put it. The next call therefore covers the gap. The forward order from `min_ts` makes this hold. A backward walk with `max_ts` would raise the maximum before the older pages arrive.
+The refresh reads `max(cursor field)` through the query engine and subtracts the overlap. It keeps no window between calls. Pages arrive newest first, so the refresh keeps the fetched items oldest first (D3). An import commits a prefix of its file, so after a stopped import no fetched item older than the stored maximum is missing. The next call therefore covers the gap. The forward order from `min_ts` makes the fetched range contiguous. A backward walk with `max_ts` would raise the maximum before the older pages arrive.
 
 The next bound after a page is that page's newest value minus one unit, so a run of items sharing one second is fetched again across a page boundary. The natural key collapses the repeats. A full page whose items all share one value cannot advance, so the refresh stops with `CONNECTED_SOURCE_PAGE_STUCK` and names the value.
 
 ### D3: One Evidence file and one import per refresh
 
-The raw page answers are joined, byte for byte, as `{"pages":[<page 1>,<page 2>,...]}`. The importer reads that document with `rows: pages[].payload.listens[]`. One file and one import job per refresh keep the importer's status as the one record of progress. A JSON document avoids the ZIP members flow, which needs a held upload. Before preserving, the refresh asks the store which of the fetched natural keys exist. When all exist, the refresh answers `up_to_date` and writes nothing, so a quiet day adds no file.
+The fetched items are kept once each, oldest first, as `{"items":[...]}`, each item as the provider sent it, re-serialised. The importer reads that document with `rows: items[]`. The file's name comes from the account, the newest item's time and the document's digest. One file and one import job per refresh keep the importer's status as the one record of progress. A JSON document avoids the ZIP members flow, which needs a held upload. Before preserving, the refresh asks the store which of the fetched natural keys exist. When all exist, the refresh answers `up_to_date` and writes nothing, so a quiet day adds no file.
 
 ### D4: The connection lives on the saved import
 
@@ -40,7 +40,7 @@ The raw page answers are joined, byte for byte, as `{"pages":[<page 1>,<page 2>,
 
 A refresh dispatches its writes, so the dispatcher binds it to no store snapshot. Each read runs on one snapshot of the store's last commit (`runtime.read_served`), outside the call's own ownership scope, so a read after a create sees the new collection. The stored-item check derives each fetched item's item key from the natural key and looks the keys up. An automatically created collection declares no index on the cursor field, and every collection can filter on the item key.
 
-A refresh does not detect an import that an earlier refresh left running. It waits a bounded time for its own import and otherwise answers `importing`. A refresh that starts meanwhile imports the overlap again, and the natural key absorbs it.
+A refresh does not look up jobs that an earlier refresh started. It waits a bounded time for its own import and otherwise answers `importing`. A refresh sent again with the same items replays the same start and reads that job. A refresh with new items keeps a new file and starts a new job beside the old one, and the natural key absorbs the overlap.
 
 A refresh takes no `collection` argument. The dispatcher proves ownership of a named collection before the call, and the call's own create would change what it proved. A collection under another title is connected by retitling it to the template's title.
 
@@ -66,11 +66,13 @@ The helper refuses any host but the row's own.
 
 ### D8: Ownership proof is required before Cloud
 
-On a personal server, the owner pulls their own history, so a named account needs no proof. On Cloud, any caller could name a stranger's account. The pack loader therefore refuses a source row with `credential: none` that is `on` in the `hosted` or `business` column. The later Cloud change adds the proof, which verifies a token once and keeps nothing. It also adds the egress route: a gateway grant, a per-URL acquire grant or a cell Job.
+A personal server serves one owner, so an account that its owner names needs no proof; the server does not check that the account is theirs. On Cloud, any caller could name a stranger's account. The pack loader therefore refuses a source row with `credential: none` that is `on` in the `hosted` or `business` column. The later Cloud change adds the proof, which verifies a token once and keeps nothing. It also adds the egress route: a gateway grant, a per-URL acquire grant or a cell Job.
 
 ## Risks
 
 - **Overlap rewrites.** A refresh rewrites the mapped fields of rows inside the overlap. A person's edit to a mapped field of a listen from the last 48 hours is replaced. The published contract says so.
 - **Deletions.** A listen deleted at the provider stays in the vault.
-- **Growth.** Each refresh with new listens adds one Evidence file of about the overlap's size. The overlap is 48 hours to keep that small.
+- **Growth.** Each refresh with new listens keeps one Evidence file holding the whole overlap, so growth is the overlap times the refresh frequency. An agent that refreshes hourly keeps the same 48 hours about 24 times a day.
+- **Late items.** The cursor is the listen's own time. A listen that reaches the provider more than 48 hours after it was played, such as a back-fill of older history, is never fetched. A first refresh fetches only the newest page.
+- **Cost per call.** Each call reads every store collection's manifest to find the connection, and may hold up to ten pages in memory at the row's byte cap.
 - **Shared rate limits.** On a personal server, Soundiiz's per-IP limit and ListenBrainz's per-client limit belong to one person.

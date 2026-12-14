@@ -28,8 +28,9 @@ UNITS = {"seconds": 1, "milliseconds": 1000}
 STATES = ("on", "off")
 #: The deployment columns that may reach a provider with no ownership proof: a personal server serves its owner only.
 _OWNER_ONLY_COLUMNS = ("personal",)
-_COMMON = {"role", "credential", "url", "deployments", "reason", "interval_ms", "max_bytes"}
-_SOURCE = _COMMON | {"account", "cursor", "page", "overlap_seconds", "max_pages", "collection", "import"}
+_COMMON = {"role", "credential", "url", "deployments", "reason", "max_bytes"}
+#: Only a source paces its requests: it sends several in one call, and a delivery sends one.
+_SOURCE = _COMMON | {"interval_ms", "account", "cursor", "page", "overlap_seconds", "max_pages", "collection", "import"}
 _DESTINATION = _COMMON | {"request", "item_keys", "max_items", "answer"}
 #: The largest answer a row may allow the service to read in memory.
 MAX_ROW_BYTES = 16 * 1024 * 1024
@@ -148,7 +149,6 @@ def _row(entry: registry.Entry) -> Provider:
     common = dict(
         key=key, label=entry.label or key, role=role, url=url, host=template.hostname, port=template.port or 443,
         deployments=tuple((column, states[column]) for column in link_providers.COLUMNS), reason=reason,
-        interval_ms=_whole(key, attributes, "interval_ms", 0, 60_000),
         max_bytes=_whole(key, attributes, "max_bytes", 1, MAX_ROW_BYTES),
     )
     if role == "source":
@@ -176,10 +176,12 @@ def _source(key: str, attributes: Mapping[str, Any], common: dict[str, Any]) -> 
         raise _invalid(key, "collection.item_schema declares its natural key and the cursor field")
     spec = attributes["import"]
     if not isinstance(spec, Mapping) or set(spec) != {"format", "mapping"} or not isinstance(spec["mapping"], Mapping) \
-            or not str(spec["mapping"].get("rows", "")).startswith("pages[]."):
-        raise _invalid(key, "import is {format, mapping} whose mapping.rows starts pages[].")
+            or spec["mapping"].get("rows") != "items[]":
+        # The refresh keeps {"items": [...]}, oldest first (source_refresh._document).
+        raise _invalid(key, "import is {format, mapping} whose mapping.rows is items[]")
     return Provider(
-        **common, account=_text(key, attributes["account"], "account"),
+        **common, interval_ms=_whole(key, attributes, "interval_ms", 0, 60_000),
+        account=_text(key, attributes["account"], "account"),
         cursor=Cursor(_text(key, cursor["param"], "cursor.param"), _text(key, cursor["item"], "cursor.item"),
                       _text(key, cursor["field"], "cursor.field"), UNITS[cursor["unit"]]),
         page_param=page["param"], page_size=size, items=page["items"],
@@ -199,7 +201,7 @@ def _destination(key: str, attributes: Mapping[str, Any], common: dict[str, Any]
     if not isinstance(answer, Mapping) or set(answer) != {"link", "expires_at", "unit"} or answer["unit"] not in UNITS:
         raise _invalid(key, f"answer is {{link, expires_at, unit}} with unit one of {', '.join(UNITS)}")
     return Provider(
-        **common, request=request, item_keys=tuple(keys),
+        **common, interval_ms=0, request=request, item_keys=tuple(keys),
         max_items=_whole(key, attributes, "max_items", 1, 10_000),
         answer={"link": _text(key, answer["link"], "answer.link"),
                 "expires_at": _text(key, answer["expires_at"], "answer.expires_at")},

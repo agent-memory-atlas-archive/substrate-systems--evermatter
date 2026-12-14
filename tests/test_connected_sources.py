@@ -183,12 +183,13 @@ def test_a_first_refresh_creates_the_collection_and_a_second_finds_nothing_new(s
 
     first = refresh(service.root, provider="listenbrainz", account=ACCOUNT)
 
-    assert first["outcome"] == "refreshed", first
+    assert (first["outcome"], first["message"]) == ("refreshed", "Saved 2 new ListenBrainz items."), first
     rows = plays(service.root, first["collection"])
     assert [(at, msid, mbid) for at, msid, _artist, mbid in rows] == [
         ("2025-12-06T05:46:40Z", "m0", "rec-m0"), ("2025-12-06T05:47:40Z", "m1", "rec-m1")]
     (kept,) = evidence(service.root)
-    assert json.loads(kept.read_bytes())["pages"][0]["payload"]["listens"][0]["recording_msid"] == "m1"
+    # Oldest first: an import that stops part-way never leaves a stored item newer than one it missed.
+    assert [item["recording_msid"] for item in json.loads(kept.read_bytes())["items"]] == ["m0", "m1"]
 
     again = refresh(service.root, provider="listenbrainz")
 
@@ -266,6 +267,25 @@ def test_a_collection_that_lacks_a_mapped_field_is_not_adopted(service, origin, 
     assert evidence(service.root) == []
 
 
+def test_a_collection_keyed_otherwise_is_not_adopted(service, origin, silent):
+    from evermatter import automatic_collection
+
+    row = connected_sources.provider("listenbrainz", "source")
+    path = automatic_collection.manifest_path("Music Plays")
+    front = automatic_collection._minimal_front(
+        "Music Plays", automatic_collection.memory_refs.new_id(), "sqlite", ["recording_msid"],
+        {name: {k: v for k, v in spec.items() if k != "required"} for name, spec in row.item_schema["fields"].items()})
+    call(service.root, "record_memory", action="create", manifest_path=path,
+         manifest_text=automatic_collection.manifest_text(front), why="the person's own plays")
+    origin.listens = [listen(T0 + n, "same-recording") for n in range(3)]
+
+    error = refused(refresh, service.root, provider="listenbrainz", account=ACCOUNT)
+
+    # One play per recording would keep 1 of these 3 plays.
+    assert error.code == "CONNECTED_SOURCE_FIELDS_MISMATCH"
+    assert error.details["natural_key"] == ["listened_at", "recording_msid"]
+
+
 def test_new_items_past_the_collection_ceiling_are_refused_whole(service, origin, silent, monkeypatch):
     from evermatter.collection_store import writer
 
@@ -312,8 +332,43 @@ def test_a_rate_limit_keeps_the_pages_already_fetched(service, origin, silent):
 
     reply = refresh(service.root, provider="listenbrainz")
 
-    assert reply["retry_after_seconds"] == 7
+    assert (reply["outcome"], reply["retry_after_seconds"], reply["more_available"]) == ("refreshed", 7, True)
     assert len(plays(service.root, created["collection"])) == 3
+
+
+def test_a_rate_limit_before_any_page_saves_nothing_and_says_when_to_retry(service, origin, silent):
+    origin.listens = [listen(T0, "seed")]
+    refresh(service.root, provider="listenbrainz", account=ACCOUNT)
+    origin.next = [(429, {"X-RateLimit-Reset-In": "9"}, b"{}")]
+
+    reply = refresh(service.root, provider="listenbrainz")
+
+    assert (reply["outcome"], reply["retry_after_seconds"], reply["more_available"]) == ("retry_later", 9, True)
+    assert len(evidence(service.root)) == 1
+
+
+def test_a_refresh_sent_again_after_its_import_was_lost_finishes_it(service, origin, silent, monkeypatch):
+    from evermatter import source_refresh
+
+    origin.listens = [listen(T0, "seed")]
+    created = refresh(service.root, provider="listenbrainz", account=ACCOUNT)
+    origin.listens.append(listen(T0 + 10, "new"))
+    start = source_refresh._start_once
+    calls = []
+
+    def lost_once(*args, **kwargs):
+        calls.append(args)
+        if len(calls) == 1:
+            raise OpError("WRITER_COORDINATOR_UNAVAILABLE", "the reply was lost")
+        return start(*args, **kwargs)
+
+    monkeypatch.setattr(source_refresh, "_start_once", lost_once)
+    refused(refresh, service.root, provider="listenbrainz")
+
+    again = refresh(service.root, provider="listenbrainz")  # the same fetch, so the same keyed steps
+
+    assert again["outcome"] == "refreshed", again
+    assert len(plays(service.root, created["collection"])) == 2 and len(evidence(service.root)) == 2
 
 
 def test_a_redirect_is_not_followed(service, origin, silent):

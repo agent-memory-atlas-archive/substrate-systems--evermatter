@@ -565,6 +565,26 @@ class _UnitPackPlan:
     dropped_fields: int = 0
 
 
+def _newest_first_within(
+    units: list[semantic_units.SemanticUnit], *, room: int,
+) -> list[semantic_units.SemanticUnit]:
+    """The units that fill the page's cap are its newest, still listed in document order; the rest follow, newest first.
+
+    An append-only page records its current state in its last units, so filling in document order dropped
+    exactly the unit a reader needs. A unit's own date ranks it (`occurred_at`, else `as_of`); an undated unit
+    ranks by its place from the end. The cap and the omitted count stay the caller's.
+    """
+    ranked = sorted(
+        range(len(units)),
+        key=lambda place: (units[place].occurred_at or units[place].as_of or "", place),
+        reverse=True,
+    )
+    kept = set(ranked[: max(room, 0)])
+    return [units[place] for place in sorted(kept)] + [
+        units[place] for place in ranked if place not in kept
+    ]
+
+
 # ----------------------------- neighbourhood -----------------------------
 
 
@@ -1168,9 +1188,10 @@ def assemble_pack(
                     page=page,
                     parent=parent,
                     selected=selected,
-                    fillers=[
-                        unit for unit in units if id(unit) not in selected_ids
-                    ] if page.rel_path in original_paths else [],
+                    fillers=_newest_first_within(
+                        [unit for unit in units if id(unit) not in selected_ids],
+                        room=max_units_per_page - len(selected),
+                    ) if page.rel_path in original_paths else [],
                     dropped_provenance=dropped_provenance,
                     whole=whole,
                 )

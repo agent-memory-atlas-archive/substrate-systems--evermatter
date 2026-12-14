@@ -792,7 +792,8 @@ def test_semantic_unit_caps_are_explicit_and_bound_legacy_projection(
     )
 
     assert len(pack["semantic_units"][UNIT_CONTEXT_P]["units"]) == 1
-    assert pack["semantic_blocks"] == {}
+    # The one unit kept is the page's last, a rich block, so the legacy projection holds exactly that one.
+    assert len(pack["semantic_blocks"][UNIT_CONTEXT_P]) == 1
     assert any(
         "2 semantic units omitted" in item
         for item in pack["truncation"]
@@ -956,3 +957,24 @@ def test_graph_enriched_pack_missing_sidecar_soft_fails(cluster: Path) -> None:
     assert pack["graph"]["reason"] == "graph sidecar unavailable"
     assert pack["claims"]
     assert pack["neighborhood"]
+
+
+def test_a_long_dated_page_packs_its_newest_units_before_older_ones(tmp_path: Path) -> None:
+    """An append-only page states its current fact last; the per-page cap used to keep the first eight units."""
+    rel = "Knowledge Base/Entities/People/Mara.md"
+    visits = "".join(
+        f"## Claim\n- as_of: 2026-01-{day:02d}\n\nMara had a routine visit number {day}.\n\n" for day in range(1, 12)
+    )
+    newest = (
+        "## Claim\n- as_of: 2026-02-01\n\nZelotin was prescribed for Mara; the start was not confirmed.\n\n"
+        "## Claim\n- as_of: 2026-02-10\n\nMara started Zelotin on 2026-02-09.\n"
+    )
+    _write(tmp_path, rel, f"---\ntype: entity\n---\n# Mara\n\n{visits}{newest}")
+    find_module.clear_cache()
+
+    pack = context_pack.assemble_pack(tmp_path, [_hit(rel)])
+
+    excerpts = [unit["excerpt"] for unit in pack["semantic_units"][rel]["units"]]
+    assert len(excerpts) == 8
+    assert any("started Zelotin" in text for text in excerpts)
+    assert any("5 semantic units omitted" in item for item in pack["truncation"])

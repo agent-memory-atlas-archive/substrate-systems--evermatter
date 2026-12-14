@@ -3099,6 +3099,14 @@ class Acceptance(Rehearsal):
                 "eligible": sample["eligible"],
                 "embeddable_pages": self.report["vectors_at_start"]["embeddable_pages"],
             }
+        if args.embeddings:
+            # First of all served sessions: any earlier one would embed pages in the background,
+            # and this step would time only what it left over.
+            with self.step("store mode: the vector drain catches up", fatal=True) as entry:
+                caught = self.report["store_vectors"] = await self.catch_up_vectors("store-vectors")
+                entry["detail"] = {k: v for k, v in caught.items() if k != "samples"}
+                if not caught["caught_up"]:
+                    raise RuntimeError("the vector drain did not catch up within --embed-bound")
         with self.step("stored relationships before the rollback", fatal=True) as entry:
             before = rig.child(_RELATIONSHIPS_CHILD, None, args.long_step_seconds)
             if args.plant_relationships and not (before["relationships"] and before["orphans"]):
@@ -3112,12 +3120,6 @@ class Acceptance(Rehearsal):
             }
             if not before["relationships"]:
                 raise RuntimeError("the store holds no stored relationship")
-        if args.embeddings:
-            with self.step("store mode: the vector drain catches up", fatal=True) as entry:
-                caught = self.report["store_vectors"] = await self.catch_up_vectors("store-vectors")
-                entry["detail"] = {k: v for k, v in caught.items() if k != "samples"}
-                if not caught["caught_up"]:
-                    raise RuntimeError("the vector drain did not catch up within --embed-bound")
         with self.step("store mode: read timings", fatal=True) as entry:
             store_reads = self.report["reads_store"] = await self.read_timings("store-reads")
             entry["detail"] = store_reads["cells"]

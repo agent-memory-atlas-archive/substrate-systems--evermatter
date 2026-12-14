@@ -15,7 +15,7 @@ registry: connected-sources
 # stores it; `unit`, seconds or milliseconds), `page` (`param` and `size` of the page-size parameter, and `items`,
 # the path of the items inside one answer), `overlap_seconds`, `max_pages` (per call), `collection` (`title` and
 # `item_schema` of the collection a first refresh creates) and `import` (the saved import that reads the kept
-# answers: `format` and `mapping`, whose rows path starts `pages[]` because one file holds every page of a refresh).
+# answers: `format` and `mapping`, whose rows path is `items[]`, the file a refresh keeps, oldest first).
 #
 # A destination row adds: `request` (`title`, `items`, `destination` and `description`: the names of the request
 # fields), `item_keys` (the keys a list item may carry; `title` is required), `max_items`, and `answer` (`link`,

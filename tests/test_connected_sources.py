@@ -183,7 +183,8 @@ def test_a_first_refresh_creates_the_collection_and_a_second_finds_nothing_new(s
 
     first = refresh(service.root, provider="listenbrainz", account=ACCOUNT)
 
-    assert (first["outcome"], first["message"]) == ("refreshed", "Saved 2 new ListenBrainz items."), first
+    assert (first["outcome"], first["message"]) == (
+        "refreshed", "The new ListenBrainz items are saved; their import added 2 rows."), first
     rows = plays(service.root, first["collection"])
     assert [(at, msid, mbid) for at, msid, _artist, mbid in rows] == [
         ("2025-12-06T05:46:40Z", "m0", "rec-m0"), ("2025-12-06T05:47:40Z", "m1", "rec-m1")]
@@ -307,6 +308,24 @@ def test_a_collection_keyed_otherwise_is_not_adopted(service, origin, silent):
     # One play per recording would keep 1 of these 3 plays.
     assert error.code == "CONNECTED_SOURCE_FIELDS_MISMATCH"
     assert error.details["natural_key"] == ["listened_at", "recording_msid"]
+
+
+def test_a_file_collection_with_the_template_title_is_refused_with_its_fix(service, origin, silent):
+    from evermatter import automatic_collection
+
+    row = connected_sources.provider("listenbrainz", "source")
+    front = automatic_collection._minimal_front(
+        "Music Plays", automatic_collection.memory_refs.new_id(), "markdown-items", list(row.item_schema["natural_key"]),
+        {name: {k: v for k, v in spec.items() if k != "required"} for name, spec in row.item_schema["fields"].items()})
+    # A store vault refuses to create a file collection; one made before the store existed stays, so write it as such.
+    manifest = service.root / automatic_collection.manifest_path("Music Plays")
+    manifest.parent.mkdir(parents=True, exist_ok=True)
+    manifest.write_text(automatic_collection.manifest_text(front), encoding="utf-8")
+    origin.listens = [listen(T0, "m0")]
+
+    error = refused(refresh, service.root, provider="listenbrainz", account=ACCOUNT)
+
+    assert error.code == "CONNECTED_SOURCE_NEEDS_STORE" and "Retitle" in error.remediation
 
 
 def test_new_items_past_the_collection_ceiling_are_refused_whole(service, origin, silent, monkeypatch):

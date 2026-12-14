@@ -229,17 +229,30 @@ def keys(role: str) -> list[str]:
     return [row.key for row in rows() if row.role == role]
 
 
-def contract(role: str) -> dict[str, Any]:
-    """The providers of `role` and whether each is on here, for `read_instructions` on the action that uses them."""
+def _on_here(row: Provider) -> bool:
     from . import acquisition_policy
 
     setting = acquisition_policy.load_setting()
+    return row.state(setting.column) == "on" and acquisition_policy.host_override(row.host, setting) is None
+
+
+def available(row: Provider) -> None:
+    """Refuse a row that is off in this deployment's column, or whose host the deployment setting turns off."""
+    from .cli_ops import OpError
+
+    if not _on_here(row):
+        raise OpError("CONNECTED_SOURCE_OFF", f"{row.label} is not available on this service.",
+                      row.reason or f"{row.label} is turned off here; nothing was sent.",
+                      details={"committed": False, "provider": row.key})
+
+
+def contract(role: str) -> dict[str, Any]:
+    """The providers of `role` and whether each is on here, for `read_instructions` on the action that uses them."""
     listed = []
     for row in rows():
         if row.role != role:
             continue
-        on = row.state(setting.column) == "on" and acquisition_policy.host_override(row.host, setting) is None
-        entry: dict[str, Any] = {"provider": row.key, "name": row.label, "available_here": on}
+        entry: dict[str, Any] = {"provider": row.key, "name": row.label, "available_here": _on_here(row)}
         if role == "source":
             entry.update({"account": row.account, "collection": row.collection_title})
         else:

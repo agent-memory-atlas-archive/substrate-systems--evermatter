@@ -15,7 +15,6 @@ from typing import Any
 from . import client_artifacts as artifacts
 from . import connected_sources, provider_request
 from .cli_ops import OpError
-from .source_refresh import available
 
 DELIVERED, RETRY_LATER, FAILED = "delivered", "retry_later", "failed"
 #: The longest text a request field may carry.
@@ -70,7 +69,7 @@ def _items(row: connected_sources.Provider, rows: Any) -> list[dict[str, Any]]:
 def deliver(connection: Any, title: Any, rows: Any) -> dict[str, Any]:
     """Send one list to the destination; see the module docstring."""
     row = _row(connection)
-    available(row)
+    connected_sources.available(row)
     request = row.request
     body = {request["title"]: _text(title, "title", required=True), request["items"]: _items(row, rows)}
     for name in ("destination", "description"):
@@ -107,7 +106,7 @@ def deliver(connection: Any, title: Any, rows: Any) -> dict[str, Any]:
     expires_text = expires_at.strftime("%Y-%m-%dT%H:%M:%SZ")
     return {
         "outcome": DELIVERED,
-        "message": f"Open this link to import the list into your music app; it works until {expires_text}.",
+        "message": f"Open this link to import the list through {row.label}; it works until {expires_text}.",
         "link": link, "expires_at": expires_text, "diagnostics": diagnostics,
     }
 

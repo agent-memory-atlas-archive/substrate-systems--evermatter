@@ -24,7 +24,6 @@ from pathlib import Path
 from typing import Any
 
 from . import (
-    acquisition_policy,
     automatic_collection,
     connected_sources,
     provider_request,
@@ -33,6 +32,7 @@ from . import (
 )
 from . import client_artifacts as artifacts
 from .cli_ops import OpError
+from .collection_store import importer
 
 REFRESHED, IMPORTING, UP_TO_DATE = "refreshed", "importing", "up_to_date"
 RETRY_LATER, IMPORT_FAILED = "retry_later", "import_failed"
@@ -74,20 +74,10 @@ def _row(connection: Any) -> connected_sources.Provider:
         raise _refuse("CONNECTED_SOURCE_UNKNOWN", "Evermatter does not refresh from that provider.",
                       f"Name one of these providers: {names}.", providers=connected_sources.keys("source"))
     account = connection.get("account")
-    if account is not None and (type(account) is not str or not account.strip() or "\n" in account
-                                or len(account.encode()) > 256):
+    if account is not None and not importer.connection_name_valid(account):
         raise _refuse("INVALID_ARGUMENT", f"account is the person's {row.account}, on one line",
                       f"Send account as the {row.account}, exactly as the person spells it there.")
     return row
-
-
-def available(row: connected_sources.Provider) -> None:
-    """Refuse a row that is off in this deployment's column, or whose host the deployment setting turns off."""
-    setting = acquisition_policy.load_setting()
-    if row.state(setting.column) == "on" and acquisition_policy.host_override(row.host, setting) is None:
-        return
-    raise _refuse("CONNECTED_SOURCE_OFF", f"{row.label} is not available on this service.",
-                  row.reason or f"{row.label} is turned off here; nothing was fetched.", provider=row.key)
 
 
 def _served(vault_root: Path, work: Callable[[], Any]) -> Any:
@@ -136,6 +126,13 @@ def _candidate(row: connected_sources.Provider, inventory: Sequence[Mapping[str,
     call, and the create this call can make would then change what it proved.
     """
     titled = [entry for entry in inventory if entry.get("title") == row.collection_title]
+    if titled and any(entry.get("storage_strategy") != "sqlite" for entry in titled):
+        # The importer serves only store collections, so a file collection under this title cannot be refreshed.
+        raise _refuse("CONNECTED_SOURCE_NEEDS_STORE",
+                      f"The {row.collection_title} collection keeps its rows as files, so {row.label} cannot refresh "
+                      "into it; nothing was fetched.",
+                      f"Retitle that collection, then refresh {row.label} again to create a new one.",
+                      collection=titled[0].get("collection_id"))
     if len(titled) > 1:
         raise _refuse("COLLECTION_AMBIGUOUS", f"More than one collection is titled {row.collection_title}.",
                       f"Rename all but one, then refresh {row.label} again.")
@@ -394,7 +391,7 @@ def _create(vault_root: Path, row: connected_sources.Provider, account: str, key
         raise OpError(
             refusal.code,
             f"Evermatter needs the person's yes to create the {row.collection_title} collection.",
-            "Ask the person whether to keep their listens in a new collection; on yes, send retry_call, then refresh "
+            f"Ask the person whether to keep their {row.label} items in a new collection; on yes, send retry_call, then refresh "
             "again.", details={**refusal.details, "committed": False, "retry_call": retry},
         ) from refusal
     return _Connected(created["collection_id"], path, account)
@@ -505,7 +502,7 @@ def _start_once(vault_root: Path, connected: _Connected, row: connected_sources.
     deadline = time.monotonic() + SERVED_WAIT_SECONDS
     for attempt in range(1_000):
         try:
-            # Each attempt has its own key: a refusal is kept under its key, so one key would replay it.
+            # Each attempt has its own key, so a refused attempt and a later one are never confused in the receipts.
             return _invoke("record_memory", vault_root, f"{key}:import:{attempt}", action="import",
                            collection=connected.collection_id,
                            import_request={"mode": "start", "source_ref": source_ref, "mapping": row.key})
@@ -546,7 +543,7 @@ def refresh(vault_root: Path, connection: Any) -> dict[str, Any]:
     from .collection_store import ownership
 
     row = _row(connection)
-    available(row)
+    connected_sources.available(row)
     if ownership.file_only(vault_root):
         # The importer runs only on a store collection, so a fetch here would keep pages that nothing can import.
         raise _refuse("CONNECTED_SOURCE_NEEDS_STORE",
@@ -562,6 +559,7 @@ def refresh(vault_root: Path, connection: Any) -> dict[str, Any]:
 def _refresh(vault_root: Path, row: connected_sources.Provider, connection: Mapping[str, Any]) -> dict[str, Any]:
     inventory = _inventory(vault_root)
     connected = _connected(vault_root, row, inventory)
+    first = connected is None
     account = connection.get("account")
     if connected is not None:
         if account is not None and account != connected.account:
@@ -598,7 +596,8 @@ def _refresh(vault_root: Path, row: connected_sources.Provider, connection: Mapp
                      else _create(vault_root, row, account, key))
     diagnostics["collection"] = connected.collection_id
     if not new or not fetched.items:
-        sentence = (f"Nothing new from {row.label} since the last refresh." if fetched.stopped not in _STOPPED_SHORT
+        sentence = (f"Connected {row.label}; it has no items to save yet." if first and not fetched.items
+                    else f"Nothing new from {row.label} since the last refresh." if fetched.stopped not in _STOPPED_SHORT
                     else f"Nothing new in the part of {row.label} fetched so far.")
         return _reply(UP_TO_DATE, sentence, connected, fetched, diagnostics)
     from .collection_store import writer
@@ -620,8 +619,9 @@ def _refresh(vault_root: Path, row: connected_sources.Provider, connection: Mapp
     state = status.get("state")
     if state == "complete":
         added = rows.get("inserted")
-        sentence = (f"Saved {added} new {row.label} items." if isinstance(added, int)
-                    else f"Saved the new {row.label} items.")
+        # A resend replays the first start's reply, so the count is the import's own, not this call's.
+        sentence = (f"The new {row.label} items are saved; their import added {added} rows." if isinstance(added, int)
+                    else f"The new {row.label} items are saved.")
         return _reply(REFRESHED, sentence, connected, fetched, diagnostics)
     if state == "running":
         return _reply(IMPORTING, f"Still saving the new {row.label} items; refresh again in a minute to finish.",
@@ -681,6 +681,12 @@ def contract() -> dict[str, Any]:
             "back-fill",
             "fetches history older than the newest page on a first refresh",
         ],
-        "overlap": "each call fetches again from shortly before the newest stored item, so a late item is kept and "
-                   "an item that the source changed there is updated",
+        "overlap": "each call fetches again from shortly before the newest stored item, so a late item is kept; an "
+                   "item that the source changed there is updated only when the same call saves a new item",
+        "limits": [
+            "items in one second beyond one page stall paging at that second",
+            "an overlap holding more items than one call fetches is fetched again by every call",
+            "a call sent again with the same items repeats the first reply's import count",
+            "a long call can end before its import settles; sending it again finishes it",
+        ],
     }

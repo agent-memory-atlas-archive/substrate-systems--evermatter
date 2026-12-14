@@ -208,6 +208,14 @@ An import time basis SHALL accept `unix: seconds` or `unix: milliseconds` with a
 - **WHEN** a basis declares `unix` together with `zone`
 - **THEN** the mapping is refused at the `unix` key
 
+### Requirement: The contract states the refresh's limits
+
+The published contract SHALL state that items sharing one second beyond one page stall paging at that second, that an overlap holding more items than one call fetches is fetched again by every call, that a call sent again with the same items repeats its import's count, and that a call can end before its import settles. A refresh SHALL adopt only a store collection, and SHALL refuse a file collection under the template's title with its fix.
+
+#### Scenario: A file collection holds the title
+- **WHEN** the template's title names a collection that keeps its rows as files
+- **THEN** the refresh refuses with `CONNECTED_SOURCE_NEEDS_STORE`, fetches nothing and says to retitle that collection
+
 ### Requirement: The actions say what they never do
 
 The contract that the service publishes SHALL state that a refresh never removes a stored row when the provider deletes an item, that a refresh rewrites the mapped fields of rows inside the overlap window, that a refresh never fetches an item that reaches the provider more than the overlap after its own time, nor history older than the newest page on a first refresh, and that `deliver_list` never learns which tracks the destination matched.

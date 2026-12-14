@@ -602,15 +602,19 @@ _SAVED_IMPORT_KEYS = ("format", "mapping", "members", "connection")
 MAX_CONNECTION_NAME_BYTES = 256
 
 
+def connection_name_valid(value: Any) -> bool:
+    """A connection's provider or account: a non-empty one-line string with no outer space, within the byte bound."""
+    return (type(value) is str and value.strip() == value and bool(value)
+            and len(value.encode()) <= MAX_CONNECTION_NAME_BYTES and "\n" not in value)
+
+
 def _saved_connection(raw: Any, at: str) -> None:
     """A connection names the provider a refresh fetches from and its account: two short strings, nothing else.
 
     What the names mean is the refresh's business (`source_refresh`); the importer only keeps their shape.
     """
     if not isinstance(raw, Mapping) or set(raw) != {"provider", "account"} or not all(
-        type(value) is str and value.strip() == value and value
-        and len(value.encode()) <= MAX_CONNECTION_NAME_BYTES and "\n" not in value
-        for value in raw.values()
+        connection_name_valid(value) for value in raw.values()
     ):
         _mapping_invalid(at, "a connection is {provider, account}, two non-empty one-line names", expected="object")
 

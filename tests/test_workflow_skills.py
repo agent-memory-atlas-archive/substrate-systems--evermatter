@@ -17,7 +17,7 @@ EXPECTED_WORKFLOW_SKILLS = [
     "evermatter-research",
     "evermatter-reflect",
     "evermatter-curate",
-    "evermatter-defrag",
+    "evermatter-reconcile",
     "evermatter-review",
     "evermatter-media",
 ]

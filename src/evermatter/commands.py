@@ -6891,9 +6891,19 @@ def op_move_file(
             fields=fields,
         )
     except move_file_module.MoveFileError as e:
-        # The outcome leads; a support code follows, marked as diagnostics.
-        raise ValueError(f"{e.code}: {e.reason}" + (f" (diagnostics: {e.diagnostics})" if e.diagnostics else "")) from e
+        raise _move_refusal(e) from e
     return result.as_dict()
+
+
+def _move_refusal(error: move_file_module.MoveFileError) -> Exception:
+    """A move refusal as the error a client reads: the reason leads, and the support code behind it
+    (`diagnostics`) travels as a field of its own, never in the message. A refusal without one stays the
+    "CODE: reason" text."""
+    if error.diagnostics:
+        from .cli_ops import OpError
+
+        return OpError(error.code, error.reason, details={"diagnostics": error.diagnostics})
+    return ValueError(f"{error.code}: {error.reason}")
 
 
 _FOLDER_DELETE_REFUSAL = (

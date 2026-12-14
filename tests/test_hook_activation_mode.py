@@ -1048,3 +1048,46 @@ def test_repository_task_sentence_follows_the_level(monkeypatch, capsys, level, 
     out = capsys.readouterr().out
     assert "Advice on the user's own case needs that recall" in out
     assert ("A task in the user's own repository or project" in out) is has_repo_task
+
+
+def _session_start_entries(settings: Path) -> list[dict]:
+    groups = json.loads(settings.read_text(encoding="utf-8"))["hooks"].get("SessionStart", [])
+    return [
+        (group, hook)
+        for group in groups
+        for hook in group["hooks"]
+        if installer.SESSION_START_FLAG in hook["command"].split()
+    ]
+
+
+def test_claude_gets_one_session_start_fetch_beside_its_other_session_start_entries(tmp_path):
+    """Two retrieve entries on one event replaced each other by script name; reinstalling must keep one of each."""
+    settings, hooks = tmp_path / "profile" / "settings.json", tmp_path / "hooks"
+    for _ in range(2):
+        installer.install_hook(hook_dir=hooks, settings_path=settings, client="claude", activation_mode="mcp")
+
+    entries = _session_start_entries(settings)
+    assert len(entries) == 1
+    group, hook = entries[0]
+    assert "matcher" not in group and hook["timeout"] == 10
+    assert "compact|resume" in [g.get("matcher") for g in json.loads(settings.read_text())["hooks"]["SessionStart"]]
+    assert installer.check_hooks(
+        clients=("claude",), hook_dir=hooks, settings_path=settings, activation_mode="mcp"
+    )["success"]
+
+
+def test_another_mode_removes_the_session_start_fetch(tmp_path):
+    """Its command names native activation, so a leftover entry would keep fetching after a switch."""
+    settings, hooks = tmp_path / "profile" / "settings.json", tmp_path / "hooks"
+    installer.install_hook(hook_dir=hooks, settings_path=settings, client="claude", activation_mode="mcp")
+
+    installer.install_hook(hook_dir=hooks, settings_path=settings, client="claude", activation_mode="working-set")
+
+    assert _session_start_entries(settings) == []
+
+
+def test_codex_gets_no_session_start_fetch_yet(tmp_path):
+    settings = tmp_path / "codex" / "hooks.json"
+    installer.install_hook(hook_dir=tmp_path / "hooks", settings_path=settings, client="codex", activation_mode="mcp")
+
+    assert _session_start_entries(settings) == []

@@ -2325,9 +2325,11 @@ _PLANTED_NAME = "acceptance-run.yaml"
 GOVERNANCE = "Knowledge Base/_Governance"
 TOMBSTONES = f"{GOVERNANCE}/deletion-tombstones"
 
-#: Where the planted relationship pages go, and the relation kind they use (the shipped pack's).
-PLANTED_FOLDER = "Knowledge Base/Notes/Acceptance Run"
+#: Where the planted relationship pages go, and the relation kind and observation category they
+#: use: the shipped pack's, as the product's own refusal of a unit-less page names the category.
+PLANTED_FOLDER = "Knowledge Base/Notes/Observations"
 PLANTED_RELATION = "supports"
+PLANTED_CATEGORY = "operating constraint"
 
 #: How often the recovery window asks the door, and the vector drain, whether the page is back.
 POLL_SECONDS = 1.0
@@ -2624,7 +2626,8 @@ class Acceptance(Rehearsal):
                         "content": (
                             f"---\ntitle: Acceptance {name}\ntype: insight\nstatus: active\n"
                             f"exomem_id: {ids[name]}\n---\n\n# Acceptance {name}\n\n"
-                            "A page that the acceptance run links to another.\n"
+                            f"## Observations\n\n- [{PLANTED_CATEGORY}] The {name} page keeps "
+                            "its retries bounded.\n"
                         ),
                     },
                 )
@@ -2637,7 +2640,7 @@ class Acceptance(Rehearsal):
                     "arguments": {
                         "path": pages["source"],
                         "operation": "add",
-                        "category": "finding",
+                        "category": PLANTED_CATEGORY,
                         "content": f"The {target} page supports this finding.",
                         "relations": [
                             {"kind": PLANTED_RELATION, "target": f"exomem://memory/{ids[target]}"}
@@ -2980,7 +2983,13 @@ class Acceptance(Rehearsal):
                 raise RuntimeError(f"only {len(sample['chosen'])} pages fit the sample")
             self.read_cases, self.recovery_page = sample["chosen"][:-1], sample["chosen"][-1]
             self.report["sample"] = sample
-            entry["detail"] = {"pages": sample["pages"], "eligible": sample["eligible"]}
+            # What a vector drain would embed from nothing: the cost basis of a run with vectors on.
+            self.report["vectors_at_start"] = self.vectors_now()
+            entry["detail"] = {
+                "pages": sample["pages"],
+                "eligible": sample["eligible"],
+                "embeddable_pages": self.report["vectors_at_start"]["embeddable_pages"],
+            }
         with self.step("stored relationships before the rollback", fatal=True) as entry:
             before = rig.child(_RELATIONSHIPS_CHILD, None, args.long_step_seconds)
             if args.plant_relationships and not (before["relationships"] and before["orphans"]):

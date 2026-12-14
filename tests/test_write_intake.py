@@ -8590,6 +8590,29 @@ def test_an_observation_of_a_profile_page_needs_its_preview_before_it_queues(
     assert "Prefer short sessions." in (vault / _PROFILE_PAGE).read_text(encoding="utf-8")
 
 
+def test_a_replacement_of_an_unknown_note_behind_the_queue_is_refused_naming_the_closest_titles(
+    vault: Path, corpus_cache_on, managers, drainer, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect: superseding a note whose title had a typo queued behind an observation and failed OLD_NOT_FOUND only at
+    its replay. No queued observation can create the note, so the call gets the commit's code and the closest titles."""
+    _writer, holder = managers
+    call = {**_SUCCESSOR, "old_path": "Gradual percentage rollouts beat big-bang feature release"}
+    _warm_the_corpus(vault)
+    with pytest.raises((ValueError, OpError)) as committed:
+        _send(_command("replace_memory"), vault, call)
+    first, paused = _queue_one_save_and_hold_the_replay(vault, holder, monkeypatch)
+    try:
+        with pytest.raises((ValueError, OpError)) as refused:
+            _send(_command("replace_memory"), vault, call, scope="principal:session-b")
+        assert _code_and_message(refused.value)[0] == _code_and_message(committed.value)[0] == "OLD_NOT_FOUND"
+        for text in ["Gradual percentage rollout beats big-bang feature releases", _FLAG_PAGE, "Send the call again"]:
+            assert text in str(refused.value)
+        assert [item["ref"] for item in _queue_listing(vault)] == [first]
+    finally:
+        paused.set()
+    _wait_for_state(vault, first, "applied")
+
+
 def test_a_replacement_of_a_profile_page_is_refused_before_it_queues(
     vault: Path, managers, drainer, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

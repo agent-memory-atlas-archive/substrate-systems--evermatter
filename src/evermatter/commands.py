@@ -18408,18 +18408,27 @@ def _edit_memory_source_refusal(vault_root: Path, arguments: Mapping[str, Any], 
     return _edited_source_refusal(vault_root, arguments, lambda error: ValueError(_leaf_error_message(error)))
 
 
-def _unknown_observed_page_refusal(vault_root: Path, arguments: Mapping[str, Any], budget: Any) -> Exception | None:
-    """The `NOT_FOUND` refusal that an observation's commit gives a page that the vault does not hold, or None.
+def _unknown_target_page_refusal(
+    vault_root: Path,
+    raw: str,
+    budget: Any,
+    *,
+    field: str,
+    open_target: Callable[[Path, str], object],
+    refusal_for: Callable[[Exception, str], Exception],
+) -> Exception | None:
+    """The refusal that a commit gives a target page that the vault does not hold, or None.
 
-    The commit resolves the path as a title, then opens the page (`edit.admitted_target`); this runs those same
-    two steps against the resident title index, which it never builds. A save that may make the page appear
+    The commit resolves the name as a title, then opens the page (`open_target`, the commit's own step, which
+    raises an error whose `code` is `NOT_FOUND` or `OLD_NOT_FOUND` for a missing page); this runs those same two
+    steps against the resident title index, which it never builds. A save that may make the page appear
     (`Command.creates_no_page` unset), open now or accepted before this one queues, leaves the check to the
     replay; a queue of observations does not. The refusal names the nearest titles (`page_names.near_titles`),
-    so the caller can send the right one.
+    so the caller can send the right one: `refusal_for` builds the commit's own error from the missing page's
+    error and that remediation.
     """
     from . import save_answer, write_intake
 
-    raw = str(arguments.get("path") or "").strip()
     if not raw or memory_refs_module.names_reference(raw) or page_names_module.names_file(vault_root, raw):
         return None
     marker = write_intake.declaration_mark(vault_root, seconds=budget.remaining())
@@ -18433,35 +18442,56 @@ def _unknown_observed_page_refusal(vault_root: Path, arguments: Mapping[str, Any
             if resolver is None:
                 return None
             resolved = page_names_module.resolve_page(
-                vault_root, raw, prefer=page_names_module.prefer_editable, field="path", resolver_for=lambda: resolver,
+                vault_root, raw, prefer=page_names_module.prefer_editable, field=field, resolver_for=lambda: resolver,
             )
             try:
-                edit_module.admitted_target(vault_root, resolved)
-            except edit_module.EditError as error:
-                missing = error
-            if missing is not None and missing.code == "NOT_FOUND":
+                open_target(vault_root, resolved)
+            except Exception as error:  # noqa: BLE001 - only a missing page is refused here; the commit judges any other
+                if getattr(error, "code", None) in {"NOT_FOUND", "OLD_NOT_FOUND"}:
+                    missing = error
+            if missing is not None:
                 near = page_names_module.near_titles(vault_root, resolver, raw)
     except Exception:  # noqa: BLE001 - any other refusal, or a read past the budget, is the commit's to give
         return None
-    if missing is None or missing.code != "NOT_FOUND":
+    if missing is None:
         return None
     if budget.remaining() <= 0 or any(entry.creates_page for entry in save_answer.others_in_flight()):
         return None
     if write_intake.page_created_since(vault_root, marker, seconds=budget.remaining()) is not False:
         return None
-    refusal = observe_memory_module.page_refusal(missing)
     if near:
         listed = "; ".join(f"\u201c{title}\u201d ({path})" for title, path in near)
-        refusal.remediation = (
-            f"No note has that title or path. The closest are {listed}. Send the call again with one of them."
-        )
+        remediation = f"No note has that title or path. The closest are {listed}. Send the call again with one of them."
     else:
-        refusal.remediation = (
+        remediation = (
             "No note has that title or path, and none is near it. Find the note with "
             f"{capabilities_module.active_tools_text('find')}, or create it with "
             f"{capabilities_module.active_tools_text('remember')}, then send the call again."
         )
-    return refusal.leaf_error()
+    return refusal_for(missing, remediation)
+
+
+def _unknown_observed_page_refusal(vault_root: Path, arguments: Mapping[str, Any], budget: Any) -> Exception | None:
+    """The `NOT_FOUND` refusal that an observation's commit gives a page that the vault does not hold, or None."""
+
+    def refusal_for(error: Exception, remediation: str) -> Exception:
+        refusal = observe_memory_module.page_refusal(error)
+        refusal.remediation = remediation
+        return refusal.leaf_error()
+
+    return _unknown_target_page_refusal(
+        vault_root, str(arguments.get("path") or "").strip(), budget, field="path",
+        open_target=edit_module.admitted_target, refusal_for=refusal_for,
+    )
+
+
+def _unknown_predecessor_refusal(vault_root: Path, arguments: Mapping[str, Any], budget: Any) -> Exception | None:
+    """The `OLD_NOT_FOUND` refusal that a replacement's commit gives a predecessor that the vault does not hold, or None."""
+    return _unknown_target_page_refusal(
+        vault_root, str(arguments.get("old_path") or "").strip(), budget, field="old_path",
+        open_target=replace_module.require_predecessor_page,
+        refusal_for=lambda error, remediation: ValueError(f"{_leaf_error_message(error)} Remediation: {remediation}"),
+    )
 
 
 def _observation_source_refusal(vault_root: Path, arguments: Mapping[str, Any], budget: Any) -> Exception | None:
@@ -18479,6 +18509,7 @@ _TARGET_REFUSALS = MappingProxyType({
     "preserve_evidence": _taken_evidence_name_refusal,  # nosemgrep: ep-word-dict -- a registered command name.
     "edit_memory": _edit_memory_source_refusal,  # nosemgrep: ep-word-dict -- a registered command name.
     "observe_memory": _observation_source_refusal,  # nosemgrep: ep-word-dict -- a registered command name.
+    "replace_memory": _unknown_predecessor_refusal,  # nosemgrep: ep-word-dict -- a registered command name.
 })
 
 

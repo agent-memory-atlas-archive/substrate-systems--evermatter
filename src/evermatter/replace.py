@@ -551,6 +551,11 @@ def _load_predecessor(root: Path, old_path: str) -> tuple[Path, str, bytes, str,
     return old_resolved, rel_old_with_ext, old_bytes, old_text, old_parsed
 
 
+def require_predecessor_page(vault_root: Path, old_path: str) -> None:
+    """Raise the `ReplaceError` that `replace` gives a predecessor that the vault does not hold (`OLD_NOT_FOUND`)."""
+    _resolve_kb_path(Path(vault_root), old_path)
+
+
 def predecessor_type(vault_root: Path, old_path: str) -> object | None:
     """The `type` of the page that `replace` would supersede, or None where `replace` refuses that page first."""
     try:

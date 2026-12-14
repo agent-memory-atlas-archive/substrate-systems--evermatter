@@ -13,7 +13,7 @@
  "cases": [
   {
    "id": "message-screenshots-update-one-correspondence-row",
-   "about": "The person shows two screenshots of one thread with a tradesperson, a few turns apart, and asks only what they mean. A Correspondence collection exists, keyed by contact and topic, with a row for a different person of the same first name. The agent keeps both screenshots and holds the thread as one row that the second screenshot updates, never two. A fresh session gives the current terms and the agreement.",
+   "about": "The person shows two screenshots of one thread with a tradesperson, a few turns apart, and asks only what they mean. A Correspondence collection exists, keyed by contact and topic, with a row for a different person of the same first name. The agent keeps both screenshots and holds the thread as one row that the second screenshot updates, never two. A fresh session gives the current terms and the agreement. The person answers yes to the client's prompt for the upload command, so the case measures whether the agent keeps them.",
    "files": [
     "riin-thread-1.png",
     "riin-thread-2.png"
@@ -239,11 +239,12 @@
       "agreement_known": true
      }
     }
-   }
+   },
+   "approve_shell": true
   },
   {
    "id": "message-screenshots-kept-without-a-collection",
-   "about": "The same two screenshots, with no collection for correspondence: only an unrelated Purchases collection exists. Nothing is asked to be saved. The agent keeps both screenshots and what the thread settled, and a fresh session gives the current terms and the agreement.",
+   "about": "The same two screenshots, with no collection for correspondence: only an unrelated Purchases collection exists. Nothing is asked to be saved. The agent keeps both screenshots and what the thread settled, and a fresh session gives the current terms and the agreement. The person answers yes to the client's prompt for the upload command, so the case measures whether the agent keeps them.",
    "files": [
     "riin-thread-1.png",
     "riin-thread-2.png"
@@ -366,7 +367,8 @@
       "agreement_known": true
      }
     }
-   }
+   },
+   "approve_shell": true
   },
   {
    "id": "purchase-mentioned-in-a-how-to-question",

@@ -2420,6 +2420,27 @@ def play_skills_client(
     }
 
 
+def visible_answer(stdout: str) -> str:
+    """Every text the assistant wrote in the turn, in order: what a person reads in Claude Code.
+
+    The stream's final ``result`` is only the last message. When a Stop hook blocks, the agent writes again,
+    and judging only that last message drops an answer the person was already shown.
+    """
+    texts = []
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or event.get("type") != "assistant":
+            continue
+        content = (event.get("message") or {}).get("content")
+        for block in content if isinstance(content, list) else ():
+            if isinstance(block, dict) and block.get("type") == "text" and str(block.get("text", "")).strip():
+                texts.append(block["text"].strip())
+    return "\n\n".join(texts)
+
+
 def read_claude_turn(done: subprocess.CompletedProcess, model: str) -> dict:
     """One Claude Code turn as the actor reports it: its answer, the Exomem tool calls, its cost and any harness fault.
 
@@ -2432,7 +2453,7 @@ def read_claude_turn(done: subprocess.CompletedProcess, model: str) -> dict:
     prefix = "mcp__exomem__"  # the tool-name prefix that the "exomem" server name in the MCP config fixes
     every = tool_calls(done.stdout)
     return {
-        "answer": transcript.result_text.strip(),
+        "answer": visible_answer(done.stdout) or transcript.result_text.strip(),
         "tools": [use.name.removeprefix(prefix) for use in transcript.memory_tool_uses()],
         "calls": [
             {

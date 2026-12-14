@@ -225,7 +225,7 @@ HOOK_CONTEXT_MAX_CHARS = 10_000
 # Room kept for the lines `main` appends after the prompt's context (the deferred capture reminder, the stale-hooks line).
 _HOOK_CONTEXT_EXTRAS_CHARS = 800
 # The order in which session-context parts give way to the client's cap, after the skills (`_format_session_context`).
-_SHED_ORDER = ("agenda", "stance", "map", "upkeep", "registers", "profiles")
+_SHED_ORDER = ("agenda", "stance", "map", "upkeep", "registers", "profiles")  # nosemgrep: ep-word-set -- the hook's own render parts, a closed set of `_format_session_context`.
 _CONTEXT_CUT_LINE = "- more session context was left out to fit this context; recall_context serves it all."
 # The server sends at most 700 characters of new vocabulary; the rendered block never exceeds this.
 _VOCABULARY_DELTA_MAX_CHARS = 900
@@ -3873,8 +3873,7 @@ def _format_session_context(
                 if name == "stance" and parts["stance"] != whole["stance"]:
                     stance_complete = False
             parts["skills"] = _fit_lines(whole["skills"], budget - shown() - 1)
-    order = ("profiles", "registers", "stance", "agenda", "upkeep", "map", "skills")
-    body = [parts[name] for name in order if parts[name]]
+    body = [text for text in parts.values() if text]  # `parts` is built in render order
     if parts != whole:
         body.append(_CONTEXT_CUT_LINE)
     return ("\n".join([_SESSION_CONTEXT_HEADER, *body]) if body else ""), complete, stance_complete, held or bool(parts["map"])

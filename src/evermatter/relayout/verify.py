@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from collections import Counter, defaultdict
 from collections.abc import Collection, Iterable, Mapping
 from contextlib import closing
@@ -223,6 +224,15 @@ def verify_bytes(root: Path, backup: Path, pending: journal.Pending) -> dict[str
     }
 
 
+DERIVATION_PREFIX = ".evermatter-relayout-verify-"
+
+
+def remove_stale_derivations(work: Path) -> None:
+    """Remove the derivations that a verification killed in the middle left in `work`."""
+    for leftover in work.glob(f"{DERIVATION_PREFIX}*"):
+        shutil.rmtree(leftover, ignore_errors=True)
+
+
 def compare_derivation(
     root: Path, pending: journal.Pending, work: Path, *, expected_revision: int | None = None,
     expected_collection_head: tuple[int, str | None] | None = None,
@@ -239,7 +249,7 @@ def compare_derivation(
                 raise OpError("RELAYOUT_STORE_CHANGED", "Rerun verification against the current store revision.")
         if layout.bind(root).layout is not pending.target:
             raise OpError("RELAYOUT_LAYOUT_CHANGED", "Restore the projected layout record before verifying it.")
-        with TemporaryDirectory(dir=work, prefix="relayout-derived-") as temporary:
+        with TemporaryDirectory(dir=work, prefix=DERIVATION_PREFIX) as temporary:
             expected = Path(temporary) / "expected.sqlite3"
             store_verify.derive_expected(root, expected)
             conn, _ = connection._open_read_only(connection.store_path(root), connection.BUSY_TIMEOUT_MS)

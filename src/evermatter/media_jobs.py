@@ -450,6 +450,7 @@ def _presents_as_waiting(state: object, blocked_reason: object) -> bool:
 def redetection_report(
     outcome: str, *, kept: int = 0, added: int = 0, replaced: bool = False, trashed: int = 0,
     linked: list[str] | None = None, reason: str | None = None, stayed: list[str] | None = None,
+    unrepaired: list[str] | None = None,
 ) -> dict[str, object]:
     """A re-detection's report, as `status` shows it under `last_redetection`."""
     report: dict[str, object] = {"outcome": outcome, "kept": kept, "added": added, "trashed": trashed,
@@ -460,6 +461,9 @@ def redetection_report(
         report["reason"] = reason
     if stayed:
         report["stayed"] = stayed
+    if unrepaired:
+        # Frames without a picture whose time the video no longer decodes: no run can give them one.
+        report["unrepaired"] = unrepaired
     return report
 
 
@@ -4403,10 +4407,10 @@ def _scene_status(vault_root: Path, path: str | None) -> dict[str, Any] | None:
         redetection = "failed"  # `last_redetection.reason` says why
     else:
         redetection = "finished" if state["report"] else None
-    # A finished re-detection keeps a frame that a page links to, also one without its JPEG. Another run would
-    # keep it again, so that frame stays named below but asks for nothing.
+    # A finished re-detection keeps a frame without its JPEG when a page links to it or its time no longer
+    # decodes. Another run would keep it again, so that frame stays named below but asks for nothing.
     report = state["report"] or {}
-    settled = set(report.get("linked") or ()) if report.get("outcome") == "done" else set()
+    settled = {*(report.get("linked") or ()), *(report.get("unrepaired") or ())} if report.get("outcome") == "done" else set()
     out: dict[str, Any] = {
         "needs_redetection": state["verdict_sha256"] is not None or bool(set(lost or ()) - settled),
         "redetection": redetection,

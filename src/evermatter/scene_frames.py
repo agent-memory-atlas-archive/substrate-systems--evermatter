@@ -281,7 +281,8 @@ def stored_frames(vault_root: Path, video_path: Path) -> list[StoredFrame]:
 
 def _held_elsewhere(root: Path, folder: Path, names: list[str], pages: dict[str, bytes]) -> set[str]:
     """The frames among `names`, whose JPEG the folder lacks, that still have it: evicted to the media store
-    or held in the original pool. Only a JPEG that `originals.original_state` finds missing is absent.
+    or held in the original pool. Only a JPEG that `originals.original_state` finds missing is absent, and only
+    when its page names no stored object.
 
     The pages already read stand in for the companion reads, and one `ArchiveReads` serves every frame, so the
     store binding and the pool marker are read once.
@@ -289,6 +290,7 @@ def _held_elsewhere(root: Path, folder: Path, names: list[str], pages: dict[str,
     if not names:
         return set()  # the common case: every JPEG is in the folder, and nothing more is read
     from . import originals
+    from .vault import parse_frontmatter
 
     archive = originals.ArchiveReads(root)
     held: set[str] = set()
@@ -298,6 +300,10 @@ def _held_elsewhere(root: Path, folder: Path, names: list[str], pages: dict[str,
             # A picture's only companion path is `<name>.md` (`originals.companion_paths`), which the listing read.
             companions = {f"{relative}.md": pages[name]} if name in pages else None
             present = originals.original_state(root, relative, companions=companions, archive=archive).present
+            if not present and name in pages:
+                # A page that names a stored object had its JPEG offloaded. A process without that store's setting
+                # cannot see the object, so the JPEG's state is unknown here, not lost.
+                present = "stored_object" in parse_frontmatter(pages[name].decode("utf-8"))[0]
         except Exception:  # noqa: BLE001 - a JPEG whose state cannot be read keeps its frame; only a missing one is lost
             present = True
         if present:

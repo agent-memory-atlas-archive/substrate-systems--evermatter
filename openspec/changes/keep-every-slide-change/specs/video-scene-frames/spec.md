@@ -107,13 +107,13 @@ With scene frames enabled, `backfill-media` SHALL regenerate scene frames and sc
 - **WHEN** one stored frame's page remains and its JPEG is missing, and `backfill-media` runs with scene frames enabled or a job processes the video
 - **THEN** no frame is added and no page moves to the trash
 - **AND** `status` for the video names that frame without a picture and reports `needs_redetection: true`
-- **AND** once a finished re-detection kept that frame because a page links to it, `status` still names it but no longer reports `needs_redetection` for it
+- **AND** once a finished re-detection kept that frame, because a page links to it or its time no longer decodes, `status` still names it but no longer reports `needs_redetection` for it
 
 #### Scenario: An evicted frame keeps its picture
 
 - **WHEN** the media store evicted one stored frame's JPEG, and a job, `backfill-media` or a re-detection at unchanged settings runs
 - **THEN** the frame counts as holding its picture: nothing is added or trashed, and `status` names no frame without a picture
-- **AND** a frame whose state cannot be read counts as holding its picture too
+- **AND** a frame whose state cannot be read, or whose page names an object in a store this process cannot see, counts as holding its picture too
 
 ### Requirement: Default-Off and Byte-Identical When Unset
 
@@ -281,7 +281,7 @@ The media command SHALL offer a `redetect-scenes` operation that queues one job 
 
 #### Scenario: A trashed frame keeps one name
 
-- **WHEN** re-detection moves an unmatched frame whose JPEG is on disk to the trash
+- **WHEN** re-detection moves an unmatched frame whose JPEG the media store does not hold to the trash
 - **THEN** its JPEG and its page take one name there, with the page in the JPEG's companion slot
 - **AND** a frame whose JPEG was evicted is fetched before the vault boundary is held, so a slow media store does not delay a foreground save
 

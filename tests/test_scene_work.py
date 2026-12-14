@@ -795,6 +795,48 @@ def test_redetection_replaces_a_frame_whose_picture_is_gone(vault, monkeypatch, 
     assert video.scene_status()["last_redetection"]["added"] == 1
 
 
+def test_a_lost_frame_whose_time_no_longer_decodes_stops_asking_for_redetection(vault, monkeypatch) -> None:
+    """Catches a flag that never clears: no run can give that frame a picture, yet `status` asks for the same
+    full decode again after each one."""
+    video = _Video(vault, monkeypatch)
+    video.times = [0.0, 10.0, 20.0]
+    video.process()
+    lost = next(frame for frame in video.frames() if frame.ms == 10_000)
+    lost.jpg.unlink()
+    video.unreadable = {10.0}
+
+    video.redetect()
+    video.process()
+
+    status = video.scene_status()
+    assert status["redetection"] == "finished"
+    assert status["last_redetection"]["unrepaired"] == [lost.jpg.name]
+    assert status["needs_redetection"] is False and lost.sidecar.is_file()
+
+
+def test_a_frame_offloaded_to_a_store_this_process_cannot_see_is_not_reported_lost(
+    vault, monkeypatch, selected_store
+) -> None:
+    """Catches an offloaded JPEG read as lost where the media store's setting is absent: `status` says the picture
+    is gone, and a re-detection at unchanged settings replaces a frame that matches."""
+    from evermatter import media_store
+
+    video = _Video(vault, monkeypatch)
+    video.times = [0.0, 10.0, 20.0]
+    video.process()
+    frame = next(frame for frame in video.frames() if frame.ms == 10_000)
+    _offload(vault, frame.jpg)
+    assert media_store.evict(vault, frame.jpg)
+    monkeypatch.delenv("EVERMATTER_MEDIA_STORE_CONFIG")
+
+    assert "frames_without_picture" not in (video.scene_status() or {})
+    video.redetect()
+    video.process()
+
+    assert video.frame_ms() == [0, 10_000, 20_000]
+    assert frame.sidecar.is_file() and video.trashed() == []
+
+
 def test_linked_frames_without_a_picture_stop_asking_for_redetection_once_one_finished(vault, monkeypatch) -> None:
     """Catches a flag that never clears: re-detection keeps a frame that a page links to, so `status` asks for
     the same full decode again after each run. More frames than `status` names must clear it too."""
@@ -816,9 +858,13 @@ def test_linked_frames_without_a_picture_stop_asking_for_redetection_once_one_fi
     assert status["frames_without_picture"]["count"] == len(lost)
 
 
-def test_a_trashed_frame_keeps_its_page_beside_its_picture(vault, monkeypatch) -> None:
+@pytest.mark.parametrize("media_store_configured", [False, True])
+def test_a_trashed_frame_keeps_its_page_beside_its_picture(vault, monkeypatch, request, media_store_configured) -> None:
     """Catches a trash step that files one frame's page and JPEG under different names, so the page in the
-    trash describes a picture that is not there."""
+    trash describes a picture that is not there. Beside a media store, catches one that moves the JPEG of a frame
+    that was never offloaded and then refuses its page."""
+    if media_store_configured:
+        request.getfixturevalue("selected_store")
     video = _Video(vault, monkeypatch)
     video.times = [0.0, 10.0, 20.0]
     video.process()

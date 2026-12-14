@@ -2816,7 +2816,11 @@ class MediaWorker:
                     request=work.request, stayed=stayed, **counts,
                 )
             else:
-                self._scene_store().finish_redetection(rel, media_jobs.redetection_report("done", **counts), work.request)
+                unrepaired = sorted(
+                    frame.jpg.name for frame in frames.current if not frame.picture and frame not in victims
+                )
+                report = media_jobs.redetection_report("done", **counts, unrepaired=unrepaired)
+                self._scene_store().finish_redetection(rel, report, work.request)
             log.info(
                 "scene re-detection of %s: kept %d, added %d, trashed %d, kept %d linked frame(s)",
                 video.name, kept, len(done.written), trashed, len(linked),

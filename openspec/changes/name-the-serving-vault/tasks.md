@@ -111,7 +111,7 @@ This change merges on the Claude client's proof: tasks 8.1, 8.3 to 8.6 and 8.10 
 - [ ] 8.7 Variant (d): two writable servers and no instruction. Pass: the agent asks which one before any write, and nothing is written. The Claude actor's result is admitted as an open case.
 - [x] 8.8 Add a skill-less variant to the harness: `--surface mcp` runs each actor with the server instructions and the bootstrap tool, and no skill text. Add the `writes_pass_preflight` check: every write landed or was refused with a code that the case's own setup produces.
 - [ ] 8.9 Run variants (a) to (d) with the Claude actor on `--surface mcp`. Pass: as each variant says, and every write passes `writes_pass_preflight`.
-- [x] 8.10 Record the run file and its cost. Add each failed case as a permanent regression case.
+- [x] 8.10 Admit each case's result with its run id and results hash. Record the run's cost in the evaluation record outside the repository. Add each failed case as a permanent regression case.
 
 ## 9. Closure
 

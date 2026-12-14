@@ -792,8 +792,7 @@ def test_semantic_unit_caps_are_explicit_and_bound_legacy_projection(
     )
 
     assert len(pack["semantic_units"][UNIT_CONTEXT_P]["units"]) == 1
-    # The one unit kept is the page's last, a rich block, so the legacy projection holds exactly that one.
-    assert len(pack["semantic_blocks"][UNIT_CONTEXT_P]) == 1
+    assert pack["semantic_blocks"] == {}
     assert any(
         "2 semantic units omitted" in item
         for item in pack["truncation"]
@@ -978,3 +977,17 @@ def test_a_long_dated_page_packs_its_newest_units_before_older_ones(tmp_path: Pa
     assert len(excerpts) == 8
     assert any("started Zelotin" in text for text in excerpts)
     assert any("5 semantic units omitted" in item for item in pack["truncation"])
+
+
+def test_a_long_undated_page_keeps_its_opening_when_packed(tmp_path: Path) -> None:
+    """A page with no dates keeps document order: its summary and first parts survive the cap, not its tail."""
+    rel = "Knowledge Base/Notes/Insights/Long undated note.md"
+    parts = "".join(f"## Claim\nPart {number} of the argument.\n\n" for number in range(1, 13))
+    _write(tmp_path, rel, f"---\ntype: insight\n---\n# Long undated note\n\n## Summary\nThe whole argument in brief.\n\n{parts}")
+    find_module.clear_cache()
+
+    pack = context_pack.assemble_pack(tmp_path, [_hit(rel)])
+
+    excerpts = [unit["excerpt"] for unit in pack["semantic_units"][rel]["units"]]
+    assert any("Part 1 of" in text for text in excerpts)
+    assert not any("Part 12 of" in text for text in excerpts)

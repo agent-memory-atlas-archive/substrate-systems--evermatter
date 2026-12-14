@@ -568,21 +568,22 @@ class _UnitPackPlan:
 def _newest_first_within(
     units: list[semantic_units.SemanticUnit], *, room: int,
 ) -> list[semantic_units.SemanticUnit]:
-    """The units that fill the page's cap are its newest, still listed in document order; the rest follow, newest first.
+    """The units that fill the page's cap: its undated units in document order, then its dated units newest first.
 
-    An append-only page records its current state in its last units, so filling in document order dropped
-    exactly the unit a reader needs. A unit's own date ranks it (`occurred_at`, else `as_of`); an undated unit
-    ranks by its place from the end. The cap and the omitted count stay the caller's.
+    An append-only page records its current state in its last dated units, so filling in document order dropped
+    exactly the unit a reader needs. An undated unit (a summary, the page's structure) keeps its document place and
+    comes first, so a page with no dates packs as before. A unit's own date ranks it (`occurred_at`, else `as_of`).
+    The kept units are listed in document order; the rest follow in fill order. The cap and the omitted count stay
+    the caller's.
     """
-    ranked = sorted(
-        range(len(units)),
-        key=lambda place: (units[place].occurred_at or units[place].as_of or "", place),
-        reverse=True,
-    )
-    kept = set(ranked[: max(room, 0)])
-    return [units[place] for place in sorted(kept)] + [
-        units[place] for place in ranked if place not in kept
-    ]
+    def dated(place: int) -> str:
+        return units[place].occurred_at or units[place].as_of or ""
+
+    undated = [place for place in range(len(units)) if not dated(place)]
+    newest = sorted((place for place in range(len(units)) if dated(place)), key=lambda place: (dated(place), place), reverse=True)
+    order = undated + newest
+    kept = set(order[: max(room, 0)])
+    return [units[place] for place in sorted(kept)] + [units[place] for place in order if place not in kept]
 
 
 # ----------------------------- neighbourhood -----------------------------

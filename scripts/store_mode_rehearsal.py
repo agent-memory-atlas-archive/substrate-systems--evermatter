@@ -625,8 +625,11 @@ class Rig:
             check=False,
         )
         if done.returncode != 0:
+            # The exception's own line first: a step's error is cut short, and a traceback's tail
+            # would push the refusal code out of it.
+            lines = done.stderr.strip().splitlines() or [""]
             raise RuntimeError(
-                f"a helper process failed ({done.returncode}): {done.stderr[-1500:]}"
+                f"a helper process failed ({done.returncode}): {lines[-1]}\n{done.stderr[-1500:]}"
             )
         return json.loads(done.stdout.strip().splitlines()[-1])
 
@@ -2413,7 +2416,7 @@ def compare_relationships(before: dict[str, Any], after: dict[str, Any]) -> dict
         "unresolved_lost": sorted(orphans[0] - orphans[1], key=repr),
         "unresolved_new": sorted(orphans[1] - orphans[0], key=repr),
     }
-    found["survived"] = bool(rows[0]) and bool(orphans[0]) and not any(
+    unchanged = bool(rows[0]) and not any(
         found[key]
         for key in (
             "relationships_lost",
@@ -2424,6 +2427,9 @@ def compare_relationships(before: dict[str, Any], after: dict[str, Any]) -> dict
             "unresolved_new",
         )
     )
+    # Task 5.7 names unresolved targets: with none to carry, the survival is only partly shown.
+    found["survived"] = unchanged and bool(orphans[0])
+    found["survived_without_unresolved"] = unchanged and not orphans[0]
     return found
 
 
@@ -2571,11 +2577,26 @@ class Acceptance(Rehearsal):
             return found
         except RuntimeError as refused:
             found["door"] = {"refused": str(refused)[-600:]}
-        found["offline_route"] = self.rig.child(
-            _ADOPT_LOCAL_CHILD, {"why": "adopt a vault copy's store under a new coordinator"},
-            operator=True,
-        )
+        # The door's served process leaves its writer lease to expire, and the offline route refuses
+        # with the owner command line's code until then; wait as `loop._owner_cli` does.
+        term = float(self.rig.env.get("EVERMATTER_WRITER_LEASE_TTL") or loop._LEASE_TTL)
+        deadline = time.monotonic() + term * 3 + 10
+        waits = 0
+        while True:
+            try:
+                found["offline_route"] = self.rig.child(
+                    _ADOPT_LOCAL_CHILD,
+                    {"why": "adopt a vault copy's store under a new coordinator"},
+                    operator=True,
+                )
+                break
+            except RuntimeError as refused:
+                if "COLLECTION_STORE_SERVICE_ACTIVE" not in str(refused) or time.monotonic() > deadline:
+                    raise
+                waits += 1
+                time.sleep(1.0)
         found["route"] = "offline route, called directly"
+        found["lease_waits"] = waits
         return found
 
     async def door_adopt_local(self) -> dict[str, Any]:
@@ -2610,56 +2631,69 @@ class Acceptance(Rehearsal):
         return (await call_write(client, op))[0]
 
     async def plant_relationships(self) -> dict[str, Any]:
-        """Store relationships through the door: one to a kept page, one whose target is trashed."""
-        ids = {name: str(uuid.uuid4()) for name in ("source", "kept", "gone")}
+        """Store relationships through the door: one to a kept page, one whose target is replaced.
+
+        Governed writes keep targets resolved: the store follows a trashed page into the trash,
+        removing a linked unit retires its relationships, and the door refuses a new identity at
+        a page's path. A page replaced at its path by one of another identity leaves a relationship
+        to the old page unresolved, as the product's audit reports it, so the run makes that one
+        as `test_vault_store_migration` does, through the file and the owner's reconcile.
+        """
+        # Created in this order: the gone page links to the kept page in prose.
+        ids = {name: str(uuid.uuid4()) for name in ("kept", "gone", "source")}
         pages = {name: f"{PLANTED_FOLDER}/Acceptance {name}.md" for name in ids}
         outcome: dict[str, Any] = {"pages": pages}
+
+        def content(name: str, identity: str) -> str:
+            text = (
+                f"---\ntitle: Acceptance {name}\ntype: insight\nstatus: active\n"
+                f"exomem_id: {identity}\n---\n\n# Acceptance {name}\n\n"
+                f"## Observations\n\n- [{PLANTED_CATEGORY}] The {name} page keeps "
+                "its retries bounded.\n"
+            )
+            # The gone page links in prose, so a later write to it asks for no reason why it
+            # stands alone; the other two get their links as stored relationships.
+            return text + "\nIt follows [[Acceptance kept]].\n" if name == "gone" else text
+
         async with Served(self.rig, "plant-relationships") as served:
             await self.warm(served.client)
             for name, path in pages.items():
-                made = await self.door(
-                    served.client,
-                    f"create-{name}",
-                    "files.create",
-                    {
-                        "path": path,
-                        "content": (
-                            f"---\ntitle: Acceptance {name}\ntype: insight\nstatus: active\n"
-                            f"exomem_id: {ids[name]}\n---\n\n# Acceptance {name}\n\n"
-                            f"## Observations\n\n- [{PLANTED_CATEGORY}] The {name} page keeps "
-                            "its retries bounded.\n"
-                        ),
-                    },
-                )
+                arguments: dict[str, Any] = {"path": path, "content": content(name, ids[name])}
+                if name != "gone":
+                    arguments["relation_disposition"] = "reviewed_none"
+                    arguments["relation_review_reason"] = "The acceptance run links it by observation next."
+                made = await self.door(served.client, f"create-{name}", "files.create", arguments)
                 if not is_committed(made):
                     raise RuntimeError(f"creating {name} refused: {refusal_message(made) or made}")
             for target in ("kept", "gone"):
                 op = {
-                    "tool": "observe_memory",
+                    "tool": "add_observation",
                     "key": f"acceptance-observe-{target}",
                     "arguments": {
-                        "path": pages["source"],
-                        "operation": "add",
+                        "note": pages["source"],
                         "category": PLANTED_CATEGORY,
-                        "content": f"The {target} page supports this finding.",
-                        "relations": [
-                            {"kind": PLANTED_RELATION, "target": f"exomem://memory/{ids[target]}"}
+                        "text": f"The {target} page supports this finding.",
+                        "links": [
+                            {"relation": PLANTED_RELATION, "page": f"exomem://memory/{ids[target]}"}
                         ],
                     },
                 }
                 observed, _ = await call_write(served.client, op)
-                if refusal_code(observed):
+                # The public tool answers compactly: a saved observation names its unit. An unknown
+                # tool answers in text, which carries no error code, so a refusal code is not enough.
+                if refusal_code(observed) or not isinstance(observed, dict) or not observed.get("unit_ref"):
                     raise RuntimeError(
                         f"the observation to {target} refused: {refusal_message(observed) or observed}"
                     )
-            trashed = await self.door(
-                served.client,
-                "trash-gone",
-                "files.delete",
-                {"path": pages["gone"], "confirm": True, "force_orphan": True},
-            )
-            outcome["target_trashed"] = refusal_code(trashed) is None
             outcome["stop"] = await served.stop()
+        # The door refuses a write that changes a page's identity (`STABLE_ID_BYPASS`), so the
+        # target is replaced as an owner's editor would: in the file, then settled by the reconcile.
+        gone = self.layout.vault / pages["gone"]
+        gone.write_bytes(gone.read_bytes().replace(ids["gone"].encode(), str(uuid.uuid4()).encode()))
+        async with Served(self.rig, "plant-reconcile") as served:
+            await self.warm(served.client)
+            outcome["target_replaced"] = await self.door_reconcile(served.client)
+            outcome["reconcile_stop"] = await served.stop()
         return outcome
 
     # -- Vectors ---------------------------------------------------------------------------------
@@ -3001,8 +3035,8 @@ class Acceptance(Rehearsal):
                 "unresolved_targets": len(before["orphans"]),
                 "planted": "planted_relationships" in self.report,
             }
-            if not (before["relationships"] and before["orphans"]):
-                raise RuntimeError("the store holds no relationship with an unresolved target")
+            if not before["relationships"]:
+                raise RuntimeError("the store holds no stored relationship")
         if args.embeddings:
             with self.step("store mode: the vector drain catches up", fatal=True) as entry:
                 caught = self.report["store_vectors"] = await self.catch_up_vectors("store-vectors")
@@ -3111,8 +3145,12 @@ class Acceptance(Rehearsal):
         totals["verdict"] = {
             "7.6": "pass" if totals["reads_no_slower"] else "fail",
             "7.7": "pass" if totals["window_within_vector_lag"] else "fail",
-            "5.7": "pass"
-            if totals["relationships_survived"] and not totals["rollback_files_differing"]
+            "5.7": "fail"
+            if totals["rollback_files_differing"]
+            else "pass"
+            if totals["relationships_survived"]
+            else "not shown: no unresolved target"
+            if relationships.get("survived_without_unresolved")
             else "fail",
         }
         return totals

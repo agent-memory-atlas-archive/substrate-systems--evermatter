@@ -51,6 +51,7 @@ from evermatter import (
     episode_capture,
     mutation_journal,
     observe_memory,
+    page_names,
     relation_options,
     relation_registry,
     request_budget,
@@ -8522,7 +8523,7 @@ def test_a_reclaimed_refusal_does_not_wait_on_the_queue_while_it_holds_the_idemp
 @pytest.mark.parametrize(("typed", "says"), [
     ("Gradual percentage rollouts beat big-bang feature release",
      ["Gradual percentage rollout beats big-bang feature releases", _FLAG_PAGE, "Send the call again with one of them"]),
-    ("Zebra migration ledger", ["none is near it", capabilities.active_tools_text("find"),
+    ("Zebra migration ledger", ["no close title was found", capabilities.active_tools_text("find"),
                                 capabilities.active_tools_text("remember")]),
 ], ids=["a-near-title", "no-near-title"])
 def test_an_observation_of_an_unknown_note_behind_the_queue_is_refused_naming_what_to_change(
@@ -8545,6 +8546,39 @@ def test_an_observation_of_an_unknown_note_behind_the_queue_is_refused_naming_wh
             assert text in str(refused.value)
         assert getattr(refused.value, "kept", None) is not None
         assert [item["ref"] for item in _queue_listing(vault)] == [first]
+    finally:
+        paused.set()
+    _wait_for_state(vault, first, "applied")
+
+
+def test_the_closest_titles_come_nearest_first_and_a_large_vault_skips_the_resemblance_scan() -> None:
+    """Defect: titles that contain the value came in alphabetical order, so the nearest title could be left out, and the
+    scan over every title took seconds on a large vault, past the call's budget."""
+    held = ["a rollout plan for the flag review board", "rollout plan", "rollout plans", "rollout plam", "unrelated page"]
+    assert page_names._titles_nearest("rollout plan", held) == [  # noqa: SLF001
+        "rollout plan", "rollout plans", "a rollout plan for the flag review board", "rollout plam",
+    ]
+    large = [f"filler title {number}" for number in range(page_names.MAX_TITLES_RESEMBLED + 1)]
+    assert page_names._titles_nearest("filler titel 1", large) == []  # noqa: SLF001
+    assert page_names._titles_nearest("filler title 1", large)[0] == "filler title 1"  # noqa: SLF001
+
+
+def test_a_public_tool_names_the_closest_titles_without_their_paths(
+    vault: Path, corpus_cache_on, managers, drainer, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect: the refusal listed storage paths, which the public tool shape names no page by."""
+    _writer, holder = managers
+    public = capabilities.ActiveSurfaceDescriptor(
+        surface="mcp", profile="product", tier2_enabled=True, product_commands=(), tool_shape="public",
+    )
+    call = {**_ADD_TO_THE_FLAG_PAGE, "path": "Gradual percentage rollouts beat big-bang feature release"}
+    _warm_the_corpus(vault)
+    first, paused = _queue_one_save_and_hold_the_replay(vault, holder, monkeypatch)
+    try:
+        with capabilities.active_surface(public), pytest.raises((ValueError, OpError)) as refused:
+            _send(_command("observe_memory"), vault, call, scope="principal:session-b")
+        assert "Gradual percentage rollout beats big-bang feature releases" in str(refused.value)
+        assert _FLAG_PAGE not in str(refused.value)
     finally:
         paused.set()
     _wait_for_state(vault, first, "applied")

@@ -227,3 +227,40 @@ def test_a_connected_agent_cannot_promote_a_note_to_a_profile_by_superseding_it(
 
     assert refusal["code"] == "PROFILE_SUPERSESSION_REFUSED"
     assert _bytes(pages, NOTE) == before
+
+
+# The refusal's step is followed as written: each grouped operation previews and commits with its own arguments.
+
+
+def test_a_superseded_profile_line_follows_the_step_its_refusal_names(pages: Path) -> None:
+    claim = {"operation": "supersede", "unit": "coop", "content": "Prefer short sessions.", "reason": "owner changed it"}
+    with pytest.raises(ValueError, match="PROFILE_PREVIEW_REQUIRED.*validate_only=true.*transition_token"):
+        commands.op_observe_memory(pages, PROFILE, **claim)
+    preview = commands.op_observe_memory(pages, PROFILE, validate_only=True, **claim)
+
+    commands.op_observe_memory(pages, PROFILE, transition_token=preview["semantic"]["transition_token"], **claim)
+
+    assert b"Prefer short sessions." in _bytes(pages, PROFILE)
+
+
+def test_an_overwritten_profile_file_follows_the_step_its_refusal_names(pages: Path) -> None:
+    page = {"path": PROFILE, "content": f"# Games\n\n{CHEAP}- [rule] Slow play.\n", "overwrite": True,
+            "frontmatter": {"type": "profile", "status": "draft", "topics": ["games"]}}
+    with pytest.raises(ValueError, match="PROFILE_PREVIEW_REQUIRED.*validate_only=true.*draft_token"):
+        commands.op_create_file(pages, **page)
+    preview = commands.op_create_file(pages, **page, validate_only=True)
+
+    commands.op_create_file(pages, **page, draft_token=preview["draft_token"])
+
+    assert b"Slow play." in _bytes(pages, PROFILE)
+
+
+def test_an_appended_profile_file_follows_the_step_its_refusal_names(pages: Path) -> None:
+    line = {"path": PROFILE, "content": "\n## Notes\n\n- [rule] Short sessions.\n"}
+    with pytest.raises(ValueError, match="PROFILE_PREVIEW_REQUIRED.*validate_only=true.*semantic_transition_token"):
+        commands.op_append_to_file(pages, **line)
+    preview = commands.op_append_to_file(pages, **line, validate_only=True)
+
+    commands.op_append_to_file(pages, **line, semantic_transition_token=preview["transition_token"])
+
+    assert b"Short sessions." in _bytes(pages, PROFILE)

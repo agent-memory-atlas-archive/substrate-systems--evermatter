@@ -17951,7 +17951,7 @@ def _unreviewed_profile_refusal(
     """A new profile note's commit refuses it without the hash of its preview (`note.note`)."""
     if not leaf["validate_only"]:
         semantic_writes_module.require_profile_preview(
-            vault_root, note_type, previewed=leaf["draft_hash"] is not None, basis=basis, operation="create",
+            vault_root, note_type, previewed=leaf["draft_hash"] is not None, basis=basis, step="create",
         )
 
 
@@ -18313,7 +18313,10 @@ def _unreviewed_profile_observation_refusal(
         rel = page_names_module.resolve_reference(vault_root, path)
         source, _guard = vault.read_guarded_text(vault_root, vault_root / rel)
         page_type = vault.parse_frontmatter(source)[0].get("type")
-        semantic_writes_module.require_profile_preview(vault_root, page_type, previewed=False, operation="observe")
+        semantic_writes_module.require_profile_preview(
+            vault_root, page_type, previewed=False,
+            step=observe_memory_module.profile_preview_step(str(leaf["operation"]).strip().lower()),
+        )
     except semantic_writes_module.SemanticWriteError as error:
         return observe_memory_module.ObserveMemoryError(error.code, error.reason).leaf_error()
     except Exception:  # noqa: BLE001 - a page that cannot be named or read is the commit's to judge
@@ -18460,11 +18463,13 @@ def _unknown_target_page_refusal(
     if write_intake.page_created_since(vault_root, marker, seconds=budget.remaining()) is not False:
         return None
     if near:
-        listed = "; ".join(f"\u201c{title}\u201d ({path})" for title, path in near)
+        # The public tool shape names a page by its title everywhere, so a storage path would be the one place it leaks.
+        by_title = capabilities_module.shows_links_by_title()
+        listed = "; ".join(f"\u201c{title}\u201d" if by_title else f"\u201c{title}\u201d ({path})" for title, path in near)
         remediation = f"No note has that title or path. The closest are {listed}. Send the call again with one of them."
     else:
         remediation = (
-            "No note has that title or path, and none is near it. Find the note with "
+            "No note has that title or path, and no close title was found. Find the note with "
             f"{capabilities_module.active_tools_text('find')}, or create it with "
             f"{capabilities_module.active_tools_text('remember')}, then send the call again."
         )

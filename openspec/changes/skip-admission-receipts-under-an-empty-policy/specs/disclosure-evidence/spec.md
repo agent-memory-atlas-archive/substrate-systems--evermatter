@@ -42,11 +42,6 @@ In a vault whose collection store routes at least one path, under an empty polic
 - **AND** the page's bytes are read for that row, which may add a read where the dedup spared one before
 - **AND** a provider row that the dedup hid before, because the owner's row claimed the key first, may now record
 
-#### Scenario: A decision with no bound principal keeps its row
-
-- **WHEN** a decision for an ordinary path has no bound principal, in a vault whose collection store routes at least one path, under an empty policy
-- **THEN** the principal is restricted and its full-release outcome row is recorded as before
-
 #### Scenario: A failed restriction check keeps the row
 
 - **WHEN** the check of whether the decided principal is restricted cannot complete
@@ -81,8 +76,7 @@ In a vault whose collection store routes at least one path, under an empty polic
 #### Scenario: A vault whose store routes no path keeps its existing skip
 
 - **WHEN** a path is decided under an empty policy in a vault whose collection store routes no path
-- **THEN** the existing whole-vault skip applies unchanged: it drops the row of a decided path, withheld rows included, and this requirement adds nothing
-- **AND** the skip keeps the row of a RAW-marked path, and under a bound writer it keeps the rows of a restricted caller
+- **THEN** the existing whole-vault skip applies as before, and this requirement does not change it
 
 #### Scenario: A principal is unrestricted when nothing can be withheld from it
 

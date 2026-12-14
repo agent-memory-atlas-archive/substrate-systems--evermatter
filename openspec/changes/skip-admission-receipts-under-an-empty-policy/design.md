@@ -59,7 +59,7 @@ There is no `admission_only` flag. Every recorder gets the rule for an unrestric
 
 `principal is not None and not caller_restricted(vault_root, principal=principal)`
 
-`caller_restricted` already takes `principal` as a keyword. With `principal=None` it falls back to `current_principal()` and then to a connector-ceiling test of `effective_principal()`, which can read an unbound caller as unrestricted. So the helper never passes `None` through: a `None` principal is restricted and keeps the row. The same warning stands in `_file_policy_empty` (`governance/egress.py`, the comment on its bound-writer clause). The helper never calls `current_principal()` either: inside an owner's request that names the owner, which is the wrong principal for a provider's row. The default `None` makes a call site that forgets the argument keep its row, so the omission costs a saving and never a row.
+`caller_restricted` already takes `principal` as a keyword. With `principal=None` it falls back to `current_principal()` and then to a connector-ceiling test of `effective_principal()`, which can read an unbound caller as unrestricted. So the helper never passes `None` through: a `None` principal is restricted and keeps the row. The same warning stands in `_file_policy_empty` (`governance/egress.py`, the comment on its bound-writer clause). The helper never calls `current_principal()` either: inside an owner's request that names the owner, which is the wrong principal for a provider's row. The default `None` makes a call site that forgets the argument keep its row, so the omission costs a saving and never a row. Every call site passes a principal, so a decision with no bound principal does not occur in production; the parameter default treats `None` as restricted, and a unit-level call proves that default.
 
 Each recorder passes the principal it decided for. In a provider's decision inside an owner's request, that is the provider's principal. `caller_restricted(vault_root, principal=provider)` is true, since `raw_protection.is_owner` is false for a provider audience, so every row that decides for the provider records as today. The new rule drops rows only for a principal that nothing can restrict, in practice the unrestricted owner.
 
@@ -72,6 +72,8 @@ Each recorder passes the principal it decided for. In a provider's decision insi
 ### D2. The recorders that reach it
 
 Each recorder below calls `_outcome_for_decision` and gets the rule from D1. Its only edit is to pass the decided principal that it already holds (D1a). Two groups differ by whether the call passes a content hash. `release_level_for`, `_annotate_page` and `_release_level_for_path_only_snapshot` get no saving from this change (see the notes after the lists).
+
+The request-level test runs five owner requests: `activate_context`, `ask_memory`, `list_directory`, `connect_memory` `graph-context` and `schema_memory` `census`. It records the recorder that each one reaches, and the first CI run's list pins those names (task 1.4). The other recorders below are covered by the shared helper in D1, which every one of them calls, and not by a request-level test in this change. They are `guard_referents`, `_PacketRelease.decide`, `_ArtifactReferenceGate._permits`, `release_walk_filter` (`_verdict`) and `annotate_dataset`. A defect in one of their call sites, such as a missing principal, keeps a row and costs a saving, never a row (D1a).
 
 No hash. The call falls through to `_held_fast_evidence` and `_receipt_bytes` today:
 
@@ -152,33 +154,19 @@ The baseline is the old behaviour. The test patches `_receipt_row_skipped` and `
 
 **Which assertion applies.** A recorder that passes no hash reaches `_receipt_bytes` today, so for it the test asserts that no row is recorded and that the cold byte count drops by the path's size. A recorder that passes a hash reads no bytes in `_outcome_for_decision`, so for it the test asserts only that the row is absent.
 
-**The request and recorder behind each asserted path.** Each line is one cold request run for the owner, with an ordinary Markdown page and an ordinary binary among its candidates.
+**The request behind each asserted path.** Each line is one cold owner request in the test vault, with an ordinary Markdown page and an ordinary binary among its candidates: `activate_context`, `ask_memory`, `list_directory`, `connect_memory` `graph-context` and `schema_memory` `census`. For each, the cold baseline must itself record at least one owner full-release row on an ordinary path from a recorder that passes no hash, and `_receipt_bytes` must read that path. A baseline with no such row fails the test, so no sample passes vacuously. For `activate_context`, a page that the answer serves is among the baseline's read paths. The test warns with the recorders that each request reaches, and the first CI run pins their names (task 1.4).
 
-No hash (row absent, bytes drop by the size):
-
-- `annotate_hits`: `op_find`, whose release gate runs `annotate_hits` (`commands.py`).
-- `guard_graph_context`: `op_graph_context`.
-- `guard_referents`: `resolve_for_find` (`referent_runtime.py`).
-- `_PacketRelease.decide`: a working-set request that reaches `_packet_release`, with its recording set to `all`.
-- `filter_withheld_entries`: `list_directory`, whose entries name an ordinary page and a binary.
-- `_ArtifactReferenceGate._permits`: `redact_withheld_references` over prose that names an ordinary binary.
-- `release_walk_filter`, `_verdict`: a walking leaf such as the `viewer_map` walk, which asks the filter path by path.
-- `annotate_dataset`: `op_query_data` over rows that name ordinary paths.
-
-A hash (row absent only):
-
-- `annotate_projected_hits`: the projected route of `op_find`.
-- `_stored_admission_many(record_outcomes=True)` (Route 3): a walk whose filter is asked for a set through `Admission.decide_many`, such as the `relation_census` view.
+Recorders that no request above reaches are covered by the shared helper in D1 (see D2) and have no request-level test in this change: `guard_referents`, `_PacketRelease.decide`, `_ArtifactReferenceGate._permits`, `release_walk_filter` (`_verdict`) and `annotate_dataset`. The test claims nothing about them beyond the helper's direct cases (cases 3 to 6, 10 and 12).
 
 Cases:
 
 1. The admitted set and every served unit's verdict for an unrestricted principal are equal with and without the rule.
-2. A cold request writes no row for an ordinary Markdown path or an ordinary binary on any request above, with the byte assertion that applies to its recorder. A warm repeat writes no row either. A served ordinary page is among the paths checked.
+2. A cold request writes no row for an ordinary Markdown path or an ordinary binary on any request above, with the byte assertion that applies to its recorder, and its baseline recorded such a row (no vacuous sample). A warm repeat writes no row either. A served ordinary page is among the paths checked.
 3. A collection-layer page, a RAW-marked page and a payload-tree page record their rows as today, in a vault whose store routes a path.
 4. A request under a bound writer still records.
 5. A decision of `None` still records its withheld row. In production a tombstoned ordinary path produces it: `_decide_path` returns `None` for a tombstoned path before any policy test, and `_PacketRelease.decide` then records the withheld row. The test passes `decision=None` to `_outcome_for_decision` directly, because the rule reads only the decision it receives.
 6. A withheld row for an ordinary path still records under an empty policy. This case exercises a restricted principal: a principal with a read view, and a principal whose audience is not the owner's. Only case 12 covers a withheld or `release_authorized` row for the unrestricted principal. An end-to-end withhold exists, so the test needs no unit-level stand-in. The request selects the served read view (`principal.with_read_view("owner_memory")`). An empty policy declares no scope that serves a view, so `connector_boundary.ceiling` raises `ReadViewUndeclared`, `content_permits` is false and `_decide_path` returns `Decision(DISCLOSURE_MIN)`. The recorder then writes a withheld row for each ordinary path. A host connector configuration (`EVERMATTER_CONNECTOR_BOUNDARY_CONFIG`) gives the same result: an empty policy has no scope to deny, so `_read_snapshot` raises `BoundaryUnavailable`. A connector ceiling that denies a scope cannot withhold here: no scope exists. A non-owner principal that receives an ordinary path in full keeps its full-release row. The test checks that with a direct `_outcome_for_decision` call for a principal whose audience is not the owner's, inside a disclosure boundary.
-7. Adding the first policy file makes ordinary paths record rows again at the next request.
+7. Adding the first policy file makes an ordinary full release record its row again. A direct `_outcome_for_decision` call under the non-empty policy proves the policy clause, with no request.
 8. A request whose only outcomes were skipped rows appends no receipt for an unrestricted caller, so a failing receipt store does not refuse it.
 9. A provider that an owner's request decides for. The owner's context request is built as `context_fit.py` builds it, with a provider audience, so that `restricted_release_filter` and `project_source(..., provider=provider)` decide for `RequestPrincipal(provider_audience, surface="provider")`. The test asserts that every row the baseline records for the provider's audience on an ordinary path is present with the rule, that the owner's own rows for those paths are absent, and that the boundary receipt is still appended and carries the provider's rows. It may find provider rows that the baseline lost to dedup (see Risks), so it checks containment of the baseline's rows, not equality. It asserts that the bytes read for those pages are not lower than the baseline's: the provider's `_verdict` row reads each page, and may read one that the dedup spared before. It does not reuse case 2's byte-drop assertion. Case 2 holds for owner-only requests alone.
 10. A restriction answer that fails keeps the row, and is not asked again. The test calls `_outcome_for_decision` directly, for several ordinary paths with a full release, inside one disclosure boundary. It wraps `caller_restricted` so that it raises `OSError`, and then `request_budget.ReadBudgetExhausted`, only when called with the keyword `principal` set, which is the one call that the memo makes. `emit_boundary_receipt` calls it with no principal, so a global patch is wrong: it would raise `ReceiptUnavailableError` there. In both runs the test asserts that every path records its row, that nothing escapes `_outcome_for_decision`, and that the wrapper ran once, because the failure is memoized as restricted. A decision made with `principal=None` also keeps its row.

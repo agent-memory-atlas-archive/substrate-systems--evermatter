@@ -9,6 +9,7 @@ which verdicts the catalogue publishes.
 
 from __future__ import annotations
 
+import json
 import sys
 import warnings
 from contextlib import contextmanager
@@ -184,11 +185,18 @@ def test_an_owner_request_neither_reads_nor_records_an_ordinary_full_release(sto
         assert run.ordinary_reads() == []
     # Today each ordinary path that a recorder without a hash records is read once, in full, to hash it.
     unhashed = {call.path for call in baseline.ordinary() if call.recorded and not call.hashed}
-    assert {path for path, _ in baseline.ordinary_reads()} == unhashed
+    read = {path for path, _ in baseline.ordinary_reads()}
+    assert read == unhashed
     whole = sizes(store_vault)
     assert all(size == whole[path] for path, size in baseline.ordinary_reads())
+    # Not vacuous: the baseline recorded an owner full release that `_receipt_bytes` hashed, so a baseline with no
+    # such row fails here instead of passing the absence checks above.
+    unhashed_rows = {call.path for call in baseline.ordinary()
+                     if call.recorded and call.owner_full_release and not call.hashed}
+    assert unhashed_rows and unhashed_rows <= read, f"{sample}: the baseline recorded no hashed owner full release"
+    served = {path for path in ORDINARY if path in json.dumps(baseline_answer, default=str)}
     if sample == "activate_context":
-        assert unhashed, "the activation must read an ordinary page for its receipt today"
+        assert served & read, "the activation must read a page that it serves for its receipt today"
     reached = sorted({(call.recorder, call.hashed) for call in baseline.ordinary() if call.owner_full_release})
     warnings.warn(f"{sample} reached {reached}", stacklevel=1)
 
@@ -312,16 +320,14 @@ def test_a_request_that_only_skipped_rows_appends_no_receipt_and_survives_a_rece
         emits()
 
 
-def test_the_first_policy_file_brings_the_rows_back(store_vault, recording):
-    """A rule added to a vault that had none, whose next request still drops ordinary rows."""
-    cold(store_vault)
-    _, before = request(store_vault, recording, "activate_context")
-    assert [call for call in before.ordinary() if call.recorded and call.owner_full_release] == []
+def test_the_first_policy_file_brings_the_rows_back(store_vault):
+    """A rule added to a vault that had none, whose next decision of an ordinary full release still drops its row."""
+    owner = effective_principal()
+    full = Decision(DISCLOSURE_MAX)
+    assert decides_a_row(store_vault, BETA, decision=full, outcome="released", principal=owner) == []
     restrict_external(store_vault, 'tags: ["secret"]')
     assert not policy_module.load(store_vault).empty
-    cold(store_vault)
-    _, after = request(store_vault, recording, "activate_context")
-    assert [call for call in after.ordinary() if call.recorded and call.owner_full_release]
+    assert len(decides_a_row(store_vault, BETA, decision=full, outcome="released", principal=owner)) == 1
 
 
 def test_a_read_view_the_empty_policy_does_not_serve_still_records_withheld_rows(store_vault, recording):

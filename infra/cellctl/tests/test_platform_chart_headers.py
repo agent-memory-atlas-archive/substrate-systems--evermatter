@@ -1581,6 +1581,27 @@ def test_uploads_are_default_off_with_no_env_signing_key_route_or_timeout() -> N
 
 
 @pytest.mark.skipif(HELM is None, reason="helm binary not on PATH")
+def test_the_all_cells_upload_switch_reaches_the_gateway_cellctl_route_and_admission_policy() -> None:
+    # Catches the switch rendering into one consumer only, so the gateway selects every cell while cellctl or
+    # the cell admission policy still limits the key to a list.
+    documents = _helm_template("--set", "cloudGateway.uploadAllCells=true",
+                               "--set", "traefik.ports.websecure.transport.respondingTimeouts.readTimeout=900s")
+    gateway_env = _container_env(documents, "exomem-cloud-gateway")
+    cellctl_env = _container_env(documents, "cellctl")
+    assert gateway_env["EVERMATTER_CLOUD_UPLOAD_ENABLED"]["value"] == "true"
+    assert gateway_env["EVERMATTER_CLOUD_UPLOAD_ALL_CELLS"]["value"] == "true"
+    assert cellctl_env["CELLCTL_UPLOAD_ALL_CELLS"]["value"] == "true"
+    assert "CELLCTL_UPLOAD_PUBLIC_KEY" in cellctl_env
+    routes = _find(documents, "IngressRoute", "exomem-cloud-gateway")["spec"]["routes"]
+    assert any("/upload" in route["match"] for route in routes)
+    policy = next(d for d in documents if d.get("kind") == "ValidatingAdmissionPolicy" and "workloadAnchors" in str(d))
+    anchors = next(v for v in policy["spec"]["variables"] if v["name"] == "workloadAnchors")["expression"]
+    assert "namespaceName.substring(9) in [" not in anchors
+    off = _helm_template("--set", "cloudGateway.uploadAllCells=false")
+    assert off == _helm_template()
+
+
+@pytest.mark.skipif(HELM is None, reason="helm binary not on PATH")
 def test_one_upload_list_feeds_the_gateway_and_cellctl_and_only_the_gateway_signs() -> None:
     documents = _helm_template(*UPLOAD_ARGS)
     gateway_env = _container_env(documents, "exomem-cloud-gateway")

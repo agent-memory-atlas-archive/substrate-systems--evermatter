@@ -129,11 +129,12 @@ def test_a_delta_refuses_the_frontmatter_that_a_cold_build_refuses(
     stored, writer, monkeypatch, corpus_cache_on  # noqa: F811
 ):
     """The cold build strict-parses a page's frontmatter for its identity. A delta that read it
-    leniently accepted the page, so clearing the cache turned accepted data into a refusal."""
+    leniently accepted the page, so clearing the cache turned accepted data into a refusal. The page
+    holds an identity: one without one holds none in both builds."""
     sc.build_corpus_context(stored)
+    text = f"---\ntitle: Gamma\ntitle: Gamma again\nexomem_id: {OWNER_ID}\n---\n# Gamma\n".encode()
     write.commit(writer, write.StoreChange(
-        write.Origin.OUTSIDE_EDITOR, "an outside change",
-        puts=(write.PagePut(GAMMA, b"---\ntitle: Gamma\ntitle: Gamma again\n---\n# Gamma\n"),),
+        write.Origin.OUTSIDE_EDITOR, "an outside change", puts=(write.PagePut(GAMMA, text),),
     ))
 
     with pytest.raises(activation_manifest.ActivationManifestError) as warm:

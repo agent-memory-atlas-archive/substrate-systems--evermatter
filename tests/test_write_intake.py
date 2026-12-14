@@ -2841,6 +2841,7 @@ def test_a_save_that_names_the_generic_relation_is_refused_at_once_with_no_corpu
     ("remember", {**_NOTE, "summary": "s" * 1025, "sources": ["_Governance/control.md"]}, "RESERVED_PATH"),
     ("remember", {**_NOTE, "note_type": "entity"}, "INVALID_NOTE"),
     ("remember", {**_NOTE, "note_type": "experiment"}, "INVALID_NOTE"),
+    ("remember", {**_NOTE, "note_type": "profile", "status": "draft", "topics": ["games"]}, "PROFILE_PREVIEW_REQUIRED"),
     ("observe_memory", {"path": _FLAG_PAGE, "operation": "assess", "verdict": "confirmed"}, "INVALID_OBSERVE_INPUT"),
     ("observe_memory", {"path": _FLAG_PAGE, "operation": "add", "category": "operating_constraint"},
      "INVALID_OBSERVE_INPUT"),
@@ -2868,7 +2869,7 @@ def test_a_save_that_names_the_generic_relation_is_refused_at_once_with_no_corpu
                        "item": ledger_item(slug="keyed-note"), "why": "record an entry"}, "INVALID_COLLECTION_PATH"),
 ], ids=[
     "note-with-an-overlong-summary", "note-with-a-reserved-source", "note-of-an-unsupported-type",
-    "experiment-without-its-fields", "assess-without-a-target", "observation-without-content",
+    "experiment-without-its-fields", "profile-without-its-preview", "assess-without-a-target", "observation-without-content",
     "observation-compact-verdict-before-disposition", "reserved-observation-path", "observation-outside-the-kb",
     "observation-of-blank-text", "observation-across-two-lines", "observation-split-by-a-line-separator",
     "observation-split-into-a-second-unit",

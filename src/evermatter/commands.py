@@ -17740,8 +17740,9 @@ def _note_type_value_refusal(
 
 
 def _note_value_refusal(vault_root: Path, arguments: Mapping[str, Any], budget: Any) -> Exception | None:
-    """The refusal a `remember` save gets from its note type: the type itself, then the fields that the type
-    requires (`note.type_field_refusal`, which the commit's validation runs too)."""
+    """The refusal a `remember` save gets from its note type: the type itself, the fields that the type
+    requires (`note.type_field_refusal`), then a profile's preview (`require_profile_preview`). The commit runs
+    the same two checks."""
     if (refusal := _note_type_value_refusal(vault_root, arguments, budget)) is not None:
         return refusal
     leaf = _arguments_with_defaults(op_remember, arguments)
@@ -17755,6 +17756,11 @@ def _note_value_refusal(vault_root: Path, arguments: Mapping[str, Any], budget: 
         started=leaf["started"], duration=leaf["duration"], severity=leaf["severity"],
         pattern_type=leaf["pattern_type"],
     )
+    if refusal is None and not leaf["validate_only"]:
+        try:
+            semantic_writes_module.require_profile_preview(vault_root, note_type, previewed=leaf["draft_hash"] is not None)
+        except semantic_writes_module.SemanticWriteError as error:
+            refusal = note_module.semantic_note_error(error)
     return None if refusal is None else ValueError(_leaf_error_message(refusal))
 
 

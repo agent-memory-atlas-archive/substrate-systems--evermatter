@@ -21,7 +21,7 @@ use. When the helper finds no usable token or port, it SHALL report the cause.
 ### Requirement: The agenda subcommand works under one deadline
 `evermatter agenda` SHALL run under one deadline, counted from the entry module's first statement. The deadline
 SHALL be 18 seconds by default. `--deadline` SHALL lower it and SHALL refuse a higher value as a usage error. The
-CLI SHALL end the request, and its own session's setup and cleanup, by the deadline, however slowly the service
+CLI SHALL end the listener lookup, the request, and its own session's setup and cleanup, by the deadline, however slowly the service
 answers, so the deadline bounds the whole call.
 
 #### Scenario: The own session's steps share the deadline
@@ -93,8 +93,8 @@ a usage error.
 - **WHEN** the listener refuses the session the command opened with HTTP 401
 - **THEN** the CLI prints the error envelope with `LOCAL_SERVICE_REFUSED` and cause `session_settings_differ`
 - **AND** the message says that the command and the running service read different session settings, and names
-  unsetting the overriding environment settings, `FASTMCP_HOME` among them, or restarting the service, not a
-  token file
+  unsetting the overriding environment settings, `FASTMCP_HOME` among them, restarting the service, or running
+  the command as the service's user, not a token file
 - **AND** the command still revokes and deletes its session, and exits 1
 
 #### Scenario: The service refuses the caller

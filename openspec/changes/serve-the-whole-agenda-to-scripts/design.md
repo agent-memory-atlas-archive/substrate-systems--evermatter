@@ -69,7 +69,8 @@ Decisions:
 - One deadline governs the call. The clock starts at the entry module's first statement, the earliest code the
   package controls. The default is 18 seconds. `--deadline SECONDS` may lower it and refuses a higher value.
 - The CLI sends the request on a daemon thread and waits for it until the deadline. Past the deadline it answers
-  and exits, and leaves the thread behind. Its own session's setup waits the same way. The code lives in
+  and exits, and leaves the thread behind. The listener lookup, which reads the token file and, with no exported
+  port, `service.env`, waits the same way, and so does its own session's setup. The code lives in
   `agenda_client.py`, not in the hook module.
 - Checked on a loopback listener that sent its answer one byte at a time: with one fixed timeout, `urlopen` read
   the whole answer long after the deadline, because that timeout bounds each socket operation, not the
@@ -83,15 +84,19 @@ Decisions:
   - 0 with the service's success envelope, `complete: false` answers included;
   - 1 with `{success: false, error: {code: "LOCAL_SERVICE_UNREACHABLE"}}` and the lookup's cause when there is
     no usable token or port, or when the connection fails or the service answers neither success nor a refusal;
+  - 1 with `LOCAL_SESSION_UNAVAILABLE` and the token-file remedy when no token file is set and the command cannot
+    open its own session (the session settings are missing or unreadable, or the session store fails);
   - 1 with `LOCAL_SERVICE_REFUSED` when the listener answers HTTP 401 or 403. A 401 refuses the bearer. When
     that bearer is the command's own session, the cause is `session_settings_differ`: the command and the running
-    service read different session settings, because the environment overrides `service.env` or the service
-    started before `service.env` changed. The message names those two fixes and no token file. The local door
+    service read different session settings, because the environment overrides `service.env`, the service
+    started before `service.env` changed, or the command runs as another user, whose session store defaults to its
+    own folder. The message names those three fixes and no token file. The local door
     sends a 403 only for its own ingress check (host, origin, transit or stamp), before it reads any bearer, so
     that message names the door's refusal and neither a token nor the session settings;
   - 1 with the service's own envelope when it refuses the caller (`AGENDA_OWNER_ONLY`,
     `AGENDA_BOUNDARY_UNREADABLE`);
-  - 1 with `AGENDA_DEADLINE_PASSED` when the deadline passes before the answer is read;
+  - 1 with `AGENDA_DEADLINE_PASSED` when the deadline passes before the listener's settings, the command's own
+    session or the answer is read;
   - 1 with `AGENDA_READ_FAILED` when the request fails in any other way;
   - 2 for a usage error.
 
@@ -520,8 +525,6 @@ through. C4: absent.
 - `agenda._titles` asks for each collection's admission a second time after `read` already did.
 - `writer_lease.invoke_command` checks the boundary for `read_agenda` by its name, before the disclosure boundary
   opens. A command attribute for an early boundary refusal would replace the name check.
-- `agenda_client._DeadlineSocket` keeps the reader's reference count through the socket's private `_io_refs` and
-  `_decref_socketios`, which a later Python may change.
 - Recall's read files a deadline that passes while a collection is admitted as `busy`, and loses every row read
   when the deadline passes in `_titles`. Recall keeps that read here; the census does not use it.
 - Planning validation names shipped values in code (C4): `planning._validate_lifecycle` names `candidate`,

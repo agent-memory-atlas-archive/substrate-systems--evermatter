@@ -464,6 +464,25 @@ def test_a_settings_file_that_never_answers_ends_by_the_deadline(own_session, tm
     assert own_session.seen == []
 
 
+def test_a_token_file_call_whose_settings_file_never_answers_ends_by_the_deadline(local, tmp_path, monkeypatch,
+                                                                                    capsys):
+    """With a token file and the port only in service.env, the port lookup ran before any bound and hung the call."""
+    pipe = tmp_path / "blocking-service.env"
+    os.mkfifo(pipe)
+    monkeypatch.setenv("EVERMATTER_SERVICE_ENV", str(pipe))
+    started = time.monotonic()
+    try:
+        code, printed = run(capsys, "--deadline", "1")
+        elapsed = time.monotonic() - started
+    finally:
+        try:  # a writer that opens and closes ends the left-behind lookup thread's read
+            os.close(os.open(pipe, os.O_WRONLY | os.O_NONBLOCK))
+        except OSError:
+            pass
+    assert code == 1 and printed["error"]["code"] == "AGENDA_DEADLINE_PASSED"
+    assert elapsed < 1.5, elapsed
+
+
 def test_a_setup_error_answers_one_envelope(own_session, monkeypatch, capsys):
     """An import that failed inside the setup printed a traceback, and a script parsing stdout got nothing."""
     from evermatter import agenda_session

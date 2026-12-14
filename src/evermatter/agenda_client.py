@@ -50,8 +50,12 @@ def run(argv: list[str], *, started: float) -> int:
     if not 0 < arguments.deadline <= DEFAULT_DEADLINE_S:
         parser.error(f"--deadline must be more than 0 and at most {DEFAULT_DEADLINE_S:g} seconds")
     deadline = started + arguments.deadline
-    lane, miss = credentials.local_listener()
-    if lane is not None:
+    # Bounded too: the lookup reads the token file and, with no exported port, service.env, either of which can hang.
+    lane, miss = within(credentials.local_listener, deadline) or (None, None)
+    if miss is None and lane is None:
+        code, envelope = deadline_passed("the listener's settings could not be read by the call's deadline; "
+                                         "it sent no request")
+    elif lane is not None:
         code, envelope = read(lane, deadline)
     elif miss.cause == "no_token_file":
         from . import agenda_session  # only here: a set token file needs no session code
@@ -94,8 +98,9 @@ def read(lane: credentials.Lane, deadline: float, *, own_session: bool = False) 
         return refusal("LOCAL_SERVICE_REFUSED", "the running service refused the session this command opened "
                        "with HTTP 401, so the command and the service read different session settings; unset any "
                        "EVERMATTER_JWT_SIGNING_KEY, EVERMATTER_GITHUB_USER_ID, FASTMCP_HOME or other session "
-                       "storage setting this environment exports, since it overrides service.env, or restart the "
-                       "service if service.env changed after it started", cause="session_settings_differ")
+                       "storage setting this environment exports, since it overrides service.env; restart the "
+                       "service if service.env changed after it started; or run this command as the service's "
+                       "user, since another user's session store is its own", cause="session_settings_differ")
     if status == 401:
         return refusal("LOCAL_SERVICE_REFUSED", "the local listener refused the token with HTTP 401; issue a new "
                        "one with `evermatter auth issue-local`, or unset EVERMATTER_LOCAL_TOKEN_FILE so the "

@@ -9207,35 +9207,66 @@ def yaml_flow_list(values: Iterable[Any]) -> str:
     return "[" + ", ".join(yaml_scalar(value) for value in values) + "]"
 
 
+def is_markdown_name(name: str) -> bool:
+    """Whether a file name has the `.md` suffix in any letter case, as `Path(name).suffix` reads it: a name that is
+    only the suffix has none. A walk asks it of every listed name, so it builds no Path. A file extension is a
+    closed set that the format fixes."""
+    return len(name) > 3 and name[-3:].lower() == ".md"
+
+
+def _vault_walk_name(folder, name: str, directory: bool) -> bool:
+    """`walk_vault_md`'s name rule: a folder that no scan skips, or a Markdown file that is no sync conflict copy."""
+    if directory:
+        return not in_excluded_scan_dir(folder.below + name)
+    # Markdown extensions and Obsidian sync-conflict names are scanner protocol.
+    return is_markdown_name(name) and ".sync-conflict-" not in name
+
+
+def _vault_walk_kind(_entry, info: os.stat_result) -> str | None:
+    """`walk_vault_md`'s kind test: it leaves out every link and reparse point, and a file with another hard link."""
+    if stat.S_ISLNK(info.st_mode) or _is_reparse(info):
+        return None
+    if stat.S_ISDIR(info.st_mode):
+        return "dir"
+    return "md" if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 else None
+
+
+def _reserved_in_vault(rel: str) -> bool:
+    return reserved_paths.classify_logical(rel).blocked
+
+
+@functools.cache
+def _vault_walk_rule():
+    """`walk_vault_md`'s entry rule (`find_corpus.walk_tree`), built once: `find_corpus` imports this module."""
+    from .find_corpus import EntryRule
+
+    return EntryRule(_vault_walk_name, _vault_walk_kind, _reserved_in_vault)
+
+
 def _walk_vault_md_entry(
     vault_root: Path, child: Path, *, on_unreadable: Callable[[Path], None] | None = None,
 ) -> str | None:
-    """Return the scanner protocol's "dir", "md", or None for one entry."""
+    """Return the scanner protocol's "dir", "md", or None for one entry, by `walk_vault_md`'s own rule."""
+    from .find_corpus import WalkEntry, judge_entry
+
     try:
         relative = relative_posix(child, vault_root)
     except ValueError:
         return None
-    if reserved_paths.classify_logical(relative).blocked:
+    # No listing says what kind of entry a lone path is, so it is judged as one that may be a folder.
+    entry = WalkEntry(os.fspath(child), child.name, relative, "/" not in relative, True)
+    return judge_entry(_vault_walk_rule(), entry, _unreadable_entry(on_unreadable))[0]
+
+
+def _unreadable_entry(on_unreadable: Callable[[Path], None] | None) -> Callable[[object, OSError], None] | None:
+    """A walker's stat error handler that hands `walk_vault_md`'s `on_unreadable` the entry's path."""
+    if on_unreadable is None:
         return None
-    try:
-        info = child.lstat()
-    except OSError:
-        if on_unreadable is not None:
-            on_unreadable(child)
-        return None
-    if stat.S_ISLNK(info.st_mode) or _is_reparse(info):
-        return None
-    if stat.S_ISDIR(info.st_mode):
-        return None if in_excluded_scan_dir(relative) else "dir"
-    # Markdown extensions and Obsidian sync-conflict names are scanner protocol.
-    if (
-        stat.S_ISREG(info.st_mode)
-        and info.st_nlink == 1
-        and child.suffix.lower() == ".md"
-        and ".sync-conflict-" not in child.name
-    ):
-        return "md"
-    return None
+
+    def report(entry, _error: OSError) -> None:
+        on_unreadable(Path(entry.path))
+
+    return report
 
 
 def walk_vault_md_admits(
@@ -9247,56 +9278,48 @@ def walk_vault_md_admits(
     return walk_entry_admits(vault_root, path, listings, _walk_vault_md_entry)
 
 
-def relative_posix(path: Path, anchor: Path) -> str:
+def relative_posix(path: Path | str, anchor: Path) -> str:
     """`path.relative_to(anchor).as_posix()`, cheaply for a path a walk built under `anchor`.
 
     `relative_to` builds every parent of `path` to test containment, which dominates
     a whole-vault walk. A walk's child spells its anchor exactly, so slicing the
-    string gives the same answer; any other path takes `relative_to` itself.
+    string gives the same answer; any other path takes `relative_to` itself. A walk's
+    `skip` hears the path as a string (`find_corpus.walk_tree`).
     """
     text, base = str(path), str(anchor)
     if base and not base.endswith(os.sep) and text.startswith(base + os.sep):
         relative = text[len(base) + 1 :]
         return relative if os.sep == "/" else relative.replace(os.sep, "/")
-    return path.relative_to(anchor).as_posix()
+    return Path(path).relative_to(anchor).as_posix()
 
 
 def walk_vault_md(
-    vault_root: Path, *, skip: Callable[[Path], bool] | None = None,
+    vault_root: Path, *, skip: Callable[[str], bool] | None = None,
     on_unreadable: Callable[[Path], None] | None = None,
 ):
     """Yield every .md path under vault_root, skipping config/cruft dirs.
 
     Walks the FULL vault, not just <managed root>/. Used by Tier 2 inbound-
     wikilink scans and move/delete safety checks. ``skip`` is asked about each
-    Markdown-named entry before the walk stats it, and an entry that it takes is
-    dropped unstatted. The optional error callback receives unreadable entries and directories.
+    Markdown-named entry, by its path string, before the walk stats it, and an entry
+    that it takes is dropped unstatted. The optional error callback receives unreadable entries and directories.
     """
 
     from . import foreground_priority
+    from .find_corpus import walk_tree
 
-    def walk(d: Path):
-        foreground_priority.check_cancelled()
-        try:
-            children = list(d.iterdir())
-        except OSError:
-            if on_unreadable is not None:
-                on_unreadable(d)
-            return
-        for child in children:
-            foreground_priority.check_cancelled()
-            if skip is not None and child.suffix.lower() == ".md" and skip(child):
-                continue
-            kind = _walk_vault_md_entry(vault_root, child, on_unreadable=on_unreadable)
-            if kind == "dir":
-                yield from walk(child)
-            elif kind == "md":
-                # Skip Obsidian sync-conflict duplicates — they aren't real
-                # notes; indexing/scanning them pollutes search and wikilink
-                # resolution.
-                yield child
+    def unreadable_folder(directory: str, _error: OSError) -> None:
+        on_unreadable(Path(directory))
 
-    yield from walk(vault_root)
+    for entry, _info in walk_tree(
+        Path(vault_root),
+        _vault_walk_rule(),
+        skip=skip,
+        checkpoint=foreground_priority.check_cancelled,
+        on_list_error=None if on_unreadable is None else unreadable_folder,
+        on_stat_error=_unreadable_entry(on_unreadable),
+    ):
+        yield Path(entry.path)
 
 
 def walk_vault_md_with_subtree(vault_root: Path, subtree: Path):

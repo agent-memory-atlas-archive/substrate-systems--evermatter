@@ -1934,7 +1934,7 @@ def _link_line(body: str, match: Any) -> str:
 
 def _connection_context(
     vault_root: Path, body: str, *, other_rel: str, resolver: Any,
-    seen: Callable[[str], bool],
+    seen: Callable[[str], bool], sees_all: bool = False,
 ) -> str | None:
     """The body line holding a wikilink that resolves to `other_rel`, or None.
 
@@ -1943,6 +1943,7 @@ def _connection_context(
     `seen` is the caller's catalogue view — the same one `by_path` gates with.
     `resolver` must be borrowed, never None: a None resolver builds a full-vault
     one per call, which is how the activation path used to take minutes.
+    `sees_all` marks a caller with no release filter, for whom a link to no page names nothing withheld.
     """
     if resolver is None:
         return None
@@ -1965,7 +1966,7 @@ def _connection_context(
             if candidate is None:
                 # An unresolved link may name a page the caller's resolver never sees;
                 # the line is not provably free of withheld names, so it is not quoted.
-                withheld = True
+                withheld = withheld or not sees_all
                 continue
             if candidate.path == other_rel:
                 hit = True
@@ -1976,17 +1977,22 @@ def _connection_context(
     return None
 
 
-def _links_released(vault_root: Path, text: str, *, resolver: Any, seen: Callable[[str], bool]) -> bool:
+def _links_released(
+    vault_root: Path, text: str, *, resolver: Any, seen: Callable[[str], bool], sees_all: bool = False,
+) -> bool:
     """Whether every wikilink in `text` resolves to a page the caller sees, so its display names may be shown."""
-    return released_link_targets(vault_root, text, resolver=resolver, seen=seen) is not None
+    return released_link_targets(vault_root, text, resolver=resolver, seen=seen, sees_all=sees_all) is not None
 
 
 def released_link_targets(
-    vault_root: Path, text: str, *, resolver: Any, seen: Callable[[str], bool],
+    vault_root: Path, text: str, *, resolver: Any, seen: Callable[[str], bool], sees_all: bool = False,
 ) -> frozenset[str] | None:
     """The pages the wikilinks in `text` resolve to when the caller sees every one, else None.
 
     `resolver` must be borrowed, never None (see `_connection_context`); with none, nothing is released.
+    With `sees_all` (a caller with no release filter) a link to no page releases its own text: no page is withheld
+    from that caller, so the name cannot be one. For any other caller a missing page may be one it may not see, and
+    showing the name only when no such page exists would tell it the page exists.
     """
     if resolver is None:
         return None
@@ -1997,6 +2003,8 @@ def released_link_targets(
         _norm, _warning, candidate = vault_module._normalize_wikilink(
             match.group(1), vault_root, resolver=resolver, strict=False
         )
+        if candidate is None and sees_all:
+            continue
         if candidate is None or not seen(candidate.path):
             return None
         targets.add(candidate.path)
@@ -2034,7 +2042,7 @@ def link_display_prose(vault_root: Path, text: str, *, resolver: Any) -> str:
 def _connection_why(
     vault_root: Path, *, relation: str, direction: str, authoring_rel: str,
     target_rel: str, authoring_body: str | None, lede_body: str | None,
-    resolver: Any, seen: Callable[[str], bool],
+    resolver: Any, seen: Callable[[str], bool], sees_all: bool = False,
 ) -> str:
     """`relation (direction): context`, at most CONNECTION_WHY_MAX_CHARS on a word boundary.
 
@@ -2047,7 +2055,7 @@ def _connection_why(
     context = ""
     if authoring_body:
         line = _connection_context(
-            vault_root, authoring_body, other_rel=target_rel, resolver=resolver, seen=seen
+            vault_root, authoring_body, other_rel=target_rel, resolver=resolver, seen=seen, sees_all=sees_all
         )
         if line is not None:
             # A bare relation bullet (`- derived_from [[X]]`) holds no prose beyond the
@@ -2080,7 +2088,7 @@ def _connection_why(
         if "[[" in context:
             context = (
                 " ".join(link_display_prose(vault_root, context, resolver=resolver).split())
-                if _links_released(vault_root, context, resolver=resolver, seen=seen)
+                if _links_released(vault_root, context, resolver=resolver, seen=seen, sees_all=sees_all)
                 else ""
             )
             if "[[" in context:
@@ -2267,7 +2275,7 @@ def read_connections(
                 Path(vault_root), relation=connection.relation, direction=connection.direction,
                 authoring_rel=authoring_rel, target_rel=target_rel,
                 authoring_body=authoring_body, lede_body=lede_body,
-                resolver=resolver, seen=_seen,
+                resolver=resolver, seen=_seen, sees_all=visible is None,
             )
         except egress.ReaderViewUnavailable:
             raise

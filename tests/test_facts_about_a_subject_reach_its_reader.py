@@ -20,11 +20,10 @@ from fastmcp import Client
 from test_activate_context_surface import _surface_server
 from test_context_catalogue import _built
 
-from evermatter import epistemic_graph, find, lexstore, memory_refs, topic_brief
+from evermatter import epistemic_graph, find, lexstore, topic_brief
 from evermatter.governance import egress
 
 KB = "Knowledge Base"
-DOG_ID = "5b0e7c1a-3d52-5f0e-8a41-9c27d6e4b310"
 DOG = f"{KB}/Entities/Pets/Juniper.md"
 STABLE = f"{KB}/Entities/Organizations/Hollin Farm Stables.md"
 CORRECTION = "Moss is the stable's dog at Hollin Farm Stables, not the user's dog. The user's dog is Juniper."
@@ -40,16 +39,17 @@ def _put(vault: Path, rel: str, text: str) -> str:
 
 def _world(vault: Path) -> None:
     _put(vault, DOG, (
-        f"---\nexomem_id: {DOG_ID}\ntype: entity\nentity_type: pet\ntitle: Juniper\n"
+        "---\nexomem_id: 5b0e7c1a-3d52-5f0e-8a41-9c27d6e4b310\ntype: entity\nentity_type: pet\ntitle: Juniper\n"
         'summary: "My own dog: a four-year-old brindle collie cross who lives with me."\n---\n\n'
         "# Juniper\n\nJuniper is my own dog, a brindle collie cross who loves fetch on the common.\n"
     ))
-    # The correction as an agent records it: on the stable's page, linking the user's dog.
+    # The correction as agents record it: on the stable's page, linking the user's dog and a page for Moss
+    # that nobody wrote.
     _put(vault, STABLE, (
         "---\nexomem_id: 8e41b6d2-70c9-5a3b-b1f4-2d6a9c0e5f73\ntype: entity\nentity_type: organization\n"
         "title: Hollin Farm Stables\n---\n\n# Hollin Farm Stables\n\nA livery yard I visit on Saturdays.\n\n"
         "## Observations\n\n"
-        "- [correction] Moss is the stable's dog at [[Hollin Farm Stables]], not the user's dog. "
+        "- [correction] [[Moss]] is the stable's dog at [[Hollin Farm Stables]], not the user's dog. "
         "The user's dog is [[Juniper]].\n"
     ))
 
@@ -75,8 +75,7 @@ def _call(vault: Path, monkeypatch: pytest.MonkeyPatch, tool: str, arguments: di
 
 
 def _dog_lead(reply: dict[str, Any]) -> dict[str, Any]:
-    dog = memory_refs.memory_ref(DOG_ID)
-    return next(item for item in reply["task_context"]["candidates"] if item["ref"] == dog)
+    return next(item for item in reply["task_context"]["candidates"] if item["read_ref"] == DOG)
 
 
 @pytest.fixture
@@ -121,18 +120,23 @@ def test_a_connection_from_a_page_the_caller_may_not_see_stays_out_of_the_compac
         return lambda path: path != hidden and (inner is None or inner(path))
 
     monkeypatch.setattr(egress, "release_walk_filter", refuse_hidden)
+    # A reader with a release filter, as a shared-access reader is.
+    monkeypatch.setattr(egress, "restricted_release_filter", lambda *args, **kwargs: refuse_hidden(*args, **kwargs))
 
     reply = _call(served, monkeypatch, "recall_context", {"turn": TURN})
 
-    assert [link["title"] for link in _dog_lead(reply)["links"]] == ["Hollin Farm Stables"]
+    (link,) = _dog_lead(reply)["links"]
+    assert link["title"] == "Hollin Farm Stables"
     assert "boarding kennel" not in json.dumps(reply) and "vet-visit" not in json.dumps(reply)
+    # For a reader with a release filter a link to no page may name a page withheld from it, so the line is not quoted.
+    assert "Moss" not in link["why"]
 
 
 def test_a_brief_shows_the_names_of_the_pages_its_units_link(served: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """The brief served "at , not the user's dog." for a unit whose links name pages the reader sees."""
     note = _put(served, f"{KB}/Notes/Insights/dog-notes.md", (
         "---\ntype: insight\nstatus: active\nexomem_id: 0b7c2e4d-1a3f-4e5b-9c6d-7e8f9a0b1c2d\n---\n\n# dog-notes\n\n"
-        "## Summary\n\n- [fact] Moss is the stable's dog at [[Hollin Farm Stables]], not the user's dog.\n"
+        "## Summary\n\n- [fact] [[Moss]] is the stable's dog at [[Hollin Farm Stables]], not the user's dog.\n"
     ))
     epistemic_graph.EpistemicGraphIndex(served).rebuild_all()
     _index(served)

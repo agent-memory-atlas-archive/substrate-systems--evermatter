@@ -683,8 +683,9 @@ class _Names:
     """A member's text with its wikilinks shown by the names the reader sees, else served without them.
 
     As a served connection quotes a line (`working_set._connection_why`), a name is shown only to a caller with
-    unrestricted source access and only when every link in the text resolves to a page that caller sees: the
-    resolver decides a bare name over every page, so for anyone else a withheld namesake could move a byte.
+    unrestricted source access and only when every link in the text resolves to a page that caller sees, or, for a
+    caller with no release filter, to no page at all: the resolver decides a bare name over every page, so for anyone
+    else a withheld namesake could move a byte.
     """
 
     def __init__(self, root: Path, caller: context_views.CallerView, seen: Callable[[str], bool]) -> None:
@@ -693,6 +694,7 @@ class _Names:
         self.root = root
         self.seen = seen
         self.unrestricted = egress.unrestricted_source_access(root, purpose=caller.purpose)
+        self.sees_all = caller.visible is None
         self.resolver = find.borrow_query_resolver(root) if self.unrestricted else None
         #: The pages whose names the compile shows, which a kept compile may show again only while the caller sees them.
         self.named: set[str] = set()
@@ -706,7 +708,9 @@ class _Names:
         if self.resolver is None:
             self.provisional = True
             return unlinked
-        targets = working_set.released_link_targets(self.root, text, resolver=self.resolver, seen=self.seen)
+        targets = working_set.released_link_targets(
+            self.root, text, resolver=self.resolver, seen=self.seen, sees_all=self.sees_all,
+        )
         if targets is None:
             return unlinked
         shown = working_set.link_display_prose(self.root, text, resolver=self.resolver)

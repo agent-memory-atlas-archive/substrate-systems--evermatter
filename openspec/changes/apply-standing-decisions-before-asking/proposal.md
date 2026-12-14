@@ -1,29 +1,34 @@
 ## Why
 
-A person states a decision once, such as "Remove the old network tool; the new one is the only private network on every machine". Later, an agent working on that subject asks the person to choose between the two tools. Memory held the answer, but it never reached the agent when it built the question. The person then has to restate a decision that memory already keeps, and the agent's work stops on a question that has an answer.
+A person states a decision once, such as "Remove the old network tool; the new one is the only private network on every machine". Later, an agent working on that subject asks the person to choose between the two tools. Memory held the answer, but it did not reach the agent when it built the question. The person then has to restate a decision that memory already keeps.
 
-Two things fail. Memory serves no decision when the agent is about to ask. And when a decision is served, it is mixed into the turn's leads, which recall does not check for relevance. So the agent cannot tell a standing decision from an incidental note on the same subject. Each correction also has to stay visible: when the person changes a decision later, the agent must see the current decision and the one it replaced.
+Four things have to hold for the decision to reach the agent at that moment:
+
+1. The decision is saved as a standing unit, with the unit it replaced.
+2. Recall marks that unit as standing and serves it with its trail, ranked above incidental notes on the subject.
+3. Recall finishes in time.
+4. The agent recalls before it asks.
+
+Other changes own the first three: capture owns the first, recall accuracy the second and recall latency the third. This change owns the fourth. On its own it does not prevent the incident; it closes the last step once the others land.
 
 ## What Changes
 
-- The vocabulary registry gains the category trait `standing`, which the core `decision` and `constraint` categories carry. A unit whose category carries it stays in force until a replacement supersedes it. A vault can add the trait to another category in its overlay.
-- Recall serves a `decisions` block beside the recorded positions block. The block holds the standing units on the pages the turn's task context reaches, under the same admission, supersession and egress rules as positions. Each item carries the unit it replaced, if any, with its date. The block's framing asks the agent to apply a decision that settles the turn and to ask only about what it leaves open.
-- In Claude Code, the retrieve hook adds a `PreToolUse` entry for `AskUserQuestion` in native activation mode. Before a question reaches the person, the hook recalls with the question as the turn. When the `decisions` or recorded positions block is not empty, the hook denies the question once and gives those items as the reason. The agent then applies a decision that settles the question, or asks again; the same question asked again in that session passes.
-- The client instructions that every client reads tell the agent to recall with the question as the turn before it asks the person to choose. This is the lever for Codex, Devin and Cloud clients, which have no such hook today.
+- In Claude Code native activation mode, the retrieve hook adds a `PreToolUse` entry for `AskUserQuestion`. Before a question reaches the person, the hook recalls with the question as the turn. When the served leads carry a standing unit, the hook denies the question with those units and their trails as the reason. The reason asks the agent to apply a decision that settles the question and to tell the person which one it applied. It also asks the agent to ask again when no decision settles the question, or when the person is revisiting that decision. The hook denies at most once per user prompt.
+- The client instructions that every client reads tell the agent to recall with the question as the turn before it asks the person to choose. This is the lever for Codex, Devin and Cloud clients, which have no such hook.
 - Six follow-ups from the review of the session-start delivery change join this batch.
 
 ## Capabilities
 
 ### New Capabilities
 
-- `standing-decisions`: the `standing` trait, the `decisions` block and its replacement trail.
+None.
 
 ### Modified Capabilities
 
-- `retrieve-inject-hook`: the question check before `AskUserQuestion`, and the session-start follow-ups.
+- `retrieve-inject-hook`: the question check before `AskUserQuestion`, its installer entry, and the session-start follow-ups.
 
 ## Impact
 
-- `src/evermatter/semantic_kinds.py`, the core vocabulary pack, a new `src/evermatter/standing_decisions.py` built on `session_units`, the recall door that compiles positions, the retrieve hook and its installer, and the client instructions.
-- An agent that asks a settled question gets one denied attempt and the decision. An agent that asks an open question waits for one recall, bounded by the hook's budget.
-- This change serves decisions that memory already holds as units of a standing category. Turning a rule that the person said once into such a unit is capture work, and ranking it above incidental notes is recall work; other programmes own both.
+- The retrieve hook, its installer and the client instructions.
+- The check reads the standing marker that the recall-accuracy change adds to served leads. Until that marker ships, the check finds no standing unit and every question passes unchanged.
+- A question waits up to 6 s for the recall. A wrongly fired deny costs one model turn, and the agent's note tells the person which decision it applied, so the person can correct it.

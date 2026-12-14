@@ -10,7 +10,7 @@ Everything stays inside the call's deadline: the setup, the mint and the request
 and the cleanup gets what remains.
 
 It reads the session settings as the service does: each setting from the environment, else from the service's
-`service.env`. It imports the session settings and store only, never vault code: the store holds sessions, not
+`service.env`. It imports the session settings and store, but never vault code: the store holds sessions, not
 notes.
 """
 

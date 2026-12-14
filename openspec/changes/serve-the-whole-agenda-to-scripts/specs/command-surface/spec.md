@@ -68,10 +68,16 @@ a usage error.
 - **THEN** the CLI prints the error envelope with `LOCAL_SERVICE_UNREACHABLE` and exits 1
 
 #### Scenario: No usable listener settings
-- **WHEN** the token file that is set cannot be read, the token is empty, or no port is set in the environment or
-  in `service.env`
+- **WHEN** the token file that is set cannot be read or holds no token, or no port is set in the environment or
+  in `service.env` while a token file or the session settings are found
 - **THEN** the CLI prints the error envelope with `LOCAL_SERVICE_UNREACHABLE` and the cause that the shared
-  helper reports, and exits 1
+  helper reports, `token_file_unreadable`, `token_empty` or `no_port`, and exits 1
+
+#### Scenario: No token file and no session settings
+- **WHEN** no token file is set, and the session settings are neither in the environment nor in a `service.env`
+  that this user can read, whether or not a port is set
+- **THEN** the CLI prints the error envelope with `LOCAL_SESSION_UNAVAILABLE`, cause `session_settings` and the
+  token-file remedy, sends no request and exits 1
 
 #### Scenario: The token is wrong
 - **WHEN** the listener refuses the token with HTTP 401

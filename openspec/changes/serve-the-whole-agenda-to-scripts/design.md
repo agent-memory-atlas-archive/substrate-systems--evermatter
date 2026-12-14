@@ -55,9 +55,9 @@ Decisions:
 - `evermatter agenda` is a subcommand of the entry module, outside the command registry. `_main` dispatches it
   first, ahead of the lean commands, because `_run_command` imports vault code.
 - Its code lives in a new module, `evermatter/agenda_client.py`. That module imports the standard library and the
-  hook module only. Its one job: find the listener, post `{}` to `/api/read_agenda`, print one JSON object. With
-  no token file, it also loads `agenda_session`, which imports the session settings and store only (see "The
-  command's own session").
+  hook module. Its one job: find the listener, post `{}` to `/api/read_agenda`, print one JSON object. With no
+  token file, it also loads `agenda_session`, which imports the session settings and store, and no vault code
+  (see "The command's own session").
 - The listener comes from the hook module's one lookup, so the CLI and the hooks share the `service.env` port
   fallback. The subcommand takes no token or port flags.
 - That lookup gains the cause of a miss: no token file set, an unreadable token file, an empty token, or no port.

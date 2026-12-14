@@ -3,8 +3,8 @@
 It finds the service's local listener as the hooks do and posts to `/api/read_agenda`. With
 `EVERMATTER_LOCAL_TOKEN_FILE` set it sends that token. Without it, it opens its own local owner session for the one
 request, then revokes and deletes it after the answer (`agenda_session`). Its code imports the standard library,
-the hook module and, for its own session, only the session settings and store; it never binds, opens or lists a
-vault, so a scheduled script can run it whatever `EVERMATTER_VAULT_PATH` says.
+the hook module and, for its own session, the session settings and store, but no vault code; it never binds, opens
+or lists a vault, so a scheduled script can run it whatever `EVERMATTER_VAULT_PATH` says.
 
 Exit codes:
 - 0 with the service's success envelope, `complete: false` included;

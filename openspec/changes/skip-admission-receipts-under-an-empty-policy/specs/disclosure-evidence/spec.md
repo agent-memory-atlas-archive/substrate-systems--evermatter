@@ -2,13 +2,18 @@
 
 ### Requirement: An unrestricted full release of an ordinary path writes no receipt row under an empty policy
 
-In a vault whose collection store routes at least one path, under an empty policy, a receipt-ordinary path that a request releases in full to an unrestricted principal SHALL NOT append a receipt row or have its bytes read for one. The principal is the one the decision is made for. A receipt-ordinary path is not RAW-marked, not in a payload tree, not in a collection layer and not read under a bound writer. No other row is dropped.
+In a vault whose collection store routes at least one path, under an empty policy, a receipt-ordinary path that a request releases in full to an unrestricted principal SHALL NOT append a decision outcome row or have its bytes read for one. The principal is the one the decision is made for. A receipt-ordinary path is not RAW-marked, not in a payload tree, not in a collection layer and not read under a bound writer. No other row is dropped.
 
 #### Scenario: A cold and a warm request write no row for an ordinary path
 
 - **WHEN** an unrestricted caller in a vault whose collection store routes at least one path, under an empty policy, runs a request that releases ordinary Markdown pages and ordinary binaries in full, once with every cache cleared and once again warm
 - **THEN** neither request appends an outcome row for an ordinary path decided for the unrestricted principal, including a page that the request serves
 - **AND** neither request reads an ordinary path to hash it for a receipt
+
+#### Scenario: Rows that the decision recorder does not write are unchanged
+
+- **WHEN** an unrestricted caller's request, in a vault whose collection store routes at least one path, under an empty policy, records an episode direct-text release (`record_direct_text_release`) or a canonical subject notice (`canonical_subject_notices`)
+- **THEN** that row is recorded as before, because the rule covers only the decision outcome rows that `_outcome_for_decision` writes
 
 #### Scenario: The admitted set and the verdicts do not change
 

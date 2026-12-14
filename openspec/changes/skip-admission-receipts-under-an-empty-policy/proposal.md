@@ -10,6 +10,7 @@ The receipt recorder already skips a live decision when the whole vault is prova
 2. A receipt-ordinary path is one that no per-path rule treats specially: not RAW-marked, not in a payload tree, not in a collection layer, and not read under a bound writer. It may be any file type.
 3. A withheld row still records, and so does a decision that is `None` (an unavailable read). A refusal and an unknown stay visible.
 4. A path that is not receipt-ordinary records exactly as today: a collection-layer path, a RAW-marked path, a payload-tree path and a path under a bound writer.
+5. The rule covers only the decision outcome rows that `_outcome_for_decision` writes. Two other recorders write rows without it and stay as they are: episode direct-text releases (`record_direct_text_release`, called from `episode_materials.py` and `episode_recovery.py`) and canonical subject notices (`canonical_subject_notices`).
 
 The decision is per path. It does not read a cache, so a receipt never depends on cache warmth.
 

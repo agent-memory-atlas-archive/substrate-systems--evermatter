@@ -12,7 +12,7 @@ The request latency contract SHALL hold per-span CPU budgets for the hot read sp
 
 ### Requirement: The store thread never waits on the resolver lock
 
-The store thread's commit hooks SHALL NOT block on the resolver lock. When another thread holds it, a hook SHALL leave the recall resolver for its next reader. Time spent acquiring a lock SHALL NOT count toward the derivation's cost per page. Other time off the store thread's CPU SHALL count.
+The store thread's commit hooks SHALL NOT block on the resolver lock. When another thread holds it, a hook SHALL leave the recall resolver for its next reader. Time spent acquiring a lock through the request budget's audited lock acquisition SHALL NOT count toward the derivation's cost per page. Other time off the store thread's CPU SHALL count.
 
 #### Scenario: A resolver rebuild holds the lock when a save commits
 

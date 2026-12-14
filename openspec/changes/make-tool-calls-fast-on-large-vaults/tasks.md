@@ -24,7 +24,7 @@
       Verify: `test_a_deleted_and_a_moved_page_leave_the_catalogue_without_a_whole_vault_fold` and `test_a_policy_change_folds_the_whole_vault_and_logs_that_the_policy_changed` pass.
 
 - [ ] 3.3 The store thread's corpus advance tries the corpus lock without blocking, and leaves the corpus to its next reader when another thread holds it (D2).
-- [ ] 3.4 The matrix load, the working-set and query-resolver warm-ups and media eviction give way between units while a request runs (Context, cost 4).
+- [ ] 3.4 Find why the yields of the matrix load and the working-set and query-resolver warm-ups did not hold them back while requests ran, and fix the cause. Give media eviction a yield hook (Context, cost 4).
 
 ## 4. Measure and decide
 

@@ -15,7 +15,10 @@ On a large vault, a read tool call can miss its latency bar, and a save can wait
 - Make a busy boundary in the sweep's final media step non-fatal, so the pass keeps its follow-up work.
 - Measure, per thread, how much time holds the interpreter lock. Move bulk computation to a separate process only for a Python-bound job that the measurement names. File hashing and embedding inference already release the lock, so moving them alone would not free it. The measurement names the holders, and any work that writes stays with the single writer.
 - Measure the read tools against the existing `watch-ordinary` and `watch-deep` bars, set the pending `activation-observed` threshold, and add per-span CPU budgets as contract data.
-- Make the background work that does not give way to a request (the matrix load, the working-set and query-resolver warm-ups, media eviction) give way between units.
+- Find why the matrix load and the working-set and query-resolver warm-ups keep running beside a request although they yield, and fix it. Give media eviction a yield hook.
+- Make the latency watch judge each hot span's CPU, and record each call's CPU on the REST door.
+- Profile and budget the other hot activation spans (skills, the vocabulary delta, carry, projection, resolve, dataset values), with caches that survive writes that do not touch them.
+- The store thread tries the corpus lock without blocking, as it does the resolver lock.
 
 The change ships in slices. The first slice is the sweep, the contract data, the store thread off the resolver lock and the catalogue fold; it does not by itself reach the read bar. The other items stay open as tasks of this change.
 
@@ -33,6 +36,9 @@ None. The sweep keeps the contract of `live-index-freshness` "Freshness Reconcil
 
 - The change touches:
   - lexstore scoring;
+  - the other hot activation spans and their caches;
+  - the latency watch and the REST door's call ledger;
+  - the matrix load, the working-set and query-resolver warm-ups, and media eviction;
   - the embedding index masks;
   - session-start context;
   - the store thread's derivation and cache advance;

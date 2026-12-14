@@ -2,11 +2,11 @@
 
 ### Requirement: Explicit Model Pre-Download Command
 
-The system SHALL provide an `exomem warm` CLI subcommand that explicitly preloads the search
-models and fetches the second OCR reader's served artifact when that reader needs one. It SHALL
-report each step with its duration and exit `0` on success or `1` if a required step failed. An
-optional `--vault` flag SHALL also warm that vault's lexical caches. Under
-`EXOMEM_DISABLE_EMBEDDINGS` it SHALL skip only the search-model preloads, with an explanatory message.
+The system SHALL provide an `exomem warm` CLI subcommand that preloads the embedding model, the
+reranker and, when enabled, the CLIP model, and fetches the second OCR reader's served artifact when
+that reader needs one. It SHALL report each step with its duration and exit `0` on success or `1` if a
+required step failed. An optional `--vault` flag SHALL also warm that vault's lexical caches. Under
+`EXOMEM_DISABLE_EMBEDDINGS` it SHALL only fetch the artifact and say that it skips the models.
 
 #### Scenario: Warm command pre-downloads models with visible progress
 
@@ -16,7 +16,7 @@ optional `--vault` flag SHALL also warm that vault's lexical caches. Under
 
 #### Scenario: Warm command also warms lexical caches with --vault
 
-- **WHEN** `exomem warm --vault <path>` is run
+- **WHEN** `exomem warm --vault <path>` is run without `EXOMEM_DISABLE_EMBEDDINGS`
 - **THEN** the parsed-page cache, BM25 corpora, and wikilink resolver for that vault are warmed in
   addition to the model preloads
 
@@ -25,6 +25,7 @@ optional `--vault` flag SHALL also warm that vault's lexical caches. Under
 - **WHEN** `exomem warm` is run with `EXOMEM_DISABLE_EMBEDDINGS` set
 - **THEN** search-model preloads are skipped with an explanatory message
 - **AND** the command does not fail because of the skipped models
+- **AND** `--vault` warms no lexical caches
 
 #### Scenario: Warm command fetches the second reader's artifact on a lexical-only install
 

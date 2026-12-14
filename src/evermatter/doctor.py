@@ -3323,7 +3323,7 @@ def _check_ocr_second_reader() -> list[DoctorCheck]:
         "model-file": f"Reinstall the `{ocr_second_reader.EXTRA}` extra so the RapidOCR wheel's model files are the pinned ones.",
         "artifact": (
             "Run `evermatter warm` to fetch the served artifact now; otherwise the reader fetches it for the first picture "
-            f"that needs it. If this host cannot reach the served-model release, set {variable} to {runnable_value}."
+            f"that needs it. If this host cannot reach the served-model release, set {variable} to `{runnable_value}`."
         ),
         "always-read": f"Set {always} to installed Tesseract models, because the second reader reads after that pass.",
         "cloud": f"Remove {variable} from the cell's environment.",

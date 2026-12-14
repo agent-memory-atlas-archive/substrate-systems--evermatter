@@ -811,7 +811,7 @@ def test_the_doctor_warns_about_a_missing_artifact_without_downloading_it(doctor
 
     assert check.status == "warn" and "artifact" in check.message and "cyrillic" in check.message
     # The fallback names the value that keeps the script that still runs.
-    assert check.remediation.endswith("to japanese.")
+    assert check.remediation.endswith("to `japanese`.")
 
 
 def test_warm_fetches_a_missing_artifact_so_the_doctor_then_passes(doctor_check, reader: Harness, monkeypatch, capsys) -> None:

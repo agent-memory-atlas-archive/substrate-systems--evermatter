@@ -104,6 +104,12 @@ what it exercises.
   admission lookup. Proof: a Records
   collection with `follow_up` and no `dated` appears under `follow_ups_in_records`, has no state row, and costs one
   manifest parse for each manifest hash.
+- [x] 6.6 Add `declare` to the part while `owner_not_declared` holds a count, cut first under a short reserve. Add
+  the asking rule to the scaffold's planning reference. Proof: a plan with no owner keys gets `declare` with room
+  and loses it on a full day while its gap count stays; a store with no such plan gets none.
+- [x] 6.7 Build the part of the dated and ended statements and of the count from one shared string of the dated
+  branches. Evaluate the owner stance once per row, and materialize the count's classification. Proof: the
+  follow-up test finds two classifying statements, each on the status index.
 
 ## 7. The block
 
@@ -135,6 +141,9 @@ what it exercises.
 - [x] 9.3 In the build pull request, run `evermatter package-skills --plugin-root plugins/claude-code` and
   `python scripts/cloud-plugin.py build`, and commit the changed plugin copies and zips. This covers the hook of
   9.1 and the scaffold edit of 10.1. Proof: `tests/test_plugin_sync.py` and `scripts/cloud-plugin.py check` pass.
+- [x] 9.4 Count the follow-ups and their gaps in the hook's heading tally, so that a narrow ceiling keeps them, and
+  render `declare` as the last agenda line. Proof: at every ceiling, a block with only a gap or with five
+  follow-ups keeps its count, down to the last "check incomplete" fallback.
 
 ## 10. Guidance and the user note
 

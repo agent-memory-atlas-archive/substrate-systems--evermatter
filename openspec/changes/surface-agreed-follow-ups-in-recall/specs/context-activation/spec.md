@@ -171,7 +171,8 @@ owner's or names it under `owner_not_declared`. An item with no commitment value
 
 ### Requirement: Follow-ups kept in Records are named as not checked
 The agenda SHALL name `follow_ups_in_records` for each collection that declares `follow_up` and whose
-`semantic_profile` is not planning, whether or not it declares `dated`, with `query_records` as the route to read it.
+`semantic_profile` is not planning, whether or not it declares `dated`, with the records query route of the active
+surface as `read_with`, while the room lasts.
 A Records row SHALL NOT join `agreed_undated`. The agenda SHALL find such a collection without building a date index
 for it.
 
@@ -195,6 +196,19 @@ line and `user_summary` SHALL NOT carry any of them.
 #### Scenario: A short reserve
 - **WHEN** the reserve cannot hold the names in `gaps`
 - **THEN** the block keeps the counts of the gaps and drops their names
+
+### Requirement: The part asks once whose items a plan holds
+When `owner_not_declared` holds a count and the room allows, the part SHALL carry `declare`: one line that tells the
+agent to ask the person once which plans hold their own items and to record the answer in the plan's `follow_up`.
+Under a short reserve, `declare` SHALL go before any other content of the block, and the gap's count SHALL stay.
+
+#### Scenario: A plan that does not say whose items it holds
+- **WHEN** a plan holds agreed, open, undated items, declares no owner keys, and the reserve has room
+- **THEN** the part carries `declare`, and the hook renders it as its last agenda line
+
+#### Scenario: Every plan declares its owner
+- **WHEN** no gap `owner_not_declared` exists
+- **THEN** the part carries no `declare`
 
 ### Requirement: The counts line names agreed follow-ups
 When the count of `agreed_undated` is above zero, the one line of the agenda's counts in `user_summary` SHALL say how

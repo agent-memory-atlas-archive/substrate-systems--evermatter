@@ -3171,16 +3171,18 @@ def _gap_count(found: object) -> int:
     return found if type(found) is int else 0
 
 
-def _follow_up_gaps(part: dict) -> list[tuple[int, str, str]]:
-    """What the follow-ups part could not check: (count, noun, phrase) for each gap that holds any."""
+def _follow_up_gaps(part: dict) -> list[tuple[int, str, str, str]]:
+    """What the follow-ups part could not check: (count, noun, phrase, short phrase) for each gap that holds any."""
     gaps = part["gaps"] if isinstance(part.get("gaps"), dict) else {}
     records = gaps.get("follow_ups_in_records")
-    return [(found, noun, text) for found, noun, text in (
-        (_gap_count(gaps.get("owner_not_declared")), "agreed item", "in plans that do not say whose items they are"),
-        (_gap_count(gaps.get("unknown_commitment")), "item", "with an unknown commitment value"),
+    return [gap for gap in (
+        (_gap_count(gaps.get("owner_not_declared")), "agreed item", "in plans that do not say whose items they are",
+         "of no declared owner"),
+        (_gap_count(gaps.get("unknown_commitment")), "item", "with an unknown commitment value",
+         "of unknown commitment"),
         (_gap_count(records.get("collections") if isinstance(records, dict) else records), "Records collection",
-         "keeping follow-ups in rows"),
-    ) if found]
+         "keeping follow-ups in rows", "of follow-ups"),
+    ) if gap[0]]
 
 
 def _plural(count: int, noun: str) -> str:
@@ -3194,7 +3196,7 @@ def _agenda_tally(block: dict) -> str:
     if type(counts.get(_AGENDA_AGREED)) is int and counts[_AGENDA_AGREED]:
         tally.append(_plural(counts[_AGENDA_AGREED], "follow-up") + " for you")
     part = block[_AGENDA_AGREED] if isinstance(block.get(_AGENDA_AGREED), dict) else {}
-    tally += [f"{_plural(found, noun)} not checked" for found, noun, _ in _follow_up_gaps(part)]
+    tally += [f"{_plural(found, noun)} {short} not checked" for found, noun, _, short in _follow_up_gaps(part)]
     return ", ".join(tally)
 
 
@@ -3222,7 +3224,7 @@ def _agenda_follow_up_header(block: dict, part: dict) -> str:
     """The follow-ups' count with the gaps folded in: a hook client skips `recall_context`, so it sees a gap here."""
     counts = block["counts"] if isinstance(block.get("counts"), dict) else {}
     count = counts.get(_AGENDA_AGREED) if type(counts.get(_AGENDA_AGREED)) is int else 0
-    unchecked = [f"{_plural(found, noun)} {text}" for found, noun, text in _follow_up_gaps(part)]
+    unchecked = [f"{_plural(found, noun)} {text}" for found, noun, text, _ in _follow_up_gaps(part)]
     if not count and not unchecked:
         return ""
     return _packet_line("agenda", f"follow-ups for you: {count}" + (
@@ -3261,6 +3263,10 @@ def _agenda_lines(block: dict) -> tuple[list[str], list[str], int]:
         kinds.append(_AGENDA_DATED)
     lines += follow_ups[1:]
     kinds += [_AGENDA_FOLLOW] * len(follow_ups[1:])
+    # Last, so the cut drops it first: the header's gap count already says that something went unchecked.
+    if part.get("declare"):
+        lines.append(_packet_line("agenda follow-up owners", str(part["declare"]), ""))
+        kinds.append(_AGENDA_HEAD)
     cut = block["cut"] if isinstance(block.get("cut"), dict) else {}
     return lines, kinds, cut["rows"] if type(cut.get("rows")) is int else 0
 

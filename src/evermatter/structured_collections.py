@@ -137,6 +137,8 @@ _DATED_STATE_TYPES = ("enum", "string")
 MAX_DATED_CLOSED_STATES = 32
 #: At most this many owner values in `follow_up.vault_owner`, as `closed_states` bounds its values.
 MAX_VAULT_OWNER_VALUES = 32
+#: At most this many characters in each of them: an owner value is a short label, bound into every recall's query.
+MAX_VAULT_OWNER_CHARS = 200
 #: The manifest key that names who acts on a row and until when the owner put it off (`parse_follow_up`).
 FOLLOW_UP_KEY = "follow_up"
 #: A reader serves the owner value as stored, so the owner role takes the same one-string types as `dated.state`.
@@ -1088,7 +1090,7 @@ def _follow_up_json_schema() -> dict[str, Any]:
         "properties": {
             "owner": name, "deferred_until": name, "deferral_note": name,
             "vault_owner": {"type": "array", "maxItems": MAX_VAULT_OWNER_VALUES, "uniqueItems": True,
-                            "items": {"type": "string", "minLength": 1}},
+                            "items": {"type": "string", "minLength": 1, "maxLength": MAX_VAULT_OWNER_CHARS}},
             "vault_owner_default": {"type": "boolean"},
         },
         "anyOf": [
@@ -4294,8 +4296,10 @@ def parse_follow_up(value: object, schema: ItemSchema, *, derived: bool = False,
         raise refuse("vault_owner_default", "must be true or false", default, "a boolean")
     listed = value.get("vault_owner")
     if listed is not None and (not isinstance(listed, list) or len(listed) > MAX_VAULT_OWNER_VALUES
-                               or not all(type(item) is str and item for item in listed)):
-        raise refuse("vault_owner", f"must be a list of at most {MAX_VAULT_OWNER_VALUES} owner values",
+                               or not all(type(item) is str and 0 < len(item) <= MAX_VAULT_OWNER_CHARS
+                                          for item in listed)):
+        raise refuse("vault_owner", f"must be a list of at most {MAX_VAULT_OWNER_VALUES} owner values, each of 1 "
+                     f"to {MAX_VAULT_OWNER_CHARS} characters",
                      listed, "a list of values of the owner field")
     if listed == [] and default:
         raise refuse("vault_owner_default", "contradicts vault_owner: []: one says no item is the owner's, the "

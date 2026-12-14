@@ -216,7 +216,7 @@ Block shape:
                    "more": 2, "put_off": 1,
                    "gaps": {"owner_not_declared": {"Garage": 3}, "unknown_commitment": 1,
                             "follow_ups_in_records": {"collections": ["Shed jobs"], "read_with": {...}}},
-                   "read": {"route": {...}, "note": "..."}, "move": "..."}
+                   "read": {"route": {...}, "note": "..."}, "declare": "...", "move": "..."}
 ```
 
 With several plans, `"read": {"plans": {"Household": 2, "Garage": 1}}`.
@@ -238,6 +238,11 @@ With several plans, `"read": {"plans": {"Household": 2, "Garage": 1}}`.
   records query route that the active surface names.
 - `move`: "Raise these once with the person, never in a crisis turn and never in an autonomous or agent-only
   session. Record what they decide: done, dropped, or put off to a date they give." It shows only while a row shows.
+- `declare`: "Ask the person once which of these plans hold their own items, and record the answer in the plan's
+  follow_up with plans.revise." It shows while `owner_not_declared` holds a count. No plan declares its owner
+  before this change, so without it the part stays empty in every vault until someone edits a manifest. The skill
+  reference says how to ask (once, never in a crisis or an agent-only session) and which key records each answer.
+  The hook renders it as its last agenda line.
 - `limits` says that the agenda shows up to three of a plan's agreed follow-ups with no date besides its dated and
   waiting items.
 - The hook keeps its own part list. It gains the new part, the tally and the render lines, cut by whole line as
@@ -263,7 +268,8 @@ agenda, as before: 1,500 characters at the default 6,000. A synthetic block with
 put-off count, two gaps, a `read` call for one plan and the `move` line serialises to about 830 characters. That is
 a little over half the reserve, so the dated rows keep the rest.
 
-When the room is short, recall cuts in this order: the third and second rows of the part, then `read`, then dated
+When the room is short, recall cuts in this order: `declare`, the names in lists, the third and second rows of the
+part, then `read` (with `read_with`), then dated
 rows from the end, then the first row of the part. The counts, `more` and `put_off` ride past the cap, and `more`
 always equals the count minus the rows served. The gap counts ride with the counts, and their names go first.
 `move` shows only while a row shows. This keeps one agreed item visible longer than a dated row, because no other
@@ -317,8 +323,9 @@ one parse; an unchanged manifest is a cache hit.
 The statements use indexes that exist.
 
 - The count statement keeps its plan `SEARCH item_dates USING INDEX item_dates_by_status (family=? AND
-  collection_id=? AND status=?)`. It evaluates the classification once per open row, with bound lists that SQLite
-  builds once. It stays one pass over the open rows of the reached plans. A synthetic in-memory probe on a table
+  collection_id=? AND status=?)` inside a materialized common table expression, so SQLite does not inline the
+  classification into the part as well. The owner stance is a CASE operand, so each open row evaluates it once.
+  The lists are bound flat, and SQLite builds each once. It stays one pass over the open rows of the reached plans. A synthetic in-memory probe on a table
   with the schema 25 columns and the status index kept this plan.
 - The rows statement has the same plan. It is one more pass over the open rows of the reached plans, beside the
   count statement's pass and the dated row statements' passes, and it returns only the rows of part 6. The dated
@@ -329,8 +336,8 @@ The statements use indexes that exist.
   statements therefore bind flat lists.
 - Each write adds four values to `maintain_many`. No index entry is added.
 - Titles cost one `_title` call per collection that holds a served row, for at most three rows.
-- Old debt, not changed here: every recall visits every open plan row three times (count, rows, status walk).
-  This change adds one more pass for the part's rows.
+- Old debt, not changed here: every recall visits every open plan row several times (the count, the dated and
+  ended row statements, and the status walk). This change adds one more pass for the part's rows.
 
 ## Honest values
 

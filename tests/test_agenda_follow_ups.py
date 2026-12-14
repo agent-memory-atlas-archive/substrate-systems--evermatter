@@ -141,6 +141,8 @@ def test_a_plan_that_does_not_say_whose_items_it_holds_is_named_and_a_plan_that_
     assert found["gaps"] == {"owner_not_declared": {"Garage": 3, "Work": 1}}
     assert [row["title"] for row in found["rows"]] == ["Clear the loft"]
     assert agenda.prepare(root, 40000)["counts"]["agreed_undated"] == 1
+    # Until the person answers, an undeclared plan's items never come up: the part asks the agent to ask once.
+    assert found["declare"] == agenda.DECLARE
 
 
 def test_a_vault_commitment_value_counts_by_its_agreed_attribute_and_an_unknown_one_is_named(vault):
@@ -210,7 +212,7 @@ def test_records_that_keep_follow_ups_are_named_with_their_route_and_build_no_in
     assert found == again
     assert found["gaps"]["follow_ups_in_records"]["collections"] == ["Shed jobs", "Trips"]
     assert found["gaps"]["follow_ups_in_records"]["read_with"]["tool"]
-    assert "rows" not in found and "more" not in found
+    assert "rows" not in found and "more" not in found and "declare" not in found
     state = writer.handle.connection.execute("SELECT collection_id FROM item_date_state").fetchall()
     assert (SHED,) not in state and (TRIPS,) in state
     # The manifest check behind the read is cached by the manifest's hash: one parse at most, never one per read.

@@ -480,7 +480,8 @@ def test_recall_brings_up_the_owners_agreed_follow_ups_that_hold_no_date(vault, 
     assert titles(block, "today") == ["Pay the deposit"] and titles(block, "waiting") == ["Await the quote"]
     assert part["put_off"] == 1
     assert part["gaps"] == {"owner_not_declared": {"Garage": 3}}
-    assert part["move"] == agenda.MOVE
+    # A full day has no room for the owner ask, which goes first; the gap's count above still rides.
+    assert part["move"] == agenda.MOVE and "declare" not in part
     passport = next(row for row in part["rows"] if row["title"] == "Renew the passport")
     assert (passport["deferred_until"], passport["deferral_note"]) == ("2026-12-04", "after the school run ends")
     assert all("deferred_until" not in row for row in part["rows"] if row is not passport)
@@ -540,6 +541,8 @@ def test_the_hook_cuts_follow_ups_and_dated_lines_in_the_blocks_order_at_every_c
     # The gap rides in the header only: a separate gap line would be one more line for the cut to drop first.
     assert [line for line in lines if "whose items" in line] == header
     assert lines.index(header[0]) == 1 and lines[2].endswith(agenda.MOVE)
+    # The plan with no owner declaration gets the ask, last, so a short ceiling drops it before any row.
+    assert lines[-1].endswith(agenda.DECLARE)
     keep_order = [follow_ups[0], *dated, *follow_ups[1:]]
     assert [ref for line in lines for ref in re.findall(r"\[([^\]]+)\]$", line)] == keep_order
 
@@ -555,11 +558,12 @@ def test_the_hook_cuts_follow_ups_and_dated_lines_in_the_blocks_order_at_every_c
             # Below the shortest count line the hook falls back to the heading alone, which counts nothing.
             phrase = re.search(r"((?:\d+ (?:follow-up|dated item)s?(?: and )?)+) not shown", text)
             if kept or phrase:
-                assert phrase, cap
+                expected = {"follow-up": len(follow_ups) - len(set(kept) & set(follow_ups)),
+                            "dated item": len(dated) - len(set(kept) & set(dated)) + unlisted}
                 not_shown = {noun: int(count) for count, noun in re.findall(r"(\d+) (follow-up|dated item)",
-                                                                            phrase.group(1))}
-                assert not_shown.get("follow-up", 0) == len(follow_ups) - len(set(kept) & set(follow_ups)), cap
-                assert not_shown.get("dated item", 0) == len(dated) - len(set(kept) & set(dated)) + unlisted, cap
+                                                                            phrase.group(1) if phrase else "")}
+                # Dropping only the owner ask counts no row, so no "not shown" line is due then.
+                assert not_shown == {noun: count for noun, count in expected.items() if count}, (cap, text)
                 named_apart = named_apart or len(not_shown) == 2
     assert named_apart
 
@@ -575,7 +579,7 @@ def test_the_hook_keeps_follow_ups_and_their_gaps_at_every_ceiling():
             agenda.AGREED_UNDATED: {"rows": [{"title": f"Errand {number}", "id": f"r{number}"} for number in range(3)],
                                     "more": 2, "move": agenda.MOVE,
                                     "gaps": {"unknown_commitment": 1}}}
-    for block, says in ((gaps_only, "2 agreed items not checked"), (five, "5 follow-ups for you")):
+    for block, says in ((gaps_only, "2 agreed items of no declared owner not checked"), (five, "5 follow-ups for you")):
         for cap in range(len(hook._format_agenda_block(block, 100000)), -1, -1):
             text = hook._format_agenda_block(block, cap)
             # Only the last fallback, a bare "check incomplete", may drop the counts.

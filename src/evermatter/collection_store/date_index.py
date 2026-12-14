@@ -63,7 +63,8 @@ def effective(manifest) -> Indexed | None:
         dated = manifest.dated
         if dated is None:
             return None
-        return Indexed(dated.starts, dated.ends, dated.due, dated.state, dated.closed_states, dated.label)
+        return Indexed(starts=dated.starts, ends=dated.ends, due=dated.due, state=dated.state,
+                       closed_states=dated.closed_states, label=dated.label)
     from .. import planning
 
     declared = manifest.dated or collections.DatedDeclaration()
@@ -72,9 +73,9 @@ def effective(manifest) -> Indexed | None:
         window = planning.default_dated(manifest.schema) or declared
     follow_up = manifest.follow_up
     return Indexed(
-        window.starts, window.ends, declared.due, planning.STATUS_FIELD, (), planning.TITLE_FIELD,
-        planning.COMMITMENT_FIELD, follow_up.owner if follow_up else None,
-        follow_up.deferred_until if follow_up else None,
+        starts=window.starts, ends=window.ends, due=declared.due, state=planning.STATUS_FIELD, closed_states=(),
+        label=planning.TITLE_FIELD, commitment=planning.COMMITMENT_FIELD,
+        owner=follow_up.owner if follow_up else None, deferred=follow_up.deferred_until if follow_up else None,
     )
 
 

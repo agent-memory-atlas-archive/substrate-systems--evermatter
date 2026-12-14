@@ -119,12 +119,13 @@ def test_a_plan_says_which_owner_values_are_the_vault_owner(follow_up, expected)
     ("{owner: who, vault_owner: [boss]}", "vault_owner lists boss, which is not a choice of who"),
     ("{owner: who, vault_owner: [me, me]}", "vault_owner names a value twice"),
     ("{owner: who, vault_owner: [me, '']}", "vault_owner must be a list of at most 32 owner values"),
+    ("{owner: who, vault_owner: [" + "m" * 201 + "]}", "each of 1 to 200 characters"),
     ("{owner: who, vault_owner: me}", "vault_owner must be a list of at most 32 owner values"),
     ("{vault_owner_default: true, vault_owner: [me]}", "vault_owner needs follow_up.owner"),
     ("{owner: who, vault_owner_default: 'yes'}", "vault_owner_default must be true or false"),
     ("{vault_owner: [], vault_owner_default: true}", "vault_owner_default contradicts vault_owner: []"),
     ("{vault_owner_default: false}", "follow_up.owner is required"),
-], ids=["unknown-choice", "twice", "empty-value", "not-a-list", "list-without-owner", "not-boolean",
+], ids=["unknown-choice", "twice", "empty-value", "too-long", "not-a-list", "list-without-owner", "not-boolean",
         "contradiction", "nothing-says-whose"])
 def test_an_owner_list_that_cannot_match_a_row_is_refused_naming_the_fix(follow_up, fragment):
     """A list value no row can hold, or two keys that disagree, would silently hide the owner's agreed items."""

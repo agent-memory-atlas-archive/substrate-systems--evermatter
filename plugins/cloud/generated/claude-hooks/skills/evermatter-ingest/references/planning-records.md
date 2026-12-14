@@ -127,9 +127,13 @@ today on and are not put off. A plan says whose items are the owner's with two `
 - `vault_owner: []` says that the plan holds none of the owner's follow-ups. It needs no `owner` field either.
 
 A plan that declares none of these keys lists no follow-ups: the agenda counts its agreed items under
-`gaps.owner_not_declared`. Records collections take neither key. Keep a follow-up in a plan item, not in a Records
+`gaps.owner_not_declared`, and the part's `declare` line asks you to settle it. Ask the person once, never in a
+crisis turn or an autonomous or agent-only session, which of those plans hold their own items and which owner values
+mean them. Then revise each plan's `follow_up`: `vault_owner` for those values, `vault_owner_default: true` for items
+with no owner value, or `vault_owner: []` for a plan that holds none of theirs. Never decide it for them. Records collections take neither key. Keep a follow-up in a plan item, not in a Records
 row. When you save an agreed item in a plan that has an owner field, set the owner value, so that the plan's list
-or default can place the item.
+or default can place the item. An owner value matches the plan's list exactly, so "Me" is not "me": prefer an
+`enum` owner field, and write the value as the list spells it.
 
 Raise the served follow-ups once in a conversation with the person, whatever the first topic is. Never raise them in
 a crisis turn, or in an autonomous or agent-only session. When the person says "not now" and gives no date, stop the

@@ -64,6 +64,10 @@ OPEN = "open"
 #: What the part tells the agent to do with its rows; it rides only while a row shows.
 MOVE = ("Raise these once with the person, never in a crisis turn and never in an autonomous or agent-only "
         "session. Record what they decide: done, dropped, or put off to a date they give.")
+#: What the part tells the agent when a plan does not say whose items are the owner's: without an answer the plan's
+#: agreed items never come up, and only the person can say which owner values mean them.
+DECLARE = ("Ask the person once which of these plans hold their own items, and record the answer in the plan's "
+           "follow_up with plans.revise.")
 #: Why the reading did not read a collection's rows. These are this module's own closed output keys.
 WARMING = "warming"
 BUSY = "busy"
@@ -204,24 +208,24 @@ _STANCE = ("(CASE WHEN collection_id IN (SELECT value FROM json_each(:nobody)) T
            "WHEN (collection_id,follow_owner) IN (SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') "
            "FROM json_each(:owned)) THEN 1 "
            "WHEN collection_id IN (SELECT value FROM json_each(:listing)) THEN 0 END)")
-# Someone else's row comes before an unknown commitment, so a legacy value on another's row names no gap.
-_FOLLOW = (f"CASE WHEN commitment IS NOT NULL AND {_NO_DATE_AHEAD} THEN CASE WHEN {_STANCE}=0 THEN NULL "
-           f"WHEN commitment NOT IN (SELECT value FROM json_each(:known)) THEN '{_UNKNOWN}' "
-           "WHEN commitment NOT IN (SELECT value FROM json_each(:agreed)) THEN NULL "
-           f"WHEN {_STANCE} IS NULL THEN '{_UNDECLARED}' WHEN {_DEFERRED} THEN '{_PUT_OFF}' "
-           f"ELSE '{_LISTED}' END END")
+# Someone else's row comes before an unknown commitment, so a legacy value on another's row names no gap. The
+# stance is the CASE operand (2 for "the plan does not say"), so SQLite evaluates it once per row, not once per test.
+_COMMITMENT = ("WHEN commitment NOT IN (SELECT value FROM json_each(:known)) THEN '" + _UNKNOWN + "' "
+               "WHEN commitment NOT IN (SELECT value FROM json_each(:agreed)) THEN NULL ")
+_FOLLOW = (f"CASE WHEN commitment IS NOT NULL AND {_NO_DATE_AHEAD} THEN CASE COALESCE({_STANCE},2) WHEN 0 THEN NULL "
+           f"WHEN 2 THEN CASE {_COMMITMENT}ELSE '{_UNDECLARED}' END "
+           f"ELSE CASE {_COMMITMENT}WHEN {_DEFERRED} THEN '{_PUT_OFF}' ELSE '{_LISTED}' END END END")
 
 _COLUMNS = "row_id,collection_id,status,starts,starts_kind,finishes,finishes_kind,due,due_kind"
-_PLAN_PART = (f"CASE WHEN {_ON_TODAY} OR {_DEADLINE_TODAY} THEN 1 "
-              "WHEN status IN (SELECT value FROM json_each(:awaits)) THEN 2 "
-              f"WHEN {_OVERDUE} OR {_DEADLINE_PAST} THEN 3 WHEN {_IN_NEXT_DAYS} OR {_DEADLINE_NEXT} THEN 4 "
-              f"WHEN {_ENDED} THEN {_ENDED_PART} WHEN ({_FOLLOW})='{_LISTED}' THEN {_AGREED_PART} "
+# Parts 1 to 5, shared by both part expressions so the dated statements and the count can never disagree.
+_DATED_BRANCHES = (f"WHEN {_ON_TODAY} OR {_DEADLINE_TODAY} THEN 1 "
+                   "WHEN status IN (SELECT value FROM json_each(:awaits)) THEN 2 "
+                   f"WHEN {_OVERDUE} OR {_DEADLINE_PAST} THEN 3 WHEN {_IN_NEXT_DAYS} OR {_DEADLINE_NEXT} THEN 4 "
+                   f"WHEN {_ENDED} THEN {_ENDED_PART}")
+_PLAN_PART = (f"CASE {_DATED_BRANCHES} WHEN ({_FOLLOW})='{_LISTED}' THEN {_AGREED_PART} "
               f"WHEN :rest THEN {_OPEN_PART} END")
 # Parts 1 to 5 only: the dated and ended statements keep no other part, so classifying follow-ups there is waste.
-_DATED_PART = (f"CASE WHEN {_ON_TODAY} OR {_DEADLINE_TODAY} THEN 1 "
-               "WHEN status IN (SELECT value FROM json_each(:awaits)) THEN 2 "
-               f"WHEN {_OVERDUE} OR {_DEADLINE_PAST} THEN 3 WHEN {_IN_NEXT_DAYS} OR {_DEADLINE_NEXT} THEN 4 "
-               f"WHEN {_ENDED} THEN {_ENDED_PART} END")
+_DATED_PART = f"CASE {_DATED_BRANCHES} END"
 _RECORDS_PART = f"CASE WHEN {_ON_TODAY} THEN 1 WHEN {_IN_NEXT_DAYS} THEN 4 END"
 # Point dates can qualify only within the agenda horizon. A window that began earlier can still cover today,
 # even when its finish is beyond the horizon. Keep separate index seeks so neither case scans unrelated points.
@@ -509,10 +513,12 @@ def _read_plans(session, vault_root: Path, plans: dict[str, Any], reading: Readi
                    agreed=json.dumps(list(agreed)), known=json.dumps(list(known)), **_owner_binds(plans))
     reading.binds[date_index.PLANNING] = shared
     # `follow` rides the count as a group column, so the part's put-off rows and gaps cost no second pass.
+    # MATERIALIZED keeps SQLite from inlining `follow` into the part as well, which would classify each row twice.
     with closing(conn.execute(
-            f"SELECT part,collection_id,follow,COUNT(*) FROM (SELECT {_PLAN_PART} AS part,collection_id,"
-            f"{_FOLLOW} AS follow {_PLAN_BASE}) WHERE part IS NOT NULL OR follow IS NOT NULL "
-            "GROUP BY part,collection_id,follow", shared)) as cursor:
+            f"WITH classed AS MATERIALIZED (SELECT collection_id,{_DATED_PART} AS dated,{_FOLLOW} AS follow "
+            f"{_PLAN_BASE}) SELECT COALESCE(dated,CASE WHEN follow='{_LISTED}' THEN {_AGREED_PART} "
+            f"WHEN :rest THEN {_OPEN_PART} END) AS part,collection_id,follow,COUNT(*) FROM classed "
+            "WHERE dated IS NOT NULL OR follow IS NOT NULL OR :rest GROUP BY 1,2,3", shared)) as cursor:
         for part, collection_id, follow, count in cursor.fetchall():
             title = plans[collection_id][0].manifest.title
             if part is not None:
@@ -838,7 +844,7 @@ def block_for(reading: Reading, cap: int) -> dict[str, Any] | None:
     rows = [row for row in reading.rows if row.part < _ENDED_PART]
     agreed = [row for row in reading.rows if row.part == _AGREED_PART]
     cut: dict[str, Any] = {}
-    shown = {"names": True, "zeros": True, "flag": True, "day": True, "read": True}
+    shown = {"names": True, "zeros": True, "flag": True, "day": True, "read": True, "declare": True}
 
     def agreed_part() -> dict[str, Any]:
         """The part's object: its rows, what it did not serve, and what it could not decide."""
@@ -870,11 +876,16 @@ def block_for(reading: Reading, cap: int) -> dict[str, Any] | None:
             from . import capabilities
 
             found = sorted(set(reading.in_records))
-            gaps["follow_ups_in_records"] = {
-                "collections": found if shown["names"] else len(found),
-                "read_with": capabilities.active_call_route("record_memory", {"action": "query"})}
+            gaps["follow_ups_in_records"] = {"collections": found if shown["names"] else len(found)}
+            # A route is not a count: it leaves with `read`, so only counts ride past the cap.
+            if shown["read"]:
+                gaps["follow_ups_in_records"]["read_with"] = capabilities.active_call_route(
+                    "record_memory", {"action": "query"})
         if gaps:
             part["gaps"] = gaps
+        # A rule, not a count: a short cap drops it first, while the gap's count stays.
+        if reading.undeclared and shown["declare"]:
+            part["declare"] = DECLARE
         if agreed:
             part["move"] = MOVE
         return part
@@ -920,6 +931,10 @@ def block_for(reading: Reading, cap: int) -> dict[str, Any] | None:
         return block
 
     block = build()
+    if size(block) > cap:
+        # The ask goes first: the gap's count still says that a plan went unchecked.
+        shown["declare"] = False
+        block = build()
     if size(block) > cap:
         # Counts first: every list of names collapses to its count before a dated row goes.
         shown["names"] = False

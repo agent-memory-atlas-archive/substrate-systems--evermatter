@@ -2156,9 +2156,25 @@ A client then points at `http://127.0.0.1:8764/mcp` with
   the key it lifts from `service.env` when the local request fails.
 - `evermatter agenda` prints the owner's whole agenda as one JSON object, for
   a script: every open item by part, exact counts, and what the service could
-  not check. It reads `EVERMATTER_LOCAL_TOKEN_FILE`, and `EVERMATTER_LOCAL_PORT`
-  from its environment or `service.env`. It opens no vault. `--deadline SECONDS`
-  ends the call sooner; the default and the maximum is 18 seconds.
+  not check. It reads `EVERMATTER_LOCAL_PORT` from its environment or
+  `service.env`. It opens no vault. `--deadline SECONDS` ends the call sooner;
+  the default and the maximum is 18 seconds.
+  - With `EVERMATTER_LOCAL_TOKEN_FILE` set, the command sends that token.
+  - Without it, a script needs no token file. The command opens its own local
+    session for the one call, labelled `agenda-read`, through the same
+    authority as `evermatter auth issue-local`. The session expires 15 seconds
+    after the call's deadline. The command ends it after the answer, and keeps
+    its token in memory only.
+  - The command reads the session settings (`EVERMATTER_JWT_SIGNING_KEY`,
+    `EVERMATTER_GITHUB_USER_ID`, `EVERMATTER_GITHUB_USERNAME` and any shared
+    session storage) from its environment, else from `service.env`. So it runs
+    as a user that can read `service.env`.
+  - When the command cannot open its session, it answers
+    `LOCAL_SESSION_UNAVAILABLE` with the setting or store to fix. When it
+    cannot end the session, it keeps the answer and adds
+    `diagnostics.local_session` with the session id; the session still
+    expires by itself.
+  - Each call leaves one ended session in `evermatter auth sessions`.
 - `evermatter attach <file> --scope <scope> --category <category>` sends a file's
   bytes to the local `/upload` and prints the handle the service returns. It
   reads `EVERMATTER_LOCAL_TOKEN_FILE` and `EVERMATTER_LOCAL_PORT`, or `--token-file` and

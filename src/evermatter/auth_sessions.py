@@ -1020,6 +1020,7 @@ class SessionAuthority:
         family: RefreshFamilyRecord,
         *,
         scopes: Sequence[str],
+        ttl_seconds: float = ACCESS_TOKEN_TTL_SECONDS,
     ) -> tuple[str, SessionRecord]:
         normalized_scopes = self._normalize_scopes(scopes)
         if any(scope not in family.scopes for scope in normalized_scopes):
@@ -1040,7 +1041,7 @@ class SessionAuthority:
                 issued_at=issued_at,
                 generation=family.generation,
                 status="active",
-                expires_at=issued_at + ACCESS_TOKEN_TTL_SECONDS,
+                expires_at=issued_at + ttl_seconds,
                 family_id=family.family_id,
             )
             created = await self._storage.put_if_absent(
@@ -1072,7 +1073,47 @@ class SessionAuthority:
             raise ValueError("offline issuance requires the offline_access scope")
         if not isinstance(identity, SessionIdentity):
             raise TypeError("session identity is required")
+        return await self._issue_family(
+            client_id=client_id,
+            scopes=normalized_scopes,
+            identity=identity,
+            ttl_seconds=ACCESS_TOKEN_TTL_SECONDS,
+        )
 
+    async def issue_expiring(
+        self,
+        *,
+        client_id: str,
+        scopes: Sequence[str],
+        identity: SessionIdentity,
+        ttl_seconds: float,
+    ) -> tuple[str, SessionRecord]:
+        """Issue a session that expires `ttl_seconds` from now, for one short task, and hand out no refresh token.
+
+        It is an access session with a refresh family of its own: a durable session (schema 1) cannot carry an
+        expiry, and every release that reads access sessions refuses one after its expiry. Revoking it with
+        `tombstone` ends its family too.
+        """
+        if not client_id:
+            raise ValueError("session client ID is required")
+        if not math.isfinite(ttl_seconds) or ttl_seconds <= 0:
+            raise ValueError("a session's lifetime must be a positive number of seconds")
+        normalized_scopes = self._normalize_scopes(scopes)
+        if not isinstance(identity, SessionIdentity):
+            raise TypeError("session identity is required")
+        bearer, record, _ = await self._issue_family(
+            client_id=client_id, scopes=normalized_scopes, identity=identity, ttl_seconds=ttl_seconds,
+        )
+        return bearer, record
+
+    async def _issue_family(
+        self,
+        *,
+        client_id: str,
+        scopes: tuple[str, ...],
+        identity: SessionIdentity,
+        ttl_seconds: float,
+    ) -> tuple[str, SessionRecord, str]:
         for _ in range(_MAX_ISSUANCE_ATTEMPTS):
             generation = await self.current_generation()
             refresh_token, family_id = self.refresh_codec.issue()
@@ -1080,7 +1121,7 @@ class SessionAuthority:
                 schema_version=_ACCESS_SCHEMA_VERSION,
                 family_id=family_id,
                 client_id=client_id,
-                scopes=normalized_scopes,
+                scopes=scopes,
                 issuer=self.issuer,
                 audience=self.audience,
                 github_user_id=identity.github_user_id,
@@ -1102,7 +1143,8 @@ class SessionAuthority:
             try:
                 access_token, access_record = await self._issue_access_for_family(
                     family,
-                    scopes=normalized_scopes,
+                    scopes=scopes,
+                    ttl_seconds=ttl_seconds,
                 )
             except InvalidRefreshToken:
                 continue

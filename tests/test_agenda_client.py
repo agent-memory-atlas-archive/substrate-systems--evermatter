@@ -6,6 +6,7 @@ A loopback listener stands in for the service here, answering as each case needs
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import socketserver
@@ -106,13 +107,11 @@ def test_the_port_comes_from_service_env_as_the_hooks_find_it(listener, local, t
     assert run(capsys)[0] == 0
 
 
-@pytest.mark.parametrize("cause", ["no_token_file", "token_file_unreadable", "token_empty", "no_port"])
+@pytest.mark.parametrize("cause", ["token_file_unreadable", "token_empty", "no_port"])
 def test_each_listener_miss_names_its_cause(cause, listener, local, tmp_path, monkeypatch, capsys):
     """A script told only "unreachable" cannot tell a missing setting from a stopped service."""
     local(listener.server_address[1])
-    if cause == "no_token_file":
-        monkeypatch.delenv("EVERMATTER_LOCAL_TOKEN_FILE")
-    elif cause == "token_file_unreadable":
+    if cause == "token_file_unreadable":
         monkeypatch.setenv("EVERMATTER_LOCAL_TOKEN_FILE", str(tmp_path / "absent-token"))
     elif cause == "token_empty":
         (tmp_path / "local-token").write_text("\n", encoding="ascii")
@@ -213,23 +212,173 @@ _VAULT_MODULES = ("commands", "command_surface", "vault", "layout", "vault_store
 
 
 def test_the_subcommand_loads_no_registry_vault_store_or_query_code(tmp_path):
-    """The census CLI must not bind or open a vault from the script's process; importing vault code is the first step."""
+    """The census CLI must not bind or open a vault from the script's process; importing vault code is the first step.
+
+    It runs the longest path: no token file, so the command mints, sends and revokes its own session.
+    """
+    import socket
+
     sentinel = tmp_path / "no-vault-here"
+    with socket.socket() as probe:  # a port nothing listens on, so the request fails after the mint
+        probe.bind(("127.0.0.1", 0))
+        closed_port = probe.getsockname()[1]
     environment = {
         key: value for key, value in os.environ.items()
-        if not key.startswith(("EVERMATTER_", "EXOMEM_", "KB_MCP_", "KB_"))
+        if not key.startswith(("EVERMATTER_", "EXOMEM_", "KB_MCP_", "KB_", "FASTMCP_"))
     }
-    environment.update(EVERMATTER_VAULT_PATH=str(sentinel), EVERMATTER_SERVICE_ENV=str(tmp_path / "none.env"))
+    environment.update(
+        EVERMATTER_VAULT_PATH=str(sentinel), EVERMATTER_SERVICE_ENV=str(tmp_path / "none.env"),
+        EVERMATTER_LOCAL_PORT=str(closed_port), EVERMATTER_JWT_SIGNING_KEY="synthetic-signing-root",
+        EVERMATTER_GITHUB_USER_ID="4242", EVERMATTER_GITHUB_USERNAME="example-owner",
+        FASTMCP_HOME=str(tmp_path / "fastmcp-home"),
+    )
     result = subprocess.run(
         [sys.executable, "-X", "importtime", "-m", "evermatter", "agenda"],
         capture_output=True, text=True, env=environment, cwd=tmp_path, timeout=120,
     )
     assert result.returncode == 1, result.stderr[-2000:]
-    assert json.loads(result.stdout)["error"]["details"] == {"cause": "no_token_file"}
+    printed = json.loads(result.stdout)
+    assert printed["error"]["code"] == "LOCAL_SERVICE_UNREACHABLE" and "diagnostics" not in printed
     loaded = {line.rsplit("|", 1)[-1].strip() for line in result.stderr.splitlines() if "|" in line}
-    assert "evermatter.agenda_client" in loaded
+    assert {"evermatter.agenda_client", "evermatter.agenda_session", "evermatter.auth_sessions"} <= loaded
     heavy = sorted(name for name in loaded for module in _VAULT_MODULES
                    if name == f"evermatter.{module}" or name.startswith(f"evermatter.{module}."))
     assert heavy == []
     assert not sentinel.exists()
     assert Path(tmp_path).is_dir()
+
+
+# The command's own session, when no token file is set. These run the real local session authority on a
+# temporary session store: the listener stands in for the service, and checks each bearer through the local door.
+
+OWNER_ID = 4242
+
+
+@pytest.fixture
+def own_session(listener, local, tmp_path, monkeypatch):
+    """No token file; the service's settings only in its service.env, as a Stop hook's environment has them."""
+    from fastmcp import settings
+
+    from evermatter import local_ingress, session_settings
+
+    monkeypatch.setattr(settings, "home", tmp_path / "fastmcp-home")
+    monkeypatch.delenv("EVERMATTER_LOCAL_TOKEN_FILE")
+    for name in ("EVERMATTER_JWT_SIGNING_KEY", "EVERMATTER_GITHUB_USER_ID", "EVERMATTER_GITHUB_USERNAME",
+                 "EVERMATTER_OAUTH_STORAGE_URL"):
+        monkeypatch.delenv(name, raising=False)
+    service_env = tmp_path / "service.env"
+    service_env.write_text(
+        f'EVERMATTER_LOCAL_PORT="{listener.server_address[1]}"\n'
+        'EVERMATTER_JWT_SIGNING_KEY="synthetic-signing-root"\n'
+        f'EVERMATTER_GITHUB_USER_ID="{OWNER_ID}"\nEVERMATTER_GITHUB_USERNAME="example-owner"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("EVERMATTER_SERVICE_ENV", str(service_env))
+    # apply_settings writes into os.environ; monkeypatch restores each name it set.
+    for name in ("EVERMATTER_JWT_SIGNING_KEY", "EVERMATTER_GITHUB_USER_ID", "EVERMATTER_GITHUB_USERNAME",
+                 "EVERMATTER_LOCAL_PORT"):
+        monkeypatch.setenv(name, "")
+        monkeypatch.delenv(name)
+    checked = []
+
+    def answer(handler):
+        listener.seen.append((handler.path, "Bearer <own session>"))
+        bearer = handler.headers.get("Authorization", "").removeprefix("Bearer ")
+        authority = session_settings.build_local_session_authority()
+        grant = asyncio.run(local_ingress.LocalCredentialVerifier(authority).verify(bearer))
+        record = asyncio.run(authority.validate(bearer))
+        checked.append((bearer, grant, record))
+        return (200, json.dumps(CENSUS).encode()) if grant is not None else (401, b"")
+
+    listener.answer = answer
+    listener.checked = checked
+    return listener
+
+
+def _sessions():
+    from evermatter import session_settings
+
+    return asyncio.run(session_settings.build_local_session_authority().list_sessions())
+
+
+def test_no_token_file_mints_sends_and_revokes_an_expiring_session(own_session, capsys):
+    """A scheduled script with no token file got no census; a standing token would never expire."""
+    from evermatter import agenda_session
+
+    code, printed = run(capsys, "--deadline", "10")
+    assert (code, printed) == (0, CENSUS)
+    [(bearer, grant, record)] = own_session.checked
+    assert grant is not None and grant.client_id == "agenda-read"
+    assert record.expires_at is not None
+    assert 10 < record.expires_at - record.issued_at <= 10 + agenda_session.GRACE_S
+    assert bearer not in json.dumps(printed)
+    [stored] = _sessions()
+    assert (stored.session_id, stored.status) == (record.session_id, "revoked")
+
+
+def test_the_session_is_revoked_when_the_request_raises(own_session, monkeypatch, capsys):
+    def broken(request, deadline):
+        raise RuntimeError("synthetic transport fault")
+
+    monkeypatch.setattr(agenda_client, "_post", broken)
+    with pytest.raises(RuntimeError, match="synthetic transport fault"):
+        agenda_client.run([], started=time.monotonic())
+    [stored] = _sessions()
+    assert (stored.client_id, stored.status) == ("agenda-read", "revoked")
+
+
+def test_a_failed_revoke_keeps_the_census_and_names_the_session(own_session, monkeypatch, capsys):
+    from evermatter.auth_sessions import SessionAuthority, SessionStoreUnavailable
+
+    async def unavailable(self, session_id, *, reason):
+        raise SessionStoreUnavailable("synthetic store outage")
+
+    monkeypatch.setattr(SessionAuthority, "tombstone", unavailable)
+    code, printed = run(capsys)
+    [stored] = _sessions()
+    problem = printed.pop("diagnostics")["local_session"]
+    assert (code, printed) == (0, CENSUS)
+    assert problem["code"] == "LOCAL_SESSION_NOT_REVOKED" and problem["session_id"] == stored.session_id
+    assert f"evermatter auth revoke -- {stored.session_id}" in problem["message"]
+
+
+def test_an_expired_session_is_refused_at_the_local_door(tmp_path):
+    from evermatter import local_ingress, session_settings
+    from evermatter.auth_sessions import SessionAuthority, SessionIdentity
+
+    now = [1_800_000_000.0]
+    authority = SessionAuthority.local(
+        directory=tmp_path / "sessions", signing_root="synthetic-signing-root",
+        issuer=session_settings.LOCAL_ISSUER, audience=session_settings.LOCAL_AUDIENCE, clock=lambda: now[0],
+    )
+    bearer, _ = asyncio.run(authority.issue_expiring(
+        client_id="agenda-read", scopes=session_settings.LOCAL_SCOPES,
+        identity=SessionIdentity(github_user_id=OWNER_ID, github_login="example-owner"), ttl_seconds=30,
+    ))
+    door = local_ingress.LocalCredentialVerifier(authority)
+    assert asyncio.run(door.verify(bearer)) is not None
+    now[0] += 30
+    assert asyncio.run(door.verify(bearer)) is None
+
+
+@pytest.mark.parametrize("failure", ["no_signing_key", "store_unavailable"])
+def test_a_mint_failure_names_what_to_fix(failure, own_session, tmp_path, monkeypatch, capsys):
+    from evermatter.auth_sessions import SessionAuthority, SessionStoreUnavailable
+
+    if failure == "no_signing_key":
+        service_env = tmp_path / "service.env"
+        text = service_env.read_text(encoding="utf-8")
+        service_env.write_text(text.replace('EVERMATTER_JWT_SIGNING_KEY="synthetic-signing-root"\n', ""),
+                               encoding="utf-8")
+        cause, fix = "session_settings", "EVERMATTER_JWT_SIGNING_KEY"
+    else:
+        async def unavailable(self, **_arguments):
+            raise SessionStoreUnavailable("synthetic store outage")
+
+        monkeypatch.setattr(SessionAuthority, "issue_expiring", unavailable)
+        cause, fix = "session_store", "check the session storage settings"
+    code, printed = run(capsys)
+    assert code == 1 and printed["error"]["code"] == "LOCAL_SESSION_UNAVAILABLE"
+    assert printed["error"]["details"] == {"cause": cause}
+    assert fix in printed["error"]["message"] and "EVERMATTER_LOCAL_TOKEN_FILE" in printed["error"]["message"]
+    assert own_session.checked == [] and own_session.seen == []

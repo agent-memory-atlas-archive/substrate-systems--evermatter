@@ -36,7 +36,7 @@ import re
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -154,9 +154,11 @@ class RequestPrincipal:
     client_binding: ClientBinding | None = None
     origin_session: OriginSessionBinding | None = None
     administrative_ingress: bool = False
-    #: The read view that this call selected (`read_view.SERVED`), or None. It only narrows: the
-    #: connector ceiling then admits a page only inside the scope that serves the view.
-    read_view: str | None = None
+
+    @property
+    def read_view(self) -> str | None:
+        """The read view that this call selected (`read_view.SERVED`), or None (`ViewedPrincipal`)."""
+        return None
 
     @property
     def principal_kind(self) -> str:
@@ -180,11 +182,11 @@ class RequestPrincipal:
         """Layer a per-call read view on without mutating the binding."""
         if kind is None:
             return self
-        return replace(self, read_view=kind)
+        return ViewedPrincipal(**_binding_values(self), view=kind)
 
     def without_read_view(self) -> RequestPrincipal:
         """The caller's own ceiling without its read view: the first write check of a view call."""
-        return self if self.read_view is None else replace(self, read_view=None)
+        return self
 
     def with_authorization_session(self, handle: str | None) -> RequestPrincipal:
         """Bind the explicit client-conversation authorization identity."""
@@ -203,6 +205,32 @@ class RequestPrincipal:
             issuer_family=issuer_family,
             verified_authorization_session=context,
         )
+
+
+@dataclass(frozen=True, slots=True)
+class ViewedPrincipal(RequestPrincipal):
+    """A principal under a read view. It only narrows: the connector ceiling then admits a page only inside the
+    scope that serves the view.
+
+    A subclass, not a `RequestPrincipal` field: signed tokens and stored records carry `asdict(principal)`, and an
+    earlier release's `RequestPrincipal(**values)` refuses a key that it lacks. A principal without a view therefore
+    keeps the stored form that an earlier release reads. A viewed principal's stored form names `view`, which
+    `RequestPrincipal(**values)` refuses in every release, so no capability minted under a view restores without it.
+    """
+
+    view: str = field(kw_only=True)
+
+    @property
+    def read_view(self) -> str | None:
+        return self.view
+
+    def without_read_view(self) -> RequestPrincipal:
+        return RequestPrincipal(**_binding_values(self))
+
+
+def _binding_values(who: RequestPrincipal) -> dict[str, Any]:
+    """The `RequestPrincipal` fields of `who`, unconverted, without any view."""
+    return {item.name: getattr(who, item.name) for item in fields(RequestPrincipal)}
 
 
 def normalize_audience(*, subject: Any, issuer: Any = None) -> str:

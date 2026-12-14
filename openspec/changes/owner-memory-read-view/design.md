@@ -37,7 +37,7 @@ The governance kernel already states the rule that this change extends (`openspe
 
 ### D1. Bind the view on the request principal in the MCP wrapper
 
-The MCP wrapper opens the per-call `request_scope` (`command_surface.py:1119-1140`, principal at `:1125`, scope at `:1138`). It reads `io.exomem/read_view` from the request metadata, as `mcp_idempotency_key` reads its key (`command_surface.py:1389-1404`). It binds the view through `RequestPrincipal.with_read_view()`, beside `with_purpose()` (`governance/principal.py:170-174`), in the same scope. Every leaf under that scope then decides against one principal.
+The MCP wrapper opens the per-call `request_scope` (`command_surface.py:1119-1140`, principal at `:1125`, scope at `:1138`). It reads `io.exomem/read_view` from the request metadata, as `mcp_idempotency_key` reads its key (`command_surface.py:1389-1404`). It binds the view through `RequestPrincipal.with_read_view()`, beside `with_purpose()` (`governance/principal.py:170-174`), in the same scope. The bound principal is a `ViewedPrincipal`, a subclass that carries the view. `RequestPrincipal` gains no field, so a principal without a view keeps the stored form that signed tokens and stored records carry and an earlier release reads. Every leaf under that scope then decides against one principal.
 
 An unknown kind, a reserved kind or a value that is not a non-empty string refuses with `READ_VIEW_UNKNOWN` before the leaf runs.
 

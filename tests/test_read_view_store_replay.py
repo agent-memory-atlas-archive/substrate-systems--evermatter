@@ -14,7 +14,7 @@ from _vault_backend import prepare_vault, write_page
 from _vault_backend import vault_backend as vault_backend
 from test_read_views import OFF_VIEW, VIEW, _declare, _missing_alike, _serve
 
-from evermatter import guarded_notes, semantic_writes, server
+from evermatter import guarded_notes, relation_review, semantic_writes, server
 from evermatter.governance import principal
 from evermatter.vault_store import derivation, read
 
@@ -25,6 +25,7 @@ PENDING_BYTES = b"---\ntype: insight\n---\n\n# Harbour tide drift\n\nThe tide ta
 OUTSIDE = "Knowledge Base/Notes/Insights/harbour-tide-aside.md"
 OUTSIDE_BYTES = f"---\ntype: insight\ntags: [{OFF_VIEW}]\n---\n\n# Harbour tide aside\n\nAn aside.\n".encode()
 MISSING = "Knowledge Base/Notes/Insights/no-such-note.md"
+DRAFT_ID = "00000000-0000-4000-8000-000000000001"
 
 
 def _pending(vault) -> int:
@@ -32,18 +33,26 @@ def _pending(vault) -> int:
         return derivation.lag(view.connection)[0]
 
 
-def _resend_create(vault, destination: str) -> None:
-    """The admission that runs before a create's key or draft replay, for a draft that committed `destination`."""
+def _resend_create(vault, destination: str) -> str | None:
+    """The admission that runs before a create's key or draft replay, for a draft token naming `destination`.
+
+    The refusal code, or None when the admission passes the call to its replay or its leaf.
+    """
     token = semantic_writes.DraftToken(
         writer="note", operation="create", destination=destination, render_date="2026-01-01",
     ).encode()
-    guarded_notes.admit_create_target(vault, {"draft_token": token})
+    try:
+        guarded_notes.admit_create_target(vault, {"draft_token": token, "draft_id": DRAFT_ID, "draft_hash": "0" * 64})
+    except ValueError as error:
+        return str(error).split(":", 1)[0]
+    return None
 
 
 @pytest.mark.parametrize("vault_backend", ["store"], indirect=True)
 def test_a_note_committed_under_the_view_answers_before_its_derivation_runs(vault, monkeypatch):
     """A read or create resend that refuses the caller's own in-scope note until its derivation runs, so the
-    caller cannot confirm a write it just made; or one that answers for an outside note whose rows are pending."""
+    caller cannot confirm a write it just made; one that answers for an outside note whose rows are pending; or
+    a hand-made draft token that tells an outside note from a missing one."""
     _declare(vault)
     prepare_vault(vault)
     monkeypatch.setattr(server, "load_dotenv", lambda *_arguments, **_keywords: None)
@@ -64,11 +73,15 @@ def test_a_note_committed_under_the_view_answers_before_its_derivation_runs(vaul
     assert meta.get("io.exomem/read_view") == VIEW, meta
 
     with principal.request_scope(principal.owner_principal(surface="mcp").with_read_view(VIEW)):
-        _resend_create(vault, PENDING)
+        # No receipt proves that a hand-made token committed, so its destination answers alike wherever it points.
+        assert [_resend_create(vault, path) for path in (PENDING, OUTSIDE, MISSING)] == ["INVALID_DRAFT_TOKEN"] * 3
+        # This fixture cannot commit a served create, so a stand-in receipt proves the resend here; the file-layout
+        # replay test proves it with the real receipt. The note is then decided from its path and bytes.
+        monkeypatch.setattr(relation_review, "receipt_proves_commit", lambda *_arguments, **_keywords: True)
+        assert _resend_create(vault, PENDING) is None
+        assert _resend_create(vault, OUTSIDE) == "WRITE_REFUSED"
         guarded_notes.admit_status_change(vault, {"path": PENDING})
         guarded_notes.admit_supersede_target(vault, {"path": PENDING})
-        with pytest.raises(ValueError, match="^WRITE_REFUSED"):
-            _resend_create(vault, OUTSIDE)
         with pytest.raises(ValueError, match="^NOT_FOUND"):
             guarded_notes.admit_status_change(vault, {"path": OUTSIDE})
         with pytest.raises(ValueError, match="OLD_NOT_FOUND"):

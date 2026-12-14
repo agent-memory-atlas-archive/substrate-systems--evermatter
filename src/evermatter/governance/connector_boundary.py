@@ -339,7 +339,10 @@ def ceiling(root: Path, who: RequestPrincipal, compiled: policy.Policy | None = 
     """
     if current is _UNREAD:
         current = snapshot(root, compiled)
-    denied = current._denied_scopes(who) if isinstance(current, Snapshot) else frozenset()
+    if current is not None and not isinstance(current, Snapshot):
+        # Anything else would deny nothing, so a wrong value would admit every page.
+        raise TypeError(f"connector ceiling needs a Snapshot or None, not {type(current).__name__}")
+    denied = current._denied_scopes(who) if current is not None else frozenset()
     if not view or who.read_view is None:
         return Ceiling(denied)
     from . import read_view
@@ -713,7 +716,25 @@ def require_in_view(root: Path, path: str, *, content: bytes) -> None:
     except _ADMISSION_REFUSALS:
         sets = ()
     if not sets or not all(bound.view in scopes for scopes in sets):
-        raise read_view.write_outside(path)
+        raise read_view.write_outside()
+
+
+def view_name_tag(draft_id: str) -> str | None:
+    """Under a read view, the tail of a created note's file name (`read_view.name_tag`).
+
+    The name is then never numbered, so it never depends on another page: a number would tell a view caller
+    that an outside page holds the name (read views design D6). None for a call without a view. Raises
+    `ValueError` for a draft id that is not a UUID.
+    """
+    from . import read_view
+    from .principal import effective_principal
+
+    if effective_principal().read_view is None:
+        return None
+    tag = read_view.name_tag(draft_id)
+    if tag is None:
+        raise ValueError("a draft id under a read view must be a UUID")
+    return tag
 
 
 def _writable(ceiling: WriteCeiling, scopes: frozenset[str]) -> bool:

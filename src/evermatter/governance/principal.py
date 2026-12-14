@@ -182,6 +182,10 @@ class RequestPrincipal:
             return self
         return replace(self, read_view=kind)
 
+    def without_read_view(self) -> RequestPrincipal:
+        """The caller's own ceiling without its read view: the first write check of a view call."""
+        return self if self.read_view is None else replace(self, read_view=None)
+
     def with_authorization_session(self, handle: str | None) -> RequestPrincipal:
         """Bind the explicit client-conversation authorization identity."""
         return replace(self, authorization_session_id=handle)

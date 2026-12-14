@@ -7309,16 +7309,21 @@ def is_vault_root(value: Any) -> bool:
 
 
 def _bind_current_parent(
-    vault_root: Path, *, path: str, content_hash: str, expected_ref: str | None = None,
+    vault_root: Path, *, path: str, content_hash: str | None, expected_ref: str | None = None,
+    any_bytes: bool = False,
 ) -> tuple[str, str] | None:
-    """Bind a current stable parent ref only after its exact guarded bytes prove it."""
-    if not isinstance(path, str) or not isinstance(content_hash, str):
+    """Bind a current stable parent ref only after its exact guarded bytes prove it.
+
+    With `any_bytes`, any current bytes that carry `expected_ref` prove it, and `content_hash` is None.
+    """
+    if not isinstance(path, str) or not (
+            isinstance(content_hash, str) or any_bytes and content_hash is None and isinstance(expected_ref, str)):
         return None
     try:
         source, guard = vault.read_guarded_text(vault_root, vault_root / path)
         reference = memory_refs.ref_from_markdown(source)
         if (reference is None or expected_ref is not None and reference != expected_ref
-                or vault.content_hash(source) != content_hash):
+                or content_hash is not None and vault.content_hash(source) != content_hash):
             return None
         guard.recheck(vault_root)
     except (OSError, ValueError):
@@ -7592,6 +7597,13 @@ def _postfilter(
             and ("unit_ref" in result or "removed_unit_ref" in result)):
         parent_binding = _bind_current_parent(
             vault_root, path=result.get("path"), content_hash=result.get("after_hash"),
+        )
+    # A supersede reply names its predecessor by `old_path` and by `old_ref`. Read as a path, the ref names
+    # no file, which a read view or a connector ceiling refuses, so it is decided as the page it is bound to.
+    if parent_binding is None and isinstance(result, Mapping) and isinstance(result.get("old_ref"), str):
+        parent_binding = _bind_current_parent(
+            vault_root, path=result.get("old_path"), content_hash=None, expected_ref=result["old_ref"],
+            any_bytes=True,
         )
     view_purpose = None
     if command_name == "read_memory" and isinstance(result, Mapping):

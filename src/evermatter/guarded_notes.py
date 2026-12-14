@@ -368,8 +368,8 @@ def op_set_guarded_note_status(
     return {
         "path": rel,
         "ref": ref,
-        # The edit reports no hash, and the writer boundary that this call holds keeps the file as written.
-        "content_hash": _current_hash(vault_root, rel),
+        # The hash of the bytes the edit wrote, not a read after it: a later writer's change is not this one's.
+        "content_hash": (result.get("semantic") or {}).get("after_hash"),
         "status": status,
         "warnings": list(result.get("warnings") or ()),
     }
@@ -479,15 +479,35 @@ def _note_fields(values: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def admit_create_target(vault_root: Path, kwargs: Mapping[str, Any]) -> None:
-    """Under a read view, refuse a create resend whose committed note lies outside the view (`Command.admit_before_replay`).
+    """Under a read view, admit a create's draft destination before a key or draft replay (`Command.admit_before_replay`)."""
+    _admit_draft_destination(vault_root, kwargs, operation="create")
 
-    A key or draft replay would otherwise answer with a note outside the view, so such a note refuses as a
-    target this caller cannot use (`WRITE_REFUSED`). A fresh create has no note yet: the view's write check
-    decides its proposed page in the leaf.
+
+def admit_supersede_target(vault_root: Path, kwargs: Mapping[str, Any]) -> None:
+    """Admit a supersede's predecessor, and under a read view its successor, before a key replay can answer for them
+    (`Command.admit_before_replay`)."""
+    from . import page_names as page_names_module
+    from .commands import _replacement_predecessor_hash
+
+    path = kwargs.get("path")
+    if isinstance(path, str):
+        _replacement_predecessor_hash(
+            vault_root,
+            page_names_module.resolve_page(vault_root, path, prefer=page_names_module.prefer_editable, field="path"),
+        )
+    _admit_draft_destination(vault_root, kwargs, operation="replacement")
+
+
+def _admit_draft_destination(vault_root: Path, kwargs: Mapping[str, Any], *, operation: str) -> None:
+    """Under a read view, admit the note that a draft token names before a replay can answer for it.
+
+    The token is unsigned, so the call is a resend only when the draft's receipt proves that this draft committed
+    (`relation_review.receipt_proves_commit`). The resend's note must pass both write checks of a view, from its
+    path and bytes, or it refuses as a target this caller cannot use (`WRITE_REFUSED`). Any other token must name
+    a destination that carries its draft's view tag (`connector_boundary.view_name_tag`), whatever lies there, so
+    an outside page answers exactly as a missing one, and the leaf's view check decides the proposed note.
     """
-    from dataclasses import replace
-
-    from . import reserved_paths, semantic_writes
+    from . import relation_review, reserved_paths, semantic_writes
     from .cli_ops import target_unavailable
     from .governance import connector_boundary, egress, principal
 
@@ -499,13 +519,25 @@ def admit_create_target(vault_root: Path, kwargs: Mapping[str, Any]) -> None:
         destination = semantic_writes.DraftToken.decode(token).destination
     except semantic_writes.SemanticWriteError:
         return  # the leaf refuses the token
+    draft_id = kwargs.get("draft_id")
+    if not relation_review.receipt_proves_commit(
+        vault_root, draft_id=draft_id, draft_token=token, draft_hash=kwargs.get("draft_hash"),
+        destination=destination, operation=operation,
+    ):
+        try:
+            tag = connector_boundary.view_name_tag(draft_id) if isinstance(draft_id, str) else None
+        except ValueError:
+            tag = None
+        if tag is None or not Path(destination).stem.endswith(tag):
+            raise ValueError("INVALID_DRAFT_TOKEN: draft token does not match this draft; preview it again")
+        return
     try:
         written = reserved_paths.read_generic_bytes(vault_root, destination).data
     except (reserved_paths.ReservedPathLeafError, OSError):
         return
     # The two write checks of a view: the caller's own ceiling without the view, then the view scope decided
     # from the note's path and bytes (`require_in_view`), never from rows that a store derivation still owes.
-    if egress.write_target_withheld(vault_root, destination, principal=replace(who, read_view=None)):
+    if egress.write_target_withheld(vault_root, destination, principal=who.without_read_view()):
         raise target_unavailable()
     try:
         connector_boundary.require_in_view(vault_root, destination, content=written)
@@ -513,20 +545,6 @@ def admit_create_target(vault_root: Path, kwargs: Mapping[str, Any]) -> None:
         if error.code != "READ_VIEW_WRITE_OUTSIDE":
             raise
         raise target_unavailable() from None
-
-
-def admit_supersede_target(vault_root: Path, kwargs: Mapping[str, Any]) -> None:
-    """Admit a supersede's predecessor before a key replay can answer for it (`Command.admit_before_replay`)."""
-    from . import page_names as page_names_module
-    from .commands import _replacement_predecessor_hash
-
-    path = kwargs.get("path")
-    if not isinstance(path, str):
-        return
-    _replacement_predecessor_hash(
-        vault_root,
-        page_names_module.resolve_page(vault_root, path, prefer=page_names_module.prefer_editable, field="path"),
-    )
 
 
 def admit_status_target(vault_root: Path, path: str) -> str:

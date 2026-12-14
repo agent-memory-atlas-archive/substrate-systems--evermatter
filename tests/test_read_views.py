@@ -22,6 +22,8 @@ from evermatter import (
     command_surface,
     commands,
     get_page,
+    guarded_notes,
+    semantic_writes,
     server,
     state_migration,
     writer_lease,
@@ -270,6 +272,28 @@ def test_an_operation_that_does_not_declare_the_view_refuses_before_its_leaf(vau
     assert {path: path.read_bytes() for path in (vault / "Knowledge Base").rglob("*.md")} == before
 
 
+def test_a_prompt_or_resource_request_that_sends_the_view_refuses(vault):
+    """A prompt or a resource read that answers past a view it never applies."""
+    from mcp.shared.exceptions import MCPError
+
+    _declare(vault)
+
+    async def run():
+        async with Client(server.build_server(require_auth=False)) as client:
+            meta = {read_view.META_KEY: VIEW}
+            plain = await client.get_prompt("continue_adoption")
+            with pytest.raises(MCPError, match="READ_VIEW_UNSUPPORTED"):
+                await client.get_prompt("continue_adoption", meta=meta)
+            with pytest.raises(MCPError, match="READ_VIEW_UNSUPPORTED"):
+                await client.read_resource("evermatter://no-such-resource", meta=meta)
+            return plain
+
+    try:
+        assert asyncio.run(run()).messages
+    finally:
+        writer_lease.reset_managers_for_tests()
+
+
 def test_the_service_contract_lists_the_served_kinds(vault):
     """A contract that advertises the feature without the kinds, so a caller sends a kind the cell refuses."""
     declared = tuple(command for command in commands.PRODUCT_COMMANDS
@@ -456,38 +480,66 @@ def _notes(vault: Path) -> set[Path]:
     return set((vault / "Knowledge Base").rglob("*.md"))
 
 
+def _commit_of(arguments: dict, preview: dict) -> dict:
+    """The commit of a previewed draft: its arguments, the preview's draft and a stated relation review."""
+    return {**arguments, **{name: preview[name] for name in ("draft_id", "draft_hash", "draft_token")},
+            "relation_disposition": "reviewed_none", "relation_review_hash": preview["relation_review_hash"],
+            "relation_review_reason": REVIEW_REASON}
+
+
 async def _guarded_create(call, title: str, *, tags: list[str] | None = None, view: object = VIEW,
                           key: str | None = None):
     arguments = {"title": title, "text": TEXT, **({"tags": tags} if tags else {})}
     preview, _ = await call("notes.create", {**arguments, "validate_only": True}, view=view)
     if "draft_token" not in preview:
         return preview, None
-    committed = await call("notes.create", {
-        **arguments, **{name: preview[name] for name in ("draft_id", "draft_hash", "draft_token")},
-        "relation_disposition": "reviewed_none", "relation_review_hash": preview["relation_review_hash"],
-        "relation_review_reason": REVIEW_REASON,
-    }, view=view, key=key)
+    committed = await call("notes.create", _commit_of(arguments, preview), view=view, key=key)
     return preview, committed
 
 
+async def _guarded_supersede(call, path: str, title: str, *, tags: list[str] | None = None, view: object = VIEW,
+                             key: str | None = None):
+    """Preview and commit a supersede of `path`; the commit's arguments, and its reply and echo."""
+    read, _ = await call("notes.read", {"path": path}, view=view)
+    arguments = {"path": path, "expected_hash": read["content_hash"], "note_type": "insight", "title": title,
+                 "text": TEXT, **({"tags": tags} if tags else {})}
+    preview, _ = await call("notes.supersede", {**arguments, "validate_only": True}, view=view)
+    assert "draft_token" in preview, preview
+    commit = _commit_of(arguments, preview)
+    return commit, await call("notes.supersede", commit, view=view, key=key)
+
+
+def _tag(path: Path, tag: str) -> None:
+    """An editor tags a note, outside every write door."""
+    text = path.read_text(encoding="utf-8")
+    assert "\ntags: []\n" in text
+    path.write_text(text.replace("\ntags: []\n", f"\ntags: [{tag}]\n", 1), encoding="utf-8")
+
+
 def test_a_guarded_create_inside_the_view_commits_and_one_outside_refuses_in_preview(vault):
-    """A view write that files a note where the view cannot read it back, or a preview that passes what the commit refuses."""
+    """A view write that files a note where the view cannot read it back, a preview that passes what the commit
+    refuses, or a name's view tag reported as a number added for another page."""
     _declare(vault)
 
     async def scenario(call):
         inside = await _guarded_create(call, "Harbour tide shift")
         outside = await _guarded_create(call, "Harbour tide drift", tags=[OFF_VIEW])
-        return inside, outside
+        arguments = {"title": "Harbour tide turn", "text": TEXT}
+        preview, _ = await call("notes.create", {**arguments, "validate_only": True})
+        elsewhere, _ = await call("notes.create", _commit_of(arguments, preview), view=None)
+        return inside, outside, elsewhere
 
     before = _notes(vault)
-    inside, (refused, never) = _serve(scenario)
+    inside, (refused, never), elsewhere = _serve(scenario)
     assert inside[1] is not None, inside
     preview, (created, meta) = inside
     assert "error" not in preview and created["already_committed"] is False, created
     assert meta.get(read_view.META_KEY) == VIEW
     assert created["path"].startswith("Knowledge Base/Notes/Insights/"), created
     assert _code(refused) == "READ_VIEW_WRITE_OUTSIDE" and never is None, refused
-    assert _notes(vault) - before == {vault / created["path"]}
+    assert _notes(vault) - before == {vault / created["path"], vault / elsewhere["path"]}
+    # Previewed under the view, committed with or without it: the name carries the tag and no number.
+    assert not [w for w in created["warnings"] + elsewhere["warnings"] if "FILENAME_ADJUSTED" in w], (created, elsewhere)
 
 
 def test_a_supersede_whose_successor_leaves_the_view_refuses_and_changes_nothing(vault):
@@ -587,3 +639,116 @@ def test_a_keyed_create_resent_under_the_view_refuses_as_an_unavailable_target(v
     assert _code(again) == "WRITE_REFUSED", again
     assert first["path"] not in json.dumps(again) and first["content_hash"] not in json.dumps(again)
     assert read_view.META_KEY not in meta
+
+
+def _replays(first: dict, again: dict) -> None:
+    assert again.get("already_committed") is True, again
+    assert {name: again[name] for name in ("path", "ref", "content_hash")} == {
+        name: first[name] for name in ("path", "ref", "content_hash")}, (first, again)
+
+
+def test_a_create_or_supersede_committed_under_the_view_replays_when_resent_under_it(vault):
+    """A resend under the view that refuses the caller's own committed draft, because the view hid its receipt."""
+    _declare(vault)
+
+    async def scenario(call):
+        preview, (created, _) = await _guarded_create(call, "Harbour tide shift", key="c1")
+        commit = _commit_of({"title": "Harbour tide shift", "text": TEXT}, preview)
+        by_key, meta = await call("notes.create", commit, key="c2")
+        unkeyed, _ = await call("notes.create", commit)
+        replacement, (superseded, _) = await _guarded_supersede(call, created["path"], "Harbour tide shift revisited",
+                                                                key="s1")
+        resupersede, _ = await call("notes.supersede", replacement, key="s2")
+        return commit, created, by_key, meta, unkeyed, replacement, superseded, resupersede
+
+    commit, created, by_key, meta, unkeyed, replacement, superseded, resupersede = _serve(scenario)
+    assert created["already_committed"] is False, created
+    _replays(created, by_key)
+    _replays(created, unkeyed)
+    assert meta.get(read_view.META_KEY) == VIEW
+    assert superseded["already_committed"] is False, superseded
+    _replays(superseded, resupersede)
+    # The replies that a writer which kept only its receipt rebuilds read the receipt under the view too.
+    with principal.request_scope(principal.owner_principal(surface="mcp").with_read_view(VIEW)):
+        _replays(created, guarded_notes.recover_create_reply(vault, commit))
+        _replays(superseded, guarded_notes.recover_supersede_reply(vault, replacement))
+
+
+def test_a_keyed_supersede_resent_under_the_view_refuses_for_a_successor_outside_it(vault):
+    """A supersede key replay under the view that answers for a successor the view does not hold: one an editor
+    tagged out of the view after the commit, or one that a commit without the view placed outside it."""
+    _declare(vault)
+
+    async def scenario(call):
+        _, (created, _) = await _guarded_create(call, "Harbour tide shift")
+        moved, (moved_away, _) = await _guarded_supersede(call, created["path"], "Harbour tide moved", key="s1")
+        _tag(vault / moved_away["path"], OFF_VIEW)
+        after_edit = await call("notes.supersede", moved, key="s1")
+        outside, (placed, _) = await _guarded_supersede(call, INSIDE, "Rank fusion aside", tags=[OFF_VIEW],
+                                                        view=None, key="k1")
+        under_view = await call("notes.supersede", outside, key="k1")
+        return moved_away, after_edit, placed, under_view
+
+    moved_away, (after_edit, edit_meta), placed, (under_view, view_meta) = _serve(scenario)
+    for first, again, meta in ((moved_away, after_edit, edit_meta), (placed, under_view, view_meta)):
+        assert first["already_committed"] is False, first
+        assert _code(again) == "WRITE_REFUSED", again
+        assert first["path"] not in json.dumps(again) and first["content_hash"] not in json.dumps(again)
+        assert read_view.META_KEY not in meta
+
+
+def _forged(token: str, destination: str) -> str:
+    """A draft token re-encoded by hand to name `destination`: the token is not signed."""
+    from dataclasses import replace
+
+    return replace(semantic_writes.DraftToken.decode(token), destination=destination).encode()
+
+
+def test_a_draft_token_naming_an_outside_page_answers_as_one_naming_a_missing_page(vault):
+    """A hand-made draft token whose commit refuses an outside page differently from a missing one, so a view
+    caller learns which paths hold a page."""
+    _declare(vault)
+    aside = "Knowledge Base/Notes/Insights/harbour-tide-aside.md"
+    (vault / aside).write_text(f"---\ntype: insight\ntags: [{OFF_VIEW}]\n---\n\n# Harbour tide aside\n\nAn aside.\n",
+                               encoding="utf-8")
+    pairs = ((aside, "Knowledge Base/Notes/Insights/no-such-note.md"),
+             (OUTSIDE, "Knowledge Base/Notes/Patterns/no-such-note.md"))
+    before = {path: path.read_bytes() for path in _notes(vault)}
+
+    async def scenario(call):
+        arguments = {"title": "Harbour tide shift", "text": TEXT}
+        preview, _ = await call("notes.create", {**arguments, "validate_only": True})
+        commit = _commit_of(arguments, preview)
+        return [[(await call("notes.create", {**commit, "draft_token": _forged(commit["draft_token"], path)}))[0]
+                 for path in pair] for pair in pairs]
+
+    for (outside, missing), (outside_path, missing_path) in zip(_serve(scenario), pairs, strict=True):
+        _missing_alike(outside, missing, outside_path, missing_path)
+    assert {path: path.read_bytes() for path in _notes(vault)} == before
+
+
+def test_a_note_named_under_the_view_never_depends_on_an_outside_page(vault):
+    """A name numbered around an outside page, or a refusal that names the numbered path, so a view caller learns
+    that a page holds the name."""
+    _declare(vault)
+    aside = "Knowledge Base/Notes/Insights/harbour-tide-aside.md"
+    (vault / aside).write_text(f"---\ntype: insight\ntags: [{OFF_VIEW}]\n---\n\n# Harbour tide aside\n\nAn aside.\n",
+                               encoding="utf-8")
+    taken_pattern = OUTSIDE.rsplit("/", 1)[1].removesuffix(".md")
+
+    async def scenario(call):
+        replies = {}
+        for slug in ("harbour-tide-aside", "harbour-tide-free"):
+            replies[slug] = (await call("notes.create", {"title": "Harbour tide shift", "text": TEXT, "slug": slug,
+                                                         "validate_only": True}))[0]
+        for slug in (taken_pattern, "no-such-pattern"):
+            replies[slug] = (await call("notes.create", {"title": "Circuit breaker", "text": TEXT, "slug": slug,
+                                                         "note_type": "pattern", "validate_only": True}))[0]
+        return replies
+
+    replies = _serve(scenario)
+    for slug in ("harbour-tide-aside", "harbour-tide-free"):
+        tag = read_view.name_tag(replies[slug]["draft_id"])
+        assert replies[slug]["path"] == f"Knowledge Base/Notes/Insights/{slug}{tag}.md", replies[slug]
+    assert _code(replies[taken_pattern]) == "READ_VIEW_WRITE_OUTSIDE", replies[taken_pattern]
+    assert replies[taken_pattern] == replies["no-such-pattern"]

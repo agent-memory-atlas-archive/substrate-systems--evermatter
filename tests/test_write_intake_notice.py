@@ -6,6 +6,7 @@ intake drainer (the `drainer` fixture); stdio and the CLI run none.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import sqlite3
@@ -84,6 +85,32 @@ def test_a_read_carries_the_notice_once_a_kept_saves_grace_ends(
 
     assert "save_notice" not in inside_grace
     assert _counts(after_grace["save_notice"]) == "1 save failed; see review."
+
+
+def test_a_call_under_a_read_view_carries_no_save_notice(vault: Path, managers, drainer, monkeypatch) -> None:
+    """Defect: a reply under a read view named a failed save whose page the view does not hold."""
+    from fastmcp import Client
+    from test_read_views import VIEW, _declare
+
+    from evermatter.governance import read_view
+
+    _declare(vault)
+    mcp = _mcp(monkeypatch)
+    _refuse_plan_item(mcp, "Ship the beta")
+    _end_every_grace(vault)
+
+    async def search(meta):
+        async with Client(mcp) as client:
+            result = await client.call_tool("search_memory", {"query": "north meadow"}, raise_on_error=False,
+                                            meta=meta)
+        return result.structured_content["result"], dict(result.meta or {})
+
+    full, _ = asyncio.run(search(None))
+    viewed, echo = asyncio.run(search({read_view.META_KEY: VIEW}))
+
+    assert _counts(full["save_notice"]) == "1 save failed; see review."
+    assert echo.get(read_view.META_KEY) == VIEW, echo
+    assert "save_notice" not in viewed and "unsettled_writes" not in viewed, viewed
 
 
 def test_saves_not_confirmed_are_counted_apart_from_failed_ones(

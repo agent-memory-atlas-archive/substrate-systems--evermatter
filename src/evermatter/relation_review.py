@@ -3437,7 +3437,9 @@ def _load_one(root: Path, identity: str) -> tuple[RelationReviewRecord | None, s
     from .governance import connector_boundary
     from .governance.principal import effective_principal
 
-    who = effective_principal()
+    # A receipt is the writer's own record of a draft, not a page a view selects, so the caller's
+    # ceiling without the view admits it: under a view, a committed draft's resend still replays.
+    who = effective_principal().without_read_view()
 
     def admission(path: str) -> bool:
         return not access.refuse_if_excluded(root, path) and connector_boundary.permits(root, path, who)
@@ -3805,6 +3807,31 @@ def _receipt_proves_draft(
         and artifact.page_path_at_review == destination
         and artifact.predecessor_path == predecessor_path
         and artifact.predecessor_content_hash == predecessor_content_hash
+    )
+
+
+def receipt_proves_commit(
+    vault_root: Path, *, draft_id: object, draft_token: object, draft_hash: object, destination: str, operation: str,
+) -> bool:
+    """Whether a draft's receipt proves that this draft committed, read before the draft is rendered again.
+
+    A draft token is unsigned, so the destination it names proves nothing. The receipt's draft hash binds the
+    draft id, the destination, the content fingerprint and the token's hash (`_draft_hash`), so a receipt that
+    matches all of them and the operation proves the same commit that `_receipt_proves_draft` proves.
+    """
+    try:
+        receipt = load_creation_receipt(vault_root, draft_id)  # type: ignore[arg-type]
+        token_hash = draft_token_hash(draft_token)
+    except RelationReviewError:
+        return False
+    return bool(
+        receipt is not None
+        and receipt.schema_version == 2
+        and receipt.page_identity == draft_id
+        and receipt.draft_token_hash == token_hash
+        and receipt.draft_hash == draft_hash
+        and receipt.page_path_at_review == destination
+        and receipt.operation == operation
     )
 
 

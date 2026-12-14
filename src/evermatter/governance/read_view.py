@@ -18,9 +18,21 @@ META_KEY = "io.exomem/read_view"
 FEATURE = "read_views"
 # The service contract fixes these protocol tokens; they are not a content vocabulary. The owner's
 # policy decides what each view holds, through the selectors of the scope that serves it.
-KINDS = ("owner_memory", "member", "public_knowledge")
 #: The kinds this release serves. A reserved kind refuses as unknown until a release serves it.
 SERVED = ("owner_memory",)
+
+
+def name_tag(draft_id: str) -> str | None:
+    """The tail that a view gives a created note's file name: `-` and the last eight hex digits of its draft id.
+
+    None for a draft id that is not a UUID.
+    """
+    import uuid
+
+    try:
+        return f"-{uuid.UUID(draft_id).hex[-8:]}"
+    except (TypeError, ValueError, AttributeError):
+        return None
 
 
 def parse(value: object) -> str:
@@ -69,11 +81,12 @@ def unsupported(operation: str, *, reason: str | None = None) -> Exception:
     )
 
 
-def write_outside(path: str) -> Exception:
+def write_outside() -> Exception:
     from ..cli_ops import OpError
 
+    # No path: a proposed path can carry what the writer found in the vault around it.
     return OpError(
         "READ_VIEW_WRITE_OUTSIDE",
-        f"the note at {path} would not belong to the read view of this call",
+        "the proposed note would not belong to the read view of this call",
         "Write the note where the view's scope selects it, or send the write without a view.",
     )

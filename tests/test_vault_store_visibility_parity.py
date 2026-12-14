@@ -354,9 +354,10 @@ def test_each_registered_read_answers_as_if_the_withheld_pages_were_absent(vault
 
 # --- The read-view arm: owner memory, FULL against TWIN through the MCP door (owner-memory-read-view D10) ---------
 
-#: The one scope that serves the owner-memory view: the Memory folder, less any note tagged `off-view`.
+#: The one scope that serves the owner-memory view: the Memory folder and the `skiff-` notes that the resend samples
+#: write, less any note tagged `off-view`.
 VIEW_SCOPE = (
-    "governance_version: 1\nid: 01ARZ3NDEKTSV4RRFFQ69G5FC0\npaths: [\"Notes/Memory/**\"]\n"
+    "governance_version: 1\nid: 01ARZ3NDEKTSV4RRFFQ69G5FC0\npaths: [\"Notes/Memory/**\", \"Notes/Insights/skiff-*\"]\n"
     "exclude: {tags: [off-view]}\nserves_view: owner_memory\n"
 )
 MEMORY = "Knowledge Base/Notes/Memory"
@@ -409,12 +410,15 @@ def view_samples(outside_hash, outside_ref):
 
     A read sample names outside canaries, paths, refs, relation anchors and tags, and the `more`, `deep` and passage
     searches that refuse. A write sample sends an outside target, which must refuse as a missing one, and a result
-    outside the scope. Each sample is (door, arguments, code): the refusal it must receive, or None for an answer, so a
-    sample cannot pass on an unrelated refusal.
+    outside the scope. A `resend:` sample commits the caller's own draft under the view and sends it again
+    (`committed_resend`). Each sample is (door, arguments, code): the refusal it must receive, or None for an answer,
+    so a sample cannot pass on an unrelated refusal.
     """
     quokka = next(iter(VIEW_CANARIES))
     find = {"detail": "full", "limit": 20}
     review = {"note_type": "insight", "text": "## Observations\n\n- [finding] The tide turns.\n", "validate_only": True}
+    # No search sample matches these words, so the notes that the resend samples write change no search answer.
+    skiff = "## Observations\n\n- [finding] The skiff moves an hour in winter.\n"
     return {
         "ask_memory": [
             ("search_memory", {"query": "harbour tide lighthouse keeper", **find}, None),
@@ -441,12 +445,15 @@ def view_samples(outside_hash, outside_ref):
         "create_guarded_note": [
             ("notes.create", {"title": "Quokka tide shift", "text": review["text"], "tags": ["off-view"],
                               "validate_only": True}, "READ_VIEW_WRITE_OUTSIDE"),
+            ("resend:notes.create", {"title": "Skiff crossing", "slug": "skiff-crossing", "text": skiff}, None),
         ],
         "supersede_guarded_note": [
             ("notes.supersede", {"path": quokka, "expected_hash": outside_hash, "title": "Ledger revisited", **review},
              "OLD_NOT_FOUND"),
             ("notes.supersede", {"path": HARBOUR, "expected_hash": None, "title": "Tide revisited", "tags": ["off-view"],
                                  **review}, "READ_VIEW_WRITE_OUTSIDE"),
+            ("resend:notes.supersede", {"old_title": "Skiff rota", "old_slug": "skiff-rota", "title": "Skiff rota revised",
+                                        "slug": "skiff-rota-revised", "text": skiff}, None),
         ],
         "set_guarded_note_status": [
             ("notes.set_status", {"path": quokka, "expected_hash": outside_hash, "status": "draft", "why": "Park it."},
@@ -467,16 +474,53 @@ def test_each_operation_that_declares_a_read_view_has_a_view_sample():
     assert declared_view_operations() == set(view_samples("0" * 64, "ref")), "a declared operation has no view sample"
 
 
-def view_answers(root, samples):
+async def committed_resend(call, door, arguments, written):
+    """Commit a draft under the view, send the same commit again, and summarise the second reply.
+
+    Draft ids differ between runs, so the summary says only whether the resend replayed the first commit. A
+    supersede first creates its own predecessor. Each note written goes to `written`.
+    """
+    from test_read_views import _commit_of
+
+    if door == "notes.supersede":
+        old = {"title": arguments["old_title"], "slug": arguments["old_slug"], "text": arguments["text"]}
+        preview, _ = await call("notes.create", {**old, "validate_only": True})
+        predecessor, _ = await call("notes.create", _commit_of(old, preview))
+        written.append(predecessor.get("path"))
+        read, _ = await call("notes.read", {"path": predecessor.get("path")})
+        arguments = {"path": predecessor.get("path"), "expected_hash": read.get("content_hash"),
+                     "note_type": "insight", **{name: arguments[name] for name in ("title", "slug", "text")}}
+    preview, _ = await call(door, {**arguments, "validate_only": True})
+    if "error" in preview:
+        return preview, {}
+    commit = _commit_of(arguments, preview)
+    first, _ = await call(door, commit)
+    written.append(first.get("path"))
+    again, meta = await call(door, commit)
+    if "error" in first or "error" in again:
+        return (first if "error" in first else again), meta
+    names = ("path", "ref", "content_hash")
+    if again.get("already_committed") is not True or any(again.get(name) != first.get(name) for name in names):
+        return {"error": {"code": "NOT_REPLAYED"}}, meta
+    return {"replayed": True}, meta
+
+
+def view_answers(root, samples, written=None):
     """Each sample's reply and echo under the view, through one MCP session on a started server."""
     import asyncio
 
     from test_read_views import _serve
 
+    written = [] if written is None else written
+
     async def scenario(call):
         replies = {}
         for operation, cases in samples.items():
             for index, (door, arguments, _code) in enumerate(cases):
+                if door.startswith("resend:"):
+                    reply, meta = await committed_resend(call, door.removeprefix("resend:"), arguments, written)
+                    replies[(operation, index)] = (reply, meta.get("io.exomem/read_view"))
+                    continue
                 if door == "notes.supersede" and arguments["expected_hash"] is None:
                     read, _ = await call("notes.read", {"path": arguments["path"]})
                     arguments = {**arguments, "expected_hash": read["content_hash"]}
@@ -497,7 +541,8 @@ def view_answers(root, samples):
 
 @pytest.mark.parametrize("layout", ["file", "store"])
 def test_each_operation_under_the_view_answers_as_if_the_outside_pages_were_absent(vault, monkeypatch, layout):  # noqa: F811
-    """An outside page that reaches a view caller by name, rank, corpus statistics, a link or a write's refusal."""
+    """An outside page that reaches a view caller by name, rank, corpus statistics, a link or a write's refusal, or
+    a resend under the view that refuses the caller's own committed draft."""
     import hashlib
 
     from evermatter import server
@@ -514,7 +559,8 @@ def test_each_operation_under_the_view_answers_as_if_the_outside_pages_were_abse
     samples = view_samples(hashlib.sha256((vault / quokka).read_bytes()).hexdigest(),
                            memory_refs.ReferenceIndex(vault).ref_for_path(quokka))
 
-    full = view_answers(vault, samples)
+    written = []
+    full = view_answers(vault, samples, written)
     wrong = {}
     for (operation, index), (reply, echo) in full.items():
         code = samples[operation][index][2]
@@ -526,10 +572,12 @@ def test_each_operation_under_the_view_answers_as_if_the_outside_pages_were_abse
     hits = full[("ask_memory", 0)][0]["hits"]
     assert sorted(hit["path"] for hit in hits) == sorted([HARBOUR, RETIRED]), hits
 
+    # The resend samples' notes go too, so the second run's searches see only the pages of the first run's searches.
+    gone = set(VIEW_CANARIES) | {path for path in written if isinstance(path, str)}
     if layout == "store":
-        delete_pages(vault, set(VIEW_CANARIES))
+        delete_pages(vault, gone)
     else:
-        for path in VIEW_CANARIES:
+        for path in gone:
             (vault / path).unlink()
         build_indexes(vault)
     twin = view_answers(vault, samples)

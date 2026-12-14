@@ -344,6 +344,7 @@ DESTRUCTIVE_OPS: frozenset[str] = frozenset(
         "edit_memory",
         "observe_memory",
         "replace_memory",
+        "supersede_guarded_note",
         "manage_memory_file",
         "maintain_memory",
         "schema_memory",
@@ -1478,6 +1479,13 @@ def mcp_read_view() -> str | None:
 
     value = _mcp_request_meta(read_view.META_KEY)
     return None if value is _ABSENT else read_view.parse(value)
+
+
+def mcp_selects_read_view() -> bool:
+    """Whether the current MCP call sends the read view key, valid or not; outside a call, False."""
+    from .governance import read_view
+
+    return _mcp_request_meta(read_view.META_KEY) is not _ABSENT
 
 
 def _admit_read_view(command: Command, view: str, vault_root: object) -> None:

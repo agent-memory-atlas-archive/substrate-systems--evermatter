@@ -34,7 +34,7 @@ In a vault whose collection store routes at least one path, under an empty polic
 
 - **WHEN** an owner's request, in a vault whose collection store routes at least one path, under an empty policy, decides an ordinary path for a context provider's audience and releases it in full
 - **THEN** the provider's full-release outcome row is recorded, and the request's boundary receipt is appended with it
-- **AND** the page's bytes are read for that row, as before
+- **AND** the page's bytes are read for that row, which may add a read where the dedup spared one before
 - **AND** a provider row that the dedup hid before, because the owner's row claimed the key first, may now record
 
 #### Scenario: A decision with no bound principal keeps its row
@@ -52,6 +52,11 @@ In a vault whose collection store routes at least one path, under an empty polic
 
 - **WHEN** a caller, in a vault whose collection store routes at least one path, under an empty policy, is refused an ordinary path by a content floor, such as a read view that the empty policy does not serve
 - **THEN** a withheld outcome row is recorded for it
+
+#### Scenario: Only a released outcome at the full level skips
+
+- **WHEN** an unrestricted owner principal, in a vault whose collection store routes at least one path, under an empty policy, has an ordinary path decided with a withheld decision and outcome `withheld`, and again with a full decision and outcome `release_authorized`
+- **THEN** each decision records its outcome row
 
 #### Scenario: An unavailable read stays visible
 

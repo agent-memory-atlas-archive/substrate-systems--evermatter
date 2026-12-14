@@ -152,7 +152,7 @@ what it exercises.
 ## 7. Delivery
 
 - [x] 7.1 Add a user note, or put `User note: none` in the pull request when no person would notice it.
-- [ ] 7.2 Tell the census script's owner every departure from the contract first agreed with them:
+- [x] 7.2 Tell the census script's owner every departure from the contract first agreed with them:
   1. The subcommand is `evermatter agenda`, a lean command that reads no vault.
   2. The reply sits in the success envelope's `data`.
   3. A row's kind is `row_kind`, not `kind`.

@@ -10,7 +10,7 @@
 
 - [ ] 2.1 Write `native/read-core/protocol.json` (D1), with byte blocks and staged changes. Add the drift test that loads it from both bindings.
 - [ ] 2.2 Create the crate `native/read-core/`: the frame reader and writer, the handshake, the ping on the frame-reader thread, and the two request classes with the progress floor (D1, D7, D8).
-- [ ] 2.3 Build the lexical index of D3: the term store, the statistics entries, `need_rows` and `need_texts`. Add candidate selection, frequencies, Okapi parity with `rank_bm25` 0.2.2 and carry statistics (D4).
+- [ ] 2.3 Build the lexical index of D3: the term store keyed by path and identity, the statistics entries, `need_rows` and `need_texts`. Add candidate selection, frequencies, Okapi parity with `rank_bm25` 0.2.2 and carry statistics (D4).
 - [ ] 2.4 Build the vector, unit and CLIP indexes of D6: token-checked staged patches, side builds with an atomic swap, masks, every operation listed in D6, and the exact-token rule for units.
 - [ ] 2.5 Add cargo tests for each operation, and `rust-read-core.yml` with `cargo test` and `cargo clippy`.
 
@@ -18,7 +18,7 @@
 
 - [ ] 3.1 Add the client: supervision, the writer lock, the reader thread, futures with stage deadlines, faults, restarts and the cold fallback (D1, D8).
 - [ ] 3.2 Route the vector, unit and CLIP feed paths of D2 to the core for `rust` vaults. Make the whole-index load seams refuse for them.
-- [ ] 3.3 Route the `rust` engine through the seam of 1.2: the lexical keys and miss replies (D3, D5), the vector filters and operations (D6), and the second decision with its rejection count.
+- [ ] 3.3 Route the `rust` engine through the seam of 1.2: the lexical keys and miss replies, with the status column added to `_read_catalogue_rows` (D3, D5), the vector filters and operations (D6), and the second decision with its rejection count.
 - [ ] 3.4 Add the visible degradation of D9, `not_checked` for sweeps that cannot read, and the find trace's engine name.
 - [ ] 3.5 Add `caches.read_core` to status (D9).
 
@@ -26,7 +26,7 @@
 
 - [ ] 4.1 Extend `tests/test_admitted_ranking_equivalence.py` into the differential test of D13: exact lexical parity, vector parity within D6's tolerance, and zero second-decision rejections.
 - [ ] 4.2 Add the unicode61 tokeniser test (D4).
-- [ ] 4.3 Run the governance canary and the read-surface equality checks a second time with `EVERMATTER_READ_ENGINE=rust` (D5).
+- [ ] 4.3 Run the governance canary and the read-surface equality checks a second time with `EVERMATTER_READ_ENGINE=rust` in a managed runtime, and assert from the client's per-operation counts that the core served every command read that touches an index (D5).
 - [ ] 4.4 Build the core once per CI run on pull requests that touch the shared read paths, and on `main`. Pass the binary to the jobs that run 4.1 and 4.3 (D12).
 
 ## 5. Drill, packaging and switch

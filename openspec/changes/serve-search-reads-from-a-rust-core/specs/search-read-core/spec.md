@@ -21,7 +21,7 @@ For each vault whose read engine resolves to `rust`, a read-core child process t
 
 ### Requirement: The serving process feeds the core, and the core opens no database file
 
-The core SHALL open no database file. The serving process SHALL feed it vector rows from today's cache-maintenance reads, and stemmed texts on request, in bounded frames off the request path. A change larger than one frame SHALL be staged and applied atomically. The core SHALL apply a vector patch only when it continues the token that the core holds, and otherwise SHALL reply `stale_base`.
+The core SHALL open no database file. The serving process SHALL feed it vector rows from today's cache-maintenance reads, and stemmed texts on request, in bounded frames off the request path. A change larger than one frame SHALL be staged under its own stage id and applied atomically. The core SHALL apply a vector patch only when it continues the token that the core holds, and otherwise SHALL reply `stale_base`.
 
 #### Scenario: A sidecar is rebuilt
 
@@ -49,7 +49,16 @@ The core SHALL hold no admission logic. The serving process SHALL decide the adm
 
 ### Requirement: Python decides every candidate that the core returns
 
-Python SHALL decide every candidate that the core returns again, through the same admission and receipt path as the Python engine, before it releases anything. It SHALL count any candidate that this decision rejects. Registry behaviours, roles and learned cues SHALL cross as request data. The governance kernel's canary run and the read-surface equality checks SHALL also run with the read engine forced to `rust`.
+Python SHALL decide every candidate that the core returns again, through the same admission and receipt path as the Python engine, before it releases anything. It SHALL count any candidate that this decision rejects. Registry behaviours, roles and learned cues SHALL cross as request data.
+
+#### Scenario: The core proposes nothing that admission rejects
+
+- **WHEN** the differential test runs its restricted and owner requests on `rust`
+- **THEN** Python's second decision rejects no candidate that the core returned
+
+### Requirement: The canary run reaches the core
+
+The governance kernel's canary run and the read-surface equality checks SHALL also run with the read engine forced to `rust` in a managed runtime. They SHALL assert that the core served every command read that touches an index.
 
 #### Scenario: The canary runs on the rust engine
 
@@ -58,7 +67,7 @@ Python SHALL decide every candidate that the core returns again, through the sam
 
 ### Requirement: A lexical read can only be served at the caller's snapshot
 
-A lexical statistics entry on `rust` SHALL be keyed by the fingerprint of the admitted rows' paths and identities at the caller's pinned snapshot, and by a digest of the row attributes that the identity does not cover. The core SHALL serve a lexical read only from an entry under both keys. When it lacks the entry, or the text of an identity, it SHALL ask Python for the rows or texts instead of serving another snapshot.
+A lexical statistics entry on `rust` SHALL be keyed by the fingerprint of the admitted rows' paths and identities at the caller's pinned snapshot, and by a digest of the row attributes that the identity does not cover. The core SHALL serve a lexical read only from an entry under both keys. When it lacks the entry, it SHALL ask Python for the rows instead of serving another snapshot.
 
 #### Scenario: A commit lands during a request
 
@@ -69,6 +78,15 @@ A lexical statistics entry on `rust` SHALL be keyed by the fingerprint of the ad
 
 - **WHEN** a lexical request reaches a core that holds no entry or text for the vault
 - **THEN** Python sends the admitted rows and the missing texts, and the request is served with today's result
+
+### Requirement: Page term counts are keyed by path and identity
+
+The core SHALL keep page term counts by page path and identity together. When it lacks a page's text, it SHALL ask Python for it. Python SHALL send each text with the identity read in the same snapshot.
+
+#### Scenario: Two pages share their bytes
+
+- **WHEN** two pages at different paths have the same content hash
+- **THEN** the core keeps separate term counts for each path, and each page ranks on its own text
 
 ### Requirement: No rust read waits for a load, and an unread index stays visible
 
@@ -92,7 +110,7 @@ The core SHALL run a queued request read before a queued worker read. A worker r
 #### Scenario: A background pass and a request read at once
 
 - **WHEN** the derived drain's advisory and an activation both wait in the core's queues
-- **THEN** the activation's read runs first, and the advisory runs within 2 seconds of its arrival under continuous request load
+- **THEN** the activation's read runs first, and under continuous request load the advisory starts on the first pool thread that becomes free after it has waited 2 seconds
 
 ### Requirement: Core failures degrade visibly
 
@@ -100,8 +118,9 @@ A reply that misses its stage deadline SHALL degrade that stage as a budget skip
 - an exit;
 - a protocol error;
 - a failed handshake;
-- an unanswered ping, which the core answers whatever its load;
-- five consecutive missed deadlines.
+- an unanswered ping, which the core answers whatever its load.
+
+A missed deadline SHALL NOT count as a fault.
 
 The supervisor SHALL restart the core with capped backoff after a fault.
 

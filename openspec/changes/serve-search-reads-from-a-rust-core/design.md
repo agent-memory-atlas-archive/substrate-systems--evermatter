@@ -58,7 +58,7 @@ A block is one of these kinds:
 
 Paths and stemmed text cross only in byte blocks, never in the header. Paths are encoded as UTF-8 with `surrogatepass`. The core treats them as opaque bytes. Byte order equals code point order, which is today's tie-break order.
 
-**Frame size and staging.** A frame stays at or under 4 MiB. Any change larger than one frame is staged: `begin`, any number of `part` frames, then one `commit` that applies the whole change atomically. The core discards an uncommitted stage when its sender's next `begin` arrives or the stage ages out.
+**Frame size and staging.** A frame stays at or under 4 MiB. Any change larger than one frame is staged: `begin`, any number of `part` frames, then one `commit` that applies the whole change atomically. Each `begin` carries a stage id that Python allocates, and every `part` and the `commit` name it. Stages from different feeders and request threads therefore interleave safely on one pipe. The core discards an uncommitted stage that ages out after 60 seconds, and replies `stage_unknown` to a `part` or `commit` that names no open stage. That is an ordinary reply, not a fault.
 
 Only the parent holds the pipes, so they need no name and no ACL. End of file tells the child that its parent has gone. A `socketpair` can replace the pipes on POSIX with the same framing.
 
@@ -108,20 +108,20 @@ Rows carry a `u32` path id and a `u32` chunk index. Unit rows add the parent id 
 The core moves today's algorithm into the child. It does not version catalogue states.
 
 **The core keeps three structures for each vault:**
-- **The term store.** For each page identity, the page's token count and its term counts. The core splits the stemmed text exactly as Python's `str.split()` does: on runs of whitespace, with no empty tokens.
+- **The term store.** For each `(path id, identity)` pair, the page's token count and its term counts. The identity alone is not enough: it hashes the page's content hash under the catalogue context, but the stemmed text also reads the page path (the title falls back to the file name, and withheld prose reads the owner path). So two pages with the same bytes, or a renamed page, have different texts under one identity. Today's code reuses term counts only for the same path and identity, and the core does the same. The core splits the stemmed text exactly as Python's `str.split()` does: on runs of whitespace, with no empty tokens.
 - **Statistics entries.** Each holds an admitted corpus: its pages with their identities and row attributes, the postings (term to page ids with frequencies), the page lengths and the Okapi figures.
 - **The last 16 admitted-set records** (D5).
 
 **A request.** Python reads the catalogue rows at the caller's pinned snapshot, as it does today with `_catalogue_rows`, and computes two keys:
 1. today's fingerprint over the admitted rows' path-and-identity frames;
-2. a digest of the row attributes that the identity does not cover: `rowid`, `in_kb`, `in_vault`, `carried`, the navigation flag computed with `_excluded_rows_clause(navigation=True)`, and the status-label id.
+2. a digest of the row attributes that the identity does not cover: `rowid`, `in_kb`, `in_vault`, `carried`, the navigation flag computed with `_excluded_rows_clause(navigation=True)`, and the status-label id. `_PageRow` holds no status today, and carry statistics read `p.status` in SQL. So `_read_catalogue_rows` gains the status column, which keeps it in the row state cached per snapshot instead of adding a read per request.
 
 It sends both keys with the query.
 - **Hit.** When the core holds an entry under both keys, it serves from it.
 - **Miss.** On a miss it replies `need_rows`. Python then sends the admitted rows: path ids, identities and attributes. The core builds the entry from its term store. It reuses the newest entry of the same scope as a base, as `_admitted_bases` does today.
-- **Unknown identities.** When the term store lacks some identities, the core replies `need_texts` with their ids. Python reads those stemmed texts in one query, as `_stemmed_texts` does today, and sends them in a byte block.
+- **Unknown pages.** When the term store lacks some `(path id, identity)` pairs, the core replies `need_texts` with them. Python reads those stemmed texts in one query, as `_stemmed_texts` does today, inside the same pinned snapshot from which it read the identities. It sends each text with the path id and the identity of that snapshot, in a byte block. A text is therefore always stored under the identity that names it.
 
-The identity changes with the text, and the keys cover every other input that the statistics read. So the core can only ever serve the caller's own snapshot, and no snapshot is ever unavailable. A cold core costs what today's first build costs, never an outage.
+The `(path, identity)` pair changes with the text, and the keys cover every other input that the statistics read. So the core can only ever serve the caller's own snapshot, and no snapshot is ever unavailable. A cold core costs what today's first build costs, never an outage.
 
 **Bounds.** The core holds at most 4 statistics entries per vault, the same as `_ADMITTED_STATISTICS_MAX`. The term store keeps the identities that a held entry references, plus the most recently used other identities, up to a byte budget. Status shows the budget and the bytes in use.
 
@@ -191,7 +191,7 @@ The core holds no admission logic, no policy and no registry.
 
 **Registries as data.** Registry behaviours, roles and learned cues cross as data in the request, never as constants in Rust.
 
-**The canary.** The governance kernel's canary run enumerates surface commands, not engines. The canary and the read-surface equality checks therefore run a second time with `EVERMATTER_READ_ENGINE=rust`. A core read that returned a withheld page through any command then fails them.
+**The canary.** The governance kernel's canary run enumerates surface commands, not engines. The canary and the read-surface equality checks therefore run a second time with `EVERMATTER_READ_ENGINE=rust`, in a managed runtime (`readiness.manage_runtime()`), because only the managed serving process honours `rust`. The client counts the reads that the core served, per operation. The run asserts that the core served every command read that touches an index, so the run cannot pass on the Python path. A core read that returned a withheld page through any command then fails it.
 
 **Old debt.** The admitted-set digest and the D3 fingerprint still need Python to build and hash the whole admitted set on every request. The admission-caching work owns that cost. The drill reports it on both engines.
 
@@ -203,11 +203,9 @@ The core holds no admission logic, no policy and no registry.
 - **`select_chunks` / `search`.** These return `(path id, chunk index, score)` and, when asked, `population_out` (the scores of every eligible row) as an `f32` block.
 - **`best_chunks`.** Per page: the best score, its chunk index and the row count.
 - **`search_many`.** Today it asks a lazy `admits` callable per file. It becomes score-ordered windows: Python applies `admits` and asks for the next window.
-- **`dense_reading`, for activation's dense lane.** It returns two things:
-  - the unmasked population over the whole matrix, for the chance floor;
-  - the per-page best scores and best rows for the ids that Python names.
-
-  This replaces the lazy `best_of` and `best_rows` closures, which bind one matrix.
+- **`dense_reading`, for activation's dense lane.** It runs as two calls on one token, replacing the lazy `best_of` and `best_rows` closures, which bind one matrix:
+  1. The first call takes the allowed and stale digests. It returns the score population of the allowed, non-stale rows, which the lane's threshold uses. It also returns the unmasked population over the whole matrix, for the chance floor.
+  2. Python computes the threshold as it does today. The second call takes the threshold and the ids of the pages that Python names. It returns those pages' best scores and best rows, and every row at or above the threshold that lies outside `allowed`, each with its path id, chunk index and score. That second part is what the lane's `outside` set needs.
 - **`vectors`.** It returns the raw rows for named ids, for `corpus_aware`.
 - **`pairs`.** It returns the pairs of rows above a cosine threshold among named ids, for audit's contradiction sweep.
 - **`search_semantic_units`.** It takes a per-parent admission bitmap. It returns the proposals with their ties, the bound on omitted scores and a completeness flag.
@@ -238,7 +236,7 @@ The differential test checks exactly this. Lexical parity stays exact.
 
 The core runs two queues on one bounded thread pool, and each frame header carries its class.
 - **Order.** A queued request read runs before a queued worker read. Worker reads come from the derived drain's advisory, warm-up and the sweeps.
-- **Progress floor.** A worker read that has waited 2 seconds runs at the next free pool thread, whatever requests are queued.
+- **Progress floor.** A worker read that has waited 2 seconds takes the next pool thread that becomes free, whatever requests are queued.
 - **Staging.** Staged loads and patches are assembled on the core's frame-reader thread, never on a pool thread. Only the atomic swap holds an index's write side.
 
 ### D8. Supervision, faults and the cold fallback
@@ -248,8 +246,8 @@ Only the managed serving process (`readiness.runtime_managed()`) starts or uses 
 1. **Handshake.** Within 5 seconds of start, the child reports the schema hash and the build. A mismatch serves the vault on `python`, with reason `version_mismatch`.
 2. **Liveness.** The parent pings every 5 seconds, whatever the load. The child's frame-reader thread answers the ping, not a pool thread. A ping with no answer within 10 seconds kills the child.
 3. **Faults.**
-   - These count as faults: an exit, a protocol error, a failed handshake, an unanswered ping, and 5 consecutive request replies that miss their deadlines.
-   - These do not: a `stale_base` reply, a `need_rows` or `need_texts` reply, a single missed deadline, and a reply that Python discards.
+   - These count as faults: an exit, a protocol error, a failed handshake and an unanswered ping. The ping detects a wedged core, because the frame-reader thread answers it whatever the load.
+   - These do not: a `stale_base`, `stage_unknown`, `need_rows` or `need_texts` reply, any missed deadline, and a reply that Python discards. Under the contended load this change targets, a missed deadline can come from Python's own reader thread waiting for the GIL, or from a cold first build. Counting it as a fault would restart a healthy core, drop its indexes and cause more misses. Missed deadlines degrade their stages and are counted in status.
 4. **Restart.** After a fault, the parent restarts the child after `backoff.capped_doubling(2.0, 300.0, …)`, as the media worker does. It feeds the vector and CLIP indexes again off the request path. Their lanes report cold until they fill. Lexical needs no feed; its first requests cost a first build.
 5. **Fallback.** Three faults within 10 minutes switch the affected vaults to the Python read path.
    - A fault that one vault's frame caused, such as a caught panic or a protocol error in that frame, switches only that vault.

@@ -1,4 +1,4 @@
 ---
-title: Saves keep working while your lists are copied
+title: Vault copy of your lists stays current
 ---
-On a busy vault, Evermatter now finishes copying your lists and records in small steps between your saves, so a save no longer fails as busy while that copy runs.
+On a busy vault, the copy of your lists and records kept in your vault folder now stays up to date while you keep saving, instead of waiting for a quiet moment.

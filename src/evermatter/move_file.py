@@ -29,6 +29,7 @@ from types import MappingProxyType
 from typing import Any
 
 from . import (
+    activation_manifest,
     call_spans,
     capabilities,
     graph_sync,
@@ -41,6 +42,7 @@ from . import (
     pointer_write,
     recap_folder,
     reserved_paths,
+    semantic_contract,
     semantic_index,
     semantic_writes,
     source_custody,
@@ -164,9 +166,15 @@ def _kind_outcome(result: MoveFileResult) -> dict[str, str]:
 class MoveFileError(Exception):
     code: str
     reason: str
+    #: A support code behind the refusal that the reader cannot act on, such as the vault's own code for
+    #: a path it refused. The reason names what to change; this part is marked apart and may be empty.
+    diagnostics: str = ""
 
     def as_dict(self) -> dict:
-        return {"code": self.code, "reason": self.reason}
+        payload = {"code": self.code, "reason": self.reason}
+        if self.diagnostics:
+            payload["diagnostics"] = self.diagnostics
+        return payload
 
 
 @dataclass(frozen=True)
@@ -334,21 +342,25 @@ def _catalog_text(data: bytes) -> str | None:
         return None
 
 
+def _named_half(half: str, vault_root: Path, rel: str) -> str:
+    """A capture half as a refusal names it. Moving the other half alone would split the capture, so the
+    refusal names the file to repair; a restricted caller hears no path, for the half may be withheld."""
+    from .governance import egress
+
+    return half if egress.caller_restricted(vault_root) else f"{half}, {rel},"
+
+
 def _unreadable_half(
     error: reserved_paths.ReservedPathLeafError, half: str, vault_root: Path, rel: str
 ) -> MoveFileError:
     """The refusal for a capture half that exists but cannot be read through the vault's file guard."""
-    from .governance import egress
-
     if error.code in reserved_paths.CHANGE_CODES:
         return MoveFileError("SOURCE_CHANGED", f"the {half} changed while the move read it; retry the move")
-    # Moving the other half alone would split the capture, so the refusal names the file to repair. A
-    # restricted caller hears no path: the half may be withheld from it.
-    named = half if egress.caller_restricted(vault_root) else f"{half}, {rel},"
     return MoveFileError(
         "MOVE_FAILED",
-        f"the vault refused to read the {named} ({error.code}). Make it one ordinary file, not a link, "
-        "then retry the move",
+        f"the vault refused to read the {_named_half(half, vault_root, rel)}. Make it one ordinary file, "
+        "not a link, then retry the move",
+        diagnostics=error.code,
     )
 
 
@@ -1327,8 +1339,9 @@ def _move_file_local(
                 if error.code != "NOT_FOUND":
                     raise MoveFileError(
                         "MOVE_FAILED",
-                        f"the other half of this capture, {sibling}, is not one ordinary file ({error.code}); "
+                        f"the other half of this capture, {sibling}, is not one ordinary file; "
                         "make it one, then move the capture",
+                        diagnostics=error.code,
                     ) from error
                 raise MoveFileError(
                     "MISSING_ORIGINAL" if sibling == binary_rel else "WRITE_REFUSED",
@@ -2015,18 +2028,36 @@ def _move_file_local(
                 from . import state_paths
 
                 # Reuse host placement for this read-only preflight; policy and commit checks stay live.
-                with state_paths.resolution_scope(), call_spans.measure_ms(call_spans.MOVE_PREFLIGHT_MS):
-                    return semantic_writes.preflight_move(
-                        vault_root,
-                        old_path=old_rel,
-                        new_path=new_rel,
-                        source=source,
-                        moved_source=moved_source,
-                        source_guard=source_guard,
-                        destination_guard=destination_guard,
-                        rewrites=writes,
-                        content_transform=content_transform,
-                    )
+                try:
+                    with state_paths.resolution_scope(), call_spans.measure_ms(call_spans.MOVE_PREFLIGHT_MS):
+                        return semantic_writes.preflight_move(
+                            vault_root,
+                            old_path=old_rel,
+                            new_path=new_rel,
+                            source=source,
+                            moved_source=moved_source,
+                            source_guard=source_guard,
+                            destination_guard=destination_guard,
+                            rewrites=writes,
+                            content_transform=content_transform,
+                        )
+                except activation_manifest.ActivationManifestError as error:
+                    # The census reads every Markdown page as UTF-8 text and refuses the vault's writes when
+                    # one is no text. A capture's original is such a page, so its move cannot go ahead as is.
+                    if (
+                        error.code in semantic_contract.UNREADABLE_PAGE_CODES
+                        and markdown_original is not None
+                        and _catalog_text(markdown_original) is None
+                    ):
+                        raise MoveFileError(
+                            "MOVE_FAILED",
+                            f"the {_named_half('Markdown original', vault_root, binary_rel)} is not UTF-8 text, so the "
+                            "vault cannot read it and refuses its writes. If it changed after its capture, put back the "
+                            "recorded bytes from a backup; otherwise leave it as is, since converting it to UTF-8 would "
+                            "change the capture's recorded bytes",
+                            diagnostics=error.code,
+                        ) from error
+                    raise
 
             preflight = run_preflight()
             while visible is not None:

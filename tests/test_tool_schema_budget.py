@@ -156,7 +156,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 # `add_plan_item` and `edit_plan_item` name window_start and window_end for a day or period, so the recall agenda can
 # list it (carry-dated-agenda-in-recall); the total and both ceilings round the measured wire up to 10.
 # Domain packs share the read and write tools; the total rounds the merged wire, 39,698 bytes, up to 10.
-TOTAL_BUDGET = 39_700
+# The read door's `media.audio` operation, a recording's sound measured over a range with an excerpt link
+# (serve-media-moments), takes inspect_memory to 2,474 B and the wire to 39,710 B; both round up to 10.
+TOTAL_BUDGET = 39_710
 
 #: Per-tool ceilings for the tools that discovery lists.
 TOOL_CEILINGS: dict[str, int] = {
@@ -178,7 +180,7 @@ TOOL_CEILINGS: dict[str, int] = {
     # (add-face-search) took it to 2,265 B. `files.classify` joined the read door's preview enum on 2026-11-25
     # (classify-sensitive-material-at-capture).
     # `pack.list` and `pack.preview` share the read door (add-domain-packs).
-    "inspect_memory": 2460,
+    "inspect_memory": 2480,
     "list_review_items": 800,
     # faces.set, faces.name and faces.delete joined the write door on 2026-11-27 (add-face-search): 2,679 B.
     # `files.classify` joined the write door on 2026-11-25 (classify-sensitive-material-at-capture).

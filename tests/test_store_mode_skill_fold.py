@@ -209,3 +209,20 @@ def test_a_fold_that_fails_lands_on_the_derivation_retry(served, monkeypatch):
     assert read_write.rows(root, "SELECT path FROM store_derivation_queue WHERE path = ?", SKILL) == []
     assert _listed(_recall(root)).count(NAME) == 1
     assert rows.get(SKILL) == NAME
+
+
+def test_a_catalogue_that_cannot_open_leaves_the_page_derived_and_owed_to_the_whole_fold(served, monkeypatch):
+    """A shut sidecar must not hold back the skill page's search and graph rows, which a failed batch would."""
+    root, writer = served
+    real_connect = cc.ContextCatalogue._connect
+    monkeypatch.setattr(cc.ContextCatalogue, "_connect", lambda self: None)
+
+    _create_skill(root, writer)
+
+    assert read_write.rows(root, "SELECT path FROM store_derivation_queue WHERE path = ?", SKILL) == []
+    assert SKILL not in _skill_rows(root)
+
+    monkeypatch.setattr(cc.ContextCatalogue, "_connect", real_connect)
+    _whole_fold(root)
+
+    assert _skill_rows(root).get(SKILL) == NAME

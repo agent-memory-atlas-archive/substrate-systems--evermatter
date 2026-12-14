@@ -96,6 +96,8 @@ EDGES_WARMING = "warming"
 
 #: Folds one write retries when another writer commits first. A resource bound.
 WRITE_ATTEMPTS = 3
+#: How long a named fold waits on a locked sidecar, in milliseconds (the default is 5,000).
+NAMED_FOLD_BUSY_MS = 500
 
 #: Names bound in one SQL statement, below SQLite's lowest default limit of 999.
 SQL_VARIABLE_CHUNK = 500
@@ -861,7 +863,15 @@ class ContextCatalogue:
             return {"entries": 0, "generation": 0, "disabled": True}
         conn = self._connect()
         if conn is None:
-            return {"entries": 0, "generation": 0, "unavailable": True}
+            # A named fold runs inside the store's derivation transaction: a sidecar that cannot open leaves the
+            # pages owed to the whole fold instead of failing the page's own derived rows for as long as it stays shut.
+            return {"generation": 0, "changed": False, "folded": 0, "owed": True} if named is not None else {
+                "entries": 0, "generation": 0, "unavailable": True,
+            }
+        if named is not None:
+            # The store's write transaction is open around a named fold, so it waits on the sidecar for a
+            # fraction of the default; the derivation queue's backoff retries a fold that gives up.
+            conn.execute(f"PRAGMA busy_timeout={NAMED_FOLD_BUSY_MS}")
         for _attempt in range(WRITE_ATTEMPTS):
             token = sidecar_store.read_meta_token(conn)
             try:

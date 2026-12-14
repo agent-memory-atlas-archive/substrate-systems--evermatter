@@ -11196,7 +11196,7 @@ class WikilinkResolver:
         return resolver
 
     def _build(self) -> None:
-        from . import find_corpus
+        from . import find_corpus, runtime_resources
         from .vault_store import ownership, read
 
         root = self.vault_root
@@ -11211,21 +11211,34 @@ class WikilinkResolver:
             if isinstance(corpus, find_corpus.StoreCorpus)
             else contextlib.nullcontext()
         ) as view:
+            listed = []
             for md in sorted(corpus, key=lambda item: item.as_posix()):
-                request_budget.checkpoint()
                 try:
                     # The path's own spelling: the walk yields no link, and a stored page's file may
                     # be one, which `resolve()` would follow to another page.
                     rel = relative_posix(md, root)
                 except ValueError:
                     continue
-                if view is not None and ownership.classify(rel) is ownership.Ownership.PAGE:
-                    page = view.page(rel)
-                    if page is None:
-                        continue  # deleted since the corpus was listed
-                    self._add_entry(rel, *_keyed_title(display_title_from_bytes(page.body, rel)))
-                else:
-                    self._add_entry(rel, *_keyed_title(self.read_title(md)))
+                listed.append((md, rel, view is not None and ownership.classify(rel) is ownership.Ownership.PAGE))
+            # The bodies are read a window at a time in listing order: a query for each page hands the
+            # interpreter lock to every other thread once a page, and a large vault then waits on them.
+            with (
+                view.prefetch(
+                    [rel for _md, rel, stored in listed if stored],
+                    max_bytes=runtime_resources.SEMANTIC_SMALL_RESERVE_BYTES,
+                )
+                if view is not None
+                else contextlib.nullcontext()
+            ):
+                for md, rel, stored in listed:
+                    request_budget.checkpoint()
+                    if stored:
+                        page = view.page(rel)
+                        if page is None:
+                            continue  # deleted since the corpus was listed
+                        self._add_entry(rel, *_keyed_title(display_title_from_bytes(page.body, rel)))
+                    else:
+                        self._add_entry(rel, *_keyed_title(self.read_title(md)))
 
     @classmethod
     def from_maps(

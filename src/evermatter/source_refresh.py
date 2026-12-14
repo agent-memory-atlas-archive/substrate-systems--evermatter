@@ -482,16 +482,15 @@ _PUBLISHING = frozenset({"COLLECTION_NOT_FOUND", "COLLECTION_STORE_BUSY", "IMPOR
 def _start(vault_root: Path, connected: _Connected, row: connected_sources.Provider, source_ref: str,
            key: str) -> Mapping[str, Any]:
     job = _start_once(vault_root, connected, row, source_ref, f"{key}:import")
-    for _ in range(MAX_IMPORT_RESTARTS):
+    for restarts in range(MAX_IMPORT_RESTARTS + 1):
         # A resend replays the start's first reply, and a job runs between requests, so its state is read now.
         job = _current(vault_root, connected, job)
-        if job.get("state") != "failed":
-            return job
+        # `spent`: this is the chain's last job, so no refresh of this fetch starts another.
+        if job.get("state") != "failed" or restarts == MAX_IMPORT_RESTARTS:
+            return {**job, "spent": restarts == MAX_IMPORT_RESTARTS}
         # The importer starts a new job for a file whose last job failed; a key of its own keeps the resend apart.
         job = _start_once(vault_root, connected, row, source_ref, f"{key}:import:after:{job.get('continuation')}")
-    job = _current(vault_root, connected, job)
-    # The chain is spent: a resend walks it to this same failed job, so no refresh of this fetch retries it.
-    return {**job, "spent": job.get("state") == "failed"}
+    raise AssertionError("unreachable")
 
 
 def _current(vault_root: Path, connected: _Connected, job: Mapping[str, Any]) -> Mapping[str, Any]:

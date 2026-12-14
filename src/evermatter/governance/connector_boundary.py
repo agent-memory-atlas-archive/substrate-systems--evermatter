@@ -746,7 +746,7 @@ def _writable(ceiling: WriteCeiling, scopes: frozenset[str]) -> bool:
     who = ceiling.who
     # Class scopes can restrict the current target's read. Placement comes from the other scopes.
     classes = scopes & ceiling.compiled.class_scope_ids
-    if classes and ceiling.current is not None and not permits_scopes(ceiling.current._denied_scopes(who), classes):
+    if classes and ceiling.current is not None and ceiling.current._denied_scopes(who) & classes:
         return False
     placement = scopes - classes
     return (bool(placement) and placement <= ceiling.writable and who.resolved and not ceiling.compiled.blocked

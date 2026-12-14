@@ -156,7 +156,8 @@ class StoredFrame:
 
     `parent_sha256` is the video hash the page names (`governance_companion.parent_sha256`), None for
     a frame written before frames recorded it. `marked` says the page carries `frame_clock: file`,
-    so the frame holds the picture of the time it names. `picture` says the JPEG is there.
+    so the frame holds the picture of the time it names. `picture` says its JPEG exists: on disk, or held
+    by the media store while evicted (`originals.original_state`). Only a missing one is absent.
     """
 
     index: int
@@ -186,8 +187,9 @@ class FrameSet:
     stale: tuple[StoredFrame, ...]
 
     def times(self) -> set[int]:
-        """The milliseconds that a frame of the current bytes holds with its JPEG; a page alone shows nothing."""
-        return {frame.ms for frame in self.current if frame.picture}
+        """The milliseconds that a frame of the current bytes holds; a page whose JPEG is missing holds its
+        time too, so a job adds no second frame there and only a re-detection replaces it (D5)."""
+        return {frame.ms for frame in self.current}
 
     def matched_times(self) -> set[int]:
         """The milliseconds that a frame of the current bytes holds with its own picture (`StoredFrame.matched`)."""
@@ -225,13 +227,15 @@ def frame_page_parent(text: str | None) -> str | None:
 def stored_frames(vault_root: Path, video_path: Path) -> list[StoredFrame]:
     """Every scene frame the video has, by its JPEG or its page, in time order (higher index last on a tie).
 
-    A store-mode vault reads the pages from the store; file mode reads the folder.
+    A store-mode vault reads the pages and the JPEG records from the store; file mode reads the folder,
+    and asks `originals.original_state` about a page whose JPEG the folder lacks (`_held_elsewhere`).
     """
     root = Path(vault_root)
     d = frames_dir_for(video_path)
     frames_rel = stored_frames_folder(root, d)
     pages: dict[str, str | None] = {}
     pictures: set[str] = set()
+    page_bytes: dict[str, bytes] = {}
     if frames_rel is not None:
         from .vault_store import read
 
@@ -254,12 +258,14 @@ def stored_frames(vault_root: Path, video_path: Path) -> list[StoredFrame]:
                 continue
             if entry.name != name:
                 try:
-                    pages[name] = entry.read_text(encoding="utf-8")
+                    page_bytes[name] = entry.read_bytes()
+                    pages[name] = page_bytes[name].decode("utf-8")
                 except (OSError, UnicodeError):
                     pages[name] = None
             else:
                 pictures.add(name)
                 pages.setdefault(name, None)
+        pictures |= _held_elsewhere(root, d, [name for name in pages if name not in pictures], page_bytes)
     out: list[StoredFrame] = []
     for name, text in pages.items():
         parsed = parse_frame_name(name)
@@ -271,6 +277,32 @@ def stored_frames(vault_root: Path, video_path: Path) -> list[StoredFrame]:
             StoredFrame(parsed[0], parsed[1], jpg, jpg.with_name(name + ".md"), parent, marked, name in pictures)
         )
     return sorted(out, key=lambda frame: (frame.ms, frame.index))
+
+
+def _held_elsewhere(root: Path, folder: Path, names: list[str], pages: dict[str, bytes]) -> set[str]:
+    """The frames among `names`, whose JPEG the folder lacks, that still have it: evicted to the media store
+    or held in the original pool. Only a JPEG that `originals.original_state` finds missing is absent.
+
+    The pages already read stand in for the companion reads, and one `ArchiveReads` serves every frame, so the
+    store binding and the pool marker are read once.
+    """
+    if not names:
+        return set()  # the common case: every JPEG is in the folder, and nothing more is read
+    from . import originals
+
+    archive = originals.ArchiveReads(root)
+    held: set[str] = set()
+    for name in names:
+        try:
+            relative = (folder.resolve() / name).relative_to(root.resolve()).as_posix()
+            # A picture's only companion path is `<name>.md` (`originals.companion_paths`), which the listing read.
+            companions = {f"{relative}.md": pages[name]} if name in pages else None
+            present = originals.original_state(root, relative, companions=companions, archive=archive).present
+        except Exception:  # noqa: BLE001 - a JPEG whose state cannot be read keeps its frame; only a missing one is lost
+            present = True
+        if present:
+            held.add(name)
+    return held
 
 
 def video_sha256(vault_root: Path, video_path: Path) -> str:
@@ -317,7 +349,7 @@ def missing_times(times: Sequence[float], held: set[int]) -> list[tuple[int, flo
 
 
 def is_complete(vector_times: Sequence[float], frames: FrameSet) -> bool:
-    """A frame set is done when the video has picture vectors and each vector time has a frame with its JPEG."""
+    """A frame set is done when the video has picture vectors and each vector time has a frame."""
     return bool(vector_times) and not frames.stale and not missing_times(vector_times, frames.times())
 
 
@@ -326,14 +358,13 @@ def frames_to_add(
 ) -> list[tuple[embeddings.Scene, bytes | None, int]]:
     """The candidate frames `(scene, jpeg, place)` that a commit writes, each with its index.
 
-    A commit adds a frame only at a time that no frame of the current bytes holds (D5); a page whose
-    JPEG is gone holds none. Re-detection also replaces a frame without `frame_clock: file`. A frame
-    at a time that a stored frame names takes an index above the highest stored index, so its name
-    is new (D6). A frame at any other time takes its place among the scenes as its index; its time
-    makes its name new.
+    A commit adds a frame only at a time that no frame of the current bytes holds (D5). Re-detection
+    also replaces a frame that is no match (`StoredFrame.matched`). A frame at a time that a stored
+    frame names takes an index above the highest stored index, so its name is new (D6). A frame at
+    any other time takes its place among the scenes as its index; its time makes its name new.
     """
     held = frames.matched_times() if redetect else frames.times()
-    occupied = {frame.ms for frame in frames.current}
+    occupied = frames.times()
     top = max((frame.index for frame in (*frames.current, *frames.stale)), default=-1)
     out: list[tuple[embeddings.Scene, bytes | None, int]] = []
     for scene, jpeg, place in candidates:
@@ -346,17 +377,6 @@ def frames_to_add(
         else:
             out.append((scene, jpeg, place))
     return out
-
-
-def orphan_pages(frames: FrameSet) -> list[StoredFrame]:
-    """The pages of the current bytes whose JPEG is gone, at a time that a frame with its JPEG now holds.
-
-    The new frame shows that slide, so the old page would only hold its text twice in search. The page
-    goes to the trash rather than getting a new JPEG under its name: it records the old JPEG's hash and
-    size, which a fresh encode of the same keyframe does not reproduce on another host.
-    """
-    shown = frames.times()
-    return [frame for frame in frames.current if not frame.picture and frame.ms in shown]
 
 
 def frames_to_trash(frames: FrameSet, detected_ms: Sequence[int]) -> list[StoredFrame]:

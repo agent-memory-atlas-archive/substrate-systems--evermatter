@@ -126,10 +126,6 @@ class MediaProcessingError(Exception):
         super().__init__(reason)
 
 
-#: The refusal of a re-detection whose video's job row no worker claims; `status` keeps the reason.
-REDETECTION_CANNOT_RUN = "SCENE_REDETECTION_CANNOT_RUN"
-
-
 @dataclass(frozen=True)
 class ReconcileResult:
     media_type: str
@@ -142,6 +138,8 @@ class ReconcileResult:
     preview_intent_sha256: str | None = None
     #: The other stages of a failed or blocked job that a scene re-detection returned to the queue, in a reply's words.
     reran: tuple[str, ...] = ()
+    #: Why a scene re-detection waits and the step that clears it, as `status` derives them; None when a job runs it.
+    waits: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1696,9 +1694,10 @@ def redetect_scenes(
     The request is recorded first, then a frame-vector job is queued. The worker runs re-detection on
     the video's next frame-vector job while the request stands, and its start-up scan queues a job for
     a request whose job was lost. A failed or blocked job row returns to pending, as `retry` returns it,
-    and the reply carries the row's state that results. A row that `retry` leaves, which no worker
-    claims, ends the request as failed and refuses with its reason (`end_unrunnable_redetection`).
-    The caller checks the vault-wide refusals first.
+    and the reply carries the row's state that results. When no worker will run the request, such as on
+    a row that `retry` leaves, the request stays stored and the reply says why it waits and the step
+    that clears it, as `status` derives them (`MediaJobStore.redetection`). The caller checks the
+    vault-wide refusals first.
     """
     vault = Path(vault_root).resolve()
     binary = Path(binary_path)
@@ -1711,11 +1710,8 @@ def redetect_scenes(
     _confine_sidecar(vault, sidecar)
     if _read_sidecar_text(vault, sidecar) is None:
         raise MediaProcessingError("MEDIA_NOT_FOUND", "media artifact does not exist")
-    from . import scene_frames
-
     store = media_jobs.MediaJobStore(vault)
     reran: tuple[str, ...] = ()
-    unrunnable: str | None = None
     with queue_guard() if queue_guard is not None else nullcontext():
         store.request_redetection(relative)
         job_id = store.enqueue(_frame_vector_job(binary, sidecar, media_type))
@@ -1726,15 +1722,14 @@ def redetect_scenes(
             ended = store.get(job_id)
             if store.retry(binary_path=binary, media_type=media_type, include_failed=True) and ended is not None:
                 reran = _other_stages(ended)
-            unrunnable = store.end_unrunnable_redetection(
-                binary, media_type, lambda: scene_frames.recorded_video_sha256(vault, sidecar)
-            )
         job = store.get(job_id)
-    if unrunnable is not None:
-        raise MediaProcessingError(REDETECTION_CANNOT_RUN, f"scene re-detection of {relative} cannot run: {unrunnable}")
+        request = store.redetection(relative)
+    waits = None
+    if request is not None and request["state"] == "waiting":
+        waits = "; ".join(part for part in (request["error"], request["next_action"]) if part)
     return ReconcileResult(
         media_type, job.state if job is not None else media_jobs.PENDING, sidecar, job_id, requeued=1, attached=True,
-        reran=reran,
+        reran=reran, waits=waits,
     )
 
 

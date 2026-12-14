@@ -2468,56 +2468,42 @@ class MediaWorker:
         )
         return _SceneRequest(bool(state and state["requested"]), state["request"] if state else 0)
 
-    def _queue_waiting_redetection(self, job: _Job, *, now: bool = True) -> None:
-        """Once a claim of a video has settled, queue its picture stage for a re-detection that no job runs (D6).
+    def _queue_waiting_redetection(self, job: _Job, *, now: bool = True) -> bool:
+        """Once a claim of a video has settled, queue its picture stage for a re-detection that no job runs (D6);
+        whether it did.
 
         A request made while the claim ran merged its job into the claimed row, which the settlement may
         have ended or failed, whatever the claim's stages. Each settler calls this: the child or inline
-        worker after its claim, the parent after a hand-off or a publication. The store answers True at
-        most once per request (`requeue_waiting_redetection`). `now=False` only spends that answer, for
-        a caller that queues the video itself.
+        worker after its claim, the parent after a hand-off or a publication, and the startup scan for a
+        claim that a stopped worker never settled. The store answers True at most once per request
+        (`requeue_waiting_redetection`), so a job that keeps failing does not loop. `now=False` only spends
+        that answer, for a caller that queues the video itself.
         """
         if job.media_type != "video":
-            return
+            return False
         if self._store is None and not media_jobs.job_store_path(self._vault_root).is_file():
-            return  # an inline worker's vault without a job store has no request
+            return False  # an inline worker's vault without a job store has no request
         try:
             due = self._scene_store().requeue_waiting_redetection(
                 job.binary_path, job.media_type, live_jobs=self._store is not None
             )
         except (ValueError, OSError, sqlite3.Error):
             log.warning("scene re-detection of %s: its waiting request could not be read", job.binary_path.name, exc_info=True)
-            return
+            return False
         if due and now:
             self._queue_redetection(job.binary_path, job.sidecar_path, job.media_type)
-        elif not due and self._store is not None:
-            # Not due: no request, a live job carries it, or its one requeue is spent. The last ends here
-            # unless its row can still run. An inline worker's queue or retry timer holds the requeued job
-            # out of the store's sight, so it never ends a request this way.
-            self._end_unrunnable_redetection(job.binary_path, job.sidecar_path, job.media_type)
+        return due and now
 
     def _queue_redetection(self, binary_path: Path, sidecar_path: Path, media_type: str) -> None:
         """Queue the picture stage of a video whose re-detection waits, as `redetect-scenes` queues it (D6).
 
-        The merge keeps a failed or blocked row's state, which no worker claims, so that row returns to
-        pending with every stage it holds. A row that `retry` leaves ends the request with its reason.
+        The merge keeps a failed row's state, which no worker claims, so that row returns to pending with
+        every stage it holds, as `retry` returns it. A blocked row keeps its block and its stop counts: a
+        crash or a timeout ends there, and `status` reports the request waiting with the row's next step.
         """
         self.enqueue(binary_path=binary_path, sidecar_path=sidecar_path, media_type=media_type, do_ocr=False, do_clip=True)
         if self._store is not None:
-            self._store.retry(binary_path=binary_path, media_type=media_type, include_failed=True)
-            self._end_unrunnable_redetection(binary_path, sidecar_path, media_type)
-
-    def _end_unrunnable_redetection(self, binary_path: Path, sidecar_path: Path, media_type: str) -> None:
-        """End the video's waiting re-detection when no worker can run it, with the reason `status` reports."""
-        try:
-            reason = self._store.end_unrunnable_redetection(
-                binary_path, media_type, lambda: scene_frames.recorded_video_sha256(self._vault_root, sidecar_path)
-            )
-        except (ValueError, OSError, sqlite3.Error):
-            log.warning("scene re-detection of %s: its waiting request could not be read", binary_path.name, exc_info=True)
-            return
-        if reason is not None:
-            log.warning("scene re-detection of %s failed: %s", binary_path.name, reason)
+            self._store.retry(binary_path=binary_path, media_type=media_type, include_failed=True, include_blocked=False)
 
     def _scene_rel(self, job: _Job) -> str:
         """The video's vault-relative path, as its scene state names it."""
@@ -2719,10 +2705,9 @@ class MediaWorker:
         """Commit a video's scene work in bounded holds; `_BUSY` when the vault boundary stayed busy.
 
         Frames of other bytes go first, then the added frames in batches, each in its own hold
-        (`scene_work.commit`, D5). Other work then trashes the pages whose JPEG a new frame replaced
-        (`scene_work.trash_orphan_pages`). A re-detection instead trashes the frames that no scene
-        matches, one per hold, and records its report (D6). A failed batch or changed media stops the
-        work before anything is trashed.
+        (`scene_work.commit`, D5). A re-detection then trashes the frames that no scene matches, one
+        per hold, and records its report (D6). A failed batch or changed media stops the work before
+        anything is trashed.
         """
         from . import scene_work
 
@@ -2776,13 +2761,6 @@ class MediaWorker:
                     )
                 return None
             if not redetect:
-                def hold(unit: Any) -> object:
-                    return self._holding_boundary(
-                        "background_media_scene_frame_trash",
-                        lambda: unit() if self._scene_frames_hold(job, expected_binary) else None,
-                    )
-
-                trashed = scene_work.trash_orphan_pages(root, video, done, hold)
                 return None
             # The holds above proved the bytes unchanged, so the hash taken first still names them.
             frames = scene_frames.frame_set(root, video, digest=done.digest)
@@ -4276,9 +4254,8 @@ class MediaWorker:
             if rel in verdicts and rel not in requested and verdicts[rel] == (scene_frames.recorded_video_sha256(self._vault_root, sidecar) or ""):
                 # A rebuild met a stored time the video does not show: only re-detection or new bytes change it (D5).
                 continue
-            if rel in requested:
-                self._queue_redetection(f, sidecar, mt)
-            else:
+            # A plain merge keeps a row's state and stop counts; only the request's one requeue resets a failed row.
+            if not (rel in requested and self._queue_waiting_redetection(_Job(f, sidecar, mt))):
                 self.enqueue(binary_path=f, sidecar_path=sidecar, media_type=mt, do_ocr=False, do_clip=True)
             n += 1
         if frame_rows:

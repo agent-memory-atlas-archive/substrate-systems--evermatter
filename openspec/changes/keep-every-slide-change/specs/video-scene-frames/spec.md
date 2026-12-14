@@ -36,7 +36,7 @@ With scene frames enabled, the system SHALL choose a video's CLIP keyframes by a
 
 ### Requirement: Persisted Scene Frames
 
-The system SHALL persist a representative JPEG per detected scene, at a bounded size, in `<video-filename>.frames/` beside the video, named `scene-<NNN>-t<ms>ms.jpg`. Each frame's markdown sidecar SHALL carry `media_type: image`, `evidence_file`, `extracted_by: pending`, `parent_media`, `frame_ts` in seconds and `frame_clock: file`, which states that the frame holds the picture of the time it names. Frames SHALL be ordinary vault files that `get`, `list_directory`, `audit` and `/download` reach. Outside re-detection, processing SHALL keep each frame of the current bytes with a JPEG.
+The system SHALL persist a bounded JPEG per detected scene in `<video-filename>.frames/` beside the video, named `scene-<NNN>-t<ms>ms.jpg`. Each frame's sidecar SHALL carry `media_type: image`, `evidence_file`, `extracted_by: pending`, `parent_media`, `frame_ts` in seconds and `frame_clock: file`, which states that the frame holds the picture of the time it names. Frames SHALL be ordinary vault files that `get`, `list_directory`, `audit` and `/download` reach. A frame SHALL lose its picture only when its JPEG is missing, and processing other than re-detection SHALL trash no frame.
 
 #### Scenario: Frames and sidecars are written per scene
 
@@ -102,11 +102,17 @@ With scene frames enabled, `backfill-media` SHALL regenerate scene frames and sc
 - **WHEN** a video's frame commit stopped after its first batch, a detection setting then changed, and `backfill-media` runs with scene frames enabled
 - **THEN** the frames from the first batch stay with their names and pages, each other stored picture-vector time gains a frame, the vectors stay as stored, and a second run makes no changes
 
-#### Scenario: A frame whose picture is gone is completed
+#### Scenario: A frame whose picture is missing is kept and reported
 
-- **WHEN** one stored frame's page remains without its JPEG, and `backfill-media` runs with scene frames enabled
-- **THEN** that time gains a frame with its JPEG under a new index, the page without a JPEG moves to the trash, and a second run makes no changes
-- **AND** a job that processes the video does the same, and a page that another page links to stays
+- **WHEN** one stored frame's page remains and its JPEG is missing, and `backfill-media` runs with scene frames enabled or a job processes the video
+- **THEN** no frame is added and no page moves to the trash
+- **AND** `status` for the video names that frame without a picture and reports `needs_redetection: true`
+
+#### Scenario: An evicted frame keeps its picture
+
+- **WHEN** the media store evicted one stored frame's JPEG, and a job, `backfill-media` or a re-detection at unchanged settings runs
+- **THEN** the frame counts as holding its picture: nothing is added or trashed, and `status` names no frame without a picture
+- **AND** a frame whose state cannot be read counts as holding its picture too
 
 ### Requirement: Default-Off and Byte-Identical When Unset
 
@@ -269,7 +275,7 @@ The media command SHALL offer a `redetect-scenes` operation that queues one job 
 
 #### Scenario: A frame whose picture is gone is replaced
 
-- **WHEN** one stored frame's page remains without its JPEG, and the owner re-detects the video at unchanged settings
+- **WHEN** one stored frame's page remains and its JPEG is missing, and the owner re-detects the video at unchanged settings
 - **THEN** that time gains a new frame with its JPEG, the page without a JPEG moves to the trash, and the job does not report `unchanged`
 
 #### Scenario: A trashed frame keeps one name
@@ -311,7 +317,7 @@ The media command SHALL offer a `redetect-scenes` operation that queues one job 
 
 ### Requirement: Every Re-Detection Request Reaches A Job
 
-A `redetect-scenes` request SHALL reach a job that a worker claims: the operation and the startup scan SHALL return a failed or blocked job row to pending, except a row that `retry` leaves, and the reply SHALL name the row's state and its stages that run again. A job SHALL end only the request it read when it started; a later request SHALL run after any job of the video. The operation SHALL refuse, naming the store, while the governance store cannot be read.
+A `redetect-scenes` request SHALL reach a job that a worker claims. The operation SHALL return a failed or blocked row to pending unless `retry` leaves it, and its reply SHALL name the stages that run again. A settled job or a start SHALL return a waiting request's failed row to pending once per request and SHALL leave a blocked row as it is. A job SHALL end only the request it read; a later one SHALL run after it. The operation SHALL refuse while the governance store cannot be read.
 
 #### Scenario: A video whose job ended
 
@@ -334,6 +340,11 @@ A `redetect-scenes` request SHALL reach a job that a worker claims: the operatio
 - **WHEN** a re-detection request waits, and the video's job row failed after the request merged into it
 - **THEN** the next start returns that row to pending, and a worker claims its picture stage
 
+#### Scenario: A start leaves a crashed job blocked
+
+- **WHEN** a re-detection request waits on a job row that crashes in its media process until it is blocked, and the service starts again
+- **THEN** the row stays blocked with its crash count, and `status` reports the request waiting with the row's next step
+
 #### Scenario: An unreadable governance store refuses
 
 - **WHEN** the owner re-detects a video while the vault's governance store cannot be read
@@ -341,17 +352,7 @@ A `redetect-scenes` request SHALL reach a job that a worker claims: the operatio
 
 ### Requirement: A Re-Detection That Cannot Finish Says Why
 
-A re-detection job that cannot finish for a reason other than a busy vault or changed video bytes SHALL end its request as `failed` with its reason, which `status` reports, and SHALL keep the verdict "needs re-detection". A new request or new video bytes SHALL clear the failure, and the startup scan SHALL NOT queue a failed request again. A video that leaves its path SHALL take its request with it. A request whose job row no worker claims SHALL end so too, naming the step that clears the row.
-
-#### Scenario: A job row that retry leaves ends the request
-
-- **WHEN** a re-detection request meets a job row that `retry` leaves, a failed reprocess or a batch write that needs reconciliation, when the owner asks or when the row's job settles
-- **THEN** `status` reports the request `failed` with the row's error and the step that clears it, and the operation refuses with that reason instead of reporting it queued
-
-#### Scenario: A job that ends twice without the picture stage
-
-- **WHEN** a waiting request's job ends without its picture stage after the worker queued the video again once
-- **THEN** the request ends `failed` with its reason, and the worker does not run the job a third time
+A re-detection job that cannot finish for a reason other than a busy vault or changed video bytes SHALL end its request as `failed` with its reason, which `status` reports, and SHALL keep the verdict "needs re-detection". A new request or new video bytes SHALL clear the failure, and the startup scan SHALL NOT queue a failed request again. A video that leaves its path SHALL take its request with it.
 
 #### Scenario: A failed commit removes nothing
 
@@ -378,3 +379,32 @@ A re-detection job that cannot finish for a reason other than a busy vault or ch
 
 - **WHEN** the owner deletes a video whose re-detection waits
 - **THEN** `status` no longer counts the request
+
+### Requirement: Status Says Whether A Job Will Run A Request
+
+`status` SHALL derive a re-detection request's state when it reads it, and nothing SHALL write the queue only to make that state true. It SHALL report `queued` only while a worker will run the picture stage. Otherwise it SHALL report `waiting` with the job row's error and next step, as `status` names them for the job. The operation's reply, each batch row and the vault summary SHALL say the same.
+
+#### Scenario: A request on a job that stopped waits
+
+- **WHEN** a re-detection request's job row failed, crashed until blocked, ran over budget, is a stopped reprocess or is a batch write that needs reconciliation
+- **THEN** `status` reports the request `waiting` with the row's error and next step, and the vault summary counts it waiting, not queued
+
+#### Scenario: A request that a worker will run is queued
+
+- **WHEN** the request's job row is pending or running with its picture stage, is pending with other stages before the worker queues it once more, or waits for memory
+- **THEN** `status` reports the request `queued`
+
+#### Scenario: A request without a job row waits
+
+- **WHEN** no job row of the video carries a waiting request
+- **THEN** `status` reports it `waiting`, and its next step is to ask for re-detection again
+
+#### Scenario: The reply says that the request waits
+
+- **WHEN** the owner re-detects a video whose job row `retry` leaves, for one path or in a batch
+- **THEN** the reply's first sentence says that the re-detection waits, with the row's error and the step that clears it, and the request stays stored
+
+#### Scenario: A job that keeps failing waits
+
+- **WHEN** a waiting request's job fails again after its one return to pending
+- **THEN** the row stays failed, `status` reports the request `waiting` with that error, and the job does not run a third time

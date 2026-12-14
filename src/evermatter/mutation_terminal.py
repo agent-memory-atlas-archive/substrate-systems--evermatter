@@ -189,9 +189,9 @@ _SPEECH_REPLY_FIELDS = (
 #: The media operations whose result reports how many jobs they requeued.
 MEDIA_REQUEUE_OPERATIONS = frozenset({"retry", "reprocess"})
 #: The media operations that only queue a job, so a single path settles as a batch does, each with the
-#: head of the sentence that its reply leads with.
+#: heads of the sentence that its reply leads with: queued, and waiting on a job that stopped (`waits`).
 # nosemgrep: ep-word-set -- the media tool's closed operations, each implemented by the media command.
-MEDIA_QUEUE_ONLY_OPERATIONS = {"redetect-scenes": "Queued scene re-detection"}
+MEDIA_QUEUE_ONLY_OPERATIONS = {"redetect-scenes": ("Queued scene re-detection", "Scene re-detection waits")}
 
 #: How an agent tells the user about a write. One sentence, carried by the bootstrap
 #: `canonical_loop` and by the shipped SKILL.md; `tests/test_plain_write_outcomes.py`
@@ -588,6 +588,10 @@ def _media_result_projection(result: Any) -> dict[str, Any]:
             and "\x00" not in value
         )
 
+    def waits(value: Any) -> bool:
+        """Whether a re-detection's `waits` is there to keep: why it waits and the step that clears it."""
+        return isinstance(value, str) and 0 < len(value) <= 2048
+
     if results is None:
         if not (
             path(result.get("path"))
@@ -610,6 +614,8 @@ def _media_result_projection(result: Any) -> dict[str, Any]:
             if not integer(result.get("requeued")):
                 return {}
             projected["requeued"] = result["requeued"]
+        if waits(result.get("waits")):
+            projected["waits"] = result["waits"]
         return projected
 
     if not isinstance(results, (list, tuple)) or not 1 <= len(results) <= 32:
@@ -672,6 +678,7 @@ def _media_result_projection(result: Any) -> dict[str, Any]:
                     "requeued",
                 )
             }
+            | ({"waits": item["waits"]} if waits(item.get("waits")) else {})
         )
     return {
         **base,
@@ -2639,18 +2646,33 @@ def _queued_media_summary(result: Mapping[str, Any], batch: Sequence[tuple[str, 
     A single path has no rows, so its stored `path` is the file queued; a batch counts its rows.
     """
     leaf = result.get("leaf_result")
-    head = MEDIA_QUEUE_ONLY_OPERATIONS.get(leaf.get("operation")) if isinstance(leaf, Mapping) else None
-    if head is None:
+    heads = MEDIA_QUEUE_ONLY_OPERATIONS.get(leaf.get("operation")) if isinstance(leaf, Mapping) else None
+    if heads is None:
         return None
+    head, waiting_head = heads
     queued = [path for state, path in batch if state == "stored"] if batch else written_paths(result)
     failed = sum(state == "failed" for state, _ in batch)
     lost = f"{failed} {'file' if failed == 1 else 'files'} could not be queued"
     if not queued:
         return f"Nothing queued; {lost}" if failed else None
+    waiting = _waiting_rows(leaf)
     if len(queued) == 1 and not failed:
-        return _lead(head, queued) + _reran_clause(leaf)
+        return f"{waiting_head} -> {queued[0]}: {waiting[0]}" if waiting else _lead(head, queued) + _reran_clause(leaf)
     lead = _lead(f"{head} for", queued, of=len(queued) + failed if failed else None) + _reran_clause(leaf)
+    if waiting:
+        many = len(waiting) > 1
+        lead += (
+            f"; {len(waiting)} of them {'wait' if many else 'waits'} on a job that stopped, and "
+            f"{'their rows name' if many else 'its row names'} the step that clears it"
+        )
     return f"{lead}; {lost}" if failed else lead
+
+
+def _waiting_rows(leaf: Mapping[str, Any]) -> list[str]:
+    """Why each queued file's request waits and the step that clears it (`waits`), for the rows that wait."""
+    rows = leaf.get("results")
+    rows = rows if isinstance(rows, list) else [leaf]
+    return [str(row["waits"]) for row in rows if isinstance(row, Mapping) and isinstance(row.get("waits"), str) and row["waits"]]
 
 
 def _reran_clause(leaf: Mapping[str, Any]) -> str:

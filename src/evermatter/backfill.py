@@ -214,12 +214,9 @@ def _scenes_done(vault_root: Path, video: Path, rel: str, clip_index) -> bool:
 def _commit_scene_work(vault_root: Path, video: Path, work) -> list[tuple[Path, Path]]:
     """Commit a video's scene work by the worker's rules (`scene_work.commit`, D5), file mode only.
 
-    A failed batch stops the rest. `backfill-media` trashes only the pages whose JPEG a new frame
-    replaced (`scene_work.trash_orphan_pages`); a re-detection trashes the others.
+    A failed batch stops the rest. `backfill-media` never trashes a frame.
     """
     from . import scene_work
-    from .vault_store import media as store_media
-    from .writer_lease import get_manager
 
     def remove(chunk: list) -> bool:
         scene_frames.remove_scene_frames(vault_root, video, chunk)
@@ -237,16 +234,7 @@ def _commit_scene_work(vault_root: Path, video: Path, work) -> list[tuple[Path, 
         # A batch of frames that could not be encoded writes nothing and is no failure.
         return out if out or all(jpeg is None for _scene, jpeg, _index in batch) else None
 
-    def hold(unit) -> object:
-        operation = "backfill_scene_frame_trash"
-        return store_media.holding_boundary(
-            vault_root, operation, unit,
-            lambda: get_manager().mutation_guard(vault_root, operation=operation, holder_kind="background"),
-        )
-
-    done = scene_work.commit(vault_root, video, work, remove=remove, add=add)
-    scene_work.trash_orphan_pages(vault_root, video, done, hold)
-    return done.written
+    return scene_work.commit(vault_root, video, work, remove=remove, add=add).written
 
 
 @dataclass

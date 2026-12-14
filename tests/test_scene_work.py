@@ -17,6 +17,8 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from test_media_store import _offload
+from test_media_store import selected_store as selected_store  # noqa: F401 - the fixture, by name
 from test_speech_attach_door import _call, _session
 from test_speech_attach_door import build as build  # noqa: F401 - the fixture, by name
 
@@ -27,7 +29,6 @@ from evermatter import (
     embeddings,
     extract,
     media_jobs,
-    media_processing,
     media_worker,
     memory_refs,
     move_file,
@@ -536,38 +537,78 @@ def test_backfill_completes_a_partial_set_at_the_vector_times_and_a_second_run_c
     }
 
 
-def test_backfill_gives_a_frame_whose_picture_is_gone_a_new_one(vault, monkeypatch) -> None:
-    """Catches a frame page without its JPEG counted as done, so `backfill-media` never restores the slide's picture."""
-    video = _Video(vault, monkeypatch)
-    video.times = [0.0, 10.0, 20.0]
-    video.process()
-    next(frame for frame in video.frames() if frame.ms == 10_000).jpg.unlink()
-
-    stats = backfill.backfill_media(vault, do_ocr=False, log_fn=lambda *_: None)
-    again = backfill.backfill_media(vault, do_ocr=False, log_fn=lambda *_: None)
-
-    assert stats.scene_frames_written == 1 and again.scene_frames_written == 0
-    assert {frame.ms for frame in video.frames() if frame.jpg.is_file()} == {0, 10_000, 20_000}
-
-
 @pytest.mark.parametrize("writer", ["job", "backfill"])
-def test_a_new_frame_for_a_lost_picture_sends_the_old_page_to_the_trash(vault, monkeypatch, writer) -> None:
-    """Catches a new frame written beside the page whose JPEG is gone: search holds that slide's text twice
-    until a re-detection."""
+def test_a_frame_whose_picture_is_missing_keeps_its_page_and_asks_for_redetection(vault, monkeypatch, writer) -> None:
+    """Catches routine work that writes a second frame beside a page whose JPEG is missing, decodes the video on
+    every run, or trashes that page (an Evidence page the owner may have edited, which no restore puts back), and
+    a `status` that hides the loss."""
     video = _Video(vault, monkeypatch)
     video.times = [0.0, 10.0, 20.0]
     video.process()
     lost = next(frame for frame in video.frames() if frame.ms == 10_000)
     lost.jpg.unlink()
+    decodes = len(video.decode_sizes)
 
     if writer == "job":
         video.process()
     else:
+        stats = [backfill.backfill_media(vault, do_ocr=False, log_fn=lambda *_: None) for _ in range(2)]
+        assert [run.scene_frames_written for run in stats] == [0, 0]
+
+    assert len(video.decode_sizes) == decodes  # the set is complete, so no run decodes the video again
+    assert video.frame_ms() == [0, 10_000, 20_000]
+    assert lost.sidecar.is_file() and video.trashed() == []
+    status = video.scene_status()
+    assert status["needs_redetection"] is True
+    assert status["frames_without_picture"] == {"count": 1, "names": [lost.jpg.name]}
+
+
+@pytest.mark.parametrize("writer", ["job", "backfill", "redetection"])
+def test_an_evicted_frame_still_holds_its_picture(vault, monkeypatch, selected_store, writer) -> None:
+    """Catches a frame whose JPEG the media store evicted read as lost: a re-detection replaces and trashes a
+    frame that matches, and `status` asks the owner to repair a frame that is fine."""
+    from evermatter import media_store
+
+    video = _Video(vault, monkeypatch)
+    video.times = [0.0, 10.0, 20.0]
+    video.process()
+    evicted = next(frame for frame in video.frames() if frame.ms == 10_000)
+    _offload(vault, evicted.jpg)
+    assert media_store.evict(vault, evicted.jpg) and not evicted.jpg.exists()
+
+    if writer == "job":
+        video.process()
+    elif writer == "backfill":
         backfill.backfill_media(vault, do_ocr=False, log_fn=lambda *_: None)
+    else:
+        video.redetect()
+        video.process()
 
     assert video.frame_ms() == [0, 10_000, 20_000]
-    assert all(frame.jpg.is_file() for frame in video.frames())
-    assert [name for name in video.trashed() if name.endswith(lost.sidecar.name)]
+    assert evicted.sidecar.is_file() and video.trashed() == []
+    status = video.scene_status() or {}
+    assert "frames_without_picture" not in status
+    if writer == "redetection":
+        assert status["last_redetection"]["added"] == 0 and status["last_redetection"]["trashed"] == 0
+
+
+def test_a_frame_whose_picture_state_cannot_be_read_counts_as_held(vault, monkeypatch) -> None:
+    """Catches a failed read of a JPEG's state taken as a lost picture: `status` asks for a destructive
+    re-detection of frames it only could not check."""
+    from evermatter import originals
+
+    video = _Video(vault, monkeypatch)
+    video.times = [0.0, 10.0]
+    video.process()
+    next(frame for frame in video.frames() if frame.ms == 10_000).jpg.unlink()
+
+    def unreadable(*_args, **_kwargs):
+        raise OSError("the store binding could not be read")
+
+    monkeypatch.setattr(originals, "original_state", unreadable)
+
+    assert all(frame.picture for frame in video.frames())
+    assert "frames_without_picture" not in (video.scene_status() or {})
 
 
 # ---------------- D6: owner re-detection ----------------
@@ -928,9 +969,9 @@ def test_a_request_made_while_a_job_with_more_stages_runs_is_run_after_it(vault,
     assert video.scene_status()["redetection"] == "finished"
 
 
-def test_a_request_whose_job_keeps_failing_ends_with_its_reason_after_one_more_run(vault, monkeypatch) -> None:
+def test_a_request_whose_job_keeps_failing_waits_with_its_reason_after_one_more_run(vault, monkeypatch) -> None:
     """Catches a waiting request that returns its failed job to the queue after each failure, so a speech stage
-    that always fails runs in a loop, or that shows "queued" for good once no job will run it."""
+    that always fails runs in a loop, or that never runs it again, or that shows "queued" once no job will run it."""
     video = _Video(vault, monkeypatch, pending=True)
     video.times = [0.0, 10.0]
     monkeypatch.setattr(extract, "asr_prewarm_enabled", lambda: False)
@@ -953,8 +994,9 @@ def test_a_request_whose_job_keeps_failing_ends_with_its_reason_after_one_more_r
 
     assert len(speech_runs) == 2
     status = video.scene_status()
-    assert status["redetection"] == "failed"
-    assert "the decoder stopped" in status["last_redetection"]["reason"]
+    assert status["redetection"] == "waiting"
+    assert status["redetection_wait"]["job_state"] == "failed"
+    assert "the decoder stopped" in status["redetection_wait"]["error"]
 
 
 def _batch_write_error(video: _Video) -> vault_module.BatchWriteError:
@@ -969,10 +1011,13 @@ def _batch_write_error(video: _Video) -> vault_module.BatchWriteError:
 _LEFT_BY_RETRY = [("reprocess", "reprocess the file again"), ("batch write", "reconcile")]
 
 
+@pytest.mark.parametrize("argument", ["path", "paths"])
 @pytest.mark.parametrize(("left", "step"), _LEFT_BY_RETRY)
-def test_a_request_on_a_job_that_retry_leaves_fails_with_the_step_that_clears_it(vault, monkeypatch, left, step) -> None:
-    """Catches a request merged into a failed row that `retry` leaves and no worker claims: the reply says
-    "Queued", and `status` reports the re-detection queued for good."""
+def test_a_request_on_a_job_that_retry_leaves_says_it_waits_and_the_step_that_clears_it(
+    build, vault, monkeypatch, left, step, argument
+) -> None:
+    """Catches a request merged into a failed row that `retry` leaves and no worker claims: the reply, for one
+    path or a batch, says "Queued" or that it failed, and `status` reports the re-detection queued for good."""
     video = _Video(vault, monkeypatch)
     video.times = _slides(2)
     video.process()
@@ -988,18 +1033,25 @@ def test_a_request_on_a_job_that_retry_leaves_fails_with_the_step_that_clears_it
     assert claimed is not None
     store.mark(claimed, media_jobs.FAILED, error)
 
-    with pytest.raises(OpError) as refused:
-        video.redetect()
+    target = video.rel if argument == "path" else [video.rel]
 
-    assert refused.value.code == media_processing.REDETECTION_CANNOT_RUN
-    assert step in str(refused.value)
+    async def ask(client):
+        return await _call(
+            client, "manage_memory", {"operation": "media.redetect_scenes", "arguments": {argument: target}}
+        )
+
+    reply = _session(build(), ask)
+
+    assert reply["user_summary"].startswith(f"Scene re-detection waits -> {video.rel}: ")
+    assert step in reply["user_summary"]
     status = video.scene_status()
-    assert status["redetection"] == "failed"
-    assert step in status["last_redetection"]["reason"]
+    assert status["redetection"] == "waiting"
+    assert step in status["redetection_wait"]["next_action"]
+    assert media_jobs.tool_status(vault)["scene_frames"]["redetection_waiting_count"] == 1
 
 
 @pytest.mark.parametrize(("left", "step"), _LEFT_BY_RETRY)
-def test_a_request_whose_job_stops_where_retry_leaves_it_fails_with_the_step_that_clears_it(
+def test_a_request_whose_job_stops_where_retry_leaves_it_waits_with_the_step_that_clears_it(
     vault, monkeypatch, left, step
 ) -> None:
     """Catches the settlement of a request's job that stops as a row `retry` leaves: no worker claims it,
@@ -1034,8 +1086,8 @@ def test_a_request_whose_job_stops_where_retry_leaves_it_fails_with_the_step_tha
 
     assert len(asked) == 1
     status = video.scene_status()
-    assert status["redetection"] == "failed"
-    assert step in status["last_redetection"]["reason"]
+    assert status["redetection"] == "waiting"
+    assert step in status["redetection_wait"]["next_action"]
 
 
 @pytest.mark.parametrize("ended", ["failed", "blocked"])
@@ -1075,6 +1127,108 @@ def test_a_start_returns_the_failed_job_of_a_waiting_request_to_the_queue(vault,
 
     claimed = store.claim_next()
     assert claimed is not None and claimed.do_clip
+
+
+def _leave_request_on(video: _Video, row: str) -> None:
+    """Make a re-detection request whose video's job row is `row`, as the request's own job leaves it."""
+    store = media_jobs.MediaJobStore(video.vault)
+    speech = media_jobs.MediaJob(video.path, video.sidecar, "video", do_ocr=True)
+    if row == "stopped reprocess":
+        store.request_extraction(speech, None, None, reprocess=True)
+    elif row == "batch write":
+        store.enqueue(speech)
+    if row == "pending without the picture stage":
+        # The claim's picture stage read the video before the owner asked, and speech was asked for meanwhile:
+        # the claim ends pending with speech only, and its settlement queues the picture stage again.
+        store.enqueue(media_jobs.MediaJob(video.path, video.sidecar, "video", do_ocr=False, do_clip=True))
+        pictures = store.claim_next()
+        video.redetect()
+        store.enqueue(speech)
+        store.complete(pictures)
+        return
+    video.redetect()
+    if row == "pending":
+        return
+    claimed = store.claim_next()
+    assert claimed is not None and claimed.do_clip
+    if row == "failed" or row == "stopped reprocess":
+        store.mark(claimed, media_jobs.FAILED, "RuntimeError: the decoder stopped")
+    elif row == "batch write":
+        store.mark(claimed, media_jobs.FAILED, f"BatchWriteError: {_batch_write_error(video)}")
+    elif row == "child_crashed":
+        store.record_crash_stop(claimed, release="test", stop_limit=1, error="the media process crashed", context="SIGSEGV")
+    elif row == "over_budget":
+        store.record_timeout_stop(claimed, stop_limit=1, context="the job timeout")
+    elif row == "memory_blocked":
+        store.record_memory_stop(claimed, kind="pressure", stop_limit=1, context="memory pressure")
+
+
+@pytest.mark.parametrize(
+    ("row", "redetection"),
+    [
+        ("pending", "queued"),
+        ("running", "queued"),
+        ("pending without the picture stage", "queued"),
+        ("memory_blocked", "queued"),
+        ("failed", "waiting"),
+        ("child_crashed", "waiting"),
+        ("over_budget", "waiting"),
+        ("stopped reprocess", "waiting"),
+        ("batch write", "waiting"),
+    ],
+)
+def test_status_says_a_request_is_queued_only_while_a_worker_will_run_it(vault, monkeypatch, row, redetection) -> None:
+    """Catches `status` reporting a re-detection queued on a job row that no worker claims, or waiting without
+    the row's own reason and step, or a vault summary that counts it apart from what each video says."""
+    video = _Video(vault, monkeypatch)
+    video.times = _slides(2)
+    video.process()
+
+    _leave_request_on(video, row)
+
+    status = video.scene_status()
+    assert status["redetection"] == redetection
+    summary = media_jobs.tool_status(vault)["scene_frames"]
+    assert summary["redetection_queued_count"] == (redetection == "queued")
+    assert summary["redetection_waiting_count"] == (redetection == "waiting")
+    if redetection == "waiting":
+        job = next(job for job in media_jobs.tool_status(vault, path=video.rel)["jobs"] if job["media_type"] == "video")
+        assert status["redetection_wait"] == {
+            "job_state": job["state"], "error": job["error"], "next_action": job["next_action"]
+        }
+    else:
+        assert "redetection_wait" not in status
+
+
+def test_a_request_whose_job_row_is_gone_waits_until_asked_again(vault, monkeypatch) -> None:
+    """Catches a request that no job row carries reported queued, so the owner waits on work that nothing runs."""
+    video = _Video(vault, monkeypatch)
+    video.times = _slides(2)
+    video.process()
+    video.redetect()
+    store = media_jobs.MediaJobStore(vault)
+    claimed = store.claim_next()
+    store.complete(claimed)  # a claim that ends without the scene work, as a busy one does, keeps the request
+
+    status = video.scene_status()
+
+    assert status["redetection"] == "waiting"
+    assert status["redetection_wait"] == {"job_state": None, "error": None, "next_action": "ask for re-detection again"}
+
+
+def test_a_start_leaves_a_job_that_crashed_its_process_blocked(vault, monkeypatch) -> None:
+    """Catches the startup scan returning a waiting request's crash-blocked job to the queue: each start then
+    gives the file that kills the media process another process, and the crash count never stops it."""
+    video = _Video(vault, monkeypatch)
+    video.times = _slides(2)
+    video.process()
+    _leave_request_on(video, "child_crashed")
+
+    media_worker.MediaWorker(vault, execution_mode="process")._scan_unindexed_images()
+
+    job = next(job for job in media_jobs.tool_status(vault, path=video.rel)["jobs"] if job["media_type"] == "video")
+    assert job["state"] == "blocked"
+    assert video.scene_status()["redetection"] == "waiting"
 
 
 def test_redetection_refuses_while_the_governance_store_cannot_be_read(vault, monkeypatch) -> None:

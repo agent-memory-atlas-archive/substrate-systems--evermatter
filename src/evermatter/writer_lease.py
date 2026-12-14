@@ -10195,7 +10195,9 @@ class LeaseManager:
         """One brief publication step under the vault-wide boundary: the gate first, then a bounded drain.
 
         Setting the gate makes new checkouts and mutation guards wait for the step (bounded); a thread
-        already holding a boundary passes it. The borrowers and mutations already in flight then drain
+        already holding a boundary passes it. The gate is ``_store_publishing`` alone until the step holds
+        the boundary: a holder that took the boundary first retires or releases the store as before, and
+        the step then sets the handoff. The borrowers and mutations already in flight then drain
         and the boundary is taken in short tries, all within half of ``patience`` seconds. The caller holds
         the store thread between two of its turns (`StoreServer.publication_turn`), so that thread, which
         borrows for each whole request, is no borrower here. ``waits_on_store(threads)`` says whether a
@@ -10218,17 +10220,18 @@ class LeaseManager:
         mutation = self._mutation_coordinator_for(self._collection_store.root)
         # Half: an arrival waits at the gate for one mutation timeout, and the step's own work follows the drain.
         until = time.monotonic() + patience / 2
+        handoff = False  # whether this step set the handoff, which only then is its to end
         with ExitStack() as held:
             with self._store_condition:
                 if self._fencing_token != token or self._store_closed:
                     raise CollectionStoreError(
                         "COLLECTION_STORE_LEASE_REQUIRED", "publication authority was lost")
-                if self._store_handoff:
+                if self._store_handoff or self._store_publishing:
                     raise CollectionStoreError(
                         "COLLECTION_STORE_BUSY", "a store handoff or flush holds the store")
-                self._store_handoff = self._store_publishing = True
+                self._store_publishing = True
             # Unwinding releases the boundary first, then lets arrivals through.
-            held.callback(self._end_store_publication)
+            held.callback(lambda: self._end_store_publication(handoff=handoff))
             if (cause := self._publication_drain(until, cancelled, waits_on_store)) is not None:
                 raise refused(cause)
 
@@ -10248,6 +10251,11 @@ class LeaseManager:
                 if time.monotonic() >= until or (cancelled and cancelled()):
                     raise refused("the vault boundary stayed held")
                 time.sleep(0.01)
+            with self._store_condition:
+                if self._store_handoff:
+                    # A flush or close that stopped waiting for this step took the store first.
+                    raise refused("a store handoff or flush started")
+                self._store_handoff = handoff = True
             # A boundary holder that checked out before this step is unwinding.
             if (cause := self._publication_drain(time.monotonic() + 1.0, cancelled, waits_on_store)) is not None:
                 raise refused(cause)
@@ -10273,9 +10281,11 @@ class LeaseManager:
             if waits_on_store is not None and waits_on_store(holders):
                 return f"{cause}: it waits for the store thread"
 
-    def _end_store_publication(self):
+    def _end_store_publication(self, *, handoff):
         with self._store_condition:
-            self._store_handoff = self._store_publishing = False
+            self._store_publishing = False
+            if handoff:
+                self._store_handoff = False
             self._store_condition.notify_all()
 
     def _attempt_preferred_reclaim(self) -> None:

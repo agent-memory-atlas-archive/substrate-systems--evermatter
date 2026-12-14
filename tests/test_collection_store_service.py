@@ -6052,6 +6052,28 @@ def test_a_refused_swap_keeps_its_copy_and_publishes_it_once_the_store_drains(se
     assert len(copies) == 1, copies
 
 
+def test_a_publication_step_waiting_for_the_boundary_lets_its_holder_retire_the_store(service):
+    """Defect: a publication step that waited for the vault boundary marked the store as handed off, so the
+    boundary's holder, an adoption retiring the live store, was refused as still borrowed."""
+    manager = service.manager
+    outcome = []
+
+    def step():
+        try:
+            with manager._store_publication_window(manager._fencing_token, patience=10):
+                outcome.append("held")
+        except CollectionStoreError as error:
+            outcome.append(error.code)
+
+    stepper = threading.Thread(target=step, daemon=True)
+    with manager._mutation_coordinator_for(service.root).hold(timeout_seconds=5, operation="adopt_local"):
+        stepper.start()
+        _until(lambda: manager._store_publishing)
+        assert manager._collection_store.retire_idle_handle()
+    stepper.join(10)
+    assert outcome == ["held"]
+
+
 def counted_appends(monkeypatch):
     from evermatter.collection_store.writer import CollectionWriter
 

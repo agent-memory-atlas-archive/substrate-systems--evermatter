@@ -4436,8 +4436,8 @@ def _check_unattended_upgrade() -> DoctorCheck:
             return _check(
                 "upgrade.unattended",
                 "warn",
-                f"unattended installs have deferred since {since} ({hours:.0f} h): background work never paused "
-                "within the wait, so the service stays on its current release",
+                f"the unattended install has deferred since {since} ({hours:.0f} h) because background work did not "
+                "pause within the wait; the service stays on its current release",
                 "Run `bash scripts/upgrade.sh --unattended` at a quiet time; the report's detail names the work "
                 "that held it.",
                 details=report,

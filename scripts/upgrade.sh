@@ -238,8 +238,10 @@ if phase == "ready" and isinstance(waited, dict):
     # The supervisor held background work back for its whole wait and changed nothing.
     print("deferred")
     names = [name for name in waited.get("holders") or [] if isinstance(name, str)]
-    print("the serving worker kept background work{} running for {}s; the current worker is still serving".format(
-        " (" + ", ".join(names) + ")" if names else "", waited.get("waited_s", "unknown")))
+    seconds = waited.get("waited_s")
+    print("the serving worker kept background work{} running for {}; the current worker is still serving".format(
+        " (" + ", ".join(names) + ")" if names else "",
+        f"{seconds}s" if isinstance(seconds, (int, float)) else "an unmeasured time"))
 elif phase == "ready":
     print("serving")
     drain = (last.get("handoff") or {}).get("drain") or {} if not last.get("ok") else {}

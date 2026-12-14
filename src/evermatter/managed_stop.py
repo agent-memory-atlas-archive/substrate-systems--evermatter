@@ -400,6 +400,8 @@ class BackgroundWorkBusy(BlockingIOError):
 
     def __init__(self, holders: tuple[str, ...] = ()) -> None:
         self.holders = holders
+        # Seconds the stop waited for background work, when its caller measured them.
+        self.waited_s: float | None = None
         named = f" ({', '.join(holders)})" if holders else ""
         super().__init__(f"the serving worker has background work in progress{named}")
 

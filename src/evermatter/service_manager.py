@@ -825,7 +825,8 @@ class Supervisor:
         # The patience window equals the warm budget, and `_transition_budget()`
         # in `service_upgrade` grows by the same amount for the polling operator.
         patience = time.monotonic() + self.standby_warm_timeout
-        background_ends = time.monotonic() + self.stop_drain_timeout
+        # Only time spent waiting for background work counts against its budget; ingress waits do not.
+        background_waited = 0.0
         while record["attempts"] < DRAIN_ATTEMPTS:
             while (age := self.ingress.oldest_age()) is not None and age >= self.drain_start_age:
                 remaining = patience - time.monotonic()
@@ -843,9 +844,21 @@ class Supervisor:
                 return gone
             # Taken here, after the wait for quiet ingress, so background work is held out only from
             # just before the pause to the stop, not for the whole patience window.
-            stop_lock = await self._drain_background_work(
-                expected, max(background_ends - time.monotonic(), managed_stop.STOP_DRAIN_POLL_SECONDS),
-            )
+            waiting_since = time.monotonic()
+            try:
+                stop_lock = await self._drain_background_work(
+                    expected,
+                    max(self.stop_drain_timeout - background_waited, managed_stop.STOP_DRAIN_POLL_SECONDS),
+                )
+            except managed_stop.BackgroundWorkBusy as error:
+                error.waited_s = background_waited + time.monotonic() - waiting_since
+                raise
+            background_waited += time.monotonic() - waiting_since
+            # A long request that started during that wait would hold this attempt's drain: wait for it first.
+            if (age := self.ingress.oldest_age()) is not None and age >= self.drain_start_age:
+                if stop_lock is not None:
+                    os.close(stop_lock)
+                continue
             deadline = Deadline(self.transition_timeout)
             paused_at = time.monotonic()
             self.ingress.pause()
@@ -1273,7 +1286,10 @@ class Supervisor:
                     drained = await self._drain(handoff, standby, expected_placement)
                 except managed_stop.BackgroundWorkBusy as error:
                     # Admission is open again; the marker is withdrawn, so the work goes on.
-                    handoff["background_work"] = {"waited_s": self.stop_drain_timeout, "holders": list(error.holders)}
+                    handoff["background_work"] = {
+                        "waited_s": round(error.waited_s, 1) if error.waited_s is not None else None,
+                        "holders": list(error.holders),
+                    }
                     self.phase = "ready"
                     await self._discard_standby(standby)
                     return {"ok": False, "error": f"{error}; wait for it to finish and retry", "handoff": handoff}

@@ -1683,7 +1683,7 @@ def test_managed_background_work_keeps_the_serving_worker_attached(tmp_path):
             os.close(work)
 
         assert not result["ok"] and "background work" in result["error"]
-        assert result["handoff"]["background_work"]["waited_s"] == 0.3
+        assert 0.3 <= result["handoff"]["background_work"]["waited_s"] < 5
         assert runtime.events == ["inspect"] and "pause" not in ingress.events
         assert manager.phase == "ready"
         assert manager.records.pending() is None and stop.read_intent(directory) is None
@@ -1739,6 +1739,88 @@ def test_a_handoff_wins_the_stop_while_background_work_claims_without_a_break(tm
         assert runtime.events.count("stop") == 1
         assert waited < manager.stop_drain_timeout
         assert not (directory / stop.STOP_WANTED_NAME).exists()
+
+    asyncio.run(scenario())
+
+
+class _BusyThenQuietIngress(_Ingress):
+    """One old request until `quiet_at`, then none; `on_wait` runs on each check while it is old."""
+
+    def __init__(self, quiet_at, on_wait=lambda: None):
+        super().__init__()
+        self.quiet_at, self.on_wait = quiet_at, on_wait
+
+    def oldest_age(self):
+        if time.monotonic() < self.quiet_at:
+            self.on_wait()
+            return 3600.0
+        return None
+
+
+def _serving_stop_supervisor(tmp_path, stop):
+    manager, ingress, runtime, target = _supervisor(tmp_path)
+    directory = manager.records.directory
+    worker = stop.register_worker(directory / stop.WORKER_SOCKET_NAME, repair_key="")
+    runtime.pid = worker.pid
+    target["stop_reservation_protocol"] = stop.PROTOCOL
+    manager.records.accept(target)
+    return manager, runtime, target, worker
+
+
+def test_a_long_ingress_wait_leaves_background_work_its_whole_budget(tmp_path):
+    """Fails when time spent waiting for quiet ingress counts against the background-work budget: the stop then
+    gives a running unit one poll, refuses, and blames background work for a wait that ingress caused."""
+    stop = _manager().managed_stop
+
+    async def scenario():
+        manager, runtime, target, worker = _serving_stop_supervisor(tmp_path, stop)
+        manager.stop_drain_timeout = 1.0
+        started = time.monotonic()
+        manager.ingress = _BusyThenQuietIngress(started + 1.5)
+        unit = stop.try_lock(manager.records.directory, worker.lock, exclusive=False)
+        assert unit is not None
+        # The unit ends after ingress goes quiet, well inside its own budget.
+        threading.Timer(1.8, os.close, [unit]).start()
+        result = await manager.upgrade(target)
+
+        assert result["ok"], result
+        assert runtime.events.count("stop") == 1
+
+    asyncio.run(scenario())
+
+
+def test_background_work_claims_while_the_handoff_waits_for_quiet_ingress(tmp_path):
+    """Fails when the stop holds background work out for the whole wait for quiet ingress, which can last the
+    patience window, rather than only from the pause to the stop."""
+    stop = _manager().managed_stop
+    claims = {"waiting": [], "paused": []}
+
+    async def scenario():
+        manager, runtime, target, worker = _serving_stop_supervisor(tmp_path, stop)
+        reservation = stop.WorkerReservation(
+            manager.records.directory, worker, stop.boot_identity(), stop.control_group(worker.pid),
+        )
+
+        def claim(phase):
+            permit = reservation.claim()
+            claims[phase].append(permit is not None)
+            if permit is not None:
+                permit.close()
+
+        ingress = _BusyThenQuietIngress(time.monotonic() + 0.3, on_wait=lambda: claim("waiting"))
+        pause = ingress.pause
+
+        def pause_and_claim():
+            pause()
+            claim("paused")
+
+        ingress.pause = pause_and_claim
+        manager.ingress = ingress
+        result = await manager.upgrade(target)
+
+        assert result["ok"], result
+        assert claims["waiting"] and all(claims["waiting"]), "background work runs while ingress is busy"
+        assert claims["paused"] == [False], "the stop holds background work out from the pause"
 
     asyncio.run(scenario())
 

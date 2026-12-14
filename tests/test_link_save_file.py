@@ -665,7 +665,7 @@ def test_comments_over_the_largest_file_the_service_keeps_are_not_kept_and_the_m
 
 
 class _RefusesMediaTicket(_Calls):
-    """A service that answers the media's ticket request with a refusal body, as a full quota or a busy store does."""
+    """A service that answers the media's ticket request with a refusal body, as a busy store does."""
 
     def __init__(self, client, error) -> None:
         super().__init__(client)
@@ -682,8 +682,8 @@ class _RefusesMediaTicket(_Calls):
     ("error", "said"),
     [
         (
-            {"code": "HELD_UPLOAD_QUOTA", "message": "Another upload is still held. Nothing was saved.", "retry": {"after_s": 30}},
-            "Another upload is still held; run the command again in 30 seconds",
+            {"code": "MEDIA_STORE_BUSY", "message": "The media store is busy. Nothing was saved.", "retry": {"after_s": 30}},
+            "The media store is busy; run the command again in 30 seconds",
         ),
         ({"code": "REFUSED"}, "it gave no reason"),
     ],
@@ -703,6 +703,17 @@ def test_a_refused_media_upload_names_the_services_reason_and_the_next_run_saves
     client.error = None
     code, out, err = _save(service, capsys, LINK, *device, client=client)
     assert code == 0 and out.startswith("Saved:"), err
+
+
+def test_a_save_the_service_refuses_names_the_services_reason(service, capsys, tmp_path):
+    # Failure caught: a refused save reported as unconfirmed with "run the command again", which can never succeed.
+    vault = service[0]
+    index(vault)
+
+    code, out, err = _save(service, capsys, LINK, *_device(tmp_path, info=_info()), "--kind", "con")
+
+    assert code != 0 and "source_kind 'con' is not usable" in out + err, out + err
+    assert "did not confirm" not in out + err and "Saved:" not in out
 
 
 def test_the_comments_are_read_back_from_the_discussion_file_with_the_record_path_the_guidance_names(

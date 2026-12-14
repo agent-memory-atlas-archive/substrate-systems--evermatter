@@ -2,7 +2,7 @@
 
 ### Requirement: An unrestricted full release of an ordinary path writes no receipt row under an empty policy
 
-In a vault whose collection store routes at least one path, under an empty policy, a receipt-ordinary path that a request releases in full to an unrestricted caller SHALL NOT append a receipt row or have its bytes read for one. A receipt-ordinary path is not RAW-marked, not in a payload tree, not in a collection layer and not read under a bound writer. Every other row SHALL record as before.
+In a vault whose collection store routes at least one path, under an empty policy, a receipt-ordinary path that a request releases in full to an unrestricted principal SHALL NOT append a receipt row or have its bytes read for one. The principal is the one the decision is made for. A receipt-ordinary path is not RAW-marked, not in a payload tree, not in a collection layer and not read under a bound writer. Every other row SHALL record as before.
 
 #### Scenario: A cold and a warm request write no row for an ordinary path
 
@@ -25,10 +25,25 @@ In a vault whose collection store routes at least one path, under an empty polic
 - **WHEN** a request under a bound writer, in a vault whose collection store routes at least one path, decides an ordinary path under an empty policy
 - **THEN** its outcome is recorded as before
 
-#### Scenario: A restricted caller keeps every row
+#### Scenario: A restricted principal keeps every row
 
-- **WHEN** a caller under a connector ceiling, in a vault whose collection store routes at least one path, receives an ordinary path in full under an empty policy
+- **WHEN** a principal under a connector ceiling, in a vault whose collection store routes at least one path, receives an ordinary path in full under an empty policy
 - **THEN** its full-release outcome row is recorded as before
+
+#### Scenario: A provider decided for inside an owner's request keeps its rows
+
+- **WHEN** an owner's request, in a vault whose collection store routes at least one path, under an empty policy, decides an ordinary path for a context provider's audience and releases it in full
+- **THEN** the provider's full-release outcome row is recorded, and the request's boundary receipt is appended with it
+
+#### Scenario: A decision with no bound principal keeps its row
+
+- **WHEN** a decision for an ordinary path has no bound principal, in a vault whose collection store routes at least one path, under an empty policy
+- **THEN** the principal is restricted and its full-release outcome row is recorded as before
+
+#### Scenario: A failed restriction check keeps the row
+
+- **WHEN** the check of whether the decided principal is restricted cannot complete
+- **THEN** the outcome row is recorded as before and the request is not refused for the failed check
 
 #### Scenario: A withheld row still records
 
@@ -52,10 +67,11 @@ In a vault whose collection store routes at least one path, under an empty polic
 
 #### Scenario: A vault whose store routes no path keeps its existing skip
 
-- **WHEN** a decided path is released under an empty policy in a vault whose collection store routes no path
-- **THEN** the existing whole-vault skip applies unchanged: it already drops the row, withheld rows included, and this requirement adds nothing
+- **WHEN** a path is decided under an empty policy in a vault whose collection store routes no path
+- **THEN** the existing whole-vault skip applies unchanged: it drops the row of a decided path, withheld rows included, and this requirement adds nothing
+- **AND** the skip keeps the row of a RAW-marked path, and under a bound writer it keeps the rows of a restricted caller
 
-#### Scenario: A caller is unrestricted when nothing can be withheld from it
+#### Scenario: A principal is unrestricted when nothing can be withheld from it
 
-- **WHEN** `caller_restricted` reports that nothing, RAW included, can be withheld from the caller
-- **THEN** the caller is unrestricted, and any other caller is restricted
+- **WHEN** `caller_restricted` reports, for the principal being decided for, that nothing, RAW included, can be withheld from it
+- **THEN** the principal is unrestricted, and any other principal is restricted

@@ -7,8 +7,9 @@ Terms, each with one meaning:
 - **Empty policy:** the policy object with no rules and no scopes. Its fingerprint is `missing` and it is never blocked (`policy.empty`).
 - **Receipt-ordinary path:** a path that the per-path predicate `_receipt_ordinary_path` accepts (D1). It is not RAW-marked, not in a payload tree, not in a collection layer (`ownership.relevant`), and not read under a bound writer. Its file type does not matter.
 - **Full release:** an outcome of `released` whose decision is at `DISCLOSURE_MAX`.
-- **Unrestricted caller:** a caller for whom `caller_restricted` (`governance/egress.py`) is false: nothing, RAW included, can be withheld from it. The principal, its RAW authority and the connector ceiling decide it. It loads no policy and reads no collection ownership.
-- **Whole-vault skip:** the test in `_outcome_for_decision` today: `decision is not None and _file_policy_empty(vault_root, policy) and not raw_protection.marked(rel_path)`. It drops withheld rows too, and it applies to every caller. This change leaves it as it is. It is the existing exception in the scenarios: a vault whose collection store routes no path already writes no row for a decided path under an empty policy.
+- **Decided principal:** the principal that a recorder decides a page for. Every recorder passes it as `who` (or `principal`) to `_decide_path`, and `_outcome_for_decision` receives its `audience_id` today. It is not always the request's caller. Inside an owner's request, `context_fit.py` builds a non-owner `RequestPrincipal(config.provider_audience, surface="provider")`. Then `CallerView.current(root, principal=provider, ...)` (`context_task.py`) and `project_source(..., provider=provider)` (`context_fit.py`) decide for it, and its rows go through `restricted_release_filter` and `release_walk_filter`.
+- **Unrestricted principal:** a decided principal for which `caller_restricted(vault_root, principal=who)` (`governance/egress.py`) is false: nothing, RAW included, can be withheld from it. The principal, its RAW authority and the connector ceiling decide it. It loads no policy and reads no collection ownership. A decision with no bound principal (`None`) is restricted.
+- **Whole-vault skip:** the test in `_outcome_for_decision` today: `decision is not None and _file_policy_empty(vault_root, policy) and not raw_protection.marked(rel_path)`. It drops withheld rows too. This change leaves it as it is. What it drops today, precisely: under an empty policy, in a vault whose collection store routes no path, every decided path except these. A RAW-marked path keeps its row, because the test excludes it. Under a bound writer, `_file_policy_empty` is false for a caller that RAW or a connector ceiling restricts, so that caller keeps its rows. That caller is the request's own (`effective_principal()`), because `_outcome_for_decision` passes no principal to it. A decision of `None` keeps its row. A vault whose store routes a path is outside it.
 
 `_file_policy_empty` is true only when the policy is empty and the collection store routes no path (and, under a bound writer, the caller is unrestricted). Once the store routes any path it is false for the whole vault. Every recorder that passes no hash then falls through to `_held_fast_evidence` and `_receipt_bytes`, which read and hash the page, or the whole binary. The class route does not read bytes, but it still builds and appends a row for each path.
 
@@ -16,10 +17,10 @@ Terms, each with one meaning:
 
 **Goals:**
 
-- Under an empty policy, in a vault whose collection store routes at least one path, a full release of a receipt-ordinary path to an unrestricted caller writes no row and reads no bytes for one, for every recorder that calls `_outcome_for_decision`.
+- Under an empty policy, in a vault whose collection store routes at least one path, a full release of a receipt-ordinary path to an unrestricted decided principal writes no row and reads no bytes for one, for every recorder that calls `_outcome_for_decision`.
 - The result is the same on a cold request and on a warm request.
 - The admitted set and every served unit's verdict stay as they are.
-- A collection-layer, RAW-marked, payload-tree or bound-writer path, a withheld row, an unavailable read and every row for a restricted caller record exactly as today.
+- A collection-layer, RAW-marked, payload-tree or bound-writer path, a withheld row, an unavailable read and every row for a restricted principal record exactly as today.
 
 **Non-Goals:**
 
@@ -37,22 +38,38 @@ Add `_receipt_ordinary_path(vault_root, rel_path)` in `governance/egress.py`. It
 
 The skip condition in `_outcome_for_decision` becomes true when either test below holds. The function tests them in this order:
 
-1. A full release of an ordinary path to an unrestricted caller: `outcome == "released"`, `decision is not None`, `decision.level == DISCLOSURE_MAX`, `policy.empty`, `_receipt_ordinary_path(vault_root, rel_path)` and `not caller_restricted(vault_root)`, in that order, cheapest first.
+1. A full release of an ordinary path to an unrestricted decided principal: `outcome == "released"`, `decision is not None`, `decision.level == DISCLOSURE_MAX`, `policy.empty`, `_receipt_ordinary_path(vault_root, rel_path)` and the decided principal is unrestricted (D1a), in that order, cheapest first.
 2. Today's whole-vault skip, unchanged, including its RAW clause. The function evaluates it only when test 1 is false.
 
-The caller test goes last, not directly after the outcome, `None` and level tests, because it is not a constant-time test. `caller_restricted` reads the request's principal, the connector ceiling from a request-memoized snapshot, and the caller's RAW authority. The RAW check opens an authorization-session read connection only for a caller bound to such a session. It loads no policy and reads no ownership. That cost is a memoized lookup and a short check, not a page read and hash. Placed last, it runs only for a path that would otherwise skip. A restricted caller fails it and keeps the row, as for a connector ceiling. The existing `_file_policy_empty` clause for a bound writer asks the same question for the caller being decided.
+The principal test goes last, not directly after the outcome, `None` and level tests, because it is not a constant-time test. `caller_restricted` reads the connector ceiling from a request-memoized snapshot and the principal's RAW authority. `has_unrestricted_access` then calls `_authority`, which opens an authorization-session read connection and reads custody and session rows (SQLite) for a principal bound to such a session. It loads no policy and reads no ownership. Placed last, the test runs only for a path that would otherwise skip, and D1a runs it once per principal. A restricted principal fails it and keeps the row, as for a connector ceiling.
 
 The order also matters for the whole-vault skip. It calls `_file_policy_empty`, which calls `ownership.routes_no_path`. Outside an enclosing ownership read scope, that call opens a new scope and resolves ownership again on every call. Test 1 reads the path and the process state alone, so an ordinary full release returns before that resolution, on every route, Route 3 included.
 
-The function returns before `_claim_path_outcome` when either test holds. A shared helper, `_receipt_row_skipped(vault_root, rel_path, *, decision, policy, outcome)`, holds both tests so that `_outcome_for_decision` and Route 3 below ask one thing.
+The function returns before `_claim_path_outcome` when either test holds. A shared helper, `_receipt_row_skipped(vault_root, rel_path, *, decision, policy, outcome, principal)`, holds both tests so that `_outcome_for_decision` and Route 3 below ask one thing.
 
-Only a full release to an unrestricted caller skips. A restricted caller keeps every row, because a ceiling or RAW can make its full release differ from the owner's. A withheld row records a refusal by a content floor: a connector ceiling, a refused container parent, or a registry or pack-state refusal. `_decide_path` returns `Decision(DISCLOSURE_MIN)` for each, and none depends on the policy, so an empty policy does not make that row unneeded. The unavailable read (`decision is None`) also records, so a refusal and an unknown stay visible. An outcome other than `released` (`release_authorized`, for one) records as before.
+Only a full release to an unrestricted decided principal skips. A restricted principal keeps every row, because a ceiling or RAW can make its full release differ from the owner's. A withheld row records a refusal by a content floor: a connector ceiling, a refused container parent, or a registry or pack-state refusal. `_decide_path` returns `Decision(DISCLOSURE_MIN)` for each, and none depends on the policy, so an empty policy does not make that row unneeded. The unavailable read (`decision is None`) also records, so a refusal and an unknown stay visible. An outcome other than `released` (`release_authorized`, for one) records as before.
 
-There is no `admission_only` flag. Every recorder gets the rule for an unrestricted caller, because a full-release row that no rule can need is as unneeded for a guard or a packet as for an admission.
+There is no `admission_only` flag. Every recorder gets the rule for an unrestricted principal, because a full-release row that no rule can need is as unneeded for a guard or a packet as for an admission.
+
+### D1a. Who is decided for, and what the test costs
+
+`_outcome_for_decision` today receives `audience: str`, the decided principal's `audience_id`, and no principal. All 21 call sites pass `who.audience_id` (or `principal.audience_id`, or `self.who.audience_id`) from a `RequestPrincipal` that they already hold. This change adds one keyword parameter, `principal: RequestPrincipal | None = None`, and each of the 21 sites passes the same object whose `audience_id` it passes. `_receipt_row_skipped` takes it too. The restriction test is:
+
+`principal is not None and not caller_restricted(vault_root, principal=principal)`
+
+`caller_restricted` already takes `principal` as a keyword. With `principal=None` it falls back to `current_principal()` and then to a connector-ceiling test of `effective_principal()`, which can read an unbound caller as unrestricted. So the helper never passes `None` through: a `None` principal is restricted and keeps the row. The same warning stands in `_file_policy_empty` (`governance/egress.py`, the comment on its bound-writer clause). The helper never calls `current_principal()` either: inside an owner's request that names the owner, which is the wrong principal for a provider's row. The default `None` makes a call site that forgets the argument keep its row, so the omission costs a saving and never a row.
+
+Each recorder passes the principal it decided for. In a provider's decision inside an owner's request, that is the provider's principal. `caller_restricted(vault_root, principal=provider)` is true, since `raw_protection.is_owner` is false for a provider audience, so every row that decides for the provider records as today. The new rule drops rows only for a principal that nothing can restrict, in practice the unrestricted owner.
+
+`emit_boundary_receipt` keys on the collector and the request's caller: it appends when `collector.outcomes` is not empty or `caller_restricted(collector.vault_root)` holds, with no principal passed. It reads no decided principal. For the provider path its behaviour is unchanged: the provider's full-release rows are kept, so `collector.outcomes` holds them and the boundary receipt for the provider's rows is still emitted. The owner's own skipped rows add none.
+
+**Cost.** The restriction answer is computed once per collector per principal. The memo lives on `DisclosureCollector` (`governance/egress.py`), the one object that spans a disclosure boundary: a new field `restricted_by_principal: dict[RequestPrincipal, bool]`. `RequestPrincipal` is a frozen dataclass, so it keys the dict whole. Two principals with one audience but a different session, purpose or read view do not share an answer. A boundary's collector ends with the boundary, so nothing outlives the request. A RAW authority that lapses inside one boundary is read as it stood at the first ask. The content decisions of that request were made as of their own checks, so this adds no new reach.
+
+**Failure.** Receipt recording never raises. The restriction test runs inside `try`, and any exception, including `request_budget.ReadBudgetExhausted` (a `BaseException`, which `except Exception` does not catch) and the `OSError` and `sqlite3.Error` of the session read, means "not skipped": the row records as today. The module already does this where a receipt side read must not refuse a commit (`except (Exception, request_budget.ReadBudgetExhausted)`, `governance/egress.py`). A failed answer is not memoized, so the next path asks again. A budget that is truly spent stops the request at its next checkpoint, as before.
 
 ### D2. The recorders that reach it
 
-Each recorder below calls `_outcome_for_decision` and gets the rule from D1 with no edit of its own. Two groups differ by whether the call passes a content hash. `release_level_for` and `_annotate_page` get no saving from this change (see the end of this decision).
+Each recorder below calls `_outcome_for_decision` and gets the rule from D1. Its only edit is to pass the decided principal that it already holds (D1a). Two groups differ by whether the call passes a content hash. `release_level_for` and `_annotate_page` get no saving from this change (see the end of this decision).
 
 No hash. The call falls through to `_held_fast_evidence` and `_receipt_bytes` today:
 
@@ -71,7 +88,7 @@ A hash. The call reads no bytes in `_outcome_for_decision`, and it still appends
 - `annotate_projected_hits` passes the hit's snapshot hash for a released and for a withheld outcome.
 - `_stored_admission_many(record_outcomes=True)`, called Route 3 below.
 
-Route 3 is the one call that also does work before the call. `_stored_admission_many(record_outcomes=True)` reads `page_admission.evidence` and resolves the L4 bridge before it calls `_outcome_for_decision`. Its early condition `record_outcomes and not tombstoned and decision is not None and recording` gains `not _receipt_row_skipped(root, path, decision=decision, policy=policy, outcome=...)`, with `outcome` as `"released" if allowed else "withheld"`, as the call passes it. That saves the evidence lookup and the bridge resolution for a row that D1 would drop anyway. The early check uses the decision before bridge resolution. The resolution changes a decision only at level L4, so a full-release decision is the same before and after. The early check is a saving only: without it the call still returns at D1 with the same result.
+Route 3 is the one call that also does work before the call. `_stored_admission_many(record_outcomes=True)` reads `page_admission.evidence` and resolves the L4 bridge before it calls `_outcome_for_decision`. Its early condition `record_outcomes and not tombstoned and decision is not None and recording` gains `not _receipt_row_skipped(root, path, decision=decision, policy=policy, outcome=..., principal=who)`, with `outcome` as `"released" if allowed else "withheld"`, as the call passes it. That saves the evidence lookup and the bridge resolution for a row that D1 would drop anyway. The early check uses the decision before bridge resolution. The resolution changes a decision only at level L4, so a full-release decision is the same before and after. The early check is a saving only: without it the call still returns at D1 with the same result.
 
 `release_level_for` and `_annotate_page` already skip per path, and this change saves no row in either. Under an empty policy each returns before it records when `_file_policy_empty(vault_root, policy, rel_path=rel_path)` is true: `release_level_for` returns `DISCLOSURE_MAX`, and `_annotate_page` returns the page as written. That holds for every path outside a collection layer. A collection-layer path still records in both, and the new predicate refuses it too, so the two functions behave as today. The new predicate must not replace their test. It also adds no per-path call to them. Their test is `policy.empty and ownership.owned(vault_root, rel_path) is None`. The new predicate uses `ownership.relevant` instead:
 
@@ -83,7 +100,7 @@ So `relevant` covers every layer path that `owned` can be `None` for: a layer fi
 ### D3. What stays as it is
 
 - **A withheld row.** It records as today, whatever the path, because the skip is for a full release only.
-- **A restricted caller.** Every row records as today, full releases included.
+- **A restricted principal.** Every row records as today, full releases included. A provider that an owner's request decides for is one.
 - **A decision of `None`.** The unavailable read is not skipped. It keeps its visible withheld row.
 - **Collection-layer, RAW-marked and payload-tree paths, and a path under a bound writer.** `_receipt_ordinary_path` refuses each, so each records exactly as today.
 - **Every decision.** The rule changes no verdict, only whether a full-release row is written and whether bytes are read for it.
@@ -91,12 +108,12 @@ So `relevant` covers every layer path that `owned` can be `None` for: a layer fi
 
 ### D4. The dedup interaction
 
-`_claim_path_outcome` dedups on (path, outcome, level). Its claim comes after the skip, so a skipped path never claims or records the key. With the skip in `_outcome_for_decision`, which every route calls, no route claims or records the key for an ordinary path. No later route finds a claimed key and re-reads it for a different reason, and none finds an unclaimed key and records a row that an earlier route skipped. A path that is not ordinary claims and records as today, once per key.
+`_claim_path_outcome` dedups on (path, outcome, level). Its claim comes after the skip, so a skipped path never claims or records the key. With the skip in `_outcome_for_decision`, which every route calls, no route claims or records the key for an ordinary path. No later route finds a claimed key and re-reads it for a different reason, and none finds an unclaimed key and records a row that an earlier route skipped. A path that is not ordinary claims and records as today, once per key. The key holds no audience, so a skipped owner row no longer hides a provider's identical row (see Risks).
 
 ### Rejected alternatives
 
 - **An `admission_only` flag so that only the admission recorders skip.** It leaves every guard, packet and artifact-gate row in place, and those rows are what a store-mode owner pays for next. It also splits one rule into two.
-- **Skip for every caller.** A restricted caller's full-release rows are the only record of what a ceiling or RAW let it read. Dropping them removes evidence that the caller's restriction needs.
+- **Skip for every principal.** A restricted principal's full-release rows say what a ceiling, RAW or a provider boundary let it read. Dropping them would remove that record. Some decisions already leave no such row (see the debt below), so this reason covers only the rows that this change would newly drop.
 - **Skip every outcome, as the whole-vault skip does.** It drops withheld rows, which hides a content-floor refusal.
 - **Use `_page_local_path` as the predicate.** It refuses non-Markdown files, so every ordinary binary would keep being read in full.
 - **Keep the rows and take the hashes from stored evidence, with no byte read.** It keeps rows that the spec says ungoverned recall must not produce.
@@ -108,33 +125,62 @@ The class route publishes from stored `simple` facts, derived at commit time. Mo
 
 The whole-vault skip drops withheld rows as well as full releases, in a vault whose store routes no path. The change keeps that test as it is. It does not change which rows that test drops.
 
+Existing debt, low: under an empty policy, `release_level_for` and `_annotate_page` already return before they record for any path outside a collection layer, restricted callers included. Their test is `policy.empty and ownership.owned(...) is None`, which no principal check guards. `_decide_path` returns a full decision on the same test with no row of its own, and the recorders that call it do write rows. So a restricted principal's full-release row is not the only record of what it read: the rows that those two functions skip are already absent. This change does not widen or narrow that. A later change could decide whether those two skips should honour the principal as D1a does.
+
+Existing debt, low: the whole-vault skip calls `_file_policy_empty(vault_root, policy)` with no principal. Under a bound writer it therefore asks about the request's caller, not the decided principal, which differs for a provider. `_file_policy_empty` already takes a `principal`, so the fix is to pass the one D1a adds.
+
 ## Risks / Trade-offs
 
-- **Receipt delta.** A reader that counted full-release rows for an unrestricted caller under an empty policy and a collection store sees fewer. This follows the existing requirement. Withheld rows stay, which a vault whose store routes no path does not write.
-- **No receipt for an ordinary full release.** `emit_boundary_receipt` appends a disclosure receipt only when the boundary recorded an outcome or the caller is restricted. For an unrestricted caller whose request recorded only skipped rows, the boundary now appends none. In a vault whose store routes a path, a receipt-store failure therefore no longer refuses those reads. A vault with no collection store has this property today. A request that also records a row, such as a collection-layer page, still appends and still fails closed. A restricted caller's boundary still appends.
+- **Receipt delta.** A reader that counted full-release rows for an unrestricted principal under an empty policy and a collection store sees fewer. This follows the existing requirement. Withheld rows stay, which a vault whose store routes no path does not write.
+- **No receipt for an ordinary full release.** `emit_boundary_receipt` appends a disclosure receipt only when the boundary recorded an outcome or the request's caller is restricted. For an unrestricted caller whose request recorded only skipped rows, the boundary now appends none. In a vault whose store routes a path, a receipt-store failure therefore no longer refuses those reads. A vault with no collection store has this property today. A request that also records a row, such as a collection-layer page or a provider's full-release row, still appends and still fails closed. A restricted caller's boundary still appends.
+- **A decided principal's row can surface that dedup hid.** `_claim_path_outcome` keys on path, outcome and level, not on audience. Today the owner's row for a path claims the key, so a provider's identical row for the same path in the same request is dropped. With the owner's row skipped, the provider's row now claims the key and records. The provider's record becomes more complete, never less. The owner's own request outcome is unchanged.
 - **A path that becomes collection-owned with no byte change.** `ownership.relevant` reads the path alone, so the next request records it again with no cache to retire.
-- **Scale and performance.** The change removes a per-candidate append and a per-candidate read for a full release, including the full read of each ordinary binary. `_receipt_ordinary_path` does a few string and state checks for each path. The caller test adds a memoized connector lookup per skipped path, and an authorization-session read only for a caller bound to one. It adds no query per path, no unbounded structure and no cache.
+- **Scale and performance.** The change removes a per-candidate append and a per-candidate read for a full release, including the full read of each ordinary binary. `_receipt_ordinary_path` does a few string and state checks for each path. The principal test runs once per principal per collector (D1a), so the authorization-session read happens once for each principal bound to such a session and is not repeated per path. The memo holds one boolean per principal and ends with the boundary. It adds no query per path and no cross-request cache.
 
 ## Proof
 
-The new module `tests/test_empty_policy_admission_receipts.py` runs on a temporary store-mode vault with an enrolled collection store and an empty `_Governance`.
+The new module `tests/test_empty_policy_admission_receipts.py` runs on a temporary store-mode vault with an enrolled collection store and an empty `_Governance`. It holds these ordinary paths: Markdown pages and binaries. It adds a collection-layer page, a RAW-marked page and a payload-tree page.
 
-The baseline is the old behaviour. The test patches `_receipt_row_skipped` to always return False. The test does not patch `_receipt_ordinary_path`, because `_page_local_path` also calls it, and patching it would disable verdict publication and change the verdicts that case 1 compares. The test vault has an enrolled store that routes paths, so the whole-vault skip is false there, and the patched helper gives the old behaviour exactly. Each request runs once with the rule and once with the patch, and the test compares the two.
+The baseline is the old behaviour. The test patches `_receipt_row_skipped` to always return False. The test does not patch `_receipt_ordinary_path`, because `_page_local_path` also calls it, and patching it would disable verdict publication and change the verdicts that case 1 compares. The test vault has an enrolled store that routes paths, so the whole-vault skip is false there, and the patched helper gives the old behaviour exactly. Each request runs once with the rule and once with the patch, and the test compares the two. It clears every cache between the two runs.
 
-`content_permits` calls `_held_fast_evidence` for every candidate whether or not a receipt follows, so the test cannot assert that the function is never called, and it does not check a calling frame. One counter counts the bytes read per ordinary path over the whole request. The baseline run and the new run use the same counter in the same way. The test asserts that the baseline's count exceeds the new run's for every ordinary path, and that the excess is the receipt's read.
+**The byte counter.** It wraps the two reads that `_receipt_bytes` makes: `vault_store.read.owned_bytes` (the stored page) and `Path.read_bytes` (the file fallback). It records the vault-relative path and the length of each read. It counts every read of the request, not only the receipt's, so the assertion is a difference: for a cold request the baseline's count for an ordinary path exceeds the new run's by that path's size, which is the one read that `_receipt_bytes` makes for the receipt. `content_permits` calls `_held_fast_evidence` for every candidate whether or not a receipt follows, so the test does not assert that it is never called and does not check a calling frame. A held-report request is out of scope: its `_held_fast_evidence` answers from held evidence and `_receipt_bytes` is not reached.
+
+**Which assertion applies.** A recorder that passes no hash reaches `_receipt_bytes` today, so for it the test asserts that no row is recorded and that the cold byte count drops by the path's size. A recorder that passes a hash reads no bytes in `_outcome_for_decision`, so for it the test asserts only that the row is absent.
+
+**The request and recorder behind each asserted path.** Each line is one cold request run for the owner, with an ordinary Markdown page and an ordinary binary among its candidates.
+
+No hash (row absent, bytes drop by the size):
+
+- `annotate_hits`: `op_find`, whose release gate runs `annotate_hits` (`commands.py`).
+- `guard_graph_context`: `op_graph_context`.
+- `guard_referents`: `resolve_for_find` (`referent_runtime.py`).
+- `_PacketRelease.decide`: a working-set request that reaches `_packet_release`, with its recording set to `all`.
+- `filter_withheld_entries`: `list_directory`, whose entries name an ordinary page and a binary.
+- `_ArtifactReferenceGate._permits`: `redact_withheld_references` over prose that names an ordinary binary.
+- `release_walk_filter`, `_verdict`: a walking leaf such as the `viewer_map` walk, which asks the filter path by path.
+- `annotate_dataset`: `op_query_data` over rows that name ordinary paths.
+- `_release_level_for_path_only_snapshot`: `release_level_for_path_only` with a `receipt_decision`, as `get_page` calls it.
+
+A hash (row absent only):
+
+- `annotate_projected_hits`: the projected route of `op_find`.
+- `_stored_admission_many(record_outcomes=True)` (Route 3): a walk whose filter is asked for a set through `Admission.decide_many`, such as the `relation_census` view.
 
 Cases:
 
-1. The admitted set and every served unit's verdict for an unrestricted caller are equal with and without the rule. The test clears every cache between the two runs.
-2. A cold request, with every cache cleared, writes no row for an ordinary Markdown path or an ordinary binary. The baseline reads their bytes for receipts, and the new run does not. A warm repeat writes no row either. A served ordinary page is among the paths checked.
+1. The admitted set and every served unit's verdict for an unrestricted principal are equal with and without the rule.
+2. A cold request writes no row for an ordinary Markdown path or an ordinary binary on any request above, with the byte assertion that applies to its recorder. A warm repeat writes no row either. A served ordinary page is among the paths checked.
 3. A collection-layer page, a RAW-marked page and a payload-tree page record their rows as today, in a vault whose store routes a path.
 4. A request under a bound writer still records.
 5. A decision of `None` still records its withheld row. A tombstoned ordinary path produces it: `_decide_path` returns `None` for a tombstoned path before any policy test, and `_PacketRelease.decide` then records the withheld row.
-6. A withheld row for an ordinary path still records under an empty policy, from a connector ceiling. A restricted caller keeps its full-release rows.
+6. A withheld row for an ordinary path still records under an empty policy, from a connector ceiling. A principal under a connector ceiling keeps its full-release rows.
 7. Adding the first policy file makes ordinary paths record rows again at the next request.
 8. A request whose only outcomes were skipped rows appends no receipt for an unrestricted caller, so a failing receipt store does not refuse it.
+9. A provider that an owner's request decides for. The owner's context request is built as `context_fit.py` builds it, with a provider audience, so that `restricted_release_filter` and `project_source(..., provider=provider)` decide for `RequestPrincipal(provider_audience, surface="provider")`. The test asserts that every row the baseline records for the provider's audience on an ordinary path is present with the rule, that the owner's own rows for those paths are absent, and that the boundary receipt is still appended and carries the provider's rows. It may find provider rows that the baseline lost to dedup (see Risks), so it checks containment of the baseline's rows, not equality.
+10. A restriction answer that fails keeps the row. The test makes `caller_restricted` raise `OSError` and then `request_budget.ReadBudgetExhausted`, and asserts that the row is recorded and nothing escapes `_outcome_for_decision`. A principal that is `None` also keeps its row.
+11. The restriction answer is asked once per principal for a request that decides many ordinary paths. The test counts the calls of `caller_restricted` and asserts one per principal.
 
-The high-level check is cases 1 and 2 together: equal verdicts, no rows and no receipt byte reads. No model judgement is involved, so no real-model run applies.
+The high-level check is cases 1, 2 and 9 together: equal verdicts, no rows and no receipt byte reads for the owner, every row for the provider kept. No model judgement is involved, so no real-model run applies.
 
 ## Rollback
 

@@ -173,18 +173,29 @@ async def _clean_up(authority, record, deadline: float) -> dict | None:
     Returns None when all of it happened, else the problem for `diagnostics.local_session`.
     """
     revoked = deleted = False
+    skipped = 0
 
     async def clean_up() -> None:
-        nonlocal revoked, deleted
+        nonlocal revoked, deleted, skipped
         revoked = await authority.tombstone(record.session_id, reason=_REVOKE_REASON)
         deleted = revoked and await authority.delete_expiring(record.session_id, client_id=CLIENT_ID)
-        await authority.sweep_expiring(CLIENT_ID, limit=SWEEP_LIMIT)
+        _, skipped = await authority.sweep_expiring(CLIENT_ID, limit=SWEEP_LIMIT)
 
     failure = None
     try:
         await asyncio.wait_for(clean_up(), timeout=max(0.0, deadline - time.monotonic()))
     except Exception as error:  # noqa: BLE001 - the census stands whatever the cleanup meets; diagnostics say so
         failure = type(error).__name__
+    problem = _problem(record, revoked=revoked, deleted=deleted, failure=failure)
+    if skipped:
+        problem = problem or {"code": "LOCAL_SESSION_LEDGER_UNREADABLE", "message": "the command's own session "
+                              "was removed, but entries for earlier runs' sessions cannot be read; they stay "
+                              "in the session store"}
+        problem["skipped_ledger_entries"] = skipped
+    return problem
+
+
+def _problem(record, *, revoked: bool, deleted: bool, failure: str | None) -> dict | None:
     if deleted:
         if failure is None:
             return None

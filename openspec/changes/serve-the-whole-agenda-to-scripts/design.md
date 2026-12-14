@@ -128,7 +128,7 @@ Decisions:
   - The family's expiry is a new optional field. Every other family keeps its stored shape and stays without an
     expiry. An expired family is inactive, so validation, refresh and issuance refuse it.
 - Before it writes either record, `issue_expiring` adds an entry to an expiring-session ledger, a collection of
-  its own keyed by expiry and session id. Whatever a mint cut short or a killed run leaves is therefore findable
+  its own keyed by a tag of the client, the expiry and the session id. Whatever a mint cut short or a killed run leaves is therefore findable
   without listing the sessions collection.
 - The command sends the session's token with its one request. Then, whatever the request's outcome, it cleans up:
   1. It revokes the session (`tombstone`, which ends the family too).
@@ -139,8 +139,9 @@ Decisions:
   deletes one: the session must be an `agenda-read` access session and the family an `agenda-read` family, each
   revoked or expired. A record of another client is left alone. The ledger entry goes last, so a removal cut
   short is finished by a later sweep.
-- The sweep lists only the ledger, which holds the sessions not yet removed, and reads at most three ended
-  entries, oldest first. Its cost stays constant: each call adds one entry and removes its own, plus up to
+- The sweep lists only the ledger, which holds the sessions not yet removed. It picks `agenda-read`'s ended
+  entries by their keys, so another client's entries cannot use up its limit, and reads at most three readable
+  ones, oldest first. It skips an unreadable entry, so one bad entry cannot stop every later sweep. Its cost stays constant: each call adds one entry and removes its own, plus up to
   three left by earlier runs, so the ledger shrinks after any run of kills.
   - The session store had no cleanup of ended sessions to reuse, and its storage had no delete. The local file
     backend gains one that also removes the record's lock file; the remote store already has one.
@@ -148,7 +149,9 @@ Decisions:
 - A cleanup that fails leaves the outcome as it is and adds `diagnostics.local_session`:
   `LOCAL_SESSION_NOT_REVOKED` with the session id, its expiry and the command that ends it now;
   `LOCAL_SESSION_NOT_REMOVED` when the session was revoked but its record stays; or
-  `LOCAL_SESSION_SWEEP_FAILED` when only the sweep failed. A later call removes what stays.
+  `LOCAL_SESSION_SWEEP_FAILED` when only the sweep failed. A later call removes what stays. When the sweep
+  skipped unreadable ledger entries, the diagnostics carry `skipped_ledger_entries` with their count, under
+  `LOCAL_SESSION_LEDGER_UNREADABLE` when nothing else failed.
 - The token stays in the process. It is never written to disk or printed. A run killed mid-call leaves a session
   that expires within about half a minute, and a later call removes it.
 - The command reads the session settings as the service does: each setting from its environment, else from the

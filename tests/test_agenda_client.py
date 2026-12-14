@@ -360,30 +360,46 @@ def test_an_unexpected_read_error_answers_one_envelope_after_the_cleanup(own_ses
     assert _sessions() == []
 
 
-def test_a_later_call_removes_what_a_killed_run_left(own_session, tmp_path, capsys):
-    """A run killed after its mint never cleans up; without a sweep its records stayed in the store for good."""
+def _leave_expired(client_id: str, count: int, *, age_s: float) -> None:
+    """Mint `count` sessions as a run killed `age_s` ago would have left them: never revoked, now expired."""
     from evermatter import session_settings
     from evermatter.auth_sessions import SessionIdentity
 
-    store = tmp_path / "fastmcp-home" / "oauth-sessions"
-
-    def files():
-        return sorted(str(path.relative_to(store)) for path in store.rglob("*") if path.is_file())
-
-    assert run(capsys)[0] == 0  # also loads the service settings the killed run used
-    clean = files()
     killed = _authority()
-    killed.clock = lambda: time.time() - 3600  # minted an hour ago, so it has expired by now
+    killed.clock = lambda: time.time() - age_s
     owner = SessionIdentity(github_user_id=OWNER_ID, github_login="example-owner")
-    for _ in range(2):
+    for _ in range(count):
         _, record = asyncio.run(killed.issue_expiring(
-            client_id="agenda-read", scopes=session_settings.LOCAL_SCOPES, identity=owner, ttl_seconds=60,
+            client_id=client_id, scopes=session_settings.LOCAL_SCOPES, identity=owner, ttl_seconds=60,
         ))
-    family = asyncio.run(killed._load_family(record.family_id))
-    assert (family.status, family.expires_at) == ("active", record.expires_at)  # no active record lives forever
-    assert files() != clean
+        family = asyncio.run(killed._load_family(record.family_id))
+        assert (family.status, family.expires_at) == ("active", record.expires_at)  # no active record lives forever
+
+
+def test_a_later_call_removes_what_a_killed_run_left(own_session, capsys):
+    """A run killed after its mint never cleans up; without a sweep its records stayed in the store for good."""
+    assert run(capsys)[0] == 0  # also loads the service settings the killed runs used
+    # Older and more than the sweep's limit: another client's entries must not use up the agenda's sweep.
+    _leave_expired("another-script", 4, age_s=7200)
+    _leave_expired("agenda-read", 2, age_s=3600)
     assert run(capsys)[0] == 0
-    assert files() == clean
+    assert sorted(record.client_id for record in _sessions()) == ["another-script"] * 4
+
+
+def test_an_unreadable_ledger_entry_is_skipped_and_counted(own_session, capsys):
+    """One bad ledger entry made every later sweep fail before it reached the sessions behind it."""
+    from evermatter.auth_sessions import _ExpiringEntry
+
+    assert run(capsys)[0] == 0
+    authority = _authority()
+    oldest = _ExpiringEntry.prefix("agenda-read") + f"{int(time.time()) - 7200:012d}.synthetic-unreadable-id"
+    asyncio.run(authority._storage.raw.put(oldest, {"not": "encrypted"}, collection=authority.expiring_collection))
+    _leave_expired("agenda-read", 1, age_s=3600)
+    code, printed = run(capsys)
+    problem = printed.pop("diagnostics")["local_session"]
+    assert (code, printed) == (0, CENSUS)
+    assert problem["code"] == "LOCAL_SESSION_LEDGER_UNREADABLE" and problem["skipped_ledger_entries"] == 1
+    assert _sessions() == []
 
 
 def test_a_stuck_setup_answers_by_the_deadline(own_session, monkeypatch, capsys):

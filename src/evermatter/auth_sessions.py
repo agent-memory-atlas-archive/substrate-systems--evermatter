@@ -153,6 +153,10 @@ class SessionStoreUnavailable(RuntimeError):
     """The authoritative session store or its cipher could not be used."""
 
 
+class _UnreadableRecord(SessionStoreUnavailable):
+    """One stored value cannot be decrypted: that record is bad, the store itself answered."""
+
+
 class InvalidRefreshToken(ValueError):
     """A refresh token is malformed, inactive, mismatched, or replayed."""
 
@@ -520,8 +524,8 @@ class RefreshFamilyRecord:
 class _ExpiringEntry:
     """The expiring-session ledger's entry for one `issue_expiring` session, written before its records.
 
-    Its key starts with the expiry, rounded up and zero-padded, so a sorted key list puts the ended entries first
-    and the sweep reads only those.
+    Its key starts with a tag of the client and then the expiry, rounded up and zero-padded. So the sweep picks
+    one client's entries from the key list alone, and a sorted list puts the ended ones first.
     """
 
     client_id: str
@@ -531,12 +535,17 @@ class _ExpiringEntry:
 
     @property
     def key(self) -> str:
-        return f"{math.ceil(self.expires_at):012d}.{self.session_id}"
+        return f"{self.prefix(self.client_id)}{math.ceil(self.expires_at):012d}.{self.session_id}"
+
+    @staticmethod
+    def prefix(client_id: str) -> str:
+        # A digest, not the label: a client ID may hold any character, a key must stay a plain file name.
+        return hashlib.sha256(client_id.encode()).hexdigest()[:16] + "."
 
     @staticmethod
     def expiry_of(key: str) -> int | None:
-        prefix, _, _ = key.partition(".")
-        return int(prefix) if prefix.isdigit() else None
+        expiry = key.split(".")[1] if key.count(".") >= 2 else ""
+        return int(expiry) if expiry.isdigit() else None
 
     def to_dict(self) -> dict[str, Any]:
         return {"schema_version": 1, **asdict(self)}
@@ -648,7 +657,7 @@ class _EncryptedStorage:
                 raise TypeError("decrypted record must be an object")
             return result
         except (InvalidToken, KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
-            raise SessionStoreUnavailable("session record decrypt failed") from error
+            raise _UnreadableRecord("session record decrypt failed") from error
 
     async def get(self, key: str, *, collection: str) -> dict[str, Any] | None:
         try:
@@ -1702,29 +1711,41 @@ class SessionAuthority:
             _ExpiringEntry(client_id, session_id, record.family_id, record.expires_at)
         )
 
-    async def sweep_expiring(self, client_id: str, *, limit: int) -> int:
-        """Remove up to `limit` ended `issue_expiring` sessions of `client_id`, oldest first; return how many.
+    async def sweep_expiring(self, client_id: str, *, limit: int) -> tuple[int, int]:
+        """Remove up to `limit` ended `issue_expiring` sessions of `client_id`, oldest first.
 
-        It reads the expiring-session ledger, which holds only sessions not yet removed, and at most `limit` of
-        its entries, so its cost stays constant. It removes what a killed run or a cut-short mint left behind.
+        It lists the expiring-session ledger, which holds only sessions not yet removed, picks `client_id`'s ended
+        entries by their keys and reads at most `limit` readable ones, so its cost stays constant. It removes what
+        a killed run or a cut-short mint left behind. It returns how many it removed and how many unreadable
+        entries it skipped: one bad entry must not stop every later sweep.
         """
         now = float(self.clock())
-        removed = examined = 0
-        for key in sorted(await self._storage.list_keys(collection=self.expiring_collection)):
-            expiry = _ExpiringEntry.expiry_of(key)
-            if expiry is None or expiry > now or examined >= limit:
+        prefix = _ExpiringEntry.prefix(client_id)
+        removed = attempted = skipped = 0
+        for key in sorted(key for key in await self._storage.list_keys(collection=self.expiring_collection)
+                          if key.startswith(prefix)):
+            if attempted >= limit:
                 break
-            examined += 1
-            raw = await self._storage.get(key, collection=self.expiring_collection)
-            if raw is None:
+            expiry = _ExpiringEntry.expiry_of(key)
+            if expiry is None:
+                skipped += 1
                 continue
+            if expiry > now:
+                break
             try:
-                entry = _ExpiringEntry.from_dict(raw)
-            except ValueError as error:
-                raise SessionStoreUnavailable("expiring-session ledger entry is corrupt") from error
-            if entry.client_id == client_id and entry.key == key:
-                removed += await self._remove_expiring(entry)
-        return removed
+                raw = await self._storage.get(key, collection=self.expiring_collection)
+                entry = None if raw is None else _ExpiringEntry.from_dict(raw)
+            except (_UnreadableRecord, ValueError):
+                skipped += 1
+                continue
+            if entry is None:
+                continue
+            if entry.client_id != client_id or entry.key != key:
+                skipped += 1
+                continue
+            attempted += 1
+            removed += await self._remove_expiring(entry)
+        return removed, skipped
 
     def _parse_record(self, raw: Mapping[str, Any], session_id: str) -> SessionRecord:
         try:

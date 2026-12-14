@@ -3529,43 +3529,6 @@ def test_a_held_records_query_queues_when_policy_emptiness_cannot_be_proved(
             active.result(timeout=5)
 
 
-def test_a_held_records_query_refuses_oversized_access_before_loading_it(service, monkeypatch):
-    from concurrent.futures import ThreadPoolExecutor
-
-    from evermatter import access
-
-    root, server = service.root, runtime._server(service.root)
-    caller = threading.get_ident()
-    entered, release = threading.Event(), threading.Event()
-    path = access.access_config_path(root)
-    read_bytes = Path.read_bytes
-
-    def occupy():
-        entered.set()
-        assert release.wait(5)
-
-    def read_file(target):
-        if target == path and threading.get_ident() == caller:
-            pytest.fail("the detached caller tried an unbounded access policy read")
-        return read_bytes(target)
-
-    with ThreadPoolExecutor(max_workers=1) as worker:
-        active = worker.submit(server.call, occupy, wake_maintenance=False)
-        try:
-            assert entered.wait(2)
-            path.write_bytes(b"#" * (access.PUBLICATION_POLICY_MAX_BYTES + 1))
-            with monkeypatch.context() as guarded:
-                guarded.setattr(Path, "read_bytes", read_file)
-                guarded.setattr(service.manager, "_mutation_timeout_seconds", 0.3)
-                with pytest.raises(OpError) as refused:
-                    call(root, "record_memory", action="query", collection=CID, columns=["title"])
-            assert refused.value.code == "COLLECTION_STORE_BUSY"
-            assert not active.done()
-        finally:
-            release.set()
-            active.result(timeout=5)
-
-
 def test_a_queued_records_read_times_out_while_checkout_is_still_held(service, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
 
@@ -3925,7 +3888,10 @@ def test_only_a_move_of_the_lease_holds_or_ends_a_records_release(
     "    count: {type: integer}\n", "    target_path: {type: string}\n",
 ))], indirect=True)
 @pytest.mark.parametrize("change", ["retired-lease", "large-policy-tree"])
-def test_detached_records_refuses_when_final_receipt_proof_cannot_release(service, monkeypatch, change):
+def test_detached_records_withholds_the_page_when_final_receipt_proof_cannot_release(service, monkeypatch, change):
+    """A change inside the receipt's preparation fails the final proof, so the page decided before it is never
+    released. A retired lease refuses the read. A policy that grows past the bounded check's cap is read on the
+    read's one fresh snapshot (task 4.6), whose page is the only one with a receipt."""
     from concurrent.futures import ThreadPoolExecutor
 
     from evermatter.governance import policy, receipts
@@ -3954,6 +3920,8 @@ def test_detached_records_refuses_when_final_receipt_proof_cannot_release(servic
         if threading.get_ident() != caller:
             return target
         changed.append(True)
+        if len(changed) > 1:
+            return target
         if change == "retired-lease":
             retired = True
         else:
@@ -3983,14 +3951,20 @@ def test_detached_records_refuses_when_final_receipt_proof_cannot_release(servic
         holder = workers.submit(server.call, occupy, wake_maintenance=False)
         try:
             assert entered.wait(2)
-            with pytest.raises(OpError) as refused:
-                call(root, "record_memory", action="query", collection=CID, columns=["title", "target_path"])
-            assert refused.value.code in {
-                "WRITER_FENCED", "COLLECTION_STORE_BUSY", "COLLECTION_STORE_UNAVAILABLE", "QUERY_TIMEOUT",
-                "QUERY_RELEASE_CHANGED",
-            }
-            assert changed
-            assert not appended
+            query = dict(action="query", collection=CID, columns=["title", "target_path"])
+            if change == "retired-lease":
+                with pytest.raises(OpError) as refused:
+                    call(root, "record_memory", **query)
+                assert refused.value.code in {
+                    "WRITER_FENCED", "COLLECTION_STORE_BUSY", "COLLECTION_STORE_UNAVAILABLE", "QUERY_TIMEOUT",
+                    "QUERY_RELEASE_CHANGED",
+                }
+                assert changed
+                assert not appended
+            else:
+                fresh = call(root, "record_memory", **query)
+                assert [row["title"] for row in fresh["rows"] if row.get("target_path") == page] == ["Witnessed row"]
+                assert len(changed) == 2 and len(appended) == 1, "the page decided before the change was released"
         finally:
             retired = False
             if change == "retired-lease":
@@ -4041,7 +4015,7 @@ def test_records_receipt_admission_rechecks_the_page_after_filtering(service, mo
     emit = egress.emit_boundary_receipt
     append_event = receipts.append_event
     reader_thread = None
-    appended = []
+    appended, admitted = [], []
 
     def read():
         nonlocal reader_thread
@@ -4053,9 +4027,11 @@ def test_records_receipt_admission_rechecks_the_page_after_filtering(service, mo
         assert free_store.wait(10)
 
     def pause_emission(collector, **kwargs):
-        if kwargs.get("admit") is not None and threading.get_ident() == reader_thread and not prepared.is_set():
-            prepared.set()
-            assert deliver.wait(5)
+        if kwargs.get("admit") is not None and threading.get_ident() == reader_thread:
+            admitted.append(True)
+            if not prepared.is_set():
+                prepared.set()
+                assert deliver.wait(5)
         return emit(collector, **kwargs)
 
     def record_release(*args, **kwargs):
@@ -4134,8 +4110,9 @@ def test_records_receipt_admission_rechecks_the_page_after_filtering(service, mo
         finally:
             free_store.set()
             deliver.set()
-        if change in {"withhold-off-page", "access-after-proof"}:
-            # The ordinary release path decides the changed rules on the read's one fresh snapshot (task 4.2).
+        if change in {"withhold-off-page", "access-after-proof", "access-unreadable"}:
+            # The ordinary release path decides the changed rules on the read's one fresh snapshot (task 4.2), and
+            # Access rules that cannot be read decide there under the state the queue reads (task 4.6).
             fresh = reading.result(timeout=5)
         elif hide:
             try:
@@ -4147,15 +4124,15 @@ def test_records_receipt_admission_rechecks_the_page_after_filtering(service, mo
             # A host requirement that the reader sees but cannot read withholds the collection on that snapshot. A
             # marker that appears sends the read to the ordinary release path on its one fresh snapshot (task 4.4),
             # where the fixture's unverifiable marker fails the vault closed, as on the queue.
-            assert held.value.code == ("COLLECTION_NOT_FOUND" if change in {
-                "host-ceiling", "lifecycle-marker", "lifecycle-after-proof"} else "QUERY_RELEASE_CHANGED")
+            assert held.value.code == "COLLECTION_NOT_FOUND"
         else:
             # A publication step keeps the lease, so it never refuses the fresh snapshot.
             fresh = reading.result(timeout=5)
             assert len(appended) == 1
-    if change in {"withhold-off-page", "access-after-proof"}:
-        # Only the fresh snapshot's page has a receipt: the page decided under the earlier rules is withheld.
-        assert len(appended) == 1
+    if change in {"withhold-off-page", "access-after-proof", "access-unreadable"}:
+        # Only the fresh snapshot's page has a receipt: the page decided under the earlier rules reached its
+        # release and was withheld, so a second release was prepared.
+        assert len(admitted) == 2 and len(appended) == 1, "the page decided before the change was released"
         after = call(root, "record_memory", **query)
         assert (fresh["total_matched"], fresh["rows"]) == (after["total_matched"], after["rows"])
         if change == "withhold-off-page":

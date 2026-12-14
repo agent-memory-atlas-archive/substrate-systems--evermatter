@@ -6891,19 +6891,19 @@ def op_move_file(
             fields=fields,
         )
     except move_file_module.MoveFileError as e:
-        raise _move_refusal(e) from e
+        raise _refusal_with_diagnostics(e.code, e.reason, e.diagnostics) from e
     return result.as_dict()
 
 
-def _move_refusal(error: move_file_module.MoveFileError) -> Exception:
+def _refusal_with_diagnostics(code: str, reason: str, diagnostics: str) -> Exception:
     """A move refusal as the error a client reads: the reason leads, and the support code behind it
     (`diagnostics`) travels as a field of its own, never in the message. A refusal without one stays the
     "CODE: reason" text."""
-    if error.diagnostics:
+    if diagnostics:
         from .cli_ops import OpError
 
-        return OpError(error.code, error.reason, details={"diagnostics": error.diagnostics})
-    return ValueError(f"{error.code}: {error.reason}")
+        return OpError(code, reason, details={"diagnostics": diagnostics})
+    return ValueError(f"{code}: {reason}")
 
 
 _FOLDER_DELETE_REFUSAL = (
@@ -16617,7 +16617,7 @@ def op_reclassify_source(
             preview_digest=preview_digest,
         )
     except reclassify_module.ReclassifyError as error:
-        raise ValueError(f"{error.code}: {error.reason}") from error
+        raise _refusal_with_diagnostics(error.code, error.reason, error.diagnostics) from error
     return result.as_dict()
 
 
@@ -16653,7 +16653,7 @@ def op_propose_reclassification(
             preview_run_id=preview_run_id, cursor=cursor,
         )
     except reclassify_source.ReclassifyError as error:
-        raise ValueError(f"{error.code}: {error.reason}") from error
+        raise _refusal_with_diagnostics(error.code, error.reason, error.diagnostics) from error
 
 
 def op_revert_reclassification(
@@ -16675,7 +16675,7 @@ def op_revert_reclassification(
     try:
         result = reclassify_module.revert(vault_root, path=path, reason=reason)
     except reclassify_module.ReclassifyError as error:
-        raise ValueError(f"{error.code}: {error.reason}") from error
+        raise _refusal_with_diagnostics(error.code, error.reason, error.diagnostics) from error
     return result.as_dict()
 
 

@@ -454,6 +454,29 @@ def _error(code: str, reason: str) -> CurationError:
     return CurationError(code, reason)
 
 
+@dataclass
+class CurationMoveRefused(CurationError):
+    """A move step that the move leaf refused with a support code behind its reason.
+
+    The reason leads and names what to change; the support code (`diagnostics`) travels as a field of
+    the error a client reads, in the shape `OpError` gives its details, never in the message.
+    """
+
+    diagnostics: str = ""
+
+    def as_public_dict(self) -> dict[str, Any]:
+        from .cli_ops import OpError
+
+        return OpError(self.code, self.reason, details={"diagnostics": self.diagnostics}).as_public_dict()
+
+
+def _move_refusal(code: str, reason: str, diagnostics: str) -> CurationError:
+    """A move leaf's refusal as the curation error that keeps its diagnostics."""
+    if diagnostics:
+        return CurationMoveRefused(code, reason, diagnostics=diagnostics)
+    return _error(code, reason)
+
+
 def _write_refusal(error: Exception, what: str) -> CurationError:
     """The refusal for an artifact write that did not land: a collision only where a create-only
     target already exists, else the write's own code and the cause. The cause is the batch writer's
@@ -4422,7 +4445,7 @@ def _dispatch_step(
         try:
             result = move_module.move_file(vault_root, **call, _stage=stage)
         except move_module.MoveFileError as error:
-            raise _error(error.code, error.reason) from error
+            raise _move_refusal(error.code, error.reason, error.diagnostics) from error
         return result.as_dict()
     if kind == REPOINT_STEP_KIND:
         from . import repoint_links
@@ -4668,7 +4691,7 @@ def _adopt_rename(
                 exact_content=kind != "move",
             )
         except move_module.MoveFileError as error:
-            raise _error(error.code, error.reason) from error
+            raise _move_refusal(error.code, error.reason, error.diagnostics) from error
         if not pending.consumed:
             raise _error("CURATION_OUTCOME_UNCERTAIN", "the adopted move did not commit its witness")
     validated = _validate_witness(

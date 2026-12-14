@@ -91,7 +91,7 @@ The decision:
 ### L4. Areas come from registries, and the folder value is read, never rewritten
 
 Registries name every area, and code never spells an area name:
-- A compiled type's `folder` is its area name. The `Notes/` parent exists only in `nested`: the relayout moves a page directly in `Notes/` to the managed root. Two things keep a `Notes/` folder, and the plan lists both: the generated Notes hub, until task 5.1c retires it, and a `Notes/<X>` folder whose `<X>` names no registered area, until the owner registers that area or moves its pages into one before the move (L9).
+- A compiled type's `folder` is its area name. The `Notes/` parent exists only in `nested`: the relayout moves a page directly in `Notes/` to the managed root. The relayout retires the generated Notes hub `Notes/index.md`: it keeps the hub's exact bytes in its audit, removes the hub, and turns each link to it into the link's text, and `--revert` restores both. Two things still keep a `Notes/` folder, and the plan lists them: another navigation page in `Notes/`, such as a `Notes/log.md`, and a `Notes/<X>` folder whose `<X>` names no registered area, until the owner registers that area or moves its pages into one before the move (L9).
 - A `folder` value that starts with `Notes/` reads as the `nested` parent plus the area name. The same read-time rule covers homes. An existing overlay stays valid.
 - The relayout does not rewrite overlay `folder` values. A rewrite would add a byte change to verify and to undo, and the note-type registry spec refuses a change of `folder` on an existing entry.
 - Note types with role `source`, `evidence` and `entity` get a `folder` attribute, which changes no entry's meaning.
@@ -266,7 +266,7 @@ Revert runs offline under the same marker sequence. To revert a completed move, 
 10. Open the root in Obsidian and check ordinary Markdown links that use moved paths. The relayout leaves their destinations as written.
 11. Start the service and resume sync after the editor check passes.
 12. After every host runs a build that knows the layout record, run `evermatter doctor --vault <vault> --remove-retained-replica`. Expect `removed`. The old wrapper folder goes too, unless it holds a file that the relayout did not move or a dot-named folder of another tool.
-13. If the plan listed pages under `kept_in_notes`, delete each one with `evermatter delete`, which moves it to the trash, remove the top index's link to it with `edit_memory`, and remove the `Notes/` folder once it is empty, once you no longer need the hub's text. Task 5.1c makes this step unnecessary.
+13. If the plan listed pages under `kept_in_notes`, delete each one with `evermatter delete` once you no longer need its text. The command moves it to the trash. Remove the top index's link to it with `edit_memory`, and remove the `Notes/` folder once it is empty. The relayout retires the Notes hub itself, so this step covers only the other pages that the plan lists.
 
 Keep the vault offline if either move cannot finish. A full restore uses the complete source vault tree and its matching store backup together. Use the existing owner restore procedure so the restored store, collection authority, and vault tree agree before service start.
 

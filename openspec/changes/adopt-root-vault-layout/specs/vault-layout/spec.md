@@ -474,7 +474,13 @@ Content outside the old wrapper SHALL stay at its path and stay unmanaged: Exome
 #### Scenario: A page directly in Notes moves to the vault root
 - **WHEN** a relayout plans a page `Notes/<Name>.md` directly in the wrapper's `Notes/` folder
 - **THEN** the page moves to `<Name>.md` at the vault root
-- **AND** the nested Notes hub `Notes/index.md` keeps its `Notes/` folder and `--plan` lists it
+
+#### Scenario: The relayout retires the Notes hub
+- **WHEN** a relayout moves a `nested` vault whose `Notes/index.md` hub holds text that the owner wrote and other pages link to it
+- **THEN** the store change removes the hub and keeps its exact bytes in the relayout's audit
+- **AND** each link to the hub becomes plain text: its alias, or the link's target as written when it has no alias
+- **AND** `--verify` accepts the removal and the new text as planned edits
+- **AND** `--revert` restores the hub's bytes and each link that is still unchanged, byte for byte
 
 #### Scenario: An unregistered Notes folder keeps its path
 - **WHEN** a relayout plans a page in `Notes/Scratch/` and no compiled type has the area `Scratch`

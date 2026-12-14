@@ -110,7 +110,23 @@ def test_a_call_under_a_read_view_carries_no_save_notice(vault: Path, managers, 
 
     assert _counts(full["save_notice"]) == "1 save failed; see review."
     assert echo.get(read_view.META_KEY) == VIEW, echo
-    assert "save_notice" not in viewed and "unsettled_writes" not in viewed, viewed
+    assert "save_notice" not in viewed, viewed
+
+
+def test_a_reply_under_a_read_view_lists_no_unsettled_save(vault: Path, managers, drainer, signed_logins) -> None:
+    """Defect: a reply under a read view listed the caller's unsettled saves, whose pages the view may not hold."""
+    sender = _login("login-a")
+    young = _keep_as(vault, sender, "Young notes")
+    _end_every_grace(vault)
+    reply = {"success": True, "user_summary": "Saved the note."}
+
+    with request_scope(sender):
+        full = write_intake.with_unsettled_writes(vault, dict(reply))
+    with request_scope(sender.with_read_view("owner_memory")):
+        viewed = write_intake.with_unsettled_writes(vault, dict(reply))
+
+    assert [save["ref"] for save in full["unsettled_writes"]["saves"]] == [young]
+    assert viewed == reply
 
 
 def test_saves_not_confirmed_are_counted_apart_from_failed_ones(

@@ -13,6 +13,7 @@ from pathlib import Path
 import yaml
 
 from .. import fold_leaf, memory_refs, originals, vault
+from ..cli_ops import OpError
 from ..find_types import ParsedPage
 from ..governance import membership
 
@@ -96,7 +97,13 @@ def read_fact(path: str, data: bytes | None) -> PageFact:
         return PageFact(path)
     # A text-mode read translates newlines before it parses; the bytes path parses the same text.
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    frontmatter, body, block = vault.parse_frontmatter(text)
+    try:
+        frontmatter, body, block = vault.parse_frontmatter(text)
+    except ValueError as error:  # YAML reads an impossible date, such as 2026-99-99, as a ValueError
+        raise OpError(
+            "RELAYOUT_FRONTMATTER",
+            f"{path}: its frontmatter does not read ({error}). Fix it, then run relayout --plan again.",
+        ) from error
     pointers: list[tuple[str, str]] = []
     for key in originals.SCALAR_POINTERS:
         value = frontmatter.get(key)

@@ -329,6 +329,7 @@ class LinkRewriter:
         before = counts.edits
         live = []
         read: dict[int, str] = {}
+        quoting: dict[int, str] = {}
         for region, region_text, offset in regions:
             links, carried = self._entries(region_text, body=region == "body")
             counts.carrier_links += carried
@@ -336,8 +337,10 @@ class LinkRewriter:
                 if in_carrier:
                     continue
                 live.append((region, inner, offset + start))
-                if region == "frontmatter" and (meant := quoted_text(region_text[:1], inner)) not in (None, inner):
-                    read[offset + start] = meant
+                if region == "frontmatter":
+                    quoting[offset + start] = region_text[:1]
+                    if (meant := quoted_text(region_text[:1], inner)) not in (None, inner):
+                        read[offset + start] = meant
         actions = {}
         if restore is not None:
             actions, unresolved = restore.edits(data, text, {start: inner for _, inner, start in live})
@@ -351,6 +354,7 @@ class LinkRewriter:
                 self._plan_link(
                     scan, page, region, read.get(start, inner), start,
                     restore=actions.get(start), preserve_valid=preserve_valid, written=inner,
+                    quoting=quoting.get(start, ""),
                 )
         if counts.edits > before:
             counts.edit_pages += 1
@@ -358,9 +362,13 @@ class LinkRewriter:
 
     def _plan_link(
         self, scan: LinkScan, page: str, region: str, inner: str, start: int, *,
-        restore: str | None = None, preserve_valid: bool = False, written: str | None = None,
+        restore: str | None = None, preserve_valid: bool = False, written: str | None = None, quoting: str = "",
     ) -> None:
-        """Plan one link. `inner` is what the link reads as; `written` is its text in the page, when that differs."""
+        """Plan one link. `inner` is what the link reads as; `written` is its text in the page, when that differs.
+
+        `quoting` is the quote that opens the frontmatter value holding the link: a recorded text is written for
+        that quoting, so it is checked by what it reads as.
+        """
         written = inner if written is None else written
         counts = scan.counts
         target = self.target(inner)
@@ -400,7 +408,8 @@ class LinkRewriter:
                     scan.unrestored[page] = (*scan.unrestored.get(page, ()), start)
                 return
             new, full_path = planned if restore is None else (restore, "/" in vault.split_wikilink_target(restore)[0])
-            self._self_check(scan, page, inner, target, new)
+            meant = new if restore is None else quoted_text(quoting, new)
+            self._self_check(scan, page, inner, target, new if meant is None else meant)
             if new == (inner if restore is None else written):
                 counts.unchanged += 1
                 return

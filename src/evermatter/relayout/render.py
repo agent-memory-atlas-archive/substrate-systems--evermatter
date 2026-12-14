@@ -35,7 +35,7 @@ def _attention(plan: RelayoutPlan) -> list[str]:
         (counts["top_level_collisions"], "new top-level names that collide with existing entries"),
         (counts["pages_kept_in_notes"], "generated navigation pages that keep a Notes folder at the vault root"),
         (len(plan.links.failures), "planned links that failed the self-check"),
-        (len(plan.pointers.failures), "pointer edits that failed the self-check"),
+        (len(plan.pointers.failures), "pointer and frontmatter edits the plan could not verify"),
         (counts["outside_links_that_break"], f"links from outside {managed} that would break"),
         (counts["pointers_left"], "pointer fields that name files the plan cannot repoint"),
         (len(plan.registry_findings), "registries that could not be read in full"),

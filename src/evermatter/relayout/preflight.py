@@ -77,6 +77,13 @@ def require_store(root: Path, tx: Connection, backup: Path) -> int:
         raise OpError("RELAYOUT_HELD_ITEM", f"Resolve {subject} before relayout.")
     require_projection_empty(tx)
     require_collection_projection_empty(tx)
+    # Verification compares the backup's derived graph with the moved store's, so the backup must be derived too.
+    if queued := tx.execute("SELECT path FROM store_derivation_queue ORDER BY path LIMIT 1").fetchone():
+        raise OpError(
+            "RELAYOUT_DERIVATION_PENDING",
+            f"Start the service until it finishes deriving {queued[0]}, stop it, back up the store again, "
+            "then run the relayout again.",
+        )
     store = connection.store_path(root)
     if not custody.verify_backup_destination(root, backup).verified or not backup.is_file() or backup.samefile(store):
         raise OpError("RELAYOUT_BACKUP_REQUIRED", "Supply a backup of the current store outside the vault and store directory.")

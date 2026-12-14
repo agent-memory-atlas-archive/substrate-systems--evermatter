@@ -1,4 +1,4 @@
 ---
 title: Move files to the vault root
 ---
-You can move your files out of the Knowledge Base folder, check that the move preserved your links and access rules, and return the files to that folder if needed.
+If you run Evermatter on your own computer, you can move your files out of the Knowledge Base folder, check that your links and access rules survived, and move them back if needed.

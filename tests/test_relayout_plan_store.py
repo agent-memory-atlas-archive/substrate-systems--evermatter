@@ -500,8 +500,12 @@ def test_a_new_offline_grant_recovers_the_committed_layout(stored, tmp_path, mon
     first_token = None
     original = BETA.removesuffix(".md")
     pointer = f"evidence_file: '{KB}/Notes/diagram.bin' # preserve the scalar spelling\n"
+    # A quoted link whose text holds an escape: the move reads it, and the revert must restore its exact bytes.
+    folder, name = original.rsplit("/", 1)
+    escaped = f"{folder}/\\x{ord(name[0]):02x}{name[1:]}|the chart"
+    related = f'related: "[[{escaped}]]"\n'
     original_body = (
-        f"---\n{pointer}---\n# Alpha\n\n"
+        f"---\n{pointer}{related}---\n# Alpha\n\n"
         "The earlier readings and the later readings agree with the table. "
         f"The table shows [[{original}|the first tide]].\n\n"
         "The forecast is distinct from the daily observations collected from the eastern shore. "
@@ -515,6 +519,7 @@ def test_a_new_offline_grant_recovers_the_committed_layout(stored, tmp_path, mon
             write.Origin.GOVERNED, "Create two illustrative links", puts=(write.PagePut(ALPHA, original_body),),
         ))
         assert not projector.drain(stored, owner)
+        assert not derivation.drain(stored, owner).failed
         draft = plan(stored)
         with read.snapshot(stored) as snapshot, closing(sqlite3.connect(backup)) as saved:
             snapshot.connection.backup(saved)
@@ -559,16 +564,18 @@ def test_a_new_offline_grant_recovers_the_committed_layout(stored, tmp_path, mon
     )
     reverse = plan(stored, layout.Layout.NESTED)
     assert reverse.reverts == pending.operation
+    assert reverse.links.failures == []
     alpha = ALPHA.removeprefix(f"{KB}/Notes/")  # a page directly in Notes/ moves to the root
     assert reverse.moved[alpha] == ALPHA
     assert {edit.new for edit in reverse.links.edits if edit.page == alpha} == {
-        f"{original}|the first tide", f"{original}|the next tide",
+        f"{original}|the first tide", f"{original}|the next tide", escaped,
     }
     assert all(not collision.outside_entry.startswith(f"{KB}/_Collections/") for collision in reverse.collisions)
 
     with read.snapshot(stored) as snapshot:
         after_relayout = snapshot.page(alpha).body
     assert b"[[Beta|the next tide]]" in after_relayout
+    assert b'related: "[[Beta|the chart]]"' in after_relayout
     edited = after_relayout.replace(b"# Alpha\n", b"# Alpha\n\n<!-- Added after the move. -->\n").replace(
         b"[[Beta|the next tide]]", b"[[Beta|my own words]]",
     ).replace(
@@ -589,6 +596,7 @@ def test_a_new_offline_grant_recovers_the_committed_layout(stored, tmp_path, mon
             ),
         ))
         assert not projector.drain(stored, owner)
+        assert not derivation.drain(stored, owner).failed
         return {"status": "edited"}
 
     assert admission.store_mode_route(stored, "relayout", lambda *args: edit_after_move(*args, copy))["status"] == "edited"
@@ -602,13 +610,14 @@ def test_a_new_offline_grant_recovers_the_committed_layout(stored, tmp_path, mon
     exact_pair = plan(stored, layout.Layout.NESTED)
     assert not exact_pair.links.unrestored
     assert {edit.new for edit in exact_pair.links.edits if edit.page == alpha} == {
-        f"{original}|the first tide", f"{original}|the next tide",
+        f"{original}|the first tide", f"{original}|the next tide", escaped,
     }
 
     assert admission.store_mode_route(stored, "relayout", lambda *args: edit_after_move(*args, edited))["status"] == "edited"
     reverse = plan(stored, layout.Layout.NESTED)
     assert not reverse.links.unrestored
-    assert {edit.new for edit in reverse.links.edits if edit.page == alpha} == {f"{original}|the first tide"}
+    assert reverse.links.failures == []
+    assert {edit.new for edit in reverse.links.edits if edit.page == alpha} == {f"{original}|the first tide", escaped}
     assert reverse.moved["Research/An Observation.md"] == f"{KB}/Notes/Research/Example/An Observation.md"
 
     def run_revert(session, token, owner):
@@ -639,6 +648,7 @@ def test_a_new_offline_grant_recovers_the_committed_layout(stored, tmp_path, mon
     assert b"[[Beta|my own words]]" in (stored / ALPHA).read_bytes()
     assert b"The revised table shows" in (stored / ALPHA).read_bytes()
     assert pointer.encode() in (stored / ALPHA).read_bytes()
+    assert related.encode() in (stored / ALPHA).read_bytes()
     record = (stored / layout.schema_folder(layout.Layout.NESTED) / relayout_record.RECORD_NAME).read_text()
     assert relayout_record.parse(record).by_new_path[ALPHA] == (alpha,)
 
@@ -939,6 +949,7 @@ def test_relayout_cli_reverts_a_pending_forward_move(stored, tmp_path, monkeypat
 
     def interrupt(_session, _token, owner):
         settle_generated_collection(stored, owner)
+        assert not derivation.drain(stored, owner).failed
         draft = plan(stored)
         with read.snapshot(stored) as snapshot, closing(sqlite3.connect(original_backup)) as saved:
             snapshot.connection.backup(saved)

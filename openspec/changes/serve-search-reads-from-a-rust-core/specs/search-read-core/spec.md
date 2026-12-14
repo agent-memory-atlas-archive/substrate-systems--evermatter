@@ -118,7 +118,8 @@ A reply that misses its stage deadline SHALL degrade that stage as a budget skip
 - an exit;
 - a protocol error;
 - a failed handshake;
-- an unanswered ping, which the core answers whatever its load.
+- an unanswered ping, which the core answers whatever its load;
+- a pool that, by the core's own report in its ping reply, has completed no read for 30 seconds while reads are queued.
 
 A missed deadline SHALL NOT count as a fault.
 

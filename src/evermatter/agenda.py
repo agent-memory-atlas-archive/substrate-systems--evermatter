@@ -217,6 +217,11 @@ _PLAN_PART = (f"CASE WHEN {_ON_TODAY} OR {_DEADLINE_TODAY} THEN 1 "
               f"WHEN {_OVERDUE} OR {_DEADLINE_PAST} THEN 3 WHEN {_IN_NEXT_DAYS} OR {_DEADLINE_NEXT} THEN 4 "
               f"WHEN {_ENDED} THEN {_ENDED_PART} WHEN ({_FOLLOW})='{_LISTED}' THEN {_AGREED_PART} "
               f"WHEN :rest THEN {_OPEN_PART} END")
+# Parts 1 to 5 only: the dated and ended statements keep no other part, so classifying follow-ups there is waste.
+_DATED_PART = (f"CASE WHEN {_ON_TODAY} OR {_DEADLINE_TODAY} THEN 1 "
+               "WHEN status IN (SELECT value FROM json_each(:awaits)) THEN 2 "
+               f"WHEN {_OVERDUE} OR {_DEADLINE_PAST} THEN 3 WHEN {_IN_NEXT_DAYS} OR {_DEADLINE_NEXT} THEN 4 "
+               f"WHEN {_ENDED} THEN {_ENDED_PART} END")
 _RECORDS_PART = f"CASE WHEN {_ON_TODAY} THEN 1 WHEN {_IN_NEXT_DAYS} THEN 4 END"
 # Point dates can qualify only within the agenda horizon. A window that began earlier can still cover today,
 # even when its finish is beyond the horizon. Keep separate index seeks so neither case scans unrelated points.
@@ -518,11 +523,11 @@ def _read_plans(session, vault_root: Path, plans: dict[str, Any], reading: Readi
     if not census:
         # Recall reads its capped rows here; the census titles its slices after every count (`_walk`).
         with closing(conn.execute(
-                f"SELECT part,{_COLUMNS} FROM (SELECT {_PLAN_PART} AS part,{_COLUMNS} {_PLAN_BASE}) "
+                f"SELECT part,{_COLUMNS} FROM (SELECT {_DATED_PART} AS part,{_COLUMNS} {_PLAN_BASE}) "
                 f"WHERE part BETWEEN 1 AND 4 ORDER BY part,{_ORDER} LIMIT {MAX_ROWS}", shared)) as cursor:
             reading.rows += [_row(found) for found in cursor.fetchall()]
         with closing(conn.execute(
-                f"SELECT part,{_COLUMNS} FROM (SELECT {_PLAN_PART} AS part,{_COLUMNS} {_PLAN_BASE}) "
+                f"SELECT part,{_COLUMNS} FROM (SELECT {_DATED_PART} AS part,{_COLUMNS} {_PLAN_BASE}) "
                 f"WHERE part={_ENDED_PART} ORDER BY {_ORDER} LIMIT {ENDED_TITLES}", shared)) as cursor:
             reading.rows += [_row(found) for found in cursor.fetchall()]
         # Every row of the part: recall then draws three by the day's hash, which SQLite cannot compute.
@@ -801,15 +806,21 @@ def _ready_read(reading: Reading, collection_id: str) -> dict[str, Any]:
     manifest = reading.sources[collection_id][0].manifest
     follow_up = manifest.follow_up
     filters = []
+    note = "The call may also return dated or put-off items."
     # `in` cannot also match an empty owner value, so a plan that counts those as the owner's drops the owner filter.
     if follow_up is not None and follow_up.vault_owner and not follow_up.vault_owner_default:
         filters.append({"column": follow_up.owner, "op": "in", "value": list(follow_up.vault_owner)})
+    elif follow_up is not None and follow_up.owner:
+        # Without the filter the call also returns other people's items, which the agent must not raise as the owner's.
+        owners = ", ".join(json.dumps(value, ensure_ascii=False) for value in follow_up.vault_owner or ())
+        note += (f" It also returns other people's items: raise only those whose {follow_up.owner} is empty"
+                 + (f" or one of {owners}." if owners else "."))
     filters += [{"column": planning.COMMITMENT_FIELD, "op": "in", "value": reading.agreed_values},
                 {"column": planning.STATUS_FIELD, "op": "in", "value": reading.open_statuses}]
     # The collection id, not the title: the call resolves a title only through a catalogue that may not be there.
     route = capabilities.active_call_route("plan_memory", {"action": "query", "collection": manifest.collection_id,
                                                            "filters": filters})
-    return {"route": route, "note": "The call may also return dated or put-off items."}
+    return {"route": route, "note": note}
 
 
 def block_for(reading: Reading, cap: int) -> dict[str, Any] | None:

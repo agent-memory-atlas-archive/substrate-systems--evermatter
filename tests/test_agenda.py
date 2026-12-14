@@ -544,19 +544,43 @@ def test_the_hook_cuts_follow_ups_and_dated_lines_in_the_blocks_order_at_every_c
     assert [ref for line in lines for ref in re.findall(r"\[([^\]]+)\]$", line)] == keep_order
 
     named_apart = False
-    for cap in range(len("\n".join(lines)), -1, -1):
-        text = hook._format_agenda_block(block, cap)
-        assert len(text) <= cap
-        kept = [ref for line in text.splitlines() for ref in re.findall(r"\[([^\]]+)\]$", line)]
-        assert kept == keep_order[:len(kept)], (cap, kept)
-        assert (agenda.MOVE in text) == any(ref in follow_ups for ref in kept), cap
-        # Below the shortest count line the hook falls back to the heading alone, which counts nothing.
-        if kept or "not shown" in text:
-            not_shown = {noun: int(count) for count, noun in re.findall(r"(\d+) (follow-up|dated item)", text)}
-            assert not_shown.get("follow-up", 0) == len(follow_ups) - len(set(kept) & set(follow_ups)), cap
-            assert not_shown.get("dated item", 0) == len(dated) - len(set(kept) & set(dated)), cap
-            named_apart = named_apart or len(not_shown) == 2
+    # The server's own cut adds rows that no line holds; the hook counts them with the dated rows it dropped.
+    for unlisted, served in ((0, block), (2, {**block, "cut": {"rows": 2}})):
+        for cap in range(len(hook._format_agenda_block(served, 100000)), -1, -1):
+            text = hook._format_agenda_block(served, cap)
+            assert len(text) <= cap
+            kept = [ref for line in text.splitlines() for ref in re.findall(r"\[([^\]]+)\]$", line)]
+            assert kept == keep_order[:len(kept)], (cap, kept)
+            assert (agenda.MOVE in text) == any(ref in follow_ups for ref in kept), cap
+            # Below the shortest count line the hook falls back to the heading alone, which counts nothing.
+            phrase = re.search(r"((?:\d+ (?:follow-up|dated item)s?(?: and )?)+) not shown", text)
+            if kept or phrase:
+                assert phrase, cap
+                not_shown = {noun: int(count) for count, noun in re.findall(r"(\d+) (follow-up|dated item)",
+                                                                            phrase.group(1))}
+                assert not_shown.get("follow-up", 0) == len(follow_ups) - len(set(kept) & set(follow_ups)), cap
+                assert not_shown.get("dated item", 0) == len(dated) - len(set(kept) & set(dated)) + unlisted, cap
+                named_apart = named_apart or len(not_shown) == 2
     assert named_apart
+
+
+def test_the_hook_keeps_follow_ups_and_their_gaps_at_every_ceiling():
+    """A narrow ceiling keeps only the heading; a heading that counted dated items alone would say the owner has
+    nothing to follow up, or hide what could not be checked."""
+    from evermatter._hooks import evermatter_retrieve_nudge as hook
+
+    gaps_only = {"counts": {"today": 0, agenda.AGREED_UNDATED: 0},
+                 agenda.AGREED_UNDATED: {"gaps": {"owner_not_declared": {"Garage": 2}}}}
+    five = {"counts": {"today": 0, agenda.AGREED_UNDATED: 5},
+            agenda.AGREED_UNDATED: {"rows": [{"title": f"Errand {number}", "id": f"r{number}"} for number in range(3)],
+                                    "more": 2, "move": agenda.MOVE,
+                                    "gaps": {"unknown_commitment": 1}}}
+    for block, says in ((gaps_only, "2 agreed items not checked"), (five, "5 follow-ups for you")):
+        for cap in range(len(hook._format_agenda_block(block, 100000)), -1, -1):
+            text = hook._format_agenda_block(block, cap)
+            # Only the last fallback, a bare "check incomplete", may drop the counts.
+            assert not text or text == "- agenda: check incomplete." or says in text or "follow-up" in text, (cap, text)
+            assert "no dated, waiting or overdue items found" not in text, (cap, text)
 
 
 def test_the_hook_says_when_the_agenda_could_not_be_read():

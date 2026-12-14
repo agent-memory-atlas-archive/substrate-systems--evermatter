@@ -214,9 +214,12 @@ Block shape:
 "agreed_undated": {"rows": [{"title": "Send the signed lease", "in": "Household", "state": "active",
                              "id": "k3m9x2ab.q7r4"}],
                    "more": 2, "put_off": 1,
-                   "gaps": {"owner_not_declared": {"Garage": 3}, "unknown_commitment": 1},
-                   "read": {...}, "move": "..."}
+                   "gaps": {"owner_not_declared": {"Garage": 3}, "unknown_commitment": 1,
+                            "follow_ups_in_records": {"collections": ["Shed jobs"], "read_with": {...}}},
+                   "read": {"route": {...}, "note": "..."}, "move": "..."}
 ```
+
+With several plans, `"read": {"plans": {"Household": 2, "Garage": 1}}`.
 
 - The part's object exists when it holds a row, a count in `more` or `put_off`, or a gap.
 - The gaps ride inside the part as counts. Names ride with them while the room lasts and collapse to counts under
@@ -224,10 +227,15 @@ Block shape:
   `user_summary` never carry them. The counts line says only how many agreed follow-ups for the owner have no date.
 - A row adds `deferred_until` and `deferral_note` only when its deferral has passed and the plan declares both and
   the row holds them.
-- `read` is a ready `query_plan_items` call for one plan. Its filters use `in` on three columns: the owner field
-  over the listed values, the commitment over the agreed values, and the status over the open, not-awaited
-  statuses. For a plan that counts empty owner values, `read` drops the owner filter. The call may also return dated
-  or put-off items, and `read` says so. For several plans, `read` lists each plan's title with its count.
+- `read` is a ready call for one plan: `route` is the plan query route that the active surface names
+  (`query_plan_items`, or `plan_memory` on a grouped surface), with the plan's collection id. Its filters use `in`
+  on three columns: the owner field over the listed values, the commitment over the agreed values, and the status
+  over the open, not-awaited statuses. For a plan that counts empty owner values, `read` drops the owner filter, and
+  its `note` says that the call then returns other people's items and which owner values to raise. The `note` also
+  says that the call may return dated or put-off items. For several plans, `read` is `plans`: each plan's title with
+  its count.
+- `follow_ups_in_records` names the Records collections (a count under a short cap) and carries `read_with`, the
+  records query route that the active surface names.
 - `move`: "Raise these once with the person, never in a crisis turn and never in an autonomous or agent-only
   session. Record what they decide: done, dropped, or put off to a date they give." It shows only while a row shows.
 - `limits` says that the agenda shows up to three of a plan's agreed follow-ups with no date besides its dated and
@@ -313,7 +321,9 @@ The statements use indexes that exist.
   builds once. It stays one pass over the open rows of the reached plans. A synthetic in-memory probe on a table
   with the schema 25 columns and the status index kept this plan.
 - The rows statement has the same plan. It is one more pass over the open rows of the reached plans, beside the
-  count statement's pass and the dated row statements' passes, and it returns only the rows of part 6. The ids then
+  count statement's pass and the dated row statements' passes, and it returns only the rows of part 6. The dated
+  and ended row statements use a part expression without the follow-up branch, so they never classify a
+  follow-up. The ids then
   go to Python, which hashes them. The hash work grows with the owner's matching rows.
 - A correlated per-collection lookup, as `_SHUT` does for closed states, repeats work for each collection. The
   statements therefore bind flat lists.

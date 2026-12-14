@@ -62,13 +62,13 @@ SHALL carry `deferred_until` and `deferral_note` when its plan declares them and
 
 ### Requirement: The part states its remainder and its next move
 The part SHALL carry `more`, the exact count of its items that it did not serve. When `more` is above zero, it SHALL
-carry `read`: for one plan, a ready `query_plan_items` call, and for several plans, each plan's title with its
+carry `read`: for one plan, a ready plan query call on the active surface, and for several plans, each plan's title with its
 count. While a row shows, it SHALL carry `move`: one line that says to raise the items once with the person, never in
 a crisis turn or an autonomous or agent-only session, and to record the decision.
 
 #### Scenario: More items than rows
 - **WHEN** five items qualify in one plan
-- **THEN** the part reports `more: 2` and a ready `query_plan_items` call for that plan
+- **THEN** the part reports `more: 2` and a ready plan query call for that plan
 
 #### Scenario: Items in two plans
 - **WHEN** unserved items sit in two plans

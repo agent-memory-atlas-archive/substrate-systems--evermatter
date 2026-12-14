@@ -3162,10 +3162,40 @@ def _agenda_row_text(row: dict) -> str:
             + (f" [{row['id']}]" if row.get("id") else ""))
 
 
+def _gap_count(found: object) -> int:
+    """A gap's count: the block collapses a gap's names to this count under a short cap."""
+    if isinstance(found, dict):
+        return sum(value for value in found.values() if type(value) is int)
+    if isinstance(found, list):
+        return len(found)
+    return found if type(found) is int else 0
+
+
+def _follow_up_gaps(part: dict) -> list[tuple[int, str, str]]:
+    """What the follow-ups part could not check: (count, noun, phrase) for each gap that holds any."""
+    gaps = part["gaps"] if isinstance(part.get("gaps"), dict) else {}
+    records = gaps.get("follow_ups_in_records")
+    return [(found, noun, text) for found, noun, text in (
+        (_gap_count(gaps.get("owner_not_declared")), "agreed item", "in plans that do not say whose items they are"),
+        (_gap_count(gaps.get("unknown_commitment")), "item", "with an unknown commitment value"),
+        (_gap_count(records.get("collections") if isinstance(records, dict) else records), "Records collection",
+         "keeping follow-ups in rows"),
+    ) if found]
+
+
+def _plural(count: int, noun: str) -> str:
+    return f"{count} {noun if count == 1 else noun + 's'}"
+
+
 def _agenda_tally(block: dict) -> str:
+    """The counts, follow-ups and their unchecked gaps included: a short ceiling keeps only this line."""
     counts = block["counts"] if isinstance(block.get("counts"), dict) else {}
-    return ", ".join(f"{counts[part]} {part.replace('_', ' ')}" for part in (*_AGENDA_PARTS, _AGENDA_ENDED)
-                     if counts.get(part))
+    tally = [f"{counts[part]} {part.replace('_', ' ')}" for part in (*_AGENDA_PARTS, _AGENDA_ENDED) if counts.get(part)]
+    if type(counts.get(_AGENDA_AGREED)) is int and counts[_AGENDA_AGREED]:
+        tally.append(_plural(counts[_AGENDA_AGREED], "follow-up") + " for you")
+    part = block[_AGENDA_AGREED] if isinstance(block.get(_AGENDA_AGREED), dict) else {}
+    tally += [f"{_plural(found, noun)} not checked" for found, noun, _ in _follow_up_gaps(part)]
+    return ", ".join(tally)
 
 
 def _agenda_heading(block: dict, *, compact: bool = False) -> str:
@@ -3192,23 +3222,7 @@ def _agenda_follow_up_header(block: dict, part: dict) -> str:
     """The follow-ups' count with the gaps folded in: a hook client skips `recall_context`, so it sees a gap here."""
     counts = block["counts"] if isinstance(block.get("counts"), dict) else {}
     count = counts.get(_AGENDA_AGREED) if type(counts.get(_AGENDA_AGREED)) is int else 0
-    gaps = part["gaps"] if isinstance(part.get("gaps"), dict) else {}
-
-    def number(found: object) -> int:
-        """A gap's count: the block collapses a gap's names to this count under a short cap."""
-        if isinstance(found, dict):
-            return sum(value for value in found.values() if type(value) is int)
-        if isinstance(found, list):
-            return len(found)
-        return found if type(found) is int else 0
-
-    records = gaps.get("follow_ups_in_records")
-    unchecked = [f"{found} {noun if found == 1 else noun + 's'} {text}" for found, noun, text in (
-        (number(gaps.get("owner_not_declared")), "agreed item", "in plans that do not say whose items they are"),
-        (number(gaps.get("unknown_commitment")), "item", "with an unknown commitment value"),
-        (number(records.get("collections") if isinstance(records, dict) else records), "Records collection",
-         "keeping follow-ups in rows"),
-    ) if found]
+    unchecked = [f"{_plural(found, noun)} {text}" for found, noun, text in _follow_up_gaps(part)]
     if not count and not unchecked:
         return ""
     return _packet_line("agenda", f"follow-ups for you: {count}" + (

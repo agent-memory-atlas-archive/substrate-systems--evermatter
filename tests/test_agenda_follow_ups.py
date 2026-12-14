@@ -93,8 +93,8 @@ def test_the_part_reads_rows_by_the_status_index(vault):
         follow = [sql for sql in statements if "follow_owner" in sql]
         plans = [[step[-1] for step in session.connection.execute(f"EXPLAIN QUERY PLAN {sql}")] for sql in follow]
 
-    # The count, the dated rows, the ended rows and the part's rows all classify through `follow`.
-    assert len(follow) == 4, follow
+    # The count and the part's rows classify through `follow`; the dated and ended rows never pay for it.
+    assert len(follow) == 2, follow
     for plan in plans:
         assert any(step.startswith("SEARCH item_dates USING INDEX item_dates_by_status") for step in plan), plan
         assert not any(step.startswith("SCAN item_dates") for step in plan), plan
@@ -203,6 +203,7 @@ def test_records_that_keep_follow_ups_are_named_with_their_route_and_build_no_in
         return check(text)
 
     monkeypatch.setattr(date_index, "_needs_index", counted)
+    monkeypatch.setattr(date_index, "_NEEDS_INDEX", {})  # a cache filled by an earlier test would hide the parse
     found = part(root)
     again = part(root)
 
@@ -213,7 +214,7 @@ def test_records_that_keep_follow_ups_are_named_with_their_route_and_build_no_in
     state = writer.handle.connection.execute("SELECT collection_id FROM item_date_state").fetchall()
     assert (SHED,) not in state and (TRIPS,) in state
     # The manifest check behind the read is cached by the manifest's hash: one parse at most, never one per read.
-    assert len([text for text in parsed if "title: Shed jobs" in text]) <= 1
+    assert len([text for text in parsed if "title: Shed jobs" in text]) == 1
 
 
 def test_a_remainder_in_one_plan_gets_a_ready_call_that_returns_its_items(vault):

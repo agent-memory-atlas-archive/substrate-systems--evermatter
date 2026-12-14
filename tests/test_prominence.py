@@ -321,6 +321,30 @@ def test_every_guide_shows_the_packaged_learning_instruction() -> None:
     assert differing == [], f"{differing}: these guides do not show the packaged text as a ```text block"
 
 
+@pytest.mark.reads_repository_docs
+def test_the_assistant_instructions_data_follows_the_package_and_the_guide() -> None:
+    """Home builds each paste from docs/assistant-instructions.json, not from this module.
+
+    A level whose gate changes would otherwise keep its old order on Home, and a
+    place renamed in the guide would keep its old label there.
+    """
+    root = Path(__file__).resolve().parents[1]
+    data = json.loads((root / "docs" / "assistant-instructions.json").read_text(encoding="utf-8"))
+    texts = {"skills": prominence.SKILLS_INSTRUCTION, "learning": prominence.LEARNING_INSTRUCTION}
+
+    assert set(data["before_level"]) == set(prominence.CANON)
+    for level, parts in data["before_level"].items():
+        assert "\n\n".join(texts[part] for part in parts) == prominence.user_instruction(level), level
+
+    guide = " ".join((root / "docs" / "prominence.md").read_text(encoding="utf-8").split())
+    for assistant in data["assistants"]:
+        assert assistant["context"] in prominence.CONTEXTS, assistant["name"]
+        if "where" in assistant:
+            # The guide italicises and quotes the field's own label, so it is checked apart.
+            *path, field = assistant["where"]
+            assert " → ".join(path) in guide and field in guide, assistant["name"]
+
+
 # --- the capture predicate has to cover lifecycle consequences ---------------
 
 

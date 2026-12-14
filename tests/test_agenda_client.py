@@ -295,10 +295,42 @@ def own_session(listener, local, tmp_path, monkeypatch):
     return listener
 
 
-def _sessions():
+def _authority():
     from evermatter import session_settings
 
-    return asyncio.run(session_settings.build_local_session_authority().list_sessions())
+    return session_settings.build_local_session_authority()
+
+
+def _sessions():
+    return asyncio.run(_authority().list_sessions())
+
+
+def test_repeated_calls_leave_the_session_store_the_same_size(own_session, tmp_path, capsys):
+    """A script calls the command repeatedly; records left per call would grow without bound."""
+    store = tmp_path / "fastmcp-home" / "oauth-sessions"
+
+    def files():
+        return sorted(str(path.relative_to(store)) for path in store.rglob("*") if path.is_file())
+
+    from evermatter import session_settings
+    from evermatter.auth_sessions import SessionIdentity
+
+    async def others():
+        authority, owner = _authority(), SessionIdentity(github_user_id=OWNER_ID, github_login="example-owner")
+        _, durable = await authority.issue(client_id="cli-local", scopes=session_settings.LOCAL_SCOPES, identity=owner)
+        _, ended = await authority.issue_expiring(
+            client_id="another-script", scopes=session_settings.LOCAL_SCOPES, identity=owner, ttl_seconds=60,
+        )
+        await authority.tombstone(ended.session_id, reason="synthetic")
+        return {durable.session_id, ended.session_id}
+
+    assert run(capsys)[0] == 0  # also loads the service settings the other sessions need
+    kept = asyncio.run(others())
+    after_one = files()
+    for _ in range(3):
+        assert run(capsys)[0] == 0
+    assert files() == after_one
+    assert {record.session_id for record in _sessions()} == kept
 
 
 def test_no_token_file_mints_sends_and_revokes_an_expiring_session(own_session, capsys):
@@ -312,8 +344,8 @@ def test_no_token_file_mints_sends_and_revokes_an_expiring_session(own_session, 
     assert record.expires_at is not None
     assert 10 < record.expires_at - record.issued_at <= 10 + agenda_session.GRACE_S
     assert bearer not in json.dumps(printed)
-    [stored] = _sessions()
-    assert (stored.session_id, stored.status) == (record.session_id, "revoked")
+    assert _sessions() == []  # revoked, then deleted
+    assert asyncio.run(_authority().validate(bearer)) is None
 
 
 def test_the_session_is_revoked_when_the_request_raises(own_session, monkeypatch, capsys):
@@ -323,8 +355,7 @@ def test_the_session_is_revoked_when_the_request_raises(own_session, monkeypatch
     monkeypatch.setattr(agenda_client, "_post", broken)
     with pytest.raises(RuntimeError, match="synthetic transport fault"):
         agenda_client.run([], started=time.monotonic())
-    [stored] = _sessions()
-    assert (stored.client_id, stored.status) == ("agenda-read", "revoked")
+    assert _sessions() == []
 
 
 def test_a_failed_revoke_keeps_the_census_and_names_the_session(own_session, monkeypatch, capsys):

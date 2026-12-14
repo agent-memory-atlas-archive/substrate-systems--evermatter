@@ -28,7 +28,7 @@ No current path gives that answer:
 - **A lean CLI subcommand.** `evermatter agenda` finds the local listener, posts to `/api/read_agenda` and prints
   one JSON object.
   - With a token file set, it sends that local token. Without one, it mints its own local owner session, which
-    expires shortly after the call's deadline. It uses that session for the one request and then revokes it. The
+    expires shortly after the call's deadline. It uses that session for the one request, then revokes and deletes it. The
     token never reaches disk or output.
   - It is dispatched before any vault binding. It imports neither the command registry nor the vault code.
   - It works under one deadline from its start, 18 seconds by default. `--deadline` can lower it.

@@ -79,6 +79,11 @@ one request, revoke it afterwards, and never write or print its token.
 - **WHEN** the request with the command's own session raises an error
 - **THEN** the CLI revokes the session before the error ends the command
 
+#### Scenario: Ended agenda sessions leave no records behind
+- **WHEN** a script runs `evermatter agenda` with no token file set many times
+- **THEN** after each call the session store holds no record of that call's session or its refresh family, and
+  every session the command did not mint stays as it was
+
 #### Scenario: A failed revoke keeps the census
 - **WHEN** the service answers with a census and the session store refuses the revoke
 - **THEN** the CLI prints the census with `diagnostics.local_session` naming the session id, its expiry and

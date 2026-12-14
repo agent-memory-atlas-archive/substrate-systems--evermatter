@@ -126,6 +126,16 @@ Decisions:
 - The command sends the session's token with its one request, then revokes the session (`tombstone`, which ends
   the family too) whatever the request's outcome, under a bound of two seconds. A failed revoke leaves the outcome
   as it is and adds `diagnostics.local_session` with the session id, its expiry and the command that ends it.
+- Right after the revoke, inside the same bound, the command deletes the session's record and its family's record
+  (`SessionAuthority.delete_expiring`). Otherwise each call would leave two records for good, and
+  `evermatter auth sessions` and `revoke --all`, which read every record, would grow with use. The delete takes
+  the one session id the command minted, so its cost stays constant. It refuses any record that is not an
+  `agenda-read` access session, revoked or expired; it deletes the family only when that family is revoked and
+  belongs to `agenda-read`. A failed delete adds `diagnostics.local_session` with `LOCAL_SESSION_NOT_REMOVED`.
+  - The session store has no cleanup of ended sessions to reuse, and its storage had no delete; the local file
+    backend gains one that also removes the record's lock file, and the remote store already has one.
+  - A sweep of every expired `agenda-read` record was rejected: it reads every key, so its cost grows with the
+    store. A session left by a killed run stays until `evermatter auth revoke` or a later sweep removes it.
 - The token stays in the process. It is never written to disk or printed. A run killed mid-call leaves a session
   that expires within about half a minute.
 - The command reads the session settings as the service does: each setting from its environment, else from the
@@ -461,8 +471,6 @@ through. C4: absent.
 
 - The command's own session is the short-term answer. The long-term one is a same-user Unix socket that checks
   its peer's credentials, so a local caller needs no token at all.
-- Revoked sessions and their refresh families stay in the session store; nothing removes them. The command adds
-  one of each per call, so `evermatter auth sessions` and `revoke --all`, which read every record, grow with use.
 - `local_transfer_client.local_listener` is a second listener lookup, without the `service.env` port fallback.
   It should move onto the hook module's helper.
 - `__main__._core_op_main` picks the transport for `transfer_artifact` by its name and its `--operation` value.

@@ -55,6 +55,11 @@ what it exercises.
 - [x] 2.6 Confirm the local door refuses an expired session. Proof: a test shows `LocalCredentialVerifier`
   accepts the command's session before its expiry and refuses it at the expiry.
 - [x] 2.7 Document the own session in `docs/deployment.md` and the subcommand's `--help`, and add a user note.
+- [x] 2.8 After the revoke, delete the session's record and its family's record with
+  `SessionAuthority.delete_expiring`, which refuses any record that is not a revoked or expired `agenda-read`
+  access session; give the local file backend a delete. Proof:
+  `test_repeated_calls_leave_the_session_store_the_same_size` shows repeated calls leave the store's files
+  unchanged and keep the sessions the command did not mint.
 
 ## 3. The command and its gate
 
@@ -145,7 +150,7 @@ what it exercises.
   3. A row's kind is `row_kind`, not `kind`.
   4. `commitment` and `horizon` are objects, `{value, attributes}`, not strings.
   5. `coverage` holds what was served and how; only `unchecked` makes `complete` false.
-  6. With no token file set, the command mints and revokes its own expiring session; a mint failure answers
+  6. With no token file set, the command mints, revokes and deletes its own expiring session; a mint failure answers
      `LOCAL_SESSION_UNAVAILABLE`.
   7. A cut at the cap falls in the part where the cap is reached: every earlier part is served whole, and later
      parts are only counted. Within that part, slices go by collection id, not by date.

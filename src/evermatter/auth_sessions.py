@@ -651,6 +651,12 @@ class _EncryptedStorage:
                 raise
             raise self._unavailable("atomic write", error) from error
 
+    async def delete(self, key: str, *, collection: str) -> bool:
+        try:
+            return bool(await self.raw.delete(key, collection=collection))
+        except Exception as error:
+            raise self._unavailable("delete", error) from error
+
     async def list_keys(self, *, collection: str) -> list[str]:
         operation = getattr(self.raw, "list_keys", None)
         if operation is None:
@@ -751,14 +757,22 @@ class _LocalFileBackend:
         collection: str | None = None,
         ttl: float | None = None,
     ) -> bool:
-        collection_name = collection or "default"
-        lock_name = hashlib.sha256(f"{collection_name}\0{key}".encode()).hexdigest()
-        lock = _InterprocessFileLock(self._lock_directory / f"{lock_name}.lock")
-        async with lock:
+        async with _InterprocessFileLock(self._lock_path(key, collection)):
             if await self.store.get(key, collection=collection) is not None:
                 return False
             await self.store.put(key, value, collection=collection, ttl=ttl)
             return True
+
+    def _lock_path(self, key: str, collection: str | None) -> Path:
+        collection_name = collection or "default"
+        lock_name = hashlib.sha256(f"{collection_name}\0{key}".encode()).hexdigest()
+        return self._lock_directory / f"{lock_name}.lock"
+
+    async def delete(self, key: str, *, collection: str | None = None) -> bool:
+        """Delete the record and the lock file its `put_if_absent` left. Only for a key nothing will write again."""
+        deleted = await self.store.delete(key, collection=collection)
+        self._lock_path(key, collection).unlink(missing_ok=True)
+        return deleted
 
     async def list_keys(self, *, collection: str | None = None) -> list[str]:
         collection_name = collection or "default"
@@ -1612,6 +1626,36 @@ class SessionAuthority:
             await self._revoke_family(record.family_id, reason=reason)
         await self._write_tombstone(record, reason=reason)
         return True
+
+    async def delete_expiring(self, session_id: str, *, client_id: str) -> bool:
+        """Delete an `issue_expiring` session of `client_id`, and its family, once it is revoked or expired.
+
+        Without it, each short session would leave two records in the store for good. It refuses every other
+        session: one of another client, a durable session, or one still active before its expiry.
+        """
+        raw = await self._storage.get(session_id, collection=self.sessions_collection)
+        if raw is None:
+            return False
+        try:
+            record = SessionRecord.from_dict(raw)
+        except ValueError as error:
+            raise SessionStoreUnavailable("session record is corrupt") from error
+        ended = record.status == "revoked" or (
+            record.expires_at is not None and float(self.clock()) >= record.expires_at
+        )
+        if (
+            record.session_id != session_id
+            or record.client_id != client_id
+            or record.schema_version != _ACCESS_SCHEMA_VERSION
+            or record.family_id is None
+            or not ended
+        ):
+            return False
+        family = await self._load_family(record.family_id)
+        # A revoked family of the same client can issue nothing more, so deleting it loses nothing.
+        if family is not None and family.client_id == client_id and family.status == "revoked":
+            await self._storage.delete(record.family_id, collection=self.refresh_families_collection)
+        return await self._storage.delete(session_id, collection=self.sessions_collection)
 
     async def list_sessions(self) -> list[SessionRecord]:
         keys = await self._storage.list_keys(collection=self.sessions_collection)

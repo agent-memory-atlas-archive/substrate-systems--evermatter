@@ -131,20 +131,32 @@ async def _mint_read_revoke(authority, identity, origin: str, read: Reader, dead
 
 
 async def _revoke(authority, record) -> dict | None:
-    """Revoke the command's session, and describe the failure, or return None when it is revoked."""
+    """Revoke the command's session and delete its records; describe a failure, or return None when both happen.
+
+    Deleting keeps the store from growing by two records on every call. A session left by a killed run stays.
+    """
     from .auth_sessions import SessionStoreUnavailable
 
+    revoked = False
+
+    async def revoke_then_delete() -> bool:
+        nonlocal revoked
+        revoked = await authority.tombstone(record.session_id, reason=_REVOKE_REASON)
+        return revoked and await authority.delete_expiring(record.session_id, client_id=CLIENT_ID)
+
     try:
-        revoked = await asyncio.wait_for(
-            authority.tombstone(record.session_id, reason=_REVOKE_REASON), timeout=REVOKE_BOUND_S
-        )
+        if await asyncio.wait_for(revoke_then_delete(), timeout=REVOKE_BOUND_S):
+            return None
+        failure = "record_kept" if revoked else "session_not_found"
     except (TimeoutError, SessionStoreUnavailable, OSError) as error:
         failure = type(error).__name__
-    else:
-        if revoked:
-            return None
-        failure = "session_not_found"
     expires = datetime.fromtimestamp(record.expires_at, UTC).isoformat(timespec="seconds")
+    if revoked:
+        return {
+            "code": "LOCAL_SESSION_NOT_REMOVED",
+            "message": f"the command's own session was revoked, but its record stays in the session store ({failure})",
+            "session_id": record.session_id,
+        }
     return {
         "code": "LOCAL_SESSION_NOT_REVOKED",
         "message": f"the command's own session was not revoked ({failure}); it expires by itself at {expires}, "

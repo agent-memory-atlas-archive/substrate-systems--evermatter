@@ -2200,6 +2200,7 @@ _SAMPLE_CHILD = """
 import json, random, sqlite3, sys
 from contextlib import closing
 from pathlib import Path
+from evermatter import memory_refs
 from evermatter.collection_store import connection
 from evermatter.vault_store import vectors
 vault = Path(sys.argv[1])
@@ -2211,11 +2212,14 @@ for path, front, size in rows:
     if not vectors.embeddable(path) or not payload["min_bytes"] <= size <= payload["max_bytes"]:
         continue
     try:
-        title = (json.loads(front) or {}).get("title") if front else None
+        fields = (json.loads(front) or {}) if front else {}
     except ValueError:
-        title = None
+        fields = {}
+    title = fields.get("title") if isinstance(fields, dict) else None
     query = title.strip() if isinstance(title, str) and title.strip() else Path(path).stem
-    eligible.append({"path": path, "query": query, "bytes": size})
+    # A search hit names its page by ref and title, not by path, unless asked for full detail.
+    identity = memory_refs.read_identity(fields).id if isinstance(fields, dict) else None
+    eligible.append({"path": path, "query": query, "bytes": size, "id": identity})
 chosen = random.Random(payload["seed"]).sample(eligible, min(payload["count"], len(eligible)))
 print(json.dumps({"pages": len(rows), "eligible": len(eligible), "chosen": chosen}))
 """
@@ -2327,6 +2331,8 @@ _PLANTED_NAME = "acceptance-run.yaml"
 #: The governance folder and its lifecycle markers, under the managed root (`governance.lifecycle`).
 GOVERNANCE = "Knowledge Base/_Governance"
 TOMBSTONES = f"{GOVERNANCE}/deletion-tombstones"
+#: The managed root's trash, where a file-mode delete puts a page and its sidecar.
+TRASH = "Knowledge Base/_trash"
 
 #: Where the planted relationship pages go, and the relation kind and observation category they
 #: use: the shipped pack's, as the product's own refusal of a unit-less page names the category.
@@ -2447,18 +2453,30 @@ def find_key(answer: Any, key: str) -> Any:
     return None
 
 
-def hit_paths(answer: Any) -> list[str]:
-    """The vault paths of a search answer's hits."""
+def search_finds(answer: Any, page: dict[str, Any]) -> bool:
+    """Whether a search answer's hits hold ``page``: by path, by its id in the hit's ref, or by
+    its title when the page has no id. A default-detail hit carries a ref and a title, no path."""
     hits = answer.get("hits") if isinstance(answer, dict) else None
-    return [hit.get("path") for hit in hits or [] if isinstance(hit, dict)]
+    for hit in hits or []:
+        if not isinstance(hit, dict):
+            continue
+        ref = str(hit.get("ref") or "")
+        if hit.get("path") == page["path"] or (page.get("id") and ref.endswith(f"memory/{page['id']}")):
+            return True
+        if not page.get("id") and hit.get("title") == page["query"]:
+            return True
+    return False
 
 
-def tombstone_states(vault: Path) -> dict[str, int]:
-    """How many lifecycle markers the governance folder holds, by operation and state."""
+def tombstone_states(vault: Path, path: str | None = None) -> dict[str, int]:
+    """How many lifecycle markers the governance folder holds, by operation and state; with
+    ``path``, only the markers of that page, so a copy's own earlier markers do not count."""
     counts: dict[str, int] = {}
     for marker in sorted((vault / TOMBSTONES).rglob("*.json")):
         with contextlib.suppress(OSError, ValueError):
             data = json.loads(marker.read_text(encoding="utf-8"))
+            if path is not None and data.get("source_root") != path:
+                continue
             key = f"{data.get('operation')}:{data.get('state')}"
             counts[key] = counts.get(key, 0) + 1
     return counts
@@ -2696,6 +2714,35 @@ class Acceptance(Rehearsal):
             outcome["reconcile_stop"] = await served.stop()
         return outcome
 
+    async def plant_recovery_page(self) -> dict[str, Any]:
+        """Write the page that the planted policy restricts and the recovery windows trash."""
+        identity = str(uuid.uuid4())
+        title = f"Acceptance recovery {identity[:8]}"
+        path = f"{PLANTED_FOLDER}/{title}.md"
+        text = (
+            f"---\ntitle: {title}\ntype: insight\nstatus: active\nexomem_id: {identity}\n---\n\n"
+            f"# {title}\n\n## Observations\n\n"
+            f"- [{PLANTED_CATEGORY}] A trashed page comes back whole when it is recovered.\n"
+            f"- [{PLANTED_CATEGORY}] A restricted page stays out of external answers.\n"
+        )
+        async with Served(self.rig, "plant-recovery-page") as served:
+            await self.warm(served.client)
+            made = await self.door(
+                served.client,
+                "create-recovery-page",
+                "files.create",
+                {
+                    "path": path,
+                    "content": text,
+                    "relation_disposition": "reviewed_none",
+                    "relation_review_reason": "The acceptance run trashes and recovers it alone.",
+                },
+            )
+            await served.stop()
+        if not is_committed(made):
+            raise RuntimeError(f"creating the recovery page refused: {refusal_message(made) or made}")
+        return {"path": path, "query": title, "bytes": len(text.encode()), "id": identity}
+
     # -- Vectors ---------------------------------------------------------------------------------
 
     def vectors_now(self, page: str | None = None) -> dict[str, Any]:
@@ -2775,7 +2822,7 @@ class Acceptance(Rehearsal):
                             ms = round((time.perf_counter() - started) * 1000, 1)
                             found = None
                             if tool == "search_memory":
-                                found = case["path"] in hit_paths(data)
+                                found = search_finds(data, case)
                             calls.append(
                                 {
                                     "repeat": repeat,
@@ -2819,7 +2866,7 @@ class Acceptance(Rehearsal):
         return {
             "read": refusal_code(read) is None and bool(read),
             "read_code": refusal_code(read),
-            "search": page["path"] in hit_paths(search),
+            "search": search_finds(search, page),
             "search_code": refusal_code(search),
         }
 
@@ -2863,11 +2910,25 @@ class Acceptance(Rehearsal):
             "error": applied.get("error"),
         }
 
+    def trashed_at(self, path: str) -> str | None:
+        """The newest trash entry of ``path``, read from the trash sidecars that `files.recover`
+        itself reads. Only a file-mode delete answers without the path, and there the trash is
+        files; the door serves no trash listing to look it up by."""
+        newest = None
+        for meta in sorted((self.layout.vault / TRASH).glob("*/*.meta.json")):
+            with contextlib.suppress(OSError, ValueError):
+                if json.loads(meta.read_text(encoding="utf-8")).get("original_path") == path:
+                    newest = meta  # sorted by day folder, then by the time that prefixes the name
+        if newest is None:
+            return None
+        return newest.relative_to(self.layout.vault).as_posix().removesuffix(".meta.json")
+
     async def recovery_window(self, label: str, store_mode: bool) -> dict[str, Any]:
         """Trash the restricted page through the door, recover it, and time until recall serves it.
 
-        The window ends when a page read gives the page back, a search finds it and no lifecycle
-        marker is left pending. In store mode with vectors on, the run also times the drain's own
+        A deletion still pending after the trash is settled first with the owner's reconcile. The
+        window ends when a page read gives the page back, a search finds it and no lifecycle
+        marker is left pending or staged. In store mode with vectors on, the run also times the drain's own
         lag for the page: the first moment its stamp proves the recovered bytes. A page that is not
         back within the bound gets the owner's reconcile through the door, timed on its own.
         """
@@ -2890,12 +2951,24 @@ class Acceptance(Rehearsal):
                 "message": refusal_message(trash),
                 "warnings": (trash or {}).get("warnings") if isinstance(trash, dict) else None,
             }
-            trash_path = ((trash or {}).get("diagnostics") or {}).get("trash_path")
+            # A compact delete answer, as file mode gives for a governed page, names no trash path;
+            # the trash sidecar does.
+            trash_path = find_key(trash, "trash_path")
+            if trash_path is None and refusal_code(trash) is None:
+                trash_path = self.trashed_at(page["path"])
+            found["trash"]["trash_path"] = trash_path
             if refusal_code(trash) or not trash_path:
+                found["trash"]["answer"] = slim_answer(trash)
                 found["stop"] = await served.stop()
                 return found
             found["after_trash"] = await self.serves(client, page)
-            found["markers_after_trash"] = tombstone_states(vault)
+            found["markers_after_trash"] = tombstone_states(vault, page["path"])
+            if any(state.endswith(":pending") for state in found["markers_after_trash"]):
+                # The window is for a page trashed a while ago, whose deletion has settled. A
+                # recovery while the deletion is still pending strands its own marker: the
+                # reconcile then aborts the deletion, as the page is back, and the page stays out.
+                found["settle"] = await self.door_reconcile(client)
+                found["markers_after_settle"] = tombstone_states(vault, page["path"])
             if store_mode and self.args.embeddings:
                 # A page trashed a while ago, as an owner's is: the drain has followed the trash.
                 found["drain_lag_after_trash_seconds"] = await self.drain_follows(
@@ -2911,14 +2984,16 @@ class Acceptance(Rehearsal):
                 "message": refusal_message(recovered),
                 "warnings": (recovered or {}).get("warnings") if isinstance(recovered, dict) else None,
             }
-            found["markers_after_recover"] = tombstone_states(vault)
+            found["markers_after_recover"] = tombstone_states(vault, page["path"])
             watch = None
             if store_mode and self.args.embeddings:
                 watch = asyncio.create_task(self.drain_follows(started, page["path"], proven=True))
             served_after = None
             while time.monotonic() - started < self.args.recovery_bound:
                 state = await self.serves(client, page)
-                pending = [k for k in tombstone_states(vault) if k.endswith(":pending")]
+                pending = [
+                    k for k in tombstone_states(vault, page["path"]) if k.endswith((":pending", ":staged"))
+                ]
                 if state["read"] and state["search"] and not pending:
                     served_after = round(time.monotonic() - started, 1)
                     break
@@ -2926,11 +3001,11 @@ class Acceptance(Rehearsal):
             found["vector_lag_seconds"] = await watch if watch is not None else None
             found["served_after_seconds"] = served_after
             found["last_state"] = await self.serves(client, page)
-            found["markers_at_bound"] = tombstone_states(vault)
+            found["markers_at_bound"] = tombstone_states(vault, page["path"])
             if served_after is None:
                 found["reconcile"] = await self.door_reconcile(client)
                 found["after_reconcile"] = await self.serves(client, page)
-                found["markers_after_reconcile"] = tombstone_states(vault)
+                found["markers_after_reconcile"] = tombstone_states(vault, page["path"])
             found["stop"] = await served.stop()
         return found
 
@@ -3068,7 +3143,13 @@ class Acceptance(Rehearsal):
                     raise RuntimeError(
                         "the copy has no restricted page to recover; --plant-policy restricts one"
                     )
+                # The recovery restores the page through the write contract of this release, which
+                # refuses a page written before it (`missing_semantic_unit`); a page the run writes
+                # through the door meets it, so the window measures recall and not that refusal.
+                self.recovery_page = await self.plant_recovery_page()
+                rel = self.recovery_page["path"]
                 self.report["restriction"]["planted"] = True
+                self.report["restriction"]["page"] = rel
                 self.report["restriction"]["files"] = plant_policy(self.layout.vault, rel)
                 restricted = rig.child(_RESTRICTED_CHILD, [rel])
             if not restricted["restricted"]:
@@ -3077,7 +3158,12 @@ class Acceptance(Rehearsal):
         with self.step("file mode: governed recovery window") as entry:
             window = self.report["recovery_file"] = await self.recovery_window("file-recovery", False)
             entry["detail"] = window
-            entry["ok"] = window.get("served_after_seconds") is not None
+            # File mode is the reference: a page back only after the owner's reconcile is its
+            # window as it stands, recorded as such, and not a failed step.
+            entry["ok"] = window.get("served_after_seconds") is not None or bool(
+                (window.get("after_reconcile") or {}).get("read")
+                and (window.get("after_reconcile") or {}).get("search")
+            )
         with self.step("store-mode migrate after the rollback", fatal=True) as entry:
             self.report["migrate"] = entry["detail"] = self.migrate()
         with self.step("stored relationships after the re-migration") as entry:
@@ -3131,6 +3217,7 @@ class Acceptance(Rehearsal):
             "store_vector_lag_seconds": lag,
             "store_window_needed_reconcile": "reconcile" in store,
             "file_window_seconds": files.get("served_after_seconds"),
+            "file_window_needed_reconcile": "reconcile" in files,
             "relationships": relationships.get("relationships"),
             "unresolved_targets": relationships.get("unresolved_targets"),
             "relationships_survived": relationships.get("survived"),

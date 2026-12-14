@@ -102,9 +102,14 @@ operation. No roster row fits a deterministic service read for a script more clo
 
 ### The command's own session
 
-A script may run `evermatter agenda` unattended and repeatedly. A standing token would leave a long-lived
-secret on disk, and a local session never expires. So when `EVERMATTER_LOCAL_TOKEN_FILE` is not set, the command
-opens its own session for its one request.
+A script may run `evermatter agenda` unattended and repeatedly. A token file is a setup step, and the session it
+holds, issued by `evermatter auth issue-local`, never expires. So when `EVERMATTER_LOCAL_TOKEN_FILE` is not set, the
+command opens its own session for its one request. That session ends with the call.
+
+The mint reads the service's signing key, `EVERMATTER_JWT_SIGNING_KEY`, from the environment or `service.env`. That
+key can forge any owner session. So the own session suits a script that runs as the service's user, which can
+already read `service.env`: there it adds no exposure. A script under another user or in a sandbox keeps a token
+file, because one revocable owner session is the narrower credential. Never give such a script the signing key.
 
 Checked facts:
 - Read from the code: a durable session (schema 1, what `evermatter auth issue-local` writes) cannot carry an

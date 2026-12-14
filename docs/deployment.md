@@ -2169,6 +2169,9 @@ A client then points at `http://127.0.0.1:8764/mcp` with
     `EVERMATTER_GITHUB_USER_ID`, `EVERMATTER_GITHUB_USERNAME` and any shared
     session storage) from its environment, else from `service.env`. So it runs
     as a user that can read `service.env`.
+  - The signing key can forge any owner session. Use the command's own
+    session only for a script that runs as the service's user. Give a script
+    under another user, or in a sandbox, a token file instead, never the key.
   - When the command cannot open its session, it answers
     `LOCAL_SESSION_UNAVAILABLE` with the setting or store to fix. When it
     cannot end the session, it keeps the answer and adds

@@ -351,20 +351,33 @@ def test_a_page_in_a_notes_folder_that_no_type_owns_keeps_its_path_and_is_report
     assert items(report["unregistered_notes_folders"]) == [{"folder": "Misc stuff", "files": 1}]
 
 
-def test_a_page_directly_in_notes_moves_to_the_root_and_the_notes_hub_is_named(vault, capsys):
-    """A root vault has no Notes level; the nested hub would take the top index's name there, so the plan names it."""
+def test_a_page_directly_in_notes_moves_to_the_root_and_the_notes_hub_is_retired(vault, capsys):
+    """A root vault has no Notes level, so the plan removes the hub and still lists any other navigation page there."""
     notes = vault / KB / "Notes"
     (notes / "Loose thought.md").write_text("---\ntype: insight\ntitle: Loose thought\n---\nOutside its area.\n")
     (notes / "Untyped jotting.md").write_text("A note with no type.\n")
     (notes / "index.md").write_text("# Notes — Index\n")
+    (notes / "log.md").write_text("# Notes log\n")
     report = full_report(capsys, vault)
 
     assert move_of(report, f"{KB}/Notes/Loose thought.md")["new_path"] == "Loose thought.md"
     assert move_of(report, f"{KB}/Notes/Untyped jotting.md")["new_path"] == "Untyped jotting.md"
-    assert move_of(report, f"{KB}/Notes/index.md")["new_path"] == "Notes/index.md"
-    assert items(report["kept_in_notes"]["pages"]) == [f"{KB}/Notes/index.md"]
+    assert items(report["retired_pages"]["pages"]) == [f"{KB}/Notes/index.md"]
+    assert not [move for move in items(report["moves"]["folder_only"]) if move["current_path"] == f"{KB}/Notes/index.md"]
+    assert items(report["kept_in_notes"]["pages"]) == [f"{KB}/Notes/log.md"]
     assert items(report["moved_from_notes"]["pages"]) == [f"{KB}/Notes/Loose thought.md", f"{KB}/Notes/Untyped jotting.md"]
     assert "generated navigation pages that keep a Notes folder at the vault root: 1" in report["outcome"]
+    assert report["counts"]["retired_files"] == 1 and "removes the nested Notes hub" in report["outcome"]
+
+
+def test_no_navigation_page_keeps_a_notes_folder_when_the_hub_is_the_only_one(vault, capsys):
+    (vault / KB / "Notes" / "index.md").write_text("# Notes — Index\n")
+    report = full_report(capsys, vault)
+
+    assert items(report["retired_pages"]["pages"]) == [f"{KB}/Notes/index.md"]
+    assert items(report["kept_in_notes"]["pages"]) == []
+    assert report["counts"]["pages_kept_in_notes"] == 0
+    assert "keep a Notes folder" not in report["outcome"]
 
 
 def test_the_obsidian_config_location_is_reported_for_each_place_it_can_be(tmp_path, capsys):

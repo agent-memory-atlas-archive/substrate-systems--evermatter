@@ -80,6 +80,13 @@ def planned(capsys, root: Path) -> dict:
     return json.loads(captured.out)
 
 
+def planned_back(capsys, root: Path) -> dict:
+    code = cli.main(["store-mode", "relayout", "--plan", "--full", "--target", "nested", "--vault", str(root)])
+    captured = capsys.readouterr()
+    assert (code, captured.err) == (0, "")
+    return json.loads(captured.out)
+
+
 def files_the_plan_lists(root: Path) -> int:
     """Files below the managed folder from os.walk, leaving out hidden folders except part folders."""
     found = 0
@@ -970,6 +977,79 @@ def test_each_killed_relayout_phase_keeps_readers_out_until_the_next_owner_finis
     assert json.loads(finished.out)["operation"] == operation
     assert journal.load(stored) is None
     assert cli.main([*flags, "--verify"]) == 0, capsys.readouterr().err
+
+
+@pytest.mark.timeout(240)
+def test_the_relayout_removes_the_notes_hub_and_the_revert_brings_it_and_its_links_back(stored, tmp_path, monkeypatch, capsys):  # noqa: F811
+    """The hub holds text its owner wrote, so its bytes and the spans of every link to it survive a move and a revert."""
+    monkeypatch.setenv(OPERATOR, OPERATOR_SECRET)
+    flags = ["store-mode", "relayout", "--vault", str(stored)]
+    backup, reverse_backup = tmp_path / "forward backup.sqlite3", tmp_path / "reverse backup.sqlite3"
+    hub = f"{KB}/Notes/index.md"
+    hub_body = b"# Notes\n\nSurvey order, as I keep it: Alpha first, then Beta.\n\n- [[Alpha]]\n- [[Beta]]\n"
+    aliased = b"# Harbour log\n\nThe order is on [[Notes/index#Survey|the notes hub]], read it first.\n"
+    plain = b"# Harbour chart\n\nStart from [[Notes/index]] and then the chart.\n"
+    pages = {
+        f"{KB}/Notes/Harbour log.md": aliased,
+        f"{KB}/Notes/Harbour chart.md": plain,
+        f"{KB}/Notes/Navigation log.md": b"# Not a navigation page\n",
+    }
+
+    def prepare(_session, _token, owner):
+        settle_generated_collection(stored, owner)
+        write.commit(owner, write.StoreChange(
+            write.Origin.GOVERNED, "Add the hub and two pages that link it",
+            puts=(write.PagePut(hub, hub_body), *(write.PagePut(path, body) for path, body in pages.items())),
+        ))
+        assert not projector.drain(stored, owner)
+        assert not derivation.drain(stored, owner).failed
+        return {"status": "ready"}
+
+    assert admission.store_mode_route(stored, "relayout", prepare)["status"] == "ready"
+    with read.snapshot(stored) as snapshot, closing(sqlite3.connect(backup)) as saved:
+        snapshot.connection.backup(saved)
+        top_index = snapshot.page(f"{KB}/index.md").body
+    capsys.readouterr()
+
+    report = planned(capsys, stored)
+    assert report["retired_pages"]["pages"]["items"] == [hub]
+    assert report["kept_in_notes"]["pages"]["items"] == []
+    unlinks = {edit["page"]: (edit["old"], edit["new"]) for edit in report["link_edits"]["items"] if edit["unlinks"]}
+    assert report["counts"]["links_to_retired_pages"] == len(unlinks)
+    assert unlinks == {
+        f"{KB}/Notes/Harbour log.md": ("[[Notes/index#Survey|the notes hub]]", "the notes hub"),
+        f"{KB}/Notes/Harbour chart.md": ("[[Notes/index]]", "Notes/index"),
+        # The scaffold's own top index links the hub with an alias, as `init` does for a root vault.
+        f"{KB}/index.md": (f"[[{KB}/Notes/index|Notes]]", "Notes"),
+    }
+
+    assert cli.main([*flags, "--apply", "--backup", str(backup), "--why", "Move the vault to the root layout"]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "relayout_complete"
+    with read.snapshot(stored) as snapshot:
+        assert snapshot.page(hub) is None and snapshot.page("Notes/index.md") is None
+        assert snapshot.page("Harbour log.md").body == aliased.replace(b"[[Notes/index#Survey|the notes hub]]", b"the notes hub")
+        assert snapshot.page("Harbour chart.md").body == plain.replace(b"[[Notes/index]]", b"Notes/index")
+        # Only the hub's line changes shape: the sibling listings stay links, as `init` writes a root vault's index.
+        assert b"- Notes \xe2\x80\x94 compiled material\n" in snapshot.page("index.md").body
+        assert b"- [[Sources/index|Sources]]" in snapshot.page("index.md").body
+    assert cli.main([*flags, "--verify", "--backup", str(backup)]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "verified"
+
+    reverse_plan = planned_back(capsys, stored)
+    assert reverse_plan["counts"]["restored_files"] == 1
+    with read.snapshot(stored) as snapshot, closing(sqlite3.connect(reverse_backup)) as saved:
+        snapshot.connection.backup(saved)
+    assert cli.main([*flags, "--revert", "--backup", str(reverse_backup), "--why", "Use the nested paths again"]) == 0
+    assert json.loads(capsys.readouterr().out)["layout"] == "nested"
+    with read.snapshot(stored) as snapshot:
+        assert snapshot.page(hub).body == hub_body
+        assert {path: snapshot.page(path).body for path in pages if path != f"{KB}/Notes/Navigation log.md"} == {
+            f"{KB}/Notes/Harbour log.md": aliased, f"{KB}/Notes/Harbour chart.md": plain,
+        }
+        assert snapshot.page(f"{KB}/index.md").body == top_index
+    assert (stored / hub).read_bytes() == hub_body
+    assert cli.main([*flags, "--verify", "--backup", str(reverse_backup)]) == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "verified"
 
 
 @pytest.mark.timeout(140)

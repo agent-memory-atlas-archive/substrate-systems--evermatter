@@ -1715,7 +1715,7 @@ _SCAFFOLD_LISTINGS = {
     "log": "log.md",
     "top": "index.md",
     "sources": "Sources/index.md",
-    "notes": "Notes/index.md",
+    "notes": note_types.NOTES_HUB_PAGE,
     "entities": "Entities/index.md",
 }
 

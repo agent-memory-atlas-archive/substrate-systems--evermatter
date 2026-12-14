@@ -5935,12 +5935,15 @@ def _stopped(
         committed: bool | None = error.leaf_committed
     else:
         committed = False if step_id is not None and refusals(after) > refusals(before) else None
-    return {
+    stopped = {
         "code": getattr(error, "code", None),
         "reason": getattr(error, "reason", None) or getattr(error, "message", None) or str(error),
         "step": step_id,
         "committed": committed,
     }
+    if isinstance(error, CurationMoveRefused) and error.diagnostics:
+        stopped["diagnostics"] = error.diagnostics
+    return stopped
 
 
 #: The refusals that say only that another writer held the run or the vault for a moment.

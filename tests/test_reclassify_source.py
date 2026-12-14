@@ -2139,9 +2139,11 @@ def test_a_reclassified_artifact_page_follows_its_bytes_and_keeps_its_other_fiel
             assert line in moved_lines, line
 
 
-def test_a_correction_refused_by_a_capture_half_keeps_the_diagnostics_in_a_field(vault: Path) -> None:
-    """Defect: the correction rebuilt the move's refusal from its code and reason alone, so the support
-    code behind it never reached the caller."""
+def test_a_correction_refused_by_a_capture_half_keeps_the_diagnostics_in_a_field(
+    vault: Path,
+) -> None:
+    """Defect: the correction rebuilt the move's refusal from its code and reason alone, so the
+    support code behind it never reached the caller."""
     import hashlib
 
     from evermatter import cli_ops, commands
@@ -2153,7 +2155,8 @@ def test_a_correction_refused_by_a_capture_half_keeps_the_diagnostics_in_a_field
     (vault / original).write_bytes(data)
     note = f"{original}.md"
     _write(vault, note, raw_protection.protect(
-        f"---\n{memory_refs.ID_FIELD}: {memory_refs.new_id()}\ntype: source\nsource_type: other\n---\n# Rain\n",
+        f"---\n{memory_refs.ID_FIELD}: {memory_refs.new_id()}\n"
+        "type: source\nsource_type: other\n---\n# Rain\n",
         artifact_path=original, digest=hashlib.sha256(data).hexdigest(),
     ))
     kept = _write(vault, f"{KB}/Evidence/kept.md", "# Field log\n")
@@ -2165,7 +2168,8 @@ def test_a_correction_refused_by_a_capture_half_keeps_the_diagnostics_in_a_field
             vault, path=note, source_kind="photograph", reason="it is a photograph of the rain"
         )
 
-    assert refused.value.code == "MOVE_FAILED" and refused.value.details == {"diagnostics": "UNSAFE_PATH"}
+    assert refused.value.code == "MOVE_FAILED"
+    assert refused.value.details == {"diagnostics": "UNSAFE_PATH"}
     assert "UNSAFE_PATH" not in refused.value.message
 
 

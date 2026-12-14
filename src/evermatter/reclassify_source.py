@@ -126,7 +126,8 @@ _FENCE_LINE = re.compile(r"---\r?\n")
 class ReclassifyError(Exception):
     code: str
     reason: str
-    #: A move refusal's support code, kept apart from the reason (`MoveFileError.diagnostics`); may be empty.
+    #: A move refusal's support code, kept apart from the reason (`MoveFileError.diagnostics`);
+    #: may be empty.
     diagnostics: str = ""
 
     def __str__(self) -> str:  # pragma: no cover - trivial

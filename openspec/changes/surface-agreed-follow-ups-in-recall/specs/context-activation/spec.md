@@ -5,8 +5,8 @@ The part `agreed_undated` SHALL hold each Planning item that no earlier part hol
 1. Its status class is `open`, and its status does not declare `awaits`.
 2. It holds no start, end or due date from today on.
 3. Its `commitment` value has `agreed: true` in the Planning values registry.
-4. Its plan lists the value of its `follow_up.owner` field in `follow_up.vault_owner`.
-5. Its `follow_up.deferred_until` value is empty, or its local day is today or earlier.
+4. Its owner value is in its plan's `vault_owner`, or it has none and the plan sets `vault_owner_default`.
+5. Its `deferred_until` value is empty, or its day is today or earlier.
 
 #### Scenario: An agreed item with no date
 - **WHEN** a plan item is open, has a commitment value with `agreed: true`, has an owner value that its plan lists
@@ -26,19 +26,26 @@ The part `agreed_undated` SHALL hold each Planning item that no earlier part hol
 - **WHEN** an agreed item for the owner has a start date last week and no end and no due date
 - **THEN** it is under `agreed_undated`
 
-### Requirement: The part serves three rows, the oldest change first
-The agenda `counts` SHALL hold the part's exact count. The part SHALL serve up to three rows, ordered by the date
-of the row's last write, oldest first, then by row id. Each row SHALL carry its title, its plan's title, its status,
-`last_changed` and its id. `last_changed` SHALL be the owner's local date of the last write, and null when no time
-is known.
+#### Scenario: An empty owner value in a plan that defaults to the owner
+- **WHEN** a plan sets `vault_owner_default` and holds an agreed, open item with no date and no owner value
+- **THEN** the agenda counts it under `agreed_undated`
+
+### Requirement: The part serves up to three rows, rotated by day
+The agenda `counts` SHALL hold the part's exact count. The part SHALL serve up to three rows. It SHALL pick them
+in the order of a hash of the owner's local day and the row id. A read SHALL write nothing. Each row SHALL carry
+its title, its plan's title, its status and its id.
 
 #### Scenario: Five items qualify
-- **WHEN** five items qualify and their last writes are on five different days
-- **THEN** the part counts five and serves the three whose last write is oldest, in that order
+- **WHEN** five items qualify
+- **THEN** the part counts five and serves the three that come first in the hash order of today and their ids
 
-#### Scenario: An edit moves an item back
-- **WHEN** the owner edits the item that was served first
-- **THEN** it is served after the items that were untouched longer
+#### Scenario: One day, one order
+- **WHEN** recall runs twice on one local day and no item changes
+- **THEN** both replies serve the same rows in the same order
+
+#### Scenario: A new day
+- **WHEN** the local day changes
+- **THEN** the order comes from the hash of the new day and the ids, with no stored state
 
 ### Requirement: A deferral hides an item until its day
 An item whose deferral is in force SHALL NOT be a row of the part. `put_off` SHALL count the items that meet rules
@@ -56,8 +63,8 @@ SHALL carry `deferred_until` and `deferral_note` when its plan declares them and
 ### Requirement: The part states its remainder and its next move
 The part SHALL carry `more`, the exact count of its items that it did not serve. When `more` is above zero, it SHALL
 carry `read`: for one plan, a ready `query_plan_items` call, and for several plans, each plan's title with its
-count. While a row shows, it SHALL carry `move`, one line that tells the agent to raise the items once in the
-conversation and to record what the person decides.
+count. While a row shows, it SHALL carry `move`: one line that says to raise the items once with the person, never in
+a crisis turn or an autonomous or agent-only session, and to record the decision.
 
 #### Scenario: More items than rows
 - **WHEN** five items qualify in one plan
@@ -67,42 +74,73 @@ conversation and to record what the person decides.
 - **WHEN** unserved items sit in two plans
 - **THEN** `read` names each plan with its count
 
-### Requirement: The agent raises agreed follow-ups once and invents no date
-Recall SHALL keep no record of what it served. The `move` line and the planning guidance SHALL tell the agent to
-raise the served items once per conversation, whatever the first topic is. "Not now" with no date SHALL stop the
-reminders for that conversation, write nothing and invent no date. A dated "later" SHALL become a deferral write
-that keeps the person's words in `deferral_note`.
+### Requirement: The agent raises agreed follow-ups once, and never in a crisis
+Recall SHALL keep no record of what it served. The agent SHALL raise the served items once in a conversation with
+the person, whatever the first topic is. It SHALL NOT raise them in a crisis turn, or in an autonomous or
+agent-only session. "Not now" with no date SHALL stop the reminders for that conversation, write nothing and invent
+no date. The person MAY say done, dropped or a date, and the agent SHALL record it.
 
 #### Scenario: An unrelated first turn
-- **WHEN** the first message of a conversation is about another subject and recall serves two agreed follow-ups
+- **WHEN** the first message of a conversation is about the person's own work and recall serves two agreed
+  follow-ups
 - **THEN** the agent answers the message, raises each served item once, and never again in that conversation
+
+#### Scenario: A crisis turn
+- **WHEN** the person's message describes a crisis and recall serves an agreed follow-up
+- **THEN** the agent answers the crisis and raises no follow-up in that turn
+
+#### Scenario: An agent-only session
+- **WHEN** a session has no person in it, and recall serves an agreed follow-up
+- **THEN** the agent raises nothing
 
 #### Scenario: Not now without a date
 - **WHEN** the person answers "not now" and gives no date
 - **THEN** the agent stops the reminders for that conversation, writes no change and invents no date
 
-#### Scenario: Later with a date
-- **WHEN** the person says an item can wait until after a named date
-- **THEN** the agent writes `deferred_until` for that date and keeps the person's words in `deferral_note`
+#### Scenario: A second conversation
+- **WHEN** a later conversation opens on the same vault and the item still qualifies
+- **THEN** recall serves it again, and the agent raises it once in that conversation
 
 #### Scenario: Stop reminding me
 - **WHEN** the person asks the agent to stop the reminders for an item and gives no reason
 - **THEN** the agent asks whether the item is done, dropped, or put off to a date
 
+### Requirement: A dated later is written in a field that the plan declares
+When the person puts an item off to a date, the agent SHALL write that date to `follow_up.deferred_until` when the
+plan declares it, and keep the person's words in `deferral_note` when the plan declares that. Otherwise it SHALL
+write the date to the plan's start field when the plan declares one. When the plan declares neither, the agent SHALL
+tell the person that the plan holds no date field, and write nothing. The agent SHALL NOT invent a date.
+
+#### Scenario: A plan with a deferral field
+- **WHEN** the person says an item can wait until after a named date and the plan declares `deferred_until`
+- **THEN** the agent writes that date there and keeps the person's words in `deferral_note`
+
+#### Scenario: A plan with only a start field
+- **WHEN** the plan declares no `deferred_until` and declares a start field
+- **THEN** the agent writes the date to the start field, and the item leaves `agreed_undated` until that day
+
+#### Scenario: A plan with no date field
+- **WHEN** the plan declares neither field
+- **THEN** the agent tells the person the plan holds no date field and writes nothing
+
 ### Requirement: The part names a plan that does not say who the owner is
-A plan with an open item that has an agreed commitment and no date SHALL be named `owner_not_declared`, with the
-plan's title and the count of such items, when the plan declares no `follow_up` or no `vault_owner`, or when the
-item's owner value is empty. Such items SHALL NOT be counted in `agreed_undated`. A plan with no such item SHALL add
-no entry.
+The agenda SHALL name `owner_not_declared`, with the plan's title and a count, for each plan with open, agreed
+items that hold no date and that the plan does not say are the owner's or someone else's. That holds for an item with
+no owner value when the plan sets no `vault_owner_default`, and for an item with a value when the plan declares no
+`vault_owner`. A plan with `vault_owner: []` SHALL add no entry. These items SHALL NOT be in `agreed_undated`.
 
 #### Scenario: A plan with no vault owner list
-- **WHEN** a plan holds three agreed, open, undated items and declares no `vault_owner`
+- **WHEN** a plan holds three agreed, open, undated items with owner values and declares no `vault_owner`
 - **THEN** `agreed_undated` counts none of them, and `owner_not_declared` names the plan with the count three
+
+#### Scenario: A plan that holds none of the owner's items
+- **WHEN** a plan declares `vault_owner: []` and holds agreed, open, undated items
+- **THEN** the agenda counts none of them and names nothing for the plan
 
 ### Requirement: The part names commitment values that the registry does not know
 The agenda SHALL name `unknown_commitment` with a count: open items with no date whose commitment value the
-registry does not hold and that could be the owner's. An item could be the owner's when its owner value is listed or
-empty, or when its plan lists no owner value. An item with no commitment value is not agreed and SHALL NOT be named.
+registry does not hold and that could be the owner's. An item could be the owner's when its plan counts it as the
+owner's or names it under `owner_not_declared`. An item with no commitment value SHALL NOT be named.
 
 #### Scenario: A value the registry does not hold
 - **WHEN** an open item for the owner has a commitment value that no registry entry names
@@ -113,22 +151,30 @@ empty, or when its plan lists no owner value. An item with no commitment value i
 - **THEN** it is not in `agreed_undated`, and the agenda names nothing for it
 
 ### Requirement: Follow-ups kept in Records are named as not checked
-The agenda SHALL name `follow_ups_in_records` for each Records collection that it reads and that declares
-`follow_up`, with `query_records` as the route to read it. A Records row SHALL NOT join `agreed_undated`.
+The agenda SHALL name `follow_ups_in_records` for each Records collection that declares `follow_up`, whether or not
+it declares `dated`, with `query_records` as the route to read it. A Records row SHALL NOT join `agreed_undated`.
+The agenda SHALL find such a collection without building a date index for it.
 
-#### Scenario: A Records collection declares a follow-up
+#### Scenario: A dated Records collection declares a follow-up
 - **WHEN** a dated Records collection declares `follow_up`
 - **THEN** the agenda names it under `follow_ups_in_records`, and none of its rows is in `agreed_undated`
 
-### Requirement: The part has its own room and its own cut order
-Recall SHALL keep up to three rows of `agreed_undated` beyond the 12 dated rows. When the reserve is short, it SHALL
-cut in this order: the third and second rows, then `read`, then dated rows from the end, then the first row. The
-counts, `more` and `put_off` MAY exceed the cap, and `more` SHALL equal the count minus the rows served.
+#### Scenario: A Records collection with no dates
+- **WHEN** a Records collection declares `follow_up` and declares no `dated`
+- **THEN** the agenda names it under `follow_ups_in_records`, and the store holds no date index state for it
 
-#### Scenario: A tight reserve with many dated rows
-- **WHEN** twelve dated rows and three agreed follow-ups do not fit the reserve
-- **THEN** the third and second follow-ups go first, then `read`, then dated rows from the end
-- **AND** `more` still equals the count minus the rows served
+### Requirement: The gaps of the part ride inside the agenda block as counts
+The agenda SHALL carry `owner_not_declared`, `unknown_commitment` and `follow_ups_in_records` in the part's `gaps`,
+as counts that carry names while the room lasts. The part's object SHALL exist when only gaps exist. The counts
+line and `user_summary` SHALL NOT carry any of them.
+
+#### Scenario: Only a gap
+- **WHEN** a plan holds agreed, open, undated items and declares no `vault_owner`
+- **THEN** the block carries `gaps.owner_not_declared` for the plan, and the counts line does not mention it
+
+#### Scenario: A short reserve
+- **WHEN** the reserve cannot hold the names in `gaps`
+- **THEN** the block keeps the counts of the gaps and drops their names
 
 ### Requirement: The counts line names agreed follow-ups
 When the count of `agreed_undated` is above zero, the one line of the agenda's counts in `user_summary` SHALL say how
@@ -141,7 +187,7 @@ none found in what was checked.
 
 #### Scenario: A plan that is warming
 - **WHEN** the date index of a plan is warming after an upgrade
-- **THEN** the agenda names the plan as warming and never counts its agreed follow-ups as zero
+- **THEN** the agenda names the plan as warming, shows none of its parts, and never counts its follow-ups as zero
 
 ## MODIFIED Requirements
 
@@ -195,3 +241,50 @@ their `move` line. Its part list SHALL name every part that recall names.
 #### Scenario: A hook session with agreed follow-ups
 - **WHEN** a hook-driven session starts and the owner has agreed follow-ups with no date
 - **THEN** the context carries their count, their rows and the `move` line
+
+### Requirement: The agenda states what it could not check
+The agenda SHALL state the time zone it used, or that it used the UTC date. It SHALL name each declaring collection
+that is warming, busy or unavailable, and each Planning collection that declares no dates. It SHALL carry the gaps of
+`agreed_undated` as counts. A vault that keeps its collections in files has no date index and SHALL get no block; a
+store vault whose store cannot be read SHALL get an unavailable one. It SHALL never present an unknown as an
+empty list.
+
+#### Scenario: Some collections live in files
+- **WHEN** a store vault also holds a file-backed plan or a file-backed Records collection that declares `dated`
+- **THEN** the agenda states that its counts cover the store and that it did not check file collections
+
+#### Scenario: The Planning status registry could not be read
+- **WHEN** the Planning status registry is unavailable
+- **THEN** the agenda names the affected plans as unchecked and still shows the Records it could read
+
+#### Scenario: A day with nothing dated
+- **WHEN** nothing is dated for the day and nothing is waiting or overdue
+- **THEN** the agenda says so plainly, still names what it could not check, and invents nothing
+
+#### Scenario: A gap of the part
+- **WHEN** a plan declares no `vault_owner` and holds an agreed, open item with no date
+- **THEN** the part's `gaps` names the plan, and the counts line does not
+
+### Requirement: The agenda takes reserved, bounded room
+Recall SHALL reserve the agenda's serialized JSON size before building the reply, up to a quarter of `limit_chars`.
+The agenda SHALL keep up to 12 dated rows in order, then up to three `agreed_undated` rows. When room is short, it
+SHALL cut the part's third and second rows, then `read`, then dated rows from the end, then the part's first row.
+It SHALL report the rows cut. Lists of names SHALL become counts when needed. Only counts, `more`, `put_off` and
+unchecked coverage MAY exceed the cap.
+
+#### Scenario: A full map still leaves the agenda its room
+- **WHEN** the turn's map would fill the whole reply
+- **THEN** the agenda keeps its reserved room, and the map is shortened
+
+#### Scenario: The smallest budget
+- **WHEN** a recall asks for `max_chars` 500
+- **THEN** the agenda keeps its exact counts, says how many rows were cut, and preserves unchecked coverage
+
+#### Scenario: A tight reserve with many dated rows
+- **WHEN** twelve dated rows and three agreed follow-ups do not fit the reserve
+- **THEN** the third and second follow-ups go first, then `read`, then dated rows from the end
+- **AND** `more` still equals the count minus the rows served
+
+#### Scenario: The cut keeps the move beside a row
+- **WHEN** the cut leaves one row of the part
+- **THEN** `move` stays with it, and `move` goes only when no row is left

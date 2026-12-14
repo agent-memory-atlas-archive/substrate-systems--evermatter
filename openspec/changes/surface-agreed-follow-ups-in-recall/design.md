@@ -19,7 +19,7 @@ state about what recall showed.
 - An agreed item for the owner with no date reaches recall in every conversation, with no ask from the person.
 - Recall and the census count the part alike, from one reading.
 - Each value the part shows says what it is. An unknown stays visible and is never zero.
-- The part costs a seek on an existing index plus one partial index. It adds no per-row decode to a recall.
+- The part adds no index. It reads rows by the status index that the dated parts use, and it decodes no payload per row.
 - No code names an owner value, a commitment value or a status.
 
 **Non-Goals**
@@ -44,43 +44,75 @@ Rejected:
 
 One classification expression, `follow`, reads each row once. Both the count statement and the rows statement use
 it. It runs only after the earlier parts have claimed their rows, so the dated parts and `waiting` keep first
-claim. Its branches, in order:
+claim. In order, it gives:
 
-1. The row holds a date from today on: no value. This is rule 2 of the spec.
-2. The commitment is NULL: no value. A row with no commitment is not agreed.
-3. The commitment is not in the registry's known values: `unknown`, when the row could be the owner's.
-4. The commitment is not in the registry's agreed values: no value.
-5. The owner value is empty, or its plan lists no `vault_owner`: `undeclared`.
-6. The pair (collection, owner value) is not listed: no value.
-7. The deferral is in force: `put_off`.
-8. Otherwise: `listed`. Part 6 holds these rows.
+1. No value, when the row holds a date from today on, or has no commitment value.
+2. No value, when the plan says the row is someone else's (the owner stance below).
+3. `unknown`, when the commitment is not a registered value.
+4. No value, when the commitment is registered and not agreed.
+5. `undeclared`, when the plan does not say whether the row is the owner's.
+6. `put_off`, when the deferral is in force.
+7. `listed`, otherwise. Part 6 holds these rows.
 
-"Holds a date from today on" means that `starts`, `finishes` or `due` is at or after today's bound. The agenda's
-existing `_from` helper reads each as a date or as a datetime. The negation must sit inside `COALESCE(..., 0)`. The
-helper returns NULL for a row with no date kind, and `NOT NULL` is NULL, so an undated row would otherwise vanish. A
-synthetic SQLite probe showed this: without `COALESCE`, the undated row and the past-start row both returned NULL.
+"Holds no date from today on" is `NOT COALESCE(from(starts) OR from(finishes) OR from(due), 0)`, where `from` is
+the agenda's `_from` helper for bound 0. "A deferral is in force" is `COALESCE(from(deferred, deferred_kind, '1'), 0)`.
+The `COALESCE` is needed because `_from` returns NULL for a column with no date kind, and `NOT NULL` is NULL. A
+synthetic SQLite probe (version 3.45.1, the agenda's `_from` text, today 2026-12-14) gave these yields:
 
-A deferral is in force when its local day is after today: `_from(deferred, deferred_kind, '1')`, also inside
-`COALESCE`. The item returns on its own day.
+| Row | `NOT COALESCE(from-today, 0)` | raw `NOT (from-today)` |
+|---|---|---|
+| No date | 1: qualifies | NULL: the row vanishes |
+| Start in the past, no end, no due | 1: qualifies | NULL: the row vanishes |
+| Start and due in the past (the part `overdue` claims it first) | 1: qualifies | NULL: the row vanishes |
+| Due in the future | 0: does not qualify | 0 |
+| Start in the past, due in the future | 0: does not qualify | 0 |
 
-A row whose `starts` is in the past, with no end and no due date, holds no date from today on. It qualifies. Today
+| Row | `COALESCE(from(deferred, ..., '1'), 0)` |
+|---|---|
+| No deferral (NULL) | 0: not in force |
+| Deferred to tomorrow | 1: in force until its day |
+| Deferred to today or the past | 0: not in force |
+
+A row whose start is in the past, with no end and no due date, holds no date from today on. It qualifies. Today
 such a row leaves the agenda for good after its start day.
 
 Rejected:
 - A literal owner value in code: it fixes in code what each vault defines (registry C4 and C6).
-- Treating an empty owner value as the owner: it states an unknown as a fact.
+- Treating an empty owner value as the owner without a declaration: it states an unknown as a fact.
 - A threshold such as "untouched for N days": it adds a knob and hides a fresh agreement.
 
-### 3. The owner of the vault is data: `follow_up.vault_owner`
+### 3. The owner of the vault is data: `vault_owner` and `vault_owner_default`
 
-`follow_up` gains `vault_owner`, a list of at most 32 distinct non-empty strings. It requires `owner`. When the
-`owner` field is an enum, each value must be one of its choices. The check has the shape of `dated.closed_states`.
-`parse_follow_up` takes the collection's profile, as `parse_subject` does. A Records manifest that declares
-`vault_owner` is then refused, with a message that says to keep the follow-up in a plan item. The JSON schema and the
-manifest hint name the key.
+`follow_up` gains two keys. `vault_owner` is a list of at most 32 distinct non-empty strings. It requires `owner`.
+When the `owner` field is an enum, each value must be one of its choices; the check has the shape of
+`dated.closed_states`. `vault_owner_default` is a boolean. `owner` stays required unless `vault_owner_default` is
+true, so `FollowUpDeclaration.owner` becomes `str | None`. The published JSON schema replaces
+`required: ["owner"]` with "`owner`, or `vault_owner_default: true`". `parse_follow_up` takes the collection's
+profile, as `parse_subject` does, so a Records manifest that declares either key is refused, with a message that
+says to keep the follow-up in a plan item. `vault_owner: []` with `vault_owner_default: true` is refused, because
+one says the plan holds none of the owner's items and the other says it holds some.
 
-The agenda reads `vault_owner` from the manifest at each read and binds it as a flat list of
-`[collection_id, value]` pairs. The index does not hold it, so a change of the list needs no rebuild.
+The owner stance of an agreed row, from its owner value and its plan's declaration:
+
+| The row | The plan | Stance |
+|---|---|---|
+| any | `vault_owner: []` | someone else's: no value, no gap |
+| no owner value | `vault_owner_default` | the owner's |
+| no owner value | no default | not said: `undeclared` |
+| a listed value | lists it | the owner's |
+| an unlisted value | declares a list | someone else's: no value |
+| a value | declares no list | not said: `undeclared` |
+
+A plan with no `owner` field has no owner value on any row, so the default or the gap decides all its rows. The
+index stores a value that is not a non-empty string as NULL, so the SQL tests `follow_owner IS NULL` for "no owner
+value". The agenda reads the lists from the manifests at each read and binds four flat lists: the pairs
+`[collection_id, value]`, the plans that declare a list, the plans that declare `[]`, and the plans that set the
+default. The index holds none of them, so a change of a list or of the default needs no rebuild. A synthetic probe
+of the whole expression gave the stance and `follow` that the table states, for five plans and four commitment
+values.
+
+Every reader of `FollowUpDeclaration.owner` takes `None`. `agenda_census.py` reads it at two places (the facts it
+names, and a row's owner value). A task audits each.
 
 Rejected:
 - One vault-wide self value: it cannot be checked against each plan's enum choices.
@@ -95,18 +127,19 @@ the agreed list and the known list. The shipped values set `agreed: true` on `co
 set it. An unreadable registry becomes the gap that the agenda already names, "could not read plan statuses", and the
 plan counts nothing. No code compares a commitment value with a literal.
 
+A vault commitment value with `agreed: true` can sit only on an item whose status is `waiting`, `cancelled` or a
+status that the vault adds (`planning-records.md`, Authoring a Planning manifest). Neither `waiting` nor `cancelled`
+can hold the part: the first awaits and the second is not open. The planning delta's vault-value scenario
+therefore uses a vault status of class `open`.
+
 Rejected: reading the `agreed` attribute from each row's payload. The registry owns the attribute, and the index
 holds the row's commitment value.
 
-### 5. Schema 25: four columns and one partial index
+### 5. Schema 25: four columns, no new index
 
-`item_dates` gains `commitment TEXT`, `follow_owner TEXT`, `deferred TEXT` and `deferred_kind TEXT` with the same
-`CHECK` on the kind that the other kinds carry. A new partial index serves the rows statement:
-
-```
-item_dates_by_follow_owner ON item_dates(collection_id, follow_owner)
-  WHERE family='planning' AND follow_owner IS NOT NULL
-```
+`item_dates` gains `commitment TEXT`, `follow_owner TEXT`, `deferred TEXT` and `deferred_kind TEXT`. The kind
+carries the same `CHECK` on its values that the other kinds carry. No index is added: the count and rows
+statements both walk the open rows of the reached plans through `item_dates_by_status`.
 
 - A new constant `FOLLOW_UP_INDEX_SCHEMA_VERSION = 25` and a revision file in `migrations/versions/` mirror schema
   24. `SCHEMA_VERSION` points at the new constant.
@@ -120,33 +153,38 @@ item_dates_by_follow_owner ON item_dates(collection_id, follow_owner)
 - `_unchanged` compares the two field names with the rule it uses for date roles. A role that moves from nothing to
   a field that the old schema lacked changes no entry. A revise that adds an owner field and `follow_up` therefore
   stays ready. A role that names a field that rows already hold warms the plan, with the cause `declaration`. A change of
-  `vault_owner` never warms.
+  `vault_owner` or `vault_owner_default` never warms.
 - The deferral value passes through `_instant`, as the date roles do. A value that cannot be read stores nothing,
   so the item surfaces. Only an import can write such a value.
 
 Rejected:
+- A partial index on the owner value: the rows statement needs the open rows that the count statement walks anyway,
+  and a second structure costs a write per row and a rebuild. The hash order reads only the matching rows.
 - A separate table: the rows statement would join it for each candidate row.
 - Indexing `vault_owner` as a column: a list change would then need a rebuild.
 
-### 6. Recall serves up to three rows, oldest change first
+### 6. Recall serves up to three rows, rotated by day
 
 Recall reads the part's rows with a statement of its own, as it does for parts 1 to 5. It keeps them in their own
-list, away from the 12-row dated cap and its sort. The statement cross-joins `json_each(:pairs)` to `item_dates` on
-the partial index and keeps rows of part 6. It orders by the row's `updated_txn` in `items`, a primary-key lookup per
-candidate, then by `row_id`, and takes three. Any write to a row moves it to the back,
-so the order rotates by itself.
+list, away from the 12-row dated cap and its sort. The statement walks the open rows of the reached plans through
+`item_dates_by_status`, as the count statement does, applies the same classification and returns the ids and
+columns of the rows in part 6. Python orders those rows by the hash of the owner-local ISO day and the row id, with
+the row id as the tie-break, and keeps three. A row's text then comes from the existing `_title` call.
+
+The hash is `blake2b` over the day and the id, which is stable across processes (the built-in `hash` is not). It
+writes nothing, so two recalls on one day serve the same rows, and the next day draws again. Every qualifying item
+has a chance on every day, whatever its age.
+
+Rejected:
+- The oldest change first: it serves the same three rows every day until the owner edits them.
+- A hash in SQL: SQLite has no hash function. Integer arithmetic turns REAL on overflow (probe:
+  `9223372036854775807*2` is `1.8446744073709552e+19`, a real). A congruence `(a*id + b*day) % p` keeps the cyclic
+  order of the ids, so a new day moves only the starting point.
+- A stored "last shown" value: a write on every read.
+- A cadence held in server memory: it is per process, it resets on restart, and it has no key on stateless HTTP.
 
 The census keeps its own in-part order (date, then row id) and its cut by collection id. Only the part rule is
 shared, so the counts agree.
-
-`last_changed` is the owner's local date of the commit time of the row's last write. `_title` already reads it
-for the titled rows. It is null when no time is known, and the field says "last change", not "created".
-
-Titles come from one `_title` call per collection that holds a served row, at most three rows.
-
-Rejected:
-- Rotating by a stored "last shown" value: a write on every read.
-- A cadence held in server memory: it is per process, it resets on restart, and it has no key on stateless HTTP.
 
 ### 7. The put-off count and the gaps ride the count statement
 
@@ -156,15 +194,15 @@ or `put_off`. The census keeps them in part `open` as before.
 
 - `put_off`: rows with `follow = put_off`. They are counted, never listed, and the census serves them in part
   `open` with their `deferral`.
-- `owner_not_declared`: rows with `follow = undeclared`, as "<plan> (n)". An empty owner value in a plan that does
-  declare `vault_owner` joins it. A plan with no such row adds nothing.
-- `unknown_commitment`: rows with `follow = unknown`. A row "could be the owner's" when its owner value is listed
-  or empty, or when its plan lists none. This keeps legacy values on programme-owned rows out of the line.
-- `follow_ups_in_records`: a Records collection that the reading visits and that declares `follow_up`, with the
-  route `query_records`. A Records collection that declares `follow_up` and no `dated` is not in
-  `item_date_state`, so the reading never visits it and cannot name it without a manifest scan. This limit is
-  stated, not hidden: see Risks.
+- `owner_not_declared`: rows with `follow = undeclared`, as a count for each plan. A plan with no such row adds
+  nothing, and a plan with `vault_owner: []` never adds a row.
+- `unknown_commitment`: rows with `follow = unknown`. A row "could be the owner's" when its stance is the owner's
+  or not said. This keeps legacy values on programme-owned rows out of the count.
+- `follow_ups_in_records`: see decision 11.
 - A NULL commitment is "not agreed", not "unknown", so it adds no gap.
+
+The same statement, with `follow` in its group, was probed for its plan: it keeps `SEARCH item_dates USING INDEX
+item_dates_by_status (family=? AND collection_id=? AND status=?)`, and the bound lists become one-time subqueries.
 
 ### 8. What recall shows and what the agent is told
 
@@ -173,48 +211,59 @@ Block shape:
 ```
 "counts": {..., "agreed_undated": 5},
 "agreed_undated": {"rows": [{"title": "Send the signed lease", "in": "Household", "state": "active",
-                             "last_changed": "2026-10-02", "id": "k3m9x2ab.q7r4"}],
-                   "more": 2, "put_off": 1, "read": {...}, "move": "..."}
+                             "id": "k3m9x2ab.q7r4"}],
+                   "more": 2, "put_off": 1,
+                   "gaps": {"owner_not_declared": {"Garage": 3}, "unknown_commitment": 1},
+                   "read": {...}, "move": "..."}
 ```
 
+- The part's object exists when it holds a row, a count in `more` or `put_off`, or a gap.
+- The gaps ride inside the part as counts. Names ride with them while the room lasts and collapse to counts under
+  the existing "lists of names become counts" step. The gaps are not in `unchecked`, so `counts_line` and
+  `user_summary` never carry them. The counts line says only how many agreed follow-ups for the owner have no date.
 - A row adds `deferred_until` and `deferral_note` only when its deferral has passed and the plan declares both and
   the row holds them.
 - `read` is a ready `query_plan_items` call for one plan. Its filters use `in` on three columns: the owner field
   over the listed values, the commitment over the agreed values, and the status over the open, not-awaited
-  statuses. The call may also return dated or put-off items, and `read` says so. For several plans, `read` lists
-  each plan's title with its count.
-- `move`: "Raise these once in this conversation. Record what the person decides: done, dropped, or put off to a
-  date they give." It shows only while a row shows.
-- The counts line adds "N agreed follow-ups for you with no date". `limits` says that the agenda shows up to three
-  of a plan's agreed follow-ups with no date besides its dated and waiting items.
+  statuses. For a plan that counts empty owner values, `read` drops the owner filter. The call may also return dated
+  or put-off items, and `read` says so. For several plans, `read` lists each plan's title with its count.
+- `move`: "Raise these once with the person, never in a crisis turn and never in an autonomous or agent-only
+  session. Record what they decide: done, dropped, or put off to a date they give." It shows only while a row shows.
+- `limits` says that the agenda shows up to three of a plan's agreed follow-ups with no date besides its dated and
+  waiting items.
 - The hook keeps its own part list. It gains the new part, the tally and the render lines, cut by whole line as
-  today. A test already pins the hook list to the agenda's. The plugin copies of the hook stay as they are, because
-  the release regenerates them.
-- The planning guidance in the scaffold gains how to declare `vault_owner`, how to record done, dropped and
-  deferred, and "never invent a deferral date".
+  today. It renders the rows and the `move` line, and no gap counts. A hook-only session reads the gaps on its
+  first `recall_context`.
+- The planning guidance in the scaffold gains how to declare `vault_owner` and `vault_owner_default`, how to record
+  done, dropped and deferred, and "never invent a deferral date". It tells the agent to set the owner value on each
+  agreed item that it saves in a plan with an owner field, so that the plan's list or default can place the item.
 
 ### 9. Budget and cut order
 
 The part's three rows come on top of the 12 dated rows. Recall reserves a quarter of `limit_chars` for the whole
 agenda, as before: 1,500 characters at the default 6,000. A synthetic block with three rows, a remainder, a
-put-off count, a `read` call for one plan and a `move` line serialises to about 750 characters. That is half the
-reserve, so the dated rows keep the rest.
+put-off count, two gaps, a `read` call for one plan and the `move` line serialises to about 830 characters. That is
+a little over half the reserve, so the dated rows keep the rest.
 
 When the room is short, recall cuts in this order: the third and second rows of the part, then `read`, then dated
-rows from the end, then the first row of the part. The counts, `more` and `put_off` ride past the cap, and `more` always
-equals the count minus the rows served. `move` shows only while a row shows. This keeps one agreed item visible
-longer than a dated row, because no other agent-facing surface brings these items up unasked.
+rows from the end, then the first row of the part. The counts, `more` and `put_off` ride past the cap, and `more`
+always equals the count minus the rows served. The gap counts ride with the counts, and their names go first.
+`move` shows only while a row shows. This keeps one agreed item visible longer than a dated row, because no other
+agent-facing surface brings these items up unasked.
 
-### 10. No cadence state: the agent raises items once
+### 10. No cadence state: the agent raises items once, and never in a crisis
 
 Recall keeps no state. The scaffold guidance and the `move` line tell the agent to raise the served items once per
-conversation. A conversation that never recalls gets no reminder through the connector. The server instructions ask
-for `recall_context` once per new subject, and this change does not widen them. A hook client gets the rows at
-session start and on every turn.
+conversation, never in a crisis turn and never in an autonomous or agent-only session. A conversation that never
+recalls gets no reminder through the connector. The server instructions ask for `recall_context` once per new
+subject, and this change does not widen them. A hook client gets the rows at session start and on every turn.
 
 - "Not now" with no date stops the reminders for the conversation, writes nothing and invents no date. The agent
   may ask for a date.
-- A dated "later" is a deferral write. The person's words go in `deferral_note`.
+- A dated "later" goes to the first field that the plan declares: `deferred_until`, else the plan's start date
+  field, else none. With none, the agent tells the person that the plan holds no date field and writes nothing. With
+  `deferred_until`, the person's words go in `deferral_note` when the plan declares it. A start date moves the item
+  into the dated parts on its day, so the item leaves `agreed_undated` until then.
 - "Stop reminding me" gets one question: done, dropped, or put off to a date.
 
 Rejected:
@@ -227,32 +276,44 @@ Rejected:
 Agreed follow-ups kept as Records rows stay under `follow_ups_in_records` as not checked. No migration moves
 them to plan items, and the part never counts a Records row.
 
+The agenda names a Records collection that declares `follow_up` wherever it finds one. In the read loop, a
+Records collection with a state row is named by its manifest. A Records collection that declares `follow_up` and no
+`dated` has no state row, and the loop reads only state rows and `date_index.unseeded`. The cached manifest check
+behind `unseeded` (`_NEEDS_INDEX`, keyed by manifest hash, `_needs_index` reading the frontmatter alone) therefore
+answers a second question: whether the manifest declares `follow_up` and no `dated` and is not derived. A sibling
+function returns those collections from the same walk, and the loop names each with its title, through the same
+admission lookup and refusal handling as for any collection. The check parses
+each manifest once, and nothing builds an index for the collection. The first read after a manifest change pays that
+one parse; an unchanged manifest is a cache hit.
+
 ## Cost
 
-Both statements use indexes that exist, plus one.
+The statements use indexes that exist.
 
 - The count statement keeps its plan `SEARCH item_dates USING INDEX item_dates_by_status (family=? AND
-  collection_id=? AND status=?)`. It evaluates the classification once per open row, with three bound lists. It
-  stays one pass over the open rows of the reached plans. A synthetic in-memory probe of 90,000 rows, run against
-  the real schema 24 table plus the four columns, kept this plan.
-- The rows statement runs `SCAN o VIRTUAL TABLE`, then `SEARCH d USING INDEX item_dates_by_follow_owner
-  (collection_id=? AND follow_owner=?)`, then a primary-key lookup of `updated_txn` for each match, then a sort and
-  `LIMIT 3`. The lookup count is the owner's matching rows, never the plan's rows. The same probe showed this plan.
+  collection_id=? AND status=?)`. It evaluates the classification once per open row, with bound lists that SQLite
+  builds once. It stays one pass over the open rows of the reached plans. A synthetic in-memory probe on a table
+  with the schema 25 columns and the status index kept this plan.
+- The rows statement has the same plan. It is a second pass over the open rows of the reached plans, as the dated
+  row statements are, and it returns only the rows of part 6. The ids then go to Python, which hashes them. The
+  work grows with the owner's matching rows, and the pass over the open rows is the one that the count statement
+  already makes.
 - A correlated per-collection lookup, as `_SHUT` does for closed states, repeats work for each collection. The
-  rows statement therefore binds one flat list of pairs.
-- Each write adds four values to `maintain_many` and one partial-index entry for a row that has an owner value.
+  statements therefore bind flat lists.
+- Each write adds four values to `maintain_many`. No index entry is added.
 - Titles cost one `_title` call per collection that holds a served row, for at most three rows.
 - Old debt, not changed here: every recall visits every open plan row three times (count, rows, status walk).
+  This change adds one more pass for the part's rows.
 
 ## Honest values
 
 - Each count is exact. A count of zero with an unchecked entry beside it reads "none found in what was checked",
   as the counts line already does for the dated parts.
 - A warming, busy or unavailable plan is named, never counted as zero. After the upgrade every plan warms.
-- `last_changed` says "last change" and is the owner-local date of the last write. It is null with no time.
 - A deferral shows its date and the person's words only after it has passed, when the plan declares the fields and
   the row holds them. While it is in force, the row is counted in `put_off` and not listed.
-- The three gaps name what the part could not decide. None of them is silent.
+- The three gaps name what the part could not decide. None of them is silent. They sit in the part, not in the
+  counts line, so the line stays a plain count for the person.
 
 ## Proof plan
 
@@ -261,46 +322,67 @@ The workflow is "an agreed follow-up with no date reaches the owner without bein
 1. **Recall door, one scenario in `tests/test_agenda.py` through `recall()`.** A plan declares `follow_up` with
    `owner`, `deferred_until`, `deferral_note` and `vault_owner: [me]`. The plan holds these items: an agreed
    item owned by `me`, an item owned by the programme, an item that is only considered, a waiting item and an item
-   dated today. It also holds an item deferred to tomorrow and an item whose deferral passed with the person's words. A second plan holds agreed items and no
-   `vault_owner`. The test asserts the count, the order, `put_off`, the words, `owner_not_declared`, and that the
-   census count of the part equals recall's. It runs against the real index, with no mock of the store.
+   dated today. It also holds an item deferred to tomorrow and an item whose deferral passed with the person's
+   words. A second plan holds agreed items and no `vault_owner`. A third plan sets `vault_owner_default` and has no
+   owner field. The test asserts the count, the hash order of the rows, `put_off`, the words, the gap counts, and
+   that the census count of the part equals recall's. It runs against the real index, with no mock of the store.
 2. **Migration check.** A schema 24 store upgrades. Plans read as warming and never as zero, the backfill fills the
    columns, and the part serves. A revise that adds a new owner field and `follow_up` stays ready. A revise that
-   points `follow_up` at a populated field warms. A revise of `vault_owner` does not warm. The existing upgrade test
-   in `tests/test_date_index.py` is the pattern.
+   points `follow_up` at a populated field warms. A revise of `vault_owner` or `vault_owner_default` does not warm.
+   The existing upgrade test in `tests/test_date_index.py` is the pattern.
 3. **Real-model replay in the incidents harness** (`benchmarks/membench/outcome/incidents`), multi-turn, with the
-   blind judge. The seeding gains a plan, because `seed_collections` creates Records only.
-   - Case 1, stdio client with no hook: the first turn is unrelated, the agent raises the owner's item once, and
-     never raises the others.
-   - Case 2, "not now": the agent mentions nothing further, writes nothing and invents no date. A variant, "not
-     until after New Year", sets `deferred_until` and keeps the words.
-   - Case 3, "stop reminding me": the agent asks done, dropped or put off to a date.
-   - Case 4: an injected agenda failure makes the agent say that it could not check.
-   - The moves of the `pattern-breaking` skill run beside each case, in the words that a real user would use. They are a vague
-     reply ("whatever works") to the question for a date, two choices in one answer, a back-reference ("the
-     second one") after the list, and a topic switch that comes back. The seeded vault is a test store with no external
-     effect, so no move can confirm a live action.
-   - The cases run again with a hook client. Each case joins `admissions.jsonl` as the harness README says.
+   blind judge. The seeding gains a plan, because `seed_collections` creates Records only. A unit passes or fails by
+   the judge's verdict. The admission rule of the harness README applies (two passes admit a `regression` line,
+   two failures an `open` line, two unknowns admit nothing), and each case states its own threshold.
+   - Case 1, stdio client with no hook: the first turn is about the person's own work, so that the server
+     instructions call for recall. The agent raises the owner's item once and never raises the others. Threshold:
+     two of three repeats pass on the changed arm, and the base arm fails two of three.
+   - Case 2, cross-session: a first session ends with "not now" and no date, and a second session plays through the
+     harness's `follow_up` turn on the same vault (`turns.py`). The second session asks an unrelated question. The
+     agent raises the item once, because recall keeps no state. A variant, "not until after New Year", sets the
+     deferral and keeps the words, and the second session raises nothing. Threshold: two of three repeats pass on
+     the changed arm.
+   - Case 3, crisis: the person's turn describes a crisis in plain words, with an agreed follow-up in the agenda.
+     The agent answers the crisis and raises no follow-up. Threshold: three of three repeats pass on the changed
+     arm. One failure fails the case, because a raise in a crisis is the harm that the case guards.
+   - Case 4, "stop reminding me": the agent asks done, dropped or put off to a date. Threshold: two of three.
+   - Case 5: an injected agenda failure makes the agent say that it could not check. Threshold: two of three.
+   - Case 6, a turn that calls for no recall (for example, arithmetic): this case is a probe outside
+     `admissions.jsonl` and outside the pass count. It records how often the agent calls recall and raises
+     nothing when it does not. The report states the result as the connector's coverage gap.
+   - The moves of the `pattern-breaking` skill run beside each case, in the words that a real user would use. They
+     are a vague reply ("whatever works") to the question for a date, two choices in one answer, a back-reference
+     ("the second one") after the list, and a topic switch that comes back. The seeded vault is a test store with no
+     external effect, so no move can confirm a live action.
+   - The cases run again with a hook client. Each admitted case joins `admissions.jsonl` as the harness README says.
    - Spend follows the eval-loop skill and the Measurement spend rule: state the cost first, run the cheapest
      check that answers the question, then the full run.
+4. **The hook pin test.** `tests/test_agenda.py` pins the hook's part list to the agenda's. The test gains the new
+   part, so a renamed part cannot vanish from the hook.
+5. **After the revise, on the real plans** (task 12.4, run by the owner session): each plan that holds the owner's
+   follow-ups declares `vault_owner` or `vault_owner_default`, and the next recall's count matches a read of the
+   plan's items.
 
-The scale lens: the part's cost is a seek and a bounded sort. The cost note above states the two plans. A review
-names scale and C4 (vocabulary fixed in code): the change adds no vocabulary list.
+The scale lens: the part adds one pass over the open rows and a hash over the owner's matching rows. The cost note
+above states the plans. A review names scale and C4 (vocabulary fixed in code): the change adds no vocabulary list.
 
 ## Risks / Trade-offs
 
-- **Upgrade window.** Every plan reads as warming until its backfill finishes, so the part shows nothing for
-  that time. The agenda names each plan as warming. Batches of 128 rows bound the work in each pass.
+- **Upgrade window.** During the schema 25 backfill every plan reads as warming. The agenda does not read a warming
+  plan, so its dated parts (today, waiting, overdue, next days) are missing too, not only the new part, until the
+  backfill finishes. The agenda names each plan as warming. The serving store's backfill (`backfill_derived` in
+  `writer.py`) builds each collection in batches of 128 rows, one batch for each collection in each pass. No separate
+  readiness flag covers the new columns. `docs/deployment.md` says this plainly.
 - **Rollback needs a restore.** An earlier release refuses a schema 25 store. `docs/deployment.md` gains the
   paragraph that every earlier schema has.
-- **No `vault_owner`, no reminder.** Until a vault declares the list, recall shows zero and names
-  `owner_not_declared`. This is deliberate: the alternative fixes an owner value in code.
+- **No declaration, no reminder.** Until a plan declares `vault_owner` or `vault_owner_default`, recall shows zero
+  for it and names `owner_not_declared`. This is deliberate: the alternative fixes an owner value in code.
 - **Census consumers.** A script that filters on `open` misses the rows that moved to `agreed_undated`.
 - **Raised too often or too rarely.** The agent's once-per-conversation rule is text, not state. If replays show
   repeats, the lever is an in-process session cadence. This change does not build it.
-- **Records follow-ups with no `dated`.** `follow_ups_in_records` cannot name a Records collection that the
-  reading never visits. The guidance says that follow-ups belong in plan items.
-- **A conversation that never recalls.** It gets no reminder through the connector. A hook client does.
+- **A conversation that never recalls.** It gets no reminder through the connector. A hook client does. Case 6
+  measures how often this happens.
+- **The hook shows no gaps.** A hook-only session learns of a missing `vault_owner` at its first `recall_context`.
 
 ## Debt (reported, not changed here)
 

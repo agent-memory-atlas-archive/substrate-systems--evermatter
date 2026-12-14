@@ -15,7 +15,7 @@ incomplete. `coverage` SHALL name it.
 - **THEN** its items are served in part `open`, `coverage` names the plan, and `complete` stays true
 
 #### Scenario: An agreed follow-up with no date
-- **WHEN** a plan item is open, agreed, owned by a value that its plan lists in `vault_owner`, and has no dates
+- **WHEN** a plan item is open, agreed, owned by a value that its plan counts as the owner's, and has no dates
 - **THEN** the census serves it in part `agreed_undated`, and part `open` does not hold it
 
 #### Scenario: A follow-up that is put off

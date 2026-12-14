@@ -6,7 +6,8 @@ decide it from the value's name. A commitment value that the registry does not h
 the registry cannot be read, recall SHALL count no item as agreed and SHALL name the affected plans as unchecked.
 
 #### Scenario: Recall reads a vault value
-- **WHEN** the owner saves `commitment.promised` with `agreed: true` and an open item for the owner has it and no date
+- **WHEN** the vault adds a status `in-flight` of class `open`, the owner saves `commitment.promised` with
+  `agreed: true`, and an open item for the owner holds both and no date
 - **THEN** the next recall counts the item under `agreed_undated`
 
 #### Scenario: A value the registry does not hold

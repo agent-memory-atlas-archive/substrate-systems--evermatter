@@ -2689,36 +2689,28 @@ def _is_evermatter_entry(hook: dict) -> bool:
     return bool(_command_basenames(command).intersection(continuation))
 
 
-def _launch_without_flags(argv: list[str]) -> list[str]:
-    # Releases differ in the interpreter flags they write; the interpreter, script and arguments define ownership.
-    at = next((index for index, token in enumerate(argv) if token.endswith((".py", ".sh"))), len(argv))
-    return argv[:1] + argv[at:]
+def _runs_as(command: object, item: dict, field: str) -> bool:
+    """True when *command* runs the item's hook with the item's arguments, as any release wrote it.
+
+    Releases differ in the interpreter flags they write, and an owner's entry may leave out a default
+    `--hook-home`, so the interpreter, the script and the arguments define ownership.
+    """
+    found, expected = _hook_argv(command), _hook_argv(item.get(field))
+    if found is None or expected is None:
+        return False
+    (launch, arguments), (want_launch, want_arguments) = found, expected
+    if (launch[0], launch[-1]) != (want_launch[0], want_launch[-1]):
+        return False
+    return arguments == want_arguments or bool(item.get("implicit_home")) and arguments == _without_home(want_arguments)
 
 
 def _is_refresh_entry(hook: dict, expected: list[dict]) -> bool:
-    if hook.get("type") != "command":
+    if hook.get("type") != "command" or not isinstance(hook.get("command"), str):
         return False
-    commands = {}
-    # These native command fields are closed; complete renderer-produced argv defines ownership.
-    for field in ("command", "commandWindows"):
-        if field not in hook:
-            continue
-        command = hook[field]
-        if not isinstance(command, str):
-            return False
-        try:
-            commands[field] = shlex.split(command)
-        except ValueError:
-            return False
-        if not commands[field]:
-            return False
+    fields = [field for field in ("command", "commandWindows") if field in hook]
     # A field the expected item does not render (a Windows command, off Windows) cannot decide ownership.
-    return "command" in commands and any(
-        all(
-            _launch_without_flags(argv) == _launch_without_flags(shlex.split(item[field]))
-            for field, argv in commands.items()
-            if isinstance(item.get(field), str)
-        )
+    return any(
+        all(_runs_as(hook[field], item, field) for field in fields if isinstance(item.get(field), str))
         for item in expected
     )
 

@@ -2844,7 +2844,7 @@ _OWNER_WINDOWS = r'python -s -E "$env:USERPROFILE\.codex\hooks\evermatter_retrie
     [
         pytest.param(_OWNER_WINDOWS, True, id="owner-command-kept"),
         # An older release wrote this on Linux: a POSIX path that cannot run on Windows, and no isolation.
-        pytest.param("python /home/someone/.codex/hooks/evermatter_retrieve_nudge.py --client codex --activation-mode mcp", False, id="unrunnable-dropped"),
+        pytest.param("python {hooks}/evermatter_retrieve_nudge.py --client codex --activation-mode mcp", False, id="unrunnable-dropped"),
         pytest.param(_OWNER_WINDOWS.replace("mcp", "working-set"), False, id="other-mode-dropped"),
     ],
 )
@@ -2859,7 +2859,7 @@ def test_a_codex_reinstall_on_another_host_keeps_only_a_windows_command_that_doe
         if "evermatter_retrieve_nudge.py" in entry["command"]:
             # An entry an older release wrote: the reinstall must rewrite its command.
             entry["command"] = entry["command"].replace(" -s -E", "")
-            entry["commandWindows"] = windows
+            entry["commandWindows"] = windows.format(hooks=hd.as_posix())
     sp.write_text(json.dumps(data), encoding="utf-8")
 
     hook_module.install_hook(hook_dir=hd, settings_path=sp, client="codex", activation_mode="mcp")
@@ -2867,14 +2867,19 @@ def test_a_codex_reinstall_on_another_host_keeps_only_a_windows_command_that_doe
     entries = [h for h in _hook_entries(json.loads(sp.read_text(encoding="utf-8")), "UserPromptSubmit")
                if "evermatter_retrieve_nudge.py" in h["command"]]
     assert [" -s -E " in h["command"] for h in entries] == [True]
-    assert [h.get("commandWindows") for h in entries] == [windows if kept else None]
+    assert [h.get("commandWindows") for h in entries] == [windows.format(hooks=hd.as_posix()) if kept else None]
     report = hook_module.check_hooks(clients=("codex",), hook_dir=hd, settings_path=sp, activation_mode="mcp")
     assert all(row["status"] != "fail" for row in report["clients"][0]["checks"] if row["id"].startswith("config."))
 
 
+@pytest.mark.parametrize("strip_home", [False, True], ids=["home-written", "default-home-left-out"])
 @pytest.mark.parametrize("mode", ["working-set", None])
-def test_leaving_mcp_removes_refresh_entries_an_older_release_wrote(tmp_path: Path, mode: str | None) -> None:
+def test_leaving_mcp_removes_refresh_entries_an_older_release_wrote(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str | None, strip_home: bool
+) -> None:
     """Refresh hooks left behind after a switch away from MCP would keep running on every tool call."""
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    monkeypatch.delenv("EVERMATTER_HOOK_HOME", raising=False)
     hd, sp = tmp_path / "hooks", tmp_path / "hooks.json"
     hook_module.install_hook(hook_dir=hd, settings_path=sp, client="codex", activation_mode="mcp", refresh_bindings=("evermatter",))
     data = json.loads(sp.read_text(encoding="utf-8"))
@@ -2884,6 +2889,9 @@ def test_leaving_mcp_removes_refresh_entries_an_older_release_wrote(tmp_path: Pa
                 if "--refresh-event" in entry["command"]:
                     # The older shape: no isolation flags, and a Windows command written on this host.
                     entry["command"] = entry["command"].replace(" -s -E", "")
+                    if strip_home:
+                        # The form a reinstall accepts as current when the hook finds this home by itself.
+                        entry["command"] = entry["command"].replace(f" --hook-home {shlex.quote(str(tmp_path.absolute()))}", "")
                     entry["commandWindows"] = entry["command"].replace("python3", "python")
     sp.write_text(json.dumps(data), encoding="utf-8")
 
@@ -2892,6 +2900,25 @@ def test_leaving_mcp_removes_refresh_entries_an_older_release_wrote(tmp_path: Pa
     left = [entry for groups in json.loads(sp.read_text(encoding="utf-8"))["hooks"].values()
             for group in groups for entry in group["hooks"] if "--refresh-event" in entry["command"]]
     assert left == []
+
+
+def test_a_shared_home_set_at_install_never_counts_as_the_home_a_hook_finds_by_itself(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The client may run its hooks without the installing shell's shared home, so the home stays written."""
+    home = tmp_path / ".codex"
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    monkeypatch.setenv("EVERMATTER_HOOK_HOME", str(home))
+    hook_module.install_hook(client="codex", activation_mode="mcp")
+    sp = home / "hooks.json"
+    flag = f" --hook-home {shlex.quote(str(home.absolute()))}"
+    sp.write_text(sp.read_text(encoding="utf-8").replace(flag, ""), encoding="utf-8")
+
+    result = hook_module.install_hook(client="codex", activation_mode="mcp")
+
+    assert result["config_changed"] is True
+    commands = [entry["command"] for entry in _hook_entries(json.loads(sp.read_text(encoding="utf-8")), "UserPromptSubmit")]
+    assert commands and all(flag in command for command in commands)
 
 
 def test_a_codex_reinstall_restores_the_home_of_a_profile_the_hook_cannot_find_by_itself(

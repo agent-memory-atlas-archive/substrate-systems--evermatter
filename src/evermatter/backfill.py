@@ -37,11 +37,13 @@ from . import (
     media_types,
     preserve,
     prior_claims,
+    prior_extraction,
     recall_policy,
     rename_journal,
     runtime_resources,
     scene_frames,
     semantic_segments,
+    speaker_names,
 )
 from .kbdir import managed_root, managed_root_label, outside_managed_root
 from .vault import (
@@ -174,7 +176,9 @@ def _needs_rediarize(sidecar: Path, media_type: str | None) -> bool:
 def _needs_retime(sidecar: Path, media_type: str | None, *, diarize: bool | None = None) -> bool:
     """True for an audio/video sidecar transcribed BEFORE timed transcripts: a
     completed ASR engine (not pending/failed/no-audio) without the `+timed`
-    marker — that marker is the re-time done-state, keeping the pass idempotent."""
+    marker — that marker is the re-time done-state, keeping the pass idempotent. A page whose speakers a
+    person named is left as it is: the re-reading labels them `Speaker A` again, and a name carries across
+    a re-reading only by the timed lines that this untimed page does not have (`speaker_names.carry`)."""
     if media_type not in ("audio", "video"):
         return False
     v = _extracted_engine(sidecar)
@@ -182,6 +186,11 @@ def _needs_retime(sidecar: Path, media_type: str | None, *, diarize: bool | None
         return False
     if "+timed" in v:
         return False  # already timed — the done-marker
+    if any(
+        entry["basis"] == speaker_names.BASIS_PERSON
+        for entry in prior_extraction.names_of(sidecar.read_text("utf-8"))
+    ):
+        return False
     # A diarized transcript can only be re-timed with diarization ACTIVE: a plain
     # re-extraction would DROP the speaker labels the sidecar already holds.
     # Refuse rather than silently downgrade — the user re-runs with EVERMATTER_DIARIZE

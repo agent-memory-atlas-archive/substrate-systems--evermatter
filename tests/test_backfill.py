@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import json
 from types import SimpleNamespace
 
 import numpy as np
@@ -616,6 +617,33 @@ def test_retime_alone_does_not_touch_diarized_recording(
     stats = backfill.backfill_media(vault, do_clip=False, retime=True, log_fn=_quiet)
     assert stats.retimed == 0
     assert sidecar.read_text("utf-8") == before  # labels untouched
+
+
+def test_retime_keeps_the_names_a_person_gave_the_speakers(vault, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("EVERMATTER_SEMANTIC_SEGMENTS", "1")
+    monkeypatch.setenv("EVERMATTER_DIARIZE", "1")
+    _, sidecar = _drop_audio_with_plain_transcript(vault)
+    turns = [{"speaker": "Host", "start": 0.0, "end": 1.5, "text": "hello there"}]
+    preserve.update_sidecar_extraction(
+        vault, sidecar, text="[Host]: hello there", engine="faster-whisper:large-v3+diarized", speakers=turns
+    )
+    named = [{"name": "Host", "label": "Speaker A", "basis": "person"}]
+    sidecar.write_text(
+        preserve._set_frontmatter_field(sidecar.read_text("utf-8"), "speaker_names", json.dumps(named)), "utf-8"
+    )
+    before = sidecar.read_text("utf-8")
+    monkeypatch.setattr(
+        extract, "extract_text",
+        lambda *a, **k: extract.ExtractResult(
+            text="[0:05] [Speaker A]: hello there", media_type="audio",
+            engine="faster-whisper:large-v3+timed+diarized", speakers=[{**turns[0], "speaker": "Speaker A"}],
+        ),
+    )
+
+    stats = backfill.backfill_media(vault, do_clip=False, rediarize=True, retime=True, log_fn=_quiet)
+
+    assert stats.retimed == 0
+    assert sidecar.read_text("utf-8") == before
 
 
 def test_backfill_warms_bge_before_extraction(vault, monkeypatch: pytest.MonkeyPatch) -> None:

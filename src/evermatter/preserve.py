@@ -38,6 +38,7 @@ import sys
 import tempfile
 import unicodedata
 from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, BinaryIO
@@ -60,6 +61,7 @@ from . import (
 )
 from .asr_facts import LANGUAGE_MODE_MULTILINGUAL, AsrFacts
 from .capture_metadata import CaptureFacts
+from .held_fs import vault_name_key
 from .kbdir import managed_join, managed_relative
 from .ocr_facts import OcrFacts, engine_with_ocr_text
 from .source_inspection import Inspection, inspect_source, is_dataset_name
@@ -385,6 +387,22 @@ def _sidecar_name(name: str, *, protected: bool) -> str:
     if name.lower().endswith(".md") and not protected:
         return name[:-3] + MARKDOWN_NOTES_SUFFIX
     return f"{name}.md"
+
+
+def has_sidecar_pair(path: str, files: AbstractSet[str]) -> bool:
+    """Whether a Markdown path is either end of a named original and sidecar pair in the set of vault path keys."""
+    from .governance import raw_protection
+
+    key = vault_name_key(path)
+    if key[:-3] in files or _sidecar_name(key, protected=True) in files:
+        return True
+    if raw_protection.marked(path):
+        return False
+    if key.endswith(MARKDOWN_NOTES_SUFFIX):
+        original = key.removesuffix(MARKDOWN_NOTES_SUFFIX) + ".md"
+        if original in files:
+            return True
+    return _sidecar_name(key, protected=False) in files
 
 
 def _sidecar_path(artifact: Path, *, protected: bool) -> Path:

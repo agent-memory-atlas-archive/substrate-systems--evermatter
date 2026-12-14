@@ -2,8 +2,8 @@
 
 ### Requirement: A plan lists the owner values that mean the vault owner
 A plan manifest MAY declare `follow_up.vault_owner`: at most 32 distinct non-empty strings, each a value of the
-`owner` field. It SHALL require `owner`. An `owner` field that declares choices limits the list to them.
-`vault_owner: []` says that the plan holds none of the owner's follow-ups. A Records manifest SHALL NOT declare it.
+`owner` field. It SHALL require `owner`, except for `[]`. An `owner` field that declares choices limits the list to
+them. `vault_owner: []` says that the plan holds none of the owner's follow-ups. A Records manifest SHALL NOT declare it.
 Create and revise SHALL refuse a breach, save nothing and name the fix. Code SHALL NOT name an owner value.
 
 #### Scenario: A vault owner list
@@ -20,6 +20,10 @@ Create and revise SHALL refuse a breach, save nothing and name the fix. Code SHA
 
 #### Scenario: A plan that holds none of the owner's items
 - **WHEN** a plan declares `follow_up: {owner: assignee, vault_owner: []}`
+- **THEN** the manifest is accepted, and the agenda names nothing for the plan under `owner_not_declared`
+
+#### Scenario: A plan with no owner field that holds none of the owner's items
+- **WHEN** a plan declares `follow_up: {vault_owner: []}` and has no owner field
 - **THEN** the manifest is accepted, and the agenda names nothing for the plan under `owner_not_declared`
 
 #### Scenario: A Records collection
@@ -80,7 +84,7 @@ that rows already hold SHALL reset the plan to warming. A change of `vault_owner
 
 ### Requirement: A collection declares who follows up a row
 A collection manifest MAY declare `follow_up`. `owner` SHALL name a field of type `string` or `enum`, and is required
-unless `vault_owner_default` is true. `deferred_until` MAY name a field of type `date` or `datetime`.
+unless `vault_owner_default` is true or `vault_owner` is `[]`. `deferred_until` MAY name a field of type `date` or `datetime`.
 `deferral_note` MAY name a `string` field and SHALL require `deferred_until`. A derived collection SHALL NOT
 declare it. Create and revise SHALL refuse a breach and save nothing. A collection type SHALL NOT supply a default
 declaration.

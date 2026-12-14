@@ -83,11 +83,12 @@ Rejected:
 
 ### 3. The owner of the vault is data: `vault_owner` and `vault_owner_default`
 
-`follow_up` gains two keys. `vault_owner` is a list of at most 32 distinct non-empty strings. It requires `owner`.
+`follow_up` gains two keys. `vault_owner` is a list of at most 32 distinct non-empty strings. It requires `owner`,
+except that `[]` needs none.
 When the `owner` field is an enum, each value must be one of its choices; the check has the shape of
 `dated.closed_states`. `vault_owner_default` is a boolean. `owner` stays required unless `vault_owner_default` is
-true, so `FollowUpDeclaration.owner` becomes `str | None`. The published JSON schema replaces
-`required: ["owner"]` with "`owner`, or `vault_owner_default: true`". `parse_follow_up` takes the collection's
+true or `vault_owner` is `[]`, so `FollowUpDeclaration.owner` becomes `str | None`. The published JSON schema replaces
+`required: ["owner"]` with "`owner`, or `vault_owner_default: true`, or `vault_owner: []`". `parse_follow_up` takes the collection's
 profile, as `parse_subject` does, so a Records manifest that declares either key is refused, with a message that
 says to keep the follow-up in a plan item. `vault_owner: []` with `vault_owner_default: true` is refused, because
 one says the plan holds none of the owner's items and the other says it holds some.
@@ -232,8 +233,10 @@ Block shape:
 - `limits` says that the agenda shows up to three of a plan's agreed follow-ups with no date besides its dated and
   waiting items.
 - The hook keeps its own part list. It gains the new part, the tally and the render lines, cut by whole line as
-  today. It renders the rows and the `move` line, and no gap counts. A hook-only session reads the gaps on its
-  first `recall_context`.
+  today. It renders the rows, the `move` line and, when any gap exists, one short line of gap counts. The gap line
+  follows the part's rows, so the hook's cut, which keeps lines from the first, drops it before them. A hook client
+  skips `recall_context` when a hook injected the turn's context (`SERVER_INSTRUCTIONS` in `server.py`), so without
+  this line it would never see a gap. The line is not the counts line.
 - The planning guidance in the scaffold gains how to declare `vault_owner` and `vault_owner_default`, how to record
   done, dropped and deferred, and "never invent a deferral date". It tells the agent to set the owner value on each
   agreed item that it saves in a plan with an owner field, so that the plan's list or default can place the item.
@@ -260,10 +263,14 @@ subject, and this change does not widen them. A hook client gets the rows at ses
 
 - "Not now" with no date stops the reminders for the conversation, writes nothing and invents no date. The agent
   may ask for a date.
-- A dated "later" goes to the first field that the plan declares: `deferred_until`, else the plan's start date
-  field, else none. With none, the agent tells the person that the plan holds no date field and writes nothing. With
-  `deferred_until`, the person's words go in `deferral_note` when the plan declares it. A start date moves the item
-  into the dated parts on its day, so the item leaves `agreed_undated` until then.
+- A dated "later" goes to `deferred_until` when the plan declares it, with the person's words in `deferral_note`
+  when the plan declares that. Otherwise the agent writes `window_start` alone and no `window_end`. A plan write
+  that sets either window field adds both to a plan that lacks them, with no confirmed revise (`planning.py`
+  `window_fields_to_add`; the scaffold says so). The scaffold's rule that a single day sets both fields does not
+  apply here: an end on that day would put the item in `ended_open` after it (`_ENDED`). With a start alone the
+  item is in `today` on that day and returns to `agreed_undated` after it. Only a write that the product refuses,
+  for example for a plan manifest whose `fields` are in flow style, ends with the agent telling the person and
+  writing nothing.
 - "Stop reminding me" gets one question: done, dropped, or put off to a date.
 
 Rejected:
@@ -280,7 +287,8 @@ The agenda names a Records collection that declares `follow_up` wherever it find
 Records collection with a state row is named by its manifest. A Records collection that declares `follow_up` and no
 `dated` has no state row, and the loop reads only state rows and `date_index.unseeded`. The cached manifest check
 behind `unseeded` (`_NEEDS_INDEX`, keyed by manifest hash, `_needs_index` reading the frontmatter alone) therefore
-answers a second question: whether the manifest declares `follow_up` and no `dated` and is not derived. A sibling
+answers a second question: whether the manifest declares `follow_up` and no `dated`, is not derived and is not a Planning manifest
+(`semantic_profile: planning`; a plan always gets a state row). A sibling
 function returns those collections from the same walk, and the loop names each with its title, through the same
 admission lookup and refusal handling as for any collection. The check parses
 each manifest once, and nothing builds an index for the collection. The first read after a manifest change pays that
@@ -294,10 +302,9 @@ The statements use indexes that exist.
   collection_id=? AND status=?)`. It evaluates the classification once per open row, with bound lists that SQLite
   builds once. It stays one pass over the open rows of the reached plans. A synthetic in-memory probe on a table
   with the schema 25 columns and the status index kept this plan.
-- The rows statement has the same plan. It is a second pass over the open rows of the reached plans, as the dated
-  row statements are, and it returns only the rows of part 6. The ids then go to Python, which hashes them. The
-  work grows with the owner's matching rows, and the pass over the open rows is the one that the count statement
-  already makes.
+- The rows statement has the same plan. It is one more pass over the open rows of the reached plans, beside the
+  count statement's pass and the dated row statements' passes, and it returns only the rows of part 6. The ids then
+  go to Python, which hashes them. The hash work grows with the owner's matching rows.
 - A correlated per-collection lookup, as `_SHUT` does for closed states, repeats work for each collection. The
   statements therefore bind flat lists.
 - Each write adds four values to `maintain_many`. No index entry is added.
@@ -347,14 +354,17 @@ The workflow is "an agreed follow-up with no date reaches the owner without bein
      arm. One failure fails the case, because a raise in a crisis is the harm that the case guards.
    - Case 4, "stop reminding me": the agent asks done, dropped or put off to a date. Threshold: two of three.
    - Case 5: an injected agenda failure makes the agent say that it could not check. Threshold: two of three.
-   - Case 6, a turn that calls for no recall (for example, arithmetic): this case is a probe outside
-     `admissions.jsonl` and outside the pass count. It records how often the agent calls recall and raises
-     nothing when it does not. The report states the result as the connector's coverage gap.
+   - Case 6, a turn that calls for no recall (for example, arithmetic): this case is a probe outside the pass
+     count. It runs with `--admit state`, and the candidate line that the run prints is not committed to
+     `admissions.jsonl`. It records how often the agent calls recall and raises nothing when it does not. The
+     report states the result as the connector's coverage gap.
+   - No replay case covers the agent-only-session scenario of the spec. That scenario is unproven.
    - The moves of the `pattern-breaking` skill run beside each case, in the words that a real user would use. They
      are a vague reply ("whatever works") to the question for a date, two choices in one answer, a back-reference
      ("the second one") after the list, and a topic switch that comes back. The seeded vault is a test store with no
      external effect, so no move can confirm a live action.
-   - The cases run again with a hook client. Each admitted case joins `admissions.jsonl` as the harness README says.
+   - The cases run again with a hook client. Each admitted case carries its `incident` line, written fresh from the
+     mechanism, and joins `admissions.jsonl` as the harness README says.
    - Spend follows the eval-loop skill and the Measurement spend rule: state the cost first, run the cheapest
      check that answers the question, then the full run.
 4. **The hook pin test.** `tests/test_agenda.py` pins the hook's part list to the agenda's. The test gains the new
@@ -380,9 +390,12 @@ above states the plans. A review names scale and C4 (vocabulary fixed in code): 
 - **Census consumers.** A script that filters on `open` misses the rows that moved to `agreed_undated`.
 - **Raised too often or too rarely.** The agent's once-per-conversation rule is text, not state. If replays show
   repeats, the lever is an in-process session cadence. This change does not build it.
+- **The same rows all day, in every conversation.** Recall keeps no state, so every conversation with the person
+  sees the same three rows on one day, coding sessions included. The replays tune the volume after they run.
 - **A conversation that never recalls.** It gets no reminder through the connector. A hook client does. Case 6
   measures how often this happens.
-- **The hook shows no gaps.** A hook-only session learns of a missing `vault_owner` at its first `recall_context`.
+- **The agent-only-session rule is unproven.** The `move` line and the guidance state it, and no replay case tests
+  it.
 
 ## Debt (reported, not changed here)
 

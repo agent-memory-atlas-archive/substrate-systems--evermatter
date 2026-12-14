@@ -59,20 +59,22 @@ what it exercises.
 ## 4. The manifest keys
 
 - [ ] 4.1 Parse `follow_up.vault_owner` in `parse_follow_up` with the shape of `closed_states`: at most 32 distinct
-  non-empty strings, each a choice of an enum owner field, and requiring `owner`. `[]` is valid. Pass the
+  non-empty strings, each a choice of an enum owner field, and requiring `owner`, except that `[]` is valid with
+  no `owner`. Pass the
   collection's profile to the parser. Proof: unit cases accept the valid list and refuse each rule with a message
   that names the fix.
-- [ ] 4.2 Parse `follow_up.vault_owner_default` as a boolean. Make `owner` optional only when it is true, and
+- [ ] 4.2 Parse `follow_up.vault_owner_default` as a boolean. Make `owner` optional only when it is true or
+  `vault_owner` is `[]`, and
   make `FollowUpDeclaration.owner` `str | None`. Refuse it together with `vault_owner: []`. Update the `owner is
-  required` message to name the default. Proof: unit cases accept a plan with no owner field and the default,
-  refuse a `follow_up` with neither, and refuse the contradiction.
+  required` message to name the default. Proof: unit cases accept a plan with no owner field and the default, accept
+  `follow_up: {vault_owner: []}`, refuse a `follow_up` with none of these, and refuse the contradiction.
 - [ ] 4.3 Audit each reader of `FollowUpDeclaration.owner` for `None`, including the two in `agenda_census.py`.
   Proof: a census test on a plan with the default and no owner field serves rows with null owner values.
 - [ ] 4.4 Refuse both keys on a Records manifest at create and at revise, and say to keep the follow-up in a plan
   item. Proof: the refusal test leaves the stored manifest unchanged.
 - [ ] 4.5 Add both keys to `_follow_up_json_schema` and to the manifest hint, and replace `required: ["owner"]`
-  with "`owner`, or `vault_owner_default: true`". Proof: the published schema accepts the valid manifests of 4.1
-  and 4.2.
+  with "`owner`, or `vault_owner_default: true`, or `vault_owner: []`". Proof: the published schema accepts the
+  valid manifests of 4.1 and 4.2.
 
 ## 5. The registry
 
@@ -97,8 +99,9 @@ what it exercises.
   commitment values inside the existing `Unavailable` handler. Proof: one test per gap, and an unreadable registry
   names the plans as unchecked and counts nothing.
 - [ ] 6.5 Extend the cached manifest check behind `date_index.unseeded` (`_NEEDS_INDEX`, `_needs_index`) so that
-  it also answers "declares `follow_up` and no `dated`, and is not derived". Add the sibling function that returns
-  those collections, and name each in the agenda read through the same admission lookup. Proof: a Records
+  it also answers "declares `follow_up` and no `dated`, is not derived and has no `semantic_profile: planning`".
+  Add the sibling function that returns those collections, and name each in the agenda read through the same
+  admission lookup. Proof: a Records
   collection with `follow_up` and no `dated` appears under `follow_ups_in_records`, has no state row, and costs one
   manifest parse for each manifest hash.
 
@@ -117,8 +120,10 @@ what it exercises.
 
 ## 9. The hook and the packaged copies
 
-- [ ] 9.1 Add the part to the hook's part list, tally and render lines, and the `move` line. Proof: a hook test
-  finds the rows and the `move` line in the context.
+- [ ] 9.1 Add the part to the hook's part list, tally and render lines, and the `move` line. Add one short line of
+  gap counts after the part's rows when any gap exists, cut before the rows by the hook's whole-line cut. Proof: a
+  hook test finds the rows, the `move` line and the gap line in the context, and the gap line is the first line that
+  a short ceiling drops.
 - [ ] 9.2 Extend the hook pin test in `tests/test_agenda.py` (the lines that compare `hook._AGENDA_PARTS` and
   `hook._AGENDA_ENDED` with the agenda's) to the new part. Proof: renaming the part in the agenda alone fails the
   test.
@@ -130,8 +135,9 @@ what it exercises.
 
 - [ ] 10.1 Edit the scaffold `planning-records.md`: how to declare `vault_owner` and `vault_owner_default`; to set
   the owner value when an agent saves an agreed item in a plan that has an owner field; how to record done,
-  dropped and deferred; where a dated later goes (`deferred_until`, else the start field, else nothing); "never
-  invent a date"; "never raise follow-ups in a crisis turn or in an agent-only session"; and that follow-ups
+  dropped and deferred; where a dated later goes (`deferred_until`, else `window_start` alone, with no
+  `window_end` even for a single day, because the item would then sit in `ended_open` after that day, and nothing
+  only when the product refuses the write); "never invent a date"; "never raise follow-ups in a crisis turn or in an agent-only session"; and that follow-ups
   belong in plan items. Proof: the scaffold leak test passes, and step 9.3 regenerates the copies.
 - [ ] 10.2 Add one file under `user-notes/`, written as `user-notes/README.md` says. Proof: the user-note check
   passes.
@@ -142,7 +148,9 @@ what it exercises.
   case reads its plan item through the real tools.
 - [ ] 11.2 Write the cases of the design's proof plan: the stdio case, the cross-session case with its
   `follow_up` turn, the crisis case, "stop reminding me", the injected failure, and the case with no recall as a
-  probe. Proof: each case has a stated pass threshold, and the probe stays out of `admissions.jsonl`.
+  probe. Give each admitted case its `incident` line. Run the probe with `--admit state` and do not commit its
+  admission line. No case covers the agent-only-session scenario, which stays unproven. Proof: each case has a
+  stated pass threshold, and the probe's line is not in `admissions.jsonl`.
 - [ ] 11.3 Run the cases and the pattern-breaking moves on the real models, with a stdio client and with a hook
   client. State the cost first, as the Measurement spend rule says. Proof: the judge's verdicts meet each case's
   threshold, the crisis case passes three of three, and each admitted case joins `admissions.jsonl`.

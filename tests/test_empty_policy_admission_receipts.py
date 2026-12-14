@@ -17,7 +17,7 @@ from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 import httpx
 import pytest
@@ -272,6 +272,7 @@ def test_a_row_that_a_rule_or_a_refusal_can_need_still_records(store_vault, reco
         "no bound principal": (ALPHA, full, "released", None),
         "withheld": (ALPHA, Decision(DISCLOSURE_MIN), "withheld", owner),
         "release authorized": (ALPHA, full, "release_authorized", owner),
+        "released below the full level": (ALPHA, Decision(DISCLOSURE_MAX - 1), "released", owner),
         "unavailable read": (ALPHA, None, "withheld", owner),
     }
     for name, (path, decision, outcome, principal) in kept.items():
@@ -388,10 +389,9 @@ def test_a_read_view_the_empty_policy_does_not_serve_still_records_withheld_rows
     assert {call.path for call in calls if call.outcome == "withheld" and call.recorded} == withheld
 
 
-def test_an_api_placement_keeps_a_row_for_every_page_sent_to_the_provider(store_vault, recording, monkeypatch, tmp_path):
-    """A page sent to an external model with no receipt row: under an empty policy the provider's own decision of an
-    ordinary candidate passes `content_ok` and records nothing, so only the owner's row records the page."""
-    config = tmp_path / "deployment" / "context-fit.json"
+def api_config(directory: Path) -> Path:
+    """A valid API placement, in the one schema that context-fit and method-fit configurations share."""
+    config = directory / "deployment" / "placement.json"
     config.parent.mkdir()
     config.write_text(json.dumps({
         "placement": "api", "runtime": "openai", "endpoint": "https://provider.invalid/v1",
@@ -399,6 +399,13 @@ def test_an_api_placement_keeps_a_row_for_every_page_sent_to_the_provider(store_
         "timeout_seconds": 5.0, "max_input_chars": 32000, "max_output_tokens": 1000, "resource_allowance_gib": 1.0,
         "provider_audience": PROVIDER, "disclosure_authorized": True,
     }), encoding="utf-8")
+    return config
+
+
+def test_an_api_placement_keeps_a_row_for_every_page_sent_to_the_provider(store_vault, recording, monkeypatch, tmp_path):
+    """A page sent to an external model with no receipt row: under an empty policy the provider's own decision of an
+    ordinary candidate passes `content_ok` and records nothing, so only the owner's row records the page."""
+    config = api_config(tmp_path)
     monkeypatch.setenv(context_fit.CONTEXT_FIT_ENV, str(config))
     assert context_fit.configured(store_vault).placement == "api"
     interpret = context_fit.interpret
@@ -438,10 +445,21 @@ def test_an_api_placement_keeps_a_row_for_every_page_sent_to_the_provider(store_
     assert Counter(rule.reads) == Counter(baseline.reads)
 
 
-def test_an_unreadable_placement_configuration_keeps_the_row(store_vault, tmp_path, monkeypatch):
-    """A context-fit configuration that cannot be read taken as no API placement, so a page an API placement may
-    send to an external model loses its row."""
-    monkeypatch.setenv(context_fit.CONTEXT_FIT_ENV, str(tmp_path / "deployment" / "missing.json"))
+@pytest.mark.parametrize("env", [context_fit.CONTEXT_FIT_ENV, context_fit.METHOD_FIT_ENV],
+                         ids=["context-fit", "method-fit"])
+def test_an_unreadable_placement_configuration_keeps_the_row(store_vault, tmp_path, monkeypatch, env):
+    """A context-fit or method-fit configuration that cannot be read taken as no API placement, so a page an API
+    placement may send to an external model loses its row."""
+    monkeypatch.setenv(env, str(tmp_path / "deployment" / "missing.json"))
     owner = effective_principal()
     assert len(decides_a_row(store_vault, BETA, decision=Decision(DISCLOSURE_MAX), outcome="released",
                              principal=owner)) == 1
+
+
+def test_a_method_fit_api_placement_keeps_the_row(store_vault, tmp_path, monkeypatch):
+    """Only the method-fit configuration places judgment on an API model: the owner's full-release row records."""
+    monkeypatch.setenv(context_fit.METHOD_FIT_ENV, str(api_config(tmp_path)))
+    assert context_fit.configured(store_vault) is None
+    assert context_fit.configured(store_vault, context_fit.METHOD_FIT_ENV).placement == "api"
+    assert len(decides_a_row(store_vault, BETA, decision=Decision(DISCLOSURE_MAX), outcome="released",
+                             principal=effective_principal())) == 1

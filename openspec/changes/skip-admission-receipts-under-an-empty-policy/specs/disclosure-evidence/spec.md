@@ -54,7 +54,7 @@ In a vault whose collection store routes at least one path, under an empty polic
 
 #### Scenario: Only a released outcome at the full level skips
 
-- **WHEN** an unrestricted owner principal, in a vault whose collection store routes at least one path, under an empty policy, has an ordinary path decided with a withheld decision and outcome `withheld`, and again with a full decision and outcome `release_authorized`
+- **WHEN** an unrestricted owner principal, in a vault whose collection store routes at least one path, under an empty policy, has an ordinary path decided with a withheld decision and outcome `withheld`, again with a full decision and outcome `release_authorized`, and again with outcome `released` and a decision below the full level
 - **THEN** each decision records its outcome row
 
 #### Scenario: An unavailable read stays visible

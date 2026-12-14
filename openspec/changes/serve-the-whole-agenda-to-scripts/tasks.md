@@ -59,7 +59,7 @@ what it exercises.
 
 ## 4. One reading of the agenda
 
-- [x] 4.1 Give `agenda.read` a `cap` and an `open_rest` switch, with recall's caps as the defaults. Add part
+- [x] 4.1 Give `agenda.read` a `cap` and an `open_rest` switch (since folded into `census_cap`), with recall's caps as the defaults. Add part
   `open` for open plan items that no dated part holds. Keep a row's end when it equals its start, and omit it in
   recall's block only. Proof: `tests/test_agenda.py` passes unchanged, and a new test shows an undated open item
   in `open` only when the switch is on.

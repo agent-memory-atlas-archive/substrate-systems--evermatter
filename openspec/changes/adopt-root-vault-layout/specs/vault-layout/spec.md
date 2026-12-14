@@ -153,7 +153,7 @@ In `root` layout, a page path SHALL hold an area, the group folders that the pag
 - **AND** its metadata records the new domain
 
 ### Requirement: Derived names are unique across the vault
-A page name derived under `title` style in a `root` vault SHALL be unique among owned Markdown pages across the vault, compared after NFC normalisation and casefolding. A restricted create SHALL use a suffix from the new page's identity on every derived name. On a collision the writer SHALL append ` (2)`, ` (3)` and so on, taking the lowest number that no page holds. Suffixes SHALL count toward the filename length cap. A derived name SHALL yield to fixed names whatever the path order. A relayout SHALL resolve collisions among derived names in ascending order of the pages' current paths, so that the same plan input gives the same names. A slug name, and a `title` name in a `nested` vault, SHALL keep the collision contract of the `vault-file-naming` requirement "Case-Insensitive Collision Detection".
+A page name derived under `title` style in a `root` vault SHALL be unique among owned Markdown pages across the vault, compared after NFC normalisation and casefolding. A restricted writer SHALL use a suffix from the page's identity on every derived name it chooses: in a create, a restore, a relocation and an import plan. On a collision the writer SHALL append ` (2)`, ` (3)` and so on, taking the lowest number that no page holds. Suffixes SHALL count toward the filename length cap. A derived name SHALL yield to fixed names whatever the path order. A relayout SHALL resolve collisions among derived names in ascending order of the pages' current paths, so that the same plan input gives the same names. A slug name, and a `title` name in a `nested` vault, SHALL keep the collision contract of the `vault-file-naming` requirement "Case-Insensitive Collision Detection".
 
 #### Scenario: Two pages with the same title get distinct names
 - **WHEN** an unrestricted writer creates a second page with the same derived name in a `root` vault
@@ -178,6 +178,23 @@ A page name derived under `title` style in a `root` vault SHALL be unique among 
 - **WHEN** a restricted caller restores a page from the trash in a `root` vault
 - **THEN** the restored page takes the suffix from its own identity
 - **AND** its name is the same whether or not a page withheld from the caller holds its former name
+
+#### Scenario: A restricted relocation uses the page's identity
+- **WHEN** a restricted caller relocates a page with a title-derived name in a `root` vault, or a write suggests a new name for it
+- **THEN** the planned name takes the suffix from the page's own identity
+- **AND** the name is the same whether or not a page withheld from the caller holds the title
+- **AND** a page that has no identity keeps its current name
+
+#### Scenario: A relocation in a root vault checks names across the vault
+- **WHEN** an unrestricted writer relocates a page with a title-derived name in a `root` vault, and an owned page in another folder holds that name
+- **THEN** the relocated page takes the lowest free numbered suffix
+
+#### Scenario: A restricted import plan names its note from the note's identity
+- **WHEN** a restricted caller plans the import of a note with a title-derived name in a `root` vault
+- **THEN** the plan names the note with the suffix from an identity that the plan mints and records
+- **AND** the name is the same whether or not a page withheld from the caller holds the title
+- **AND** the apply writes the note under the planned name with that identity
+- **AND** an apply by a caller under another restriction is refused as a stale plan and writes no note
 
 #### Scenario: A derived name yields to an original
 - **WHEN** a relayout plans a derived name that an Evidence original already holds, and the derived page's path sorts before the original's

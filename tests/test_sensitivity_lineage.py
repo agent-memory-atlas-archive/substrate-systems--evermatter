@@ -1114,7 +1114,7 @@ def test_the_owner_sees_what_lineage_cannot_prove_and_the_doctor_compares_it(sto
     sentence = sensitivity_lineage.owner_sentence(view)
     assert sentence is not None and "1 names or cites a sensitivity label that cannot be read" in sentence
     with request_scope(OWNER):
-        assert sentence in memory_settings._state_sentences(stored, view)
+        assert sentence in memory_settings._state(stored, view)[0]
     # The counts name withheld items, so a filtered caller is shown none.
     with request_scope(EXTERNAL):
         assert sensitivity_lineage.owner_view(stored) is None

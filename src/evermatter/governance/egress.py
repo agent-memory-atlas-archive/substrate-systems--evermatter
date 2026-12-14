@@ -2828,10 +2828,8 @@ def _stored_admission_many(
         tombstoned = check_tombstones and lifecycle.is_tombstoned_in(tombstones, path)
         allowed = permitted and not tombstoned
         outcome = "released" if allowed else "withheld"
-        # Test 1 alone: the whole-vault skip would run `routes_no_path` here and again in `_outcome_for_decision`.
-        if (record_outcomes and not tombstoned and decision is not None and recording
-                and not _unrestricted_full_release(
-                    root, path, decision=decision, policy=policy, outcome=outcome, principal=who)):
+        # No request reaches this route (proven by the receipt tests), so it keeps main's evidence read; the shared rule still drops the row.
+        if record_outcomes and not tombstoned and decision is not None and recording:
             content_hash, size = page_admission.evidence(root, path)
             _outcome_for_decision(
                 root, path, decision=_resolve_l4_bridge(root, decision, policy=policy, audience=who.audience_id),

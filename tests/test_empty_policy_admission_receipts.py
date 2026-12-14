@@ -78,7 +78,7 @@ class Run:
     calls: list[Call] = field(default_factory=list)
     #: `(path, bytes read)` for each read that `_receipt_bytes` made to hash a page for a receipt row.
     reads: list[tuple[str, int | None]] = field(default_factory=list)
-    #: Each path whose receipt hash Route 3 looked up (`page_admission.evidence`) before it recorded a row.
+    #: Each path that `page_admission.evidence` looked up; only Route 3 calls it.
     evidence: list[str] = field(default_factory=list)
 
     def ordinary(self) -> list[Call]:
@@ -216,24 +216,21 @@ def test_an_owner_request_neither_reads_nor_records_an_ordinary_full_release(own
     # The answers carry the admitted set.
     assert rule_answer == baseline_answer
     assert warm_answer == baseline_answer
-    # Route 3's early skip removes its calls, so only the decisions that both runs passed are compared.
+    # Only the decisions that both runs passed are compared.
     both = rule.decided().keys() & baseline.decided().keys()
     assert {key: rule.decided()[key] for key in both} == {key: baseline.decided()[key] for key in both}
     for run in (rule, warm):
         assert [call for call in run.ordinary() if call.recorded and call.owner_full_release] == []
         assert run.ordinary_reads() == []
         assert run.ordinary_evidence() == []
+    # No request reaches Route 3 (`page_admission.evidence`), with or without the rule.
+    assert baseline.ordinary_evidence() == []
     # Today each ordinary path that a recorder without a hash records is read once, in full, to hash it.
     unhashed = {call.path for call in baseline.ordinary() if call.recorded and not call.hashed}
     read = {path for path, _ in baseline.ordinary_reads()}
     assert read == unhashed
     whole = sizes(root)
     assert all(size == whole[path] for path, size in baseline.ordinary_reads())
-    # Route 3 looks up each hash that it records with.
-    looked_up = set(baseline.ordinary_evidence())
-    route3_rows = {call.path for call in baseline.ordinary()
-                   if call.recorded and call.owner_full_release and call.recorder == "_stored_admission_many"}
-    assert route3_rows <= looked_up
     # Not vacuous: the baseline recorded an owner full release that `_receipt_bytes` hashed, so a baseline with no
     # such row fails here instead of passing the absence checks above.
     unhashed_rows = {call.path for call in baseline.ordinary()
@@ -247,7 +244,7 @@ def test_an_owner_request_neither_reads_nor_records_an_ordinary_full_release(own
         assert served & read, "the activation must read a page that it serves for its receipt today"
     reached = sorted({(call.recorder, call.hashed) for call in baseline.ordinary() if call.owner_full_release})
     variant = "tombstoned" if tombstoned else "plain"
-    warnings.warn(f"{sample} ({variant}) reached {reached}, Route 3 looked up {sorted(looked_up)}", stacklevel=1)
+    warnings.warn(f"{sample} ({variant}) reached {reached}", stacklevel=1)
 
 
 def decides_a_row(root, path, *, decision, outcome, principal) -> list[dict]:

@@ -29,7 +29,7 @@ None.
 
 ## Impact
 
-- Code, all in `src/evermatter/governance/egress.py`: `_outcome_for_decision` gains a `principal` parameter that its 21 call sites pass, the early condition in `_stored_admission_many` changes, `DisclosureCollector` gains two memo fields, and three helpers (a path predicate, a placement test and the skip test) are new. The placement test reads each configuration through `context_fit.configured`, once per boundary. `_page_local_path` calls the new predicate for its four shared tests and changes no behaviour.
+- Code, all in `src/evermatter/governance/egress.py`: `_outcome_for_decision` gains a `principal` parameter that its 21 call sites pass, `DisclosureCollector` gains two memo fields, and three helpers (a path predicate, a placement test and the skip test) are new. The placement test reads each configuration through `context_fit.configured`, once per boundary. `_page_local_path` calls the new predicate for its four shared tests and changes no behaviour.
 - Tests: one new module, `tests/test_empty_policy_admission_receipts.py`.
 - Stored data: none. No schema, derived table or receipt format changes.
 - Behaviour: no page changes its release level. An unrestricted principal under an empty policy has fewer receipt rows, except under an API placement. Every row under an API placement, the rows of a restricted principal, withheld rows, and collection-layer, RAW-marked, payload-tree and bound-writer rows are unchanged.

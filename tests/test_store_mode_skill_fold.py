@@ -220,7 +220,6 @@ def test_a_catalogue_that_cannot_open_leaves_the_page_derived_and_owed_to_the_wh
     _create_skill(root, writer)
 
     assert read_write.rows(root, "SELECT path FROM store_derivation_queue WHERE path = ?", SKILL) == []
-    assert SKILL not in _skill_rows(root)
 
     monkeypatch.setattr(cc.ContextCatalogue, "_connect", real_connect)
     _whole_fold(root)

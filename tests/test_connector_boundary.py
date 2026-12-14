@@ -88,6 +88,15 @@ def configured_boundary(vault, tmp_path, monkeypatch):
     return config, authenticate
 
 
+def test_a_ceiling_refuses_a_snapshot_stand_in_rather_than_denying_nothing(vault):
+    """A stand-in snapshot (a test fake, a wrong value) that the ceiling reads as no snapshot, so it admits every page."""
+    from evermatter.governance import connector_boundary
+
+    stand_in = SimpleNamespace(denied_scopes=lambda _who: frozenset({"private-scope"}))
+    with pytest.raises(TypeError, match="Snapshot"):
+        connector_boundary.ceiling(vault, principal.owner_principal(surface="mcp"), current=stand_in)
+
+
 def test_a_scoped_owner_cannot_read_or_manage_whole_vault_packs(configured_boundary, vault):
     from evermatter import attention, commands, knowledge_packs
     from evermatter.cli_ops import OpError

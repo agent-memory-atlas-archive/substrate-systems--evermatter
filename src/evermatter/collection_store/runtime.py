@@ -231,6 +231,11 @@ class _Publisher:
                 if failure[1] == replica.HELD_CODE:
                     # Saves continue into the live store; only the vault copy waits for the owner.
                     self.report_held(error.reason)
+                elif getattr(error, "gate_held", False):
+                    # A busy store, or a stop or orderly publication that cancelled the step: expected, and the
+                    # cause names it, so no traceback. The pause above keeps the next gate off the store meanwhile.
+                    (logger.debug if repeated else logger.info)(
+                        "collection store replica publication waits: %s", error.reason)
                 elif repeated:
                     logger.debug("collection store replica publication remains pending", exc_info=True)
                 else:

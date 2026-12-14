@@ -6739,6 +6739,10 @@ class _RenewalStop(threading.Event):
         self.renew_requested.set()
 
 
+#: The cause of a publication step that its ``cancelled`` ended: an orderly publication, a stop or a lost lease.
+_PUBLICATION_CANCELLED = "the publication step was cancelled"
+
+
 class LeaseManager:
     def __init__(
         self,
@@ -6976,17 +6980,21 @@ class LeaseManager:
     def _store_refused(self, *, wait_for_publication=True) -> bool:
         """With the lock held: wait out a coalesced publication, then refuse closure or handoff.
 
-        A thread holding a mutation boundary or a store checkout passes a publication
-        (which needs both free), so the publication defers itself and never deadlocks.
+        A thread holding a mutation boundary, a store checkout or a mutation guard passes a publication
+        step, which waits for all three to end, so the step defers itself and never deadlocks with it.
+        A caller that cannot wait (``wait_for_publication`` False: a read within its own allowance)
+        passes a step that still drains, which then waits for it as for any borrower in flight
+        (`_publication_drain`). Only a step that holds the store, its handoff set, refuses it at once.
         """
-        if self._store_publishing and not wait_for_publication:
+        if self._store_publishing and self._store_handoff and not wait_for_publication:
             return True
         thread = threading.get_ident()
         exempt = self._store_publishing and (
             thread in self._store_borrowers
+            or thread in self._mutation_threads
             or self._mutation_coordinator_for(self._collection_store.root).current_thread_holds_boundary()
         )
-        if self._store_publishing and not exempt:
+        if self._store_publishing and not exempt and wait_for_publication:
             deadline = time.monotonic() + self._mutation_timeout_seconds
             while self._store_publishing and (remaining := deadline - time.monotonic()) > 0:
                 self._store_condition.wait(min(0.05, remaining))
@@ -10203,8 +10211,9 @@ class LeaseManager:
     def _store_publication_window(self, token, *, patience, cancelled=None, waits_on_store=None):
         """One brief publication step under the vault-wide boundary: the gate first, then a bounded drain.
 
-        Setting the gate makes new checkouts and mutation guards wait for the step (bounded); a thread
-        already holding a boundary passes it. The gate is ``_store_publishing`` alone until the step holds
+        Setting the gate makes new checkouts and mutation guards wait for the step (bounded). A thread already
+        holding a boundary, a checkout or a mutation guard passes it, and so does a read that cannot wait
+        while the step still drains (`_store_refused`). The gate is ``_store_publishing`` alone until the step holds
         the boundary: a holder that took the boundary first retires or releases the store as before, and
         the step then sets the handoff. The borrowers and mutations already in flight then drain
         and the boundary is taken in short tries, all within half of ``patience`` seconds. The caller holds
@@ -10257,7 +10266,9 @@ class LeaseManager:
                 except OpError as error:
                     if error.code != "MUTATION_BUSY":
                         raise
-                if time.monotonic() >= until or (cancelled and cancelled()):
+                if cancelled and cancelled():
+                    raise refused(_PUBLICATION_CANCELLED)
+                if time.monotonic() >= until:
                     raise refused("the vault boundary stayed held")
                 time.sleep(0.01)
             with self._store_condition:
@@ -10273,16 +10284,18 @@ class LeaseManager:
     def _publication_drain(self, until, cancelled, waits_on_store):
         """Wait, holding the publication gate, for the store borrowers and mutations in flight to end.
 
-        Returns None once none is left, else what stayed at ``until``, at ``cancelled``, or while a request
-        that one of them needs waits for the held store thread (``waits_on_store``).
+        Returns None once none is left, else that ``cancelled`` fired, what stayed at ``until``, or what
+        stays while a request that one of them needs waits for the held store thread (``waits_on_store``).
         """
         while True:
             with self._store_condition:
                 if not self._store_borrowers and not self._active_mutations:
                     return None
+                if cancelled and cancelled():
+                    return _PUBLICATION_CANCELLED
                 cause = ("a store borrower did not finish" if self._store_borrowers
                          else "a mutation in flight did not finish")
-                if (remaining := until - time.monotonic()) <= 0 or (cancelled and cancelled()):
+                if (remaining := until - time.monotonic()) <= 0:
                     return cause
                 self._store_condition.wait(min(0.05, remaining))
                 holders = {*self._store_borrowers, *self._mutation_threads}

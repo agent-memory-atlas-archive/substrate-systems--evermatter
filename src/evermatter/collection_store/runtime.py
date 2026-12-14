@@ -555,6 +555,8 @@ class CollectionStoreRuntime:
         self._refused = None
         # Until when a takeover's settlement waits out release pins; a new pin waits (design D15).
         self._retire_drain_until = None
+        # What that drain makes way for, which a read that it holds past its deadline is told.
+        self._retire_drain_cause = None
         # A producer re-derives custody for each publication, which writes into the vault.
         self._publication_custody = None
         # The producer session that bound this runtime, if any (the in-service owner route).
@@ -714,18 +716,19 @@ class CollectionStoreRuntime:
             admitted_view.forget_cuts(self.root)
         return True
 
-    def retire_idle_handle(self, *, drain_seconds=0.0):
+    def retire_idle_handle(self, *, drain_seconds=0.0, drain_cause=connection.TAKEOVER_SETTLEMENT):
         """Close the cached writer so a direct writer may open, only while nothing borrows it.
 
         With ``drain_seconds``, wait up to that long for checkout borrowers and release pins to
         end. A new borrow or release pin of a read waits for that drain (``await_retire_drain``),
-        so reads cannot keep it going.
+        so reads cannot keep it going. ``drain_cause`` names what the drain makes way for, and a
+        read that it holds past its deadline hears it (``drain_refusal``).
         """
         manager = self.manager
         until = time.monotonic() + drain_seconds
         if drain_seconds:
             with manager._store_condition:
-                self._retire_drain_until = until
+                self._retire_drain_until, self._retire_drain_cause = until, drain_cause
         try:
             while True:
                 with manager._lock:
@@ -745,7 +748,7 @@ class CollectionStoreRuntime:
         finally:
             if drain_seconds:
                 with manager._store_condition:
-                    self._retire_drain_until = None
+                    self._retire_drain_until = self._retire_drain_cause = None
                     manager._store_condition.notify_all()
 
     def await_retire_drain(self, until=None):
@@ -761,6 +764,11 @@ class CollectionStoreRuntime:
                 return False
             condition.wait(min(0.05, left))
         return True
+
+    def drain_refusal(self):
+        """The refusal of a read that ``await_retire_drain`` held until its deadline, naming what the drain makes
+        way for. The caller still holds the manager lock, so the drain it waited on is the one named."""
+        return connection.settling_busy(self._retire_drain_cause or connection.TAKEOVER_SETTLEMENT)
 
     def _refusal(self):
         if self._served_finish is not None:
@@ -1790,9 +1798,16 @@ def served_create(vault_root, arguments, facade_profile=None):
             held = result.get("publication") == "held"
             if kept:
                 # Its collection's own refusal, read now, so the answer and that refusal agree; a resend's result
-                # carries no publication state of its own (design D6).
-                with connection.head_reader(server.runtime.path, server.runtime.reader_pool()) as reader:
-                    warning = publication_warning(admission.create_refusal(root, reader, server.runtime))
+                # carries no publication state of its own (design D6). This runs after the commit, so a read that
+                # fails still answers committed, with the wait that the store thread's tick finishes.
+                try:
+                    with connection.head_reader(server.runtime.path, server.runtime.reader_pool()) as reader:
+                        refusal = admission.create_refusal(root, reader, server.runtime)
+                except Exception:  # noqa: BLE001 - the create is saved, so its answer must still say so
+                    logger.warning("a committed create could not read its collection's refusal", exc_info=True)
+                    refusal = connection.busy("this collection's create is still publishing",
+                                              lead="This collection is still being set up")
+                warning = publication_warning(refusal)
             elif held:
                 warning = (
                     f"collection_publication_held ({reason}): the collection is created, but the "
@@ -1801,7 +1816,7 @@ def served_create(vault_root, arguments, facade_profile=None):
             elif result.get("publication") == "retry_pending":
                 # The tick keys its back-off on the intent it reads from the head, so read it the same way. This
                 # runs after the commit, so the answer stays committed without that read: a server without a runtime,
-                # or a read that fails, keys the back-off on no intent, and the tick then holds nothing back.
+                # or a read that fails, keys the back-off on no intent, which holds whichever create the tick reads.
                 intent = None
                 if server.runtime is not None:
                     try:
@@ -1863,9 +1878,15 @@ def create_retry(root, intent):
     """The seconds until this process next resumes ``root``'s pending create ``intent`` after a failed attempt, else None."""
     server = _SERVERS.get(Path(root).resolve())
     retry = None if server is None else server.create_retry
-    if retry is None or retry[0] != intent or (seconds := retry[1] - time.monotonic()) <= 0:
+    if retry is None or not _retry_holds(retry, intent) or (seconds := retry[1] - time.monotonic()) <= 0:
         return None
     return seconds
+
+
+def _retry_holds(retry, intent):
+    """Whether the retry clock ``retry`` holds ``intent``: its own clock, or one whose failed attempt could not read
+    which create it was (keyed on None). Without that, an unread intent would let the next attempt run at once."""
+    return retry[0] is None or retry[0] == intent
 
 
 def _server(root):
@@ -3133,7 +3154,7 @@ class StoreServer:
                     with request_budget.store_read_lock(manager._lock):
                         # A new borrow waits out a settlement's drain, as a release pin does (D15).
                         if not runtime.await_retire_drain(accept_until):
-                            raise connection.settling_busy()
+                            raise runtime.drain_refusal()
                         checkout.enter_context(manager._collection_store_checkout(
                             wait_for_publication=request_budget.store_read_checkpoint() is None))
                     # A rollback between the first check and borrowing must also refuse this read, as in ``checkout``.
@@ -3294,7 +3315,7 @@ class StoreServer:
                 if (check := request_budget.current_checkpoint()) is not None:
                     ends.append(time.monotonic() + check.remaining())
                 if not runtime.await_retire_drain(min(ends, default=None)):
-                    raise connection.settling_busy()
+                    raise runtime.drain_refusal()
                 drain_awaited = True
 
             def prove_unproven_walk():
@@ -4407,7 +4428,7 @@ class StoreServer:
                 self._create_failures, self.create_retry = 0, None
                 self.runtime.create_failure = None
                 return IMPORT_IDLE_SECONDS
-            if (retry := self.create_retry) is not None and retry[0] == intent:
+            if (retry := self.create_retry) is not None and _retry_holds(retry, intent):
                 if (wait := retry[1] - time.monotonic()) > 0:
                     return wait
             if after_request and not authority.routine_create(intent):

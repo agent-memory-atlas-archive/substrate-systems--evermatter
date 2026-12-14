@@ -24,7 +24,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from contextlib import ExitStack, closing, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -1757,33 +1757,44 @@ def test_a_create_on_a_small_store_finishes_in_its_request(service):
     assert append(root, DAILY, "Daily row")["outcome"] == "committed"
 
 
-@pytest.mark.parametrize("turn", [1, 2], ids=["before its commit", "after its commit"])
-def test_a_create_waits_for_a_read_that_borrows_the_store(service, monkeypatch, turn):
+@contextmanager
+def a_read_out_for_a_moment(manager):
+    """A read that borrows the store before the block starts and returns 0.2 s later, while the block may wait."""
+    borrowed, leave = threading.Event(), threading.Event()
+
+    def read():
+        with manager._collection_store_checkout():
+            borrowed.set()
+            leave.wait(10)
+
+    reader = threading.Thread(target=read)
+    reader.start()
+    assert borrowed.wait(5)
+    threading.Timer(0.2, leave.set).start()
+    try:
+        yield
+    finally:
+        leave.set()
+        reader.join(10)
+
+
+@pytest.mark.parametrize(("routine", "turn"), [(True, 1), (True, 2), (False, 2)],
+                         ids=["before its commit", "after its commit", "not routine, after its commit"])
+def test_a_create_waits_for_a_read_that_borrows_the_store(service, monkeypatch, routine, turn):
     """Defect: a create retired the store's writer without waiting, so a read that borrowed the store at that
-    instant refused it as busy, and steady reads kept it from ever committing."""
+    instant refused it as busy, and steady reads kept it from ever committing. A create that is not routine
+    retires again after its commit, where its resume finishes it."""
     manager, original, retires = service.manager, admission._ProducerSession.runtime, []
+    if not routine:
+        monkeypatch.setattr(authority, "routine_create", lambda intent: False)
 
     def runtime_beside_a_read(self, *, retire=True, **kwargs):
         retires.extend([None] if retire else [])
         if not retire or len(retires) != turn:
             return original(self, retire=retire, **kwargs)
-        borrowed, leave = threading.Event(), threading.Event()
-
-        def read():
-            with manager._collection_store_checkout():
-                borrowed.set()
-                leave.wait(10)
-
-        reader = threading.Thread(target=read)
-        reader.start()
-        assert borrowed.wait(5)
         # The read is out when the create retires the writer, and returns while the create may still wait.
-        threading.Timer(0.2, leave.set).start()
-        try:
+        with a_read_out_for_a_moment(manager):
             return original(self, retire=retire, **kwargs)
-        finally:
-            leave.set()
-            reader.join(10)
 
     monkeypatch.setattr(admission._ProducerSession, "runtime", runtime_beside_a_read)
 
@@ -1791,6 +1802,49 @@ def test_a_create_waits_for_a_read_that_borrows_the_store(service, monkeypatch, 
 
     assert len(retires) >= turn
     assert operational(created)["status"] == "committed"
+
+
+def test_a_routine_create_stays_committed_and_cuts_over_beside_a_read(service, monkeypatch):
+    """Defect: a routine create whose request ended before its publication read its collection's refusal after
+    its commit without a guard, so a failed read turned a saved create's answer into an error. And the store
+    thread's cutover retired the writer at once, so a read that borrowed the store just then refused it as busy."""
+    root, manager = service.root, service.manager
+    late = [True]
+    monkeypatch.setattr(admission, "time", late_clock(late))  # the request's own attempt misses its deadline
+    create_refusal, failed_reads = admission.create_refusal, []
+
+    def unreadable_once(*args, **kwargs):
+        if not failed_reads:
+            failed_reads.append(None)
+            raise sqlite3.OperationalError("disk I/O error")
+        return create_refusal(*args, **kwargs)
+
+    cut_over, cutovers = admission.cut_over_local, []
+
+    def cutover_beside_a_read(*args, **kwargs):
+        if late[0]:
+            return None  # the store thread waits until the create's answer is checked
+        try:
+            with a_read_out_for_a_moment(manager) if not cutovers else nullcontext():
+                result = cut_over(*args, **kwargs)
+        except CollectionStoreError as error:
+            cutovers.append(error.code)
+            raise
+        cutovers.append("finished" if result is not None else "not covered")
+        return result
+
+    monkeypatch.setattr(admission, "create_refusal", unreadable_once)
+    monkeypatch.setattr(admission, "cut_over_local", cutover_beside_a_read)
+
+    created = create_daily(root)
+
+    assert failed_reads, "the read after the commit never ran"
+    assert operational(created)["status"] == "committed"
+    assert "need not be sent again" in created["warnings"][0], created["warnings"]
+    late[0] = False
+    _until(lambda: DAILY in routed(root) and authority.PENDING_CREATE not in store_meta(root), seconds=30)
+    assert "COLLECTION_STORE_BUSY" not in cutovers, cutovers
+    assert append(root, DAILY, "Daily row")["outcome"] == "committed"
 
 
 def test_a_late_attempt_is_skipped(service, monkeypatch):

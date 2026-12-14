@@ -121,6 +121,9 @@ def _check_declared_set(kind: str, spec: dict[str, Any]) -> None:
         raise ValueError(f"{where}.switch_margin must be above 0 and at most 1: it is a lead in probability")
     if values["min_vote_seconds"] < 0 or values["max_gap_seconds"] < 0:
         raise ValueError(f"{where}.min_vote_seconds and max_gap_seconds must not be negative")
+    if values["min_vote_seconds"] > values["window_seconds"]:
+        # No window could ever vote, and every recording would fall back to the likeliest rule.
+        raise ValueError(f"{where}.min_vote_seconds must be at most window_seconds")
     for key in ("detection_batch", "detection_batch_cpu"):
         if not isinstance(values[key], int) or values[key] < 1:
             raise ValueError(f"{where}.{key} must be a whole number of windows, at least 1")

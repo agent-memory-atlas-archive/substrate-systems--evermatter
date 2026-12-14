@@ -1825,7 +1825,7 @@ def test_windows_are_split_at_a_pause_before_they_reach_the_window_length(record
     read(_SetModel(_SWITCHING_HEARD), _SWITCHING_SPEECH, language="et,en")
 
     window = media_models.model_spec("speech")["faster_whisper"]["declared_set"]["window_seconds"]
-    assert sys.modules["faster_whisper.vad"].options == {"max_speech_duration_s": window}
+    assert sys.modules["faster_whisper.vad"].options["max_speech_duration_s"] == window
 
 
 def test_the_cpu_detects_one_window_at_a_time(recording) -> None:

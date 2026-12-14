@@ -371,15 +371,19 @@ def test_a_write_to_the_unparseable_page_names_the_line_to_fix(vault: Path) -> N
     assert "line 5" in raised.value.reason
 
 
-def test_the_audit_names_the_page_that_writes_go_on_without(vault: Path) -> None:
-    _write(vault, CANONICAL_BAD_REL, _UNQUOTED_COLON)
+@pytest.mark.parametrize(("text", "line"), [
+    (_UNQUOTED_COLON, "line 5"),
+    # The lenient read keeps the last copy of a repeated key, so only the strict parse that writes use finds it.
+    ("---\ntitle: twin\ntitle: twin again\n---\n\nProse.\n", "line 3"),
+], ids=["unquoted-colon", "repeated-key-without-an-id"])
+def test_the_audit_names_the_page_that_writes_go_on_without(vault: Path, text: str, line: str) -> None:
+    _write(vault, CANONICAL_BAD_REL, text)
 
     findings = audit.audit(vault, categories=["frontmatter_compliance"]).findings
 
-    named = [finding for finding in findings if finding.path == CANONICAL_BAD_REL]
+    named = [finding for finding in findings if finding.path == CANONICAL_BAD_REL and finding.severity == "error"]
     assert len(named) == 1
-    assert named[0].severity == "error"
-    assert "line 5" in named[0].detail
+    assert line in named[0].detail
 
 
 def test_a_note_opening_with_a_thematic_break_does_not_block_governed_writes(vault: Path) -> None:

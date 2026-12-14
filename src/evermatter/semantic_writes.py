@@ -2030,12 +2030,14 @@ def _weak_review(reviewable: bool, *, validate_only: bool, reviewed: bool) -> re
     return "skip" if reviewed else "refuse"
 
 
-def _is_profile(vault_root: Path, *page_types: object) -> bool:
-    types = note_types.Basis(vault_root).reading()
+def _is_profile(vault_root: Path, *page_types: object, basis: note_types.Basis | None = None) -> bool:
+    types = (basis or note_types.Basis(vault_root)).reading()
     return any(types.selects(semantic_contract.normalized_compiled_type(value), note_types.profile) for value in page_types)
 
 
-def require_profile_preview(vault_root: Path, *page_types: object, previewed: bool) -> None:
+def require_profile_preview(
+    vault_root: Path, *page_types: object, previewed: bool, basis: note_types.Basis | None = None
+) -> None:
     """Refuse a commit that creates or changes a profile page without the proof of its preview.
 
     `previewed` is whether the write carries what its own preview returned: the transition token
@@ -2043,7 +2045,7 @@ def require_profile_preview(vault_root: Path, *page_types: object, previewed: bo
     creation. Every governed write path calls this one check.
     """
     # A one-call profile rewrite the owner never saw is what this stops; a wrong firing costs the agent one preview call.
-    if not previewed and _is_profile(vault_root, *page_types):
+    if not previewed and _is_profile(vault_root, *page_types, basis=basis):
         raise SemanticWriteError(
             PROFILE_PREVIEW_REQUIRED,
             "a profile page changes only from a reviewed preview: preview this exact change first "
@@ -2056,14 +2058,14 @@ def require_profile_preview(vault_root: Path, *page_types: object, previewed: bo
 PROFILE_SUPERSESSION_REFUSED = "PROFILE_SUPERSESSION_REFUSED"
 
 
-def refuse_profile_supersession(vault_root: Path, *page_types: object) -> None:
+def refuse_profile_supersession(vault_root: Path, *page_types: object, basis: note_types.Basis | None = None) -> None:
     """Refuse a page supersession whose predecessor or successor is a profile, at its first call.
 
     Only the page types matter, so a preview is refused as early as a commit.
     """
     # Stops a successor that loses its domain and becomes the global profile; a wrong firing costs the agent one
     # different call, and the agent pays it.
-    if _is_profile(vault_root, *page_types):
+    if _is_profile(vault_root, *page_types, basis=basis):
         raise SemanticWriteError(
             PROFILE_SUPERSESSION_REFUSED,
             "a profile is not superseded by another page. To change a profile, preview an edit_note change "

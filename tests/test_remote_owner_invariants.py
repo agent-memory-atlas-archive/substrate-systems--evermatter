@@ -134,7 +134,8 @@ def test_every_env_file_loader_reads_only_the_working_directory_env() -> None:
                 # each caller is checked here, because both are loader names.
                 continue
             if (name, function.name) == ("agenda_session.py", "_read_service_env"):
-                # The installer's service.env, located by `credentials.service_env_path()` (a caller-set
+                # It takes no path: it reads the installer's service.env, which it locates itself through
+                # `credentials.service_env_path()` (a caller-set
                 # EVERMATTER_SERVICE_ENV can name another file), never a working-directory `.env`. On
                 # systemd the service's unit loads the same file; launchd keeps the values set at install.
                 # Routing it through `dotenv_guard` would import vault code, which `evermatter agenda` must

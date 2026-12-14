@@ -20,7 +20,6 @@ import asyncio
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
-from pathlib import Path
 
 from ._hooks import evermatter_local_credentials as credentials
 
@@ -92,8 +91,7 @@ def _authority():
 
     path = credentials.service_env_path()
     try:
-        # is_file() itself raises PermissionError on Python 3.11 to 3.13 when a folder on the path is closed.
-        settings, conflicts = _read_service_env(path) if path is not None and path.is_file() else (None, ())
+        settings, conflicts = _read_service_env()
     except (OSError, UnicodeDecodeError) as error:
         reason = error.strerror if isinstance(error, OSError) and error.strerror else "not valid UTF-8"
         raise _Unavailable("session_settings", f"this user cannot read the service's settings file {path} "
@@ -124,11 +122,17 @@ def _authority():
     return authority, identity
 
 
-def _read_service_env(path: Path):
-    """The installer's `service.env` settings and conflicts; not through `dotenv_guard`, which imports vault code."""
+def _read_service_env():
+    """The installer's `service.env` settings and conflicts, or `(None, ())` without one.
+
+    Not through `dotenv_guard`, which imports vault code. It resolves the path itself and takes none, so the loader
+    invariant's exemption for it cannot pass another file.
+    """
     from . import env_compat
 
-    return env_compat.dotenv_settings(path)
+    path = credentials.service_env_path()
+    # is_file() itself raises PermissionError on Python 3.11 to 3.13 when a folder on the path is closed.
+    return env_compat.dotenv_settings(path) if path is not None and path.is_file() else (None, ())
 
 
 def _store_message(error: BaseException) -> str:
@@ -193,8 +197,9 @@ async def _clean_up(authority, record, deadline: float) -> dict | None:
     if skipped:
         problem = problem or {"code": "LOCAL_SESSION_LEDGER_UNREADABLE", "message": "the command's own session "
                               "was removed, but records that earlier runs left are corrupt; they hold no usable "
-                              "session, stay in the session store and are skipped on every call, and need no "
-                              "action"}
+                              "session, stay in the session store and are skipped on every call; while they stay, "
+                              "`evermatter auth sessions` cannot list sessions, so remove them from the session "
+                              "store"}
         problem["skipped_ledger_entries"] = skipped
     return problem
 

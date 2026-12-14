@@ -31,6 +31,8 @@ from ._hooks import evermatter_local_credentials as credentials
 #: of a 20-second scheduler budget for the interpreter's own start-up, which runs before that clock.
 DEFAULT_DEADLINE_S = 18.0
 ROUTE = "/api/read_agenda"
+# The listener's own refusal reason is short; a cap keeps a stray body from filling the envelope.
+_REASON_CHARS = 200
 
 
 def run(argv: list[str], *, started: float) -> int:
@@ -90,6 +92,7 @@ def read(lane: credentials.Lane, deadline: float, *, own_session: bool = False) 
     if status == 403:
         # The local door answers 403 only for its own ingress check, before it reads any bearer.
         why = answer.get("reason") if isinstance(answer, dict) else None
+        why = why[:_REASON_CHARS] if isinstance(why, str) else None
         return refusal("LOCAL_SERVICE_REFUSED", f"the listener on {lane.origin} refused the call at its door with "
                        f"HTTP 403{f' ({why})' if isinstance(why, str) else ''}, before it checked any credential; "
                        "check that EVERMATTER_LOCAL_PORT names the service's local listener, and that nothing "
@@ -126,6 +129,8 @@ def refusal(code: str, message: str, *, cause: str | None = None) -> tuple[int, 
 
 def within(work: Callable, deadline: float):
     """Run `work` by `deadline` and return its result, or None when the deadline passes first.
+
+    So `work` must never return None: a caller could not tell its answer from a deadline that passed.
 
     A daemon thread, so work stuck on a file, an import or a socket cannot hold the process past the deadline.
     """

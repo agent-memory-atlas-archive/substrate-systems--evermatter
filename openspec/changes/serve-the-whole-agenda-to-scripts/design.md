@@ -185,7 +185,7 @@ Decisions:
   gets the same answer. No message suggests handing the caller the signing key or loosening the file's
   permissions.
 - A set token file keeps the earlier behaviour: the command sends that token and mints nothing.
-- The whole call stays within its deadline. The command keeps the last second of it, or a quarter of a shorter
+- The whole call stays within its deadline while the session store answers (see Debt). The command keeps the last second of it, or a quarter of a shorter
   deadline, for the cleanup. Setup, mint and request share what comes before, and the cleanup gets what remains.
   - The setup reads `service.env`, imports the session modules, builds the authority and then looks up the
     listener's port, which may also come from `service.env`. It runs on a daemon thread, so a settings file on a
@@ -517,6 +517,9 @@ through. C4: absent.
 
 ## Debt (reported, not changed here)
 
+- A session store that stops answering during the own session's cleanup holds the process past the deadline:
+  `asyncio.run` gives up on the cleanup, then joins the executor worker still blocked on the store, and the
+  interpreter joins it again at exit. Bounding it needs an exit that skips both joins after the answer prints.
 - The command's own session is the short-term answer. The long-term one is a same-user Unix socket that checks
   its peer's credentials, so a local caller needs no token at all.
 - `local_transfer_client.local_listener` is a second listener lookup, without the `service.env` port fallback.

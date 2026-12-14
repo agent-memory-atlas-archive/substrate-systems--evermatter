@@ -11972,7 +11972,10 @@ def _process_media(
                 return terminal_row
             row: dict[str, object] = {
                 "path": relative,
-                "outcome": mutation_terminal_module.MEDIA_OUTCOMES[operation],
+                "outcome": (
+                    mutation_terminal_module.MEDIA_OUTCOMES[operation] if result.waits is None
+                    else mutation_terminal_module.MEDIA_WAITING
+                ),
                 "state": state,
                 "media_type": result.media_type,
                 "sidecar_path": result.sidecar_path.relative_to(vault_root).as_posix(),

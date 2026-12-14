@@ -2709,7 +2709,7 @@ class MediaWorker:
         per hold, and records its report (D6). A failed batch or changed media stops the work before
         anything is trashed.
         """
-        from . import scene_work
+        from . import media_store, scene_work
 
         root, video = self._vault_root, job.binary_path
         redetect = work.kind == scene_work.REDETECT
@@ -2781,7 +2781,17 @@ class MediaWorker:
                         stayed.append(frame.jpg.name)
                         return True
 
-                moved = self._holding_boundary("background_media_scene_frame_trash", unit)
+                with contextlib.ExitStack() as pinned:
+                    if frame.picture:
+                        try:
+                            # The trash moves the bytes, so an evicted JPEG is fetched before the hold: a slow
+                            # store would otherwise keep a foreground save waiting past its deadline.
+                            pinned.enter_context(media_store.local_originals(root, (frame.jpg,), walk=False))
+                        except Exception:  # noqa: BLE001 — a store that cannot serve one frame must not stop the rest
+                            log.warning("scene re-detection of %s: %s stayed", video.name, frame.jpg.name, exc_info=True)
+                            stayed.append(frame.jpg.name)
+                            continue
+                    moved = self._holding_boundary("background_media_scene_frame_trash", unit)
                 if moved is _BUSY:
                     log.info("scene re-detection of %s waits: the vault boundary stayed busy", video.name)
                     return _BUSY

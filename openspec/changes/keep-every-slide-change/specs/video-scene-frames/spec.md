@@ -107,6 +107,7 @@ With scene frames enabled, `backfill-media` SHALL regenerate scene frames and sc
 - **WHEN** one stored frame's page remains and its JPEG is missing, and `backfill-media` runs with scene frames enabled or a job processes the video
 - **THEN** no frame is added and no page moves to the trash
 - **AND** `status` for the video names that frame without a picture and reports `needs_redetection: true`
+- **AND** once a finished re-detection kept that frame because a page links to it, `status` still names it but no longer reports `needs_redetection` for it
 
 #### Scenario: An evicted frame keeps its picture
 
@@ -275,13 +276,14 @@ The media command SHALL offer a `redetect-scenes` operation that queues one job 
 
 #### Scenario: A frame whose picture is gone is replaced
 
-- **WHEN** one stored frame's page remains and its JPEG is missing, and the owner re-detects the video at unchanged settings
+- **WHEN** one stored frame's page remains and its JPEG is missing, and the owner re-detects the video at unchanged settings, with or without a media store
 - **THEN** that time gains a new frame with its JPEG, the page without a JPEG moves to the trash, and the job does not report `unchanged`
 
 #### Scenario: A trashed frame keeps one name
 
-- **WHEN** re-detection moves an unmatched frame to the trash
+- **WHEN** re-detection moves an unmatched frame whose JPEG is on disk to the trash
 - **THEN** its JPEG and its page take one name there, with the page in the JPEG's companion slot
+- **AND** a frame whose JPEG was evicted is fetched before the vault boundary is held, so a slow media store does not delay a foreground save
 
 #### Scenario: A frame stored before the marker is replaced
 
@@ -403,6 +405,7 @@ A re-detection job that cannot finish for a reason other than a busy vault or ch
 
 - **WHEN** the owner re-detects a video whose job row `retry` leaves, for one path or in a batch
 - **THEN** the reply's first sentence says that the re-detection waits, with the row's error and the step that clears it, and the request stays stored
+- **AND** a batch reply counts as queued only the videos that a job will run, and each waiting row has the outcome `waiting`
 
 #### Scenario: A job that keeps failing waits
 

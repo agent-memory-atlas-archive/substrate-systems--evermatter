@@ -622,7 +622,13 @@ def _delete_file_local(
         ) from error
     from .media_store import local_originals
 
-    if filing is None:
+    # A re-detection replaces a frame page whose JPEG is missing: there are no bytes to carry, and the fetch
+    # would refuse the page for good. Any other page whose original is missing still refuses.
+    lost_frame = (
+        _scene_frame and _is_scene_frame_path(rel_path) and rel_path.lower().endswith(".md")
+        and not originals.original_state(vault_root, rel_path[:-3]).present
+    )
+    if filing is None and not lost_frame:
         # A digest-addressed filing moves no bytes, so nothing is fetched or pinned for it.
         originals_context.enter_context(local_originals(vault_root, (rel_path,)))
     from . import graph_sync

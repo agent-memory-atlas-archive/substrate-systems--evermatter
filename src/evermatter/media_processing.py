@@ -12,6 +12,7 @@ import logging
 import os
 import re
 import stat
+import textwrap
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -1726,7 +1727,9 @@ def redetect_scenes(
         request = store.redetection(relative)
     waits = None
     if request is not None and request["state"] == "waiting":
-        waits = "; ".join(part for part in (request["error"], request["next_action"]) if part)
+        # The reply leads with this text, so it takes the error's first line, cut; `status` gives the whole error.
+        error = textwrap.shorten(next(iter((request["error"] or "").splitlines()), ""), 200, placeholder="...")
+        waits = "; ".join(part for part in (error, request["next_action"]) if part)
     return ReconcileResult(
         media_type, job.state if job is not None else media_jobs.PENDING, sidecar, job_id, requeued=1, attached=True,
         reran=reran, waits=waits,

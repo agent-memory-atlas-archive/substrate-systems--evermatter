@@ -179,6 +179,8 @@ _MAX_DERIVED_DIAGNOSTICS = 9
 #: Each media operation and the outcome its result reports.
 # nosemgrep: ep-word-set -- the media tool's closed operations, each implemented by the media command.
 MEDIA_OUTCOMES = {"process": "processed", "retry": "retried", "reprocess": "reprocessed", "redetect-scenes": "queued"}
+#: The outcome of a row whose job was not queued: its request waits on a job that stopped (`waits`).
+MEDIA_WAITING = "waiting"
 #: The speech-result fields of an attach or rename reply, which the agent reads as built.
 #: `speech_attach.reply` and `speaker_rename` bound each: the lists hold at most `MAX_NAMES` entries.
 _SPEECH_REPLY_FIELDS = (
@@ -648,7 +650,7 @@ def _media_result_projection(result: Any) -> dict[str, Any]:
             )
             continue
         # nosemgrep: ep-word-membership -- the media job's closed states, which this projection reports.
-        if outcome not in MEDIA_OUTCOMES.values() or state not in {
+        if outcome not in {*MEDIA_OUTCOMES.values(), MEDIA_WAITING} or state not in {
             "pending",
             "running",
             "blocked",
@@ -2650,29 +2652,36 @@ def _queued_media_summary(result: Mapping[str, Any], batch: Sequence[tuple[str, 
     if heads is None:
         return None
     head, waiting_head = heads
-    queued = [path for state, path in batch if state == "stored"] if batch else written_paths(result)
+    stored = [path for state, path in batch if state == "stored"] if batch else written_paths(result)
     failed = sum(state == "failed" for state, _ in batch)
     lost = f"{failed} {'file' if failed == 1 else 'files'} could not be queued"
-    if not queued:
+    if not stored:
         return f"Nothing queued; {lost}" if failed else None
-    waiting = _waiting_rows(leaf)
-    if len(queued) == 1 and not failed:
-        return f"{waiting_head} -> {queued[0]}: {waiting[0]}" if waiting else _lead(head, queued) + _reran_clause(leaf)
-    lead = _lead(f"{head} for", queued, of=len(queued) + failed if failed else None) + _reran_clause(leaf)
-    if waiting:
-        many = len(waiting) > 1
-        lead += (
-            f"; {len(waiting)} of them {'wait' if many else 'waits'} on a job that stopped, and "
-            f"{'their rows name' if many else 'its row names'} the step that clears it"
-        )
+    waits = _waits(leaf, stored)
+    if len(stored) == 1 and not failed:
+        [only] = stored
+        return f"{waiting_head} -> {only}: {waits[only]}" if only in waits else _lead(head, stored) + _reran_clause(leaf)
+    waiting = [path for path in stored if path in waits]
+    queued = [path for path in stored if path not in waits]
+    steps = "its row names the step that clears it" if len(waiting) == 1 else "their rows name the step that clears each"
+    total = len(stored) + failed
+    if not queued:
+        lead = f"{_lead(f'{waiting_head} for', waiting, of=total if failed else None)}; {steps}"
+    else:
+        lead = _lead(f"{head} for", queued, of=total if failed or waiting else None) + _reran_clause(leaf)
+        if waiting:
+            lead += f"; {len(waiting)} {'waits' if len(waiting) == 1 else 'wait'} on a job that stopped, and {steps}"
     return f"{lead}; {lost}" if failed else lead
 
 
-def _waiting_rows(leaf: Mapping[str, Any]) -> list[str]:
-    """Why each queued file's request waits and the step that clears it (`waits`), for the rows that wait."""
+def _waits(leaf: Mapping[str, Any], stored: Sequence[str]) -> dict[str, str]:
+    """Each file whose request waits -> why, and the step that clears it (`waits`). A single path has no rows."""
     rows = leaf.get("results")
-    rows = rows if isinstance(rows, list) else [leaf]
-    return [str(row["waits"]) for row in rows if isinstance(row, Mapping) and isinstance(row.get("waits"), str) and row["waits"]]
+    rows = rows if isinstance(rows, list) else [{"path": stored[0], "waits": leaf.get("waits")}]
+    return {
+        str(row["path"]): row["waits"] for row in rows
+        if isinstance(row, Mapping) and isinstance(row.get("waits"), str) and row["waits"] and row.get("path")
+    }
 
 
 def _reran_clause(leaf: Mapping[str, Any]) -> str:

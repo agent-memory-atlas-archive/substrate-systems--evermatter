@@ -64,7 +64,8 @@ class _Video:
     """
 
     def __init__(
-        self, vault: Path, monkeypatch: pytest.MonkeyPatch, *, data: bytes = b"talk-v1", pending: bool = False
+        self, vault: Path, monkeypatch: pytest.MonkeyPatch, *, data: bytes = b"talk-v1", pending: bool = False,
+        filename: str = "talk.mp4",
     ) -> None:
         """`pending` stores an upload whose page waits for its transcript; otherwise the page holds one."""
         monkeypatch.delenv("EVERMATTER_DISABLE_CLIP", raising=False)
@@ -72,10 +73,10 @@ class _Video:
         self.vault = vault
         saved = (
             preserve.preserve_stream(
-                vault, scope="Rental", category="video", filename="talk.mp4", stream=io.BytesIO(data), media_pending=True
+                vault, scope="Rental", category="video", filename=filename, stream=io.BytesIO(data), media_pending=True
             )
             if pending
-            else preserve.preserve_bytes(vault, scope="Rental", category="video", filename="talk.mp4", data=data, text="talk")
+            else preserve.preserve_bytes(vault, scope="Rental", category="video", filename=filename, data=data, text="talk")
         )
         self.rel = saved.path
         self.path = vault / saved.path
@@ -150,12 +151,12 @@ class _Video:
             assert frame.parent_sha256 is not None
             frame.sidecar.write_text(text.replace(frame.parent_sha256, ""), encoding="utf-8")
 
-    def link_from_note(self, frame: scene_frames.StoredFrame) -> None:
+    def link_from_note(self, *frames: scene_frames.StoredFrame) -> None:
         note = self.vault / "Knowledge Base" / "Notes" / "Insights" / "slide-ref.md"
-        target = frame.jpg.relative_to(self.vault).as_posix()
+        links = ", ".join(f"[[{frame.jpg.relative_to(self.vault).as_posix()}]]" for frame in frames)
         note.write_text(
             "---\ntype: insight\ncreated: 2026-05-23\nupdated: 2026-05-23\ntags: []\n---\n"
-            f"# Slide\n\nThe chart is in [[{target}]].\n",
+            f"# Slide\n\nThe chart is in {links}.\n",
             encoding="utf-8",
         )
 
@@ -772,9 +773,13 @@ def test_a_frame_the_vault_will_not_trash_stays_and_the_others_still_move(vault,
     assert status["last_redetection"]["trashed"] == 1
 
 
-def test_redetection_replaces_a_frame_whose_picture_is_gone(vault, monkeypatch) -> None:
+@pytest.mark.parametrize("media_store_configured", [False, True])
+def test_redetection_replaces_a_frame_whose_picture_is_gone(vault, monkeypatch, request, media_store_configured) -> None:
     """Catches a frame page without its JPEG counted as a match: the slide keeps no picture, and the job
-    reports the video unchanged."""
+    reports the video unchanged. With a media store, catches a trash step that refuses the page because the
+    store cannot fetch a JPEG that was never stored."""
+    if media_store_configured:
+        request.getfixturevalue("selected_store")
     video = _Video(vault, monkeypatch)
     video.times = [0.0, 10.0, 20.0]
     video.process()
@@ -788,6 +793,27 @@ def test_redetection_replaces_a_frame_whose_picture_is_gone(vault, monkeypatch) 
     assert all(frame.jpg.is_file() for frame in video.frames())
     assert [name for name in video.trashed() if name.endswith(lost.sidecar.name)]
     assert video.scene_status()["last_redetection"]["added"] == 1
+
+
+def test_linked_frames_without_a_picture_stop_asking_for_redetection_once_one_finished(vault, monkeypatch) -> None:
+    """Catches a flag that never clears: re-detection keeps a frame that a page links to, so `status` asks for
+    the same full decode again after each run. More frames than `status` names must clear it too."""
+    video = _Video(vault, monkeypatch)
+    video.times = _slides(media_jobs._LOST_FRAME_NAMES + 2)
+    video.process()
+    lost = video.frames()
+    for frame in lost:
+        frame.jpg.unlink()
+    video.link_from_note(*lost)
+    assert video.scene_status()["needs_redetection"] is True
+
+    video.redetect()
+    video.process()
+
+    status = video.scene_status()
+    assert status["redetection"] == "finished"
+    assert status["needs_redetection"] is False
+    assert status["frames_without_picture"]["count"] == len(lost)
 
 
 def test_a_trashed_frame_keeps_its_page_beside_its_picture(vault, monkeypatch) -> None:
@@ -825,6 +851,41 @@ def test_a_save_during_the_trash_step_waits_for_one_frame_at_most(vault, monkeyp
         TRASH, "foreground_save", TRASH, TRASH
     ]
     assert video.scene_status()["last_redetection"]["trashed"] == 3
+
+
+def test_trashing_an_evicted_frame_fetches_its_picture_before_the_hold(
+    vault, monkeypatch, selected_store, holds
+) -> None:
+    """Catches a trash step that fetches an evicted JPEG from the media store inside its hold: a slow store
+    then keeps a foreground save waiting past its deadline."""
+    from evermatter import media_store
+
+    video = _Video(vault, monkeypatch)
+    video.times = [0.0, 10.0, 20.0]
+    video.process()
+    evicted = next(frame for frame in video.frames() if frame.ms == 10_000)
+    _offload(vault, evicted.jpg)
+    assert media_store.evict(vault, evicted.jpg) and not evicted.jpg.exists()
+    recorder = holds(video)
+    on_disk: list[bool] = []
+    guard = recorder.mutation_guard
+
+    @contextmanager
+    def noting(vault, **metadata):
+        with guard(vault, **metadata):
+            if metadata.get("operation") == TRASH:
+                on_disk.append(evicted.jpg.exists())
+            yield
+
+    monkeypatch.setattr(recorder, "mutation_guard", noting)
+
+    video.times = [0.0, 20.0]
+    video.redetect()
+    video.process()
+
+    assert on_disk == [True]
+    assert video.frame_ms() == [0, 20_000]
+    assert video.scene_status()["last_redetection"]["trashed"] == 1
 
 
 @pytest.mark.parametrize("speech", ["done", "failed"])
@@ -1048,6 +1109,38 @@ def test_a_request_on_a_job_that_retry_leaves_says_it_waits_and_the_step_that_cl
     assert status["redetection"] == "waiting"
     assert step in status["redetection_wait"]["next_action"]
     assert media_jobs.tool_status(vault)["scene_frames"]["redetection_waiting_count"] == 1
+
+
+@pytest.mark.parametrize("stopped", [1, 2])
+def test_a_batch_reply_counts_only_the_videos_that_a_job_will_run_as_queued(build, vault, monkeypatch, stopped) -> None:
+    """Catches a batch reply that says "Queued" for videos whose request waits on a stopped job, in the sentence
+    or in the rows, so the owner believes the work runs."""
+    videos = [
+        _Video(vault, monkeypatch, data=name.encode(), filename=name) for name in ("first.mp4", "second.mp4")
+    ]
+    store = media_jobs.MediaJobStore(vault)
+    for video in videos[:stopped]:
+        store.request_extraction(
+            media_jobs.MediaJob(video.path, video.sidecar, "video", do_ocr=True), None, None, reprocess=True
+        )
+        claimed = store.claim_next()
+        assert claimed is not None
+        store.mark(claimed, media_jobs.FAILED, "RuntimeError: the decoder stopped\n  at frame 12")
+
+    async def ask(client):
+        return await _call(client, "manage_memory", {
+            "operation": "media.redetect_scenes", "arguments": {"paths": [video.rel for video in videos]}})
+
+    reply = _session(build(), ask)
+
+    summary = reply["user_summary"]
+    if stopped == 2:
+        assert summary.startswith(f"Scene re-detection waits for 2 files -> {videos[0].rel} and 1 more; their rows")
+    else:
+        assert summary.startswith(f"Queued scene re-detection for 1 of 2 files -> {videos[1].rel}; 1 waits")
+    assert "at frame 12" not in str(reply)
+    outcomes = [row["outcome"] for row in reply["media_results"]]
+    assert outcomes == ["waiting"] * stopped + ["queued"] * (2 - stopped)
 
 
 @pytest.mark.parametrize(("left", "step"), _LEFT_BY_RETRY)

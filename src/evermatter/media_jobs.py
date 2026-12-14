@@ -465,9 +465,9 @@ def redetection_report(
 
 #: Whether a worker will run a video's waiting re-detection (D6), over its request `r` (`scene_redetection`) and
 #: its job row `j`, NULL when none: a result that the parent settles, then checks again, or a row that a worker
-#: claims (pending, running, or blocked on a wait that ends by itself) and that holds the picture stage or whose
-#: settlement queues it once (`requeue_waiting_redetection`). An over-budget block returns only when the
-#: deployment's limits change, so it does not count. `status` derives the request's state from this when it
+#: claims (pending, running, or blocked where `status` shows the job as pending) and that holds the picture stage
+#: or whose settlement queues it once (`requeue_waiting_redetection`). An over-budget block shows as blocked, so
+#: it does not count. `status` derives the request's state from this when it
 #: reads it; nothing writes the queue to make the state true.
 _REDETECTION_RUNS_SQL = (
     "coalesce(EXISTS (SELECT 1 FROM media_job_results WHERE media_job_results.job_id = j.id) "
@@ -3190,11 +3190,12 @@ class MediaJobStore:
         }
 
     def scene_summary(self) -> dict[str, int] | None:
-        """How many videos need re-detection, how many re-detections a job will run, how many wait on a
-        stopped job and how many failed; None when none.
+        """How many videos hold the rebuild's verdict "needs re-detection", how many re-detections a job will
+        run, how many wait on a stopped job and how many failed; None when none.
 
-        Counts only: the paths are exact-path facts, which `status` reports per video. One query joins each
-        request to its video's job row (`_REDETECTION_RUNS_SQL`).
+        Counts only: the paths are exact-path facts, which `status` reports per video. It also names a frame
+        without its JPEG, which this summary does not count: finding one reads every frame page of a video.
+        One query joins each request to its video's job row (`_REDETECTION_RUNS_SQL`).
         """
         conn = self._connect(readonly=True)
         try:
@@ -3234,8 +3235,6 @@ class MediaJobStore:
                 "LEFT JOIN jobs AS j ON j.job_key = ? WHERE r.binary_rel = ? AND r.requested = 1",
                 (self._key(binary_rel, _SCENE_MEDIA_TYPE), binary_rel),
             ).fetchone()
-        except sqlite3.OperationalError:
-            row = None  # a store from before the table holds no request
         finally:
             conn.close()
         if row is None:
@@ -3579,8 +3578,6 @@ class MediaJobStore:
         states = [BLOCKED] if include_blocked else []
         if include_failed:
             states.append(FAILED)
-        if not states:
-            return []
         placeholders = ",".join("?" for _ in states)
         target_clause = ""
         params: list[object] = [*states]
@@ -4397,7 +4394,7 @@ def _scene_status(vault_root: Path, path: str | None) -> dict[str, Any] | None:
     except sqlite3.Error:
         return {"state": "unknown"}
     lost = _frames_without_picture(vault_root, path)
-    if state is None and not lost:
+    if state is None and lost == []:
         return None
     state = state or {"verdict_sha256": None, "requested": False, "failed_sha256": None, "report": None}
     if waiting is not None:
@@ -4406,14 +4403,20 @@ def _scene_status(vault_root: Path, path: str | None) -> dict[str, Any] | None:
         redetection = "failed"  # `last_redetection.reason` says why
     else:
         redetection = "finished" if state["report"] else None
+    # A finished re-detection keeps a frame that a page links to, also one without its JPEG. Another run would
+    # keep it again, so that frame stays named below but asks for nothing.
+    report = state["report"] or {}
+    settled = set(report.get("linked") or ()) if report.get("outcome") == "done" else set()
     out: dict[str, Any] = {
-        "needs_redetection": state["verdict_sha256"] is not None or bool(lost and lost.get("count")),
+        "needs_redetection": state["verdict_sha256"] is not None or bool(set(lost or ()) - settled),
         "redetection": redetection,
     }
     if waiting is not None and waiting["state"] == "waiting":
         out["redetection_wait"] = {key: waiting[key] for key in ("job_state", "error", "next_action")}
-    if lost:
-        out["frames_without_picture"] = lost
+    if lost is None:
+        out["frames_without_picture"] = {"state": "unknown"}
+    elif lost:
+        out["frames_without_picture"] = {"count": len(lost), "names": lost[:_LOST_FRAME_NAMES]}
     if state["report"] is not None:
         out["last_redetection"] = state["report"]
     return out
@@ -4423,25 +4426,24 @@ def _scene_status(vault_root: Path, path: str | None) -> dict[str, Any] | None:
 _LOST_FRAME_NAMES = 10
 
 
-def _frames_without_picture(vault_root: Path, path: str) -> dict[str, Any] | None:
-    """The frames of the video's current bytes whose JPEG is missing: their count and the first names; None
-    when none, or when `path` is no video. A job or `backfill-media` keeps such a page, which still covers its
+def _frames_without_picture(vault_root: Path, path: str) -> list[str] | None:
+    """The names of the frames of the video's current bytes whose JPEG is missing, none when `path` is no video;
+    None when the listing cannot be read. A job or `backfill-media` keeps such a page, which still covers its
     time; only the owner's re-detection replaces it (D5)."""
     from . import media_processing, originals, scene_frames
 
     video = Path(vault_root) / path
     if media_processing.classify_media(video) != _SCENE_MEDIA_TYPE:
-        return None
+        return []
     try:
         current = scene_frames.recorded_video_sha256(vault_root, originals.sidecar_path(video))
-        lost = [
+        return [
             frame.jpg.name
             for frame in scene_frames.stored_frames(vault_root, video)
             if not frame.picture and frame.parent_sha256 in (None, current)
         ]
     except Exception:  # noqa: BLE001 - a frame listing that cannot be read is unknown, never "no frame lost"
-        return {"state": "unknown"}
-    return {"count": len(lost), "names": lost[:_LOST_FRAME_NAMES]} if lost else None
+        return None
 
 
 def _add_replica_status(vault_root: Path, result: dict[str, Any], path: str | None) -> None:

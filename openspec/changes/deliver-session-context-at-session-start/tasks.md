@@ -3,7 +3,7 @@
 - [x] 1.1 Add `SESSION_START_BUDGET_SECONDS` (7.0) and the `--session-start` flag to the retrieve hook. The flag runs the session fetch through `_fetch_context` with no continuity token and the session-start budget, and prints the capture policy and the blocks as `SessionStart` context.
 - [x] 1.2 Honour `off` and `EVERMATTER_RETRIEVE_NUDGE_DISABLE` before the fetch, and a saved `off` after it. Leave the per-session prompt back-off untouched.
 - [x] 1.3 Log one `session start` row per fetch with its outcome.
-- [x] 1.4 Render the goals first and the skills last, and fit the skills into the room left under `HOOK_CONTEXT_MAX_CHARS` on both the prompt and the session-start fetch.
+- [x] 1.4 Render the goals first and the skills last, and keep the whole context under `HOOK_CONTEXT_MAX_CHARS` by cutting parts in the fixed order, on both the prompt and the session-start fetch.
 
 ## 2. Installation
 

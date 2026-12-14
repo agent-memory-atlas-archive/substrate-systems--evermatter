@@ -858,6 +858,8 @@ _DOOR_TEXT = {
     "write": ("Manage memory",
               "Change files, schema, sharing, imports, repairs, connections, media, or collection "
               "and plan structure when no other tool fits. "
+              "Pull new items from a connected service such as a listening history, or send a list to one "
+              "(records.refresh_source, records.deliver_list). "
               "Preview with the matching inspect_memory operation."),
 }
 

@@ -344,6 +344,18 @@ def test_without_silent_capture_the_create_is_returned_for_the_person_to_confirm
     assert evidence(service.root) == []
 
 
+def test_a_vault_without_a_collection_store_is_refused_before_any_request(tmp_path, origin, monkeypatch):
+    from evermatter.record_memory import record_memory
+
+    root = tmp_path / "files-only"
+    (root / "Knowledge Base/_Schema").mkdir(parents=True)
+    (root / "Knowledge Base/_Schema/SKILL.md").write_text("# Schema\n")
+
+    error = refused(record_memory, root, "refresh_source", connection={"provider": "listenbrainz", "account": ACCOUNT})
+
+    assert error.code == "CONNECTED_SOURCE_NEEDS_STORE" and origin.requests == []
+
+
 # --- The pack and the time basis ------------------------------------------------------------------------------------
 
 

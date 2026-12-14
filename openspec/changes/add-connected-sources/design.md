@@ -42,6 +42,8 @@ A refresh dispatches its writes, so the dispatcher binds it to no store snapshot
 
 A refresh does not detect an import that an earlier refresh left running. It waits a bounded time for its own import and otherwise answers `importing`. A refresh that starts meanwhile imports the overlap again, and the natural key absorbs it.
 
+A refresh takes no `collection` argument. The dispatcher proves ownership of a named collection before the call, and the call's own create would change what it proved. A collection under another title is connected by retitling it to the template's title.
+
 ### D5: Adoption and creation reuse the existing paths
 
 The row's template holds the manifest's `item_schema`, with field names that suit any listening history: `listened_at`, `recording_msid`, `artist`, `track`, `release`, `recording_mbid`, `release_mbid`, `artist_mbids` and `submission_client`. Creation sends `record_memory` create with `automatic: true`. The capture setting then decides as it decides any automatic create. A refusal returns the drafted create call. Adoption reads the collection's manifest, checks that each mapped target is declared, and sends `revise` with the saved import added. A collection that lacks a mapped field refuses with the fields it lacks and the revise that adds them.

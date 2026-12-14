@@ -92,7 +92,8 @@ def _served(vault_root: Path, work: Callable[[], Any]) -> Any:
     """
     from .collection_store import runtime
 
-    return runtime.read_served(vault_root, work)
+    # queue: a read just after this call's create waits for the store to open its writer instead of refusing as busy.
+    return runtime.read_served(vault_root, work, queue=True)
 
 
 def _inventory(vault_root: Path) -> list[Mapping[str, Any]]:
@@ -122,17 +123,17 @@ def _connected(vault_root: Path, row: connected_sources.Provider,
     return None
 
 
-def _candidate(row: connected_sources.Provider, inventory: Sequence[Mapping[str, Any]],
-               collection: str | None) -> Mapping[str, Any] | None:
-    """The collection a first refresh adopts: the one `collection` names, else the one with the template's title."""
-    for entry in inventory:
-        if collection is not None and collection in (entry.get("collection_id"), entry.get("manifest_path")):
-            return entry
-    if collection is not None:
-        raise _refuse("COLLECTION_NOT_FOUND", "That collection was not found.",
-                      "Name a Records collection by its id or manifest path, or leave collection out.")
+def _candidate(row: connected_sources.Provider, inventory: Sequence[Mapping[str, Any]]) -> Mapping[str, Any] | None:
+    """The collection a first refresh adopts: the one titled as the row's template, else None to create it.
+
+    The call takes no collection argument: the dispatcher would prove ownership of a named collection before the
+    call, and the create this call can make would then change what it proved.
+    """
     titled = [entry for entry in inventory if entry.get("title") == row.collection_title]
-    return titled[0] if len(titled) == 1 else None
+    if len(titled) > 1:
+        raise _refuse("COLLECTION_AMBIGUOUS", f"More than one collection is titled {row.collection_title}.",
+                      f"Rename all but one, then refresh {row.label} again.")
+    return titled[0] if titled else None
 
 
 # --- The cursor and the stored keys -------------------------------------------------------------------------------
@@ -477,29 +478,29 @@ def _settled(vault_root: Path, connected: _Connected, job: Mapping[str, Any]) ->
 # --- The call -------------------------------------------------------------------------------------------------------
 
 
-def refresh(vault_root: Path, connection: Any, collection: str | None) -> dict[str, Any]:
+def refresh(vault_root: Path, connection: Any) -> dict[str, Any]:
     """Fetch the connected source's new items into its collection; see the module docstring."""
     from .collection_store import ownership
 
     row = _row(connection)
     available(row)
+    if ownership.file_only(vault_root):
+        # The importer runs only on a store collection, so a fetch here would keep pages that nothing can import.
+        raise _refuse("CONNECTED_SOURCE_NEEDS_STORE",
+                      f"This vault keeps its collections as files, so {row.label} cannot refresh into it; nothing "
+                      "was fetched.", "Add the items as rows one at a time instead.", provider=row.key)
     # This call's writes can create a collection, so no read in it rests on the ownership proof that the dispatcher
     # took before the body: each read proves ownership itself, as a direct call does, and the reply is released on a
     # proof taken after the writes.
     with ownership.outside_read_scope():
-        return _refresh(vault_root, row, connection, collection)
+        return _refresh(vault_root, row, connection)
 
 
-def _refresh(vault_root: Path, row: connected_sources.Provider, connection: Mapping[str, Any],
-             collection: str | None) -> dict[str, Any]:
+def _refresh(vault_root: Path, row: connected_sources.Provider, connection: Mapping[str, Any]) -> dict[str, Any]:
     inventory = _inventory(vault_root)
     connected = _connected(vault_root, row, inventory)
     account = connection.get("account")
     if connected is not None:
-        if collection is not None and collection not in (connected.collection_id, connected.manifest_path):
-            raise _refuse("CONNECTED_SOURCE_ACCOUNT_CHANGED",
-                          f"{row.label} is already connected to another collection.",
-                          "Leave collection out to refresh the connected one.", collection=connected.collection_id)
         if account is not None and account != connected.account:
             raise _refuse(
                 "CONNECTED_SOURCE_ACCOUNT_CHANGED",
@@ -511,7 +512,7 @@ def _refresh(vault_root: Path, row: connected_sources.Provider, connection: Mapp
         if account is None:
             raise _refuse("CONNECTED_SOURCE_ACCOUNT_NEEDED", f"{row.label} is not connected yet.",
                           f"Ask the person for their {row.account} and send it as connection.account.")
-        target = _candidate(row, inventory, collection)
+        target = _candidate(row, inventory)
     newest = _newest(vault_root, target["collection_id"], row) if target is not None else None
     lower = None if newest is None else (newest - row.overlap_seconds) * row.cursor.per_second
     fetched = _fetch(row, account, lower)

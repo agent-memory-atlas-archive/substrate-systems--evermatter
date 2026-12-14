@@ -42,7 +42,7 @@ The pack loader SHALL refuse a source row with `credential: none` that is `on` i
 
 ### Requirement: The first refresh connects a collection
 
-`refresh_source` SHALL take `connection: {provider, account?}` and an optional `collection`. When no collection holds a saved import named after the provider, the call SHALL need `account`. It SHALL connect the collection that `collection` names, else the collection with the row's template title, else a new collection from the template. The connected collection SHALL hold `imports.<provider>` with the row's format, mapping and `connection: {provider, account}`.
+`refresh_source` SHALL take `connection: {provider, account?}`. When no collection holds a saved import named after the provider, the call SHALL need `account`. It SHALL connect the collection with the row's template title, else a new collection from the template. The connected collection SHALL hold `imports.<provider>` with the row's format, mapping and `connection: {provider, account}`.
 
 #### Scenario: The first call creates the collection
 - **WHEN** a vault has no plays collection and an agent calls `refresh_source` with `{provider: listenbrainz, account: <name>}`

@@ -218,8 +218,9 @@ def record_memory(
             write's reply `timeline` block, a timeline span or the row's history names it. Name the corrected
             values in `changes`, a corrected `effective_at`, or both.
         connection: refresh_source and deliver_list only: the connected provider (`connected-sources`).
-            refresh_source takes {provider, account?}: the first call names the account and connects a
-            collection; later calls name the provider alone. deliver_list takes {provider, destination?,
+            refresh_source takes {provider, account?}: the first call names the account and connects the
+            provider's collection, adopting one with the provider's collection title; later calls name the
+            provider alone. deliver_list takes {provider, destination?,
             description?} with `title` and `rows`, one track per row.
         timeline: query only, store-routed collections only: list one field's spans, each a value with the
             effective times it held from and to, over the rows that `filters` select. Give
@@ -306,7 +307,7 @@ def record_memory(
     if action == "refresh_source":
         from . import source_refresh
 
-        return source_refresh.refresh(vault_root, connection, collection)
+        return source_refresh.refresh(vault_root, connection)
     if action == "deliver_list":
         from . import list_delivery
 

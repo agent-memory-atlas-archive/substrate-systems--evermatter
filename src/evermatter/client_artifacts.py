@@ -2365,7 +2365,7 @@ def _commit_staged_sources(
                                 content_type=artifact.content_type,
                                 diarize=diarize,
                                 tracks=tracks,
-                                tracks_page=(
+                                reused_page=(
                                     source_fields["correction"].old_source if correction_speech_original is not None else None
                                 ),
                             ),

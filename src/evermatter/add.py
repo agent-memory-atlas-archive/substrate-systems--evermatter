@@ -225,8 +225,9 @@ class SourceArtifact:
     diarize: bool | None = None
     #: A declaration of the recording's separate microphones, read by `speech_tracks.declaration`.
     tracks: tuple[Track, ...] | None = None
-    #: The page of the recording that a correction reuses: its declaration stays as written unless `tracks` gives one.
-    tracks_page: str | None = None
+    #: The page of the recording that a correction reuses: its speech choices (`preserve.keep_speech_pins`) stay as
+    #: written unless `diarize` or `tracks` give them.
+    reused_page: str | None = None
 
 
 def source_artifact_name(filename: str) -> str:
@@ -976,11 +977,11 @@ def add(
             + f"\n\n{SIDECAR_PRESERVED_NOTES_SENTINEL}\n## Preserved notes\n\n{capture_content.strip()}\n"
         )
     if artifact is not None:
-        from .preserve import keep_speech_tracks_pin, set_diarize_pin, set_speech_tracks_pin
+        from .preserve import keep_speech_pins, set_diarize_pin, set_speech_tracks_pin
 
+        if artifact.reused_page is not None:
+            source_md = keep_speech_pins(source_md, artifact.reused_page)
         source_md = set_diarize_pin(source_md, artifact.diarize)
-        if artifact.tracks_page is not None:
-            source_md = keep_speech_tracks_pin(source_md, artifact.tracks_page)
         source_md = set_speech_tracks_pin(source_md, artifact.tracks)
     if raw_protection:
         source_md = raw_guard.protect(

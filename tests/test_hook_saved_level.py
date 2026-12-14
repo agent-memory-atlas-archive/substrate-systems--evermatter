@@ -377,3 +377,29 @@ def test_a_saved_off_whose_file_time_is_in_the_future_still_asks_the_service(tmp
 
     assert len(service.requests) == 2
     assert _both_levels(env) == ("light", "light")
+
+
+def test_a_saved_level_dated_in_the_future_under_a_config_off_still_asks_the_service(tmp_path):
+    """The refused record leaves the config's off in charge; without a fetch the saved level waits for the clock."""
+    (tmp_path / "config.json").write_text(json.dumps({"prominence": "off"}), encoding="utf-8")
+    stored = checkpoint.hook_cadence_path(tmp_path / "state")
+    ahead = int(time.time()) + 3600
+    checkpoint.write_nudge_file(stored, json.dumps({"level": "maximal", "source": SAVED, "received_at": ahead}).encode())
+    # Written while the clock ran ahead, so the file time is ahead too.
+    os.utime(stored, (ahead, ahead))
+    with _Service([_carried("maximal")]) as service:
+        env = _env(tmp_path, service.port)
+        assert _prompt(env) == ""
+
+    assert len(service.requests) == 1
+    assert _both_levels(env) == ("maximal", "maximal")
+
+
+def test_a_fetch_that_carries_off_marks_nothing_as_shown(tmp_path):
+    """The prompt prints nothing under the off it just learned, so its token must not tell the service the agent saw it."""
+    with _Service([_carried("off", continuity="TOKEN-AT-OFF")]) as service:
+        env = _env(tmp_path, service.port)
+        assert _prompt(env) == ""
+
+    assert len(service.requests) == 1
+    assert not checkpoint.activation_token_path(tmp_path / "state", "claude", SESSION).exists()

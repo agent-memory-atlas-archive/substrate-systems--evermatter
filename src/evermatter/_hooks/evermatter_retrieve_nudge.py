@@ -4956,7 +4956,11 @@ def _refresh_saved_cadence(session_id: str, data: dict) -> None:
     service costs no more than it does at any other level. Never raises.
     """
     try:
-        if _canonical_level(os.environ.get("EVERMATTER_PROMINENCE")) or _stored_cadence() is None:
+        if _canonical_level(os.environ.get("EVERMATTER_PROMINENCE")):
+            return
+        # A saved level dated ahead (a clock set back) is refused, so the config's off decides: ask, or a saved
+        # level other than off would stay unheard until the clock catches up.
+        if _stored_cadence() is None and not _state_core().hook_cadence_dated_ahead(_hook_home()):
             return
         # Under Off only, even a failed attempt starts the next quiet window.
         # A file time in the future (a clock set back) ends the window, or off would never ask again until then.
@@ -5053,8 +5057,9 @@ def _fetch_context(session_id: str, data: dict, turn: str, *, session_only: bool
         packet = packet if isinstance(packet, dict) else {}
         if session_only:
             _record_hook_cadence(packet.get("hook_cadence"))
-            if packet.get("hook_cadence_only") is True:
-                # The agent received no session context. Leave every delivery marker and token alone.
+            # A packet that carried only the level, or carried off, reaches the agent in no form: the caller prints
+            # nothing under off. Leave every delivery marker and token alone, or the next request is served "unchanged".
+            if packet.get("hook_cadence_only") is True or _PROMINENCE_PRESETS[_prominence()] is None:
                 return _ContextFetch(False, lane, 0, "", "", False, _SESSION_CADENCE)
         hit_count = len(packet.get("anchors") or ())
         delta, delta_delivered = _owed_vocabulary_delta(packet, session_id) if packet_available else (None, False)

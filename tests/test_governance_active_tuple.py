@@ -6836,6 +6836,8 @@ ORCHARD = "Knowledge Base/Evidence/garden/orchard"
         ("", f"[[{LOGS}/rain]]", f"{LOGS}/rain.md", False, None),
         # A kept relation link to the note's old path resolves through the note's lineage.
         (f'related: "[[{LOGS}/rain-notes]]"\n', "", f"{LOGS}/rain-notes.md", False, f"{ORCHARD}/rain-notes.md"),
+        # A kept relation link to the original's own old path resolves to its note, which claims that path.
+        (f'related: "[[{LOGS}/rain]]"\n', "", f"{LOGS}/rain.md", False, f"{ORCHARD}/rain-notes.md"),
     ],
 )
 def test_v4_move_publishes_a_markdown_original_with_its_note(

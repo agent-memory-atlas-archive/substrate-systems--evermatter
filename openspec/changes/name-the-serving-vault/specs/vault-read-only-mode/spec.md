@@ -254,6 +254,20 @@ While the mode is on, no scheduled or background job SHALL start a new write of 
 - **WHEN** an audio file appears in a read-only vault
 - **THEN** no media job is queued, an explicit media reconcile is refused with `VAULT_READ_ONLY`, and a writable process finds the file on its next pass
 
+### Requirement: A start does not change how a read-only vault stores its content
+
+While the mode is on, a start of the service SHALL NOT migrate the vault's storage, so the first-start store migration SHALL wait until the mode is lifted. The operator's explicit `store-mode` commands, which run only with the service stopped, SHALL NOT be refused by the mode.
+
+#### Scenario: A read-only vault's start does not migrate its storage
+
+- **WHEN** a file-mode vault set read-only starts on a build that migrates file-mode vaults at first start
+- **THEN** the vault stays in file mode, the start logs why, and the migration runs at the first start without the mode
+
+#### Scenario: The operator's store-mode command still runs
+
+- **WHEN** the operator runs a `store-mode` command with `--apply` on a stopped read-only vault
+- **THEN** the mode does not refuse it
+
 ### Requirement: The refusal names the primary vault
 
 The refusal SHALL carry the code `VAULT_READ_ONLY` and no `retry`. Its message SHALL say that nothing was saved and name this vault. With a configured primary, it SHALL carry `error.primary` with the primary's `label`, `address` and `vault_id`, and the message SHALL state rule 1 of `serving-vault-identity` for that `vault_id`. Without a primary, the message SHALL tell the agent to tell the person and write nothing elsewhere.

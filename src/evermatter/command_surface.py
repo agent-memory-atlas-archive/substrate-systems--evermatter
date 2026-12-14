@@ -1773,7 +1773,7 @@ def with_store_block(result: typing.Any, vault_root: Path | None = None) -> typi
     try:
         block = serving_vault.block(vault_root if vault_root is not None else serving_vault.bound_root())
     except Exception:  # noqa: BLE001 - the block names the vault; a failure to build it never fails the call
-        _log.debug("the store block could not be built", exc_info=True)
+        _log.warning("the store block could not be built", exc_info=True)
         return result
     return {key: item for key, item in result.items() if key != "store"} | {"store": block}
 

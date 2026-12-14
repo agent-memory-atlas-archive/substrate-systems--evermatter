@@ -239,7 +239,8 @@ def test_a_busy_store_refusal_names_its_holder_in_diagnostics_and_not_in_the_mes
         write=True, full=False, envelope=refusal,
     )
     assert reply["error"]["message"] == (
-        "Records are busy with other work right now. Try again in about 5 seconds. Nothing was saved."
+        "Records are busy with other work right now. Try again in about 5 seconds. "
+        "Nothing was saved. " + serving_vault.FAILED_WRITE_RULE
     )
     assert reply["error"]["diagnostics"] == {
         "holder_operation": "maintenance_jobs:store_unit:1684", "holder_kind": "unit", "holder_command": "edit_memory",

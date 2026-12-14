@@ -15,7 +15,7 @@ import pytest
 from test_artifact_census_publication import _withhold_from_external
 from test_vault_store_readers import EXTERNAL
 
-from evermatter import commands, find, memory_refs, title_occupancy, vault
+from evermatter import commands, find, memory_refs, title_occupancy, vault, writer_lease
 from evermatter.governance.principal import library_scope, request_scope
 from tests.conftest import FIXTURE_VAULT, bind_root_vault, initialize_vault_state_offline
 
@@ -296,3 +296,123 @@ def test_a_page_in_an_unmanaged_folder_holds_no_name_in_file_mode(root_vault: Pa
     second = _write(root_vault, "plan", note_type="insight")
 
     assert (taken, second) == ("Insights/Plan.md", "Insights/plan (2).md")
+
+
+MAINTAIN = next(command for command in commands.PRODUCT_COMMANDS if command.name == "maintain_memory")
+EDIT = next(command for command in commands.PRODUCT_COMMANDS if command.name == "edit_memory")
+RESTRICTED_WRITER = replace(EXTERNAL, administrative_ingress=True)
+
+
+def _retitled(vault: Path, old_title: str, new_title: str, note_type: str = "procedure") -> str:
+    """A page named after `old_title` whose frontmatter now says `new_title`: the file name has drifted."""
+    path = _write(vault, old_title, note_type=note_type)
+    page = vault / path
+    text = page.read_text(encoding="utf-8")
+    assert f"title: {old_title}" in text
+    page.write_text(text.replace(f"title: {old_title}", f"title: {new_title}"), encoding="utf-8")
+    find.clear_cache()
+    return path
+
+
+def _identity(vault: Path, path: str) -> str:
+    identity = memory_refs.identity_from_markdown((vault / path).read_text(encoding="utf-8"))
+    assert identity
+    return identity
+
+
+def _planned_moves(vault: Path, *pages: str) -> dict[str, str]:
+    """The `from` and `to` of each move that a relocation of `pages` plans, by the call a person's agent makes."""
+    plan = writer_lease.invoke_command(
+        MAINTAIN, vault, mode="curation", curation_action="relocate", pages=list(pages)
+    )
+    return {move["from"]: move["to"] for move in plan["summary"]["moves"]["shown"]}
+
+
+@pytest.mark.parametrize("namesake", [False, True], ids=["alone", "beside-a-withheld-namesake"])
+def test_a_restricted_relocation_names_the_page_the_same_whether_a_withheld_page_holds_the_title(
+    root_vault: Path, namesake: bool
+) -> None:
+    """A ` (2)` given to a restricted caller would say that a page it cannot see already holds the title."""
+    with library_scope():
+        if namesake:
+            assert _write(root_vault, "Retry budget", note_type="insight") == "Insights/Retry budget.md"
+        page = _retitled(root_vault, "Old plan", "Retry budget")
+        identity = _identity(root_vault, page)
+    _withhold_from_external(root_vault, "Insights/Retry budget.md")
+
+    with request_scope(RESTRICTED_WRITER):
+        moves = _planned_moves(root_vault, page)
+
+    assert moves == {page: f"Procedures/Retry budget ({identity.replace('-', '')[-16:]}).md"}
+
+
+def test_a_restricted_relocation_keeps_the_name_of_a_page_with_no_identity(root_vault: Path) -> None:
+    """Any suffix for a page with no identity would be made up, so the page stays as it is."""
+    with library_scope():
+        page = _retitled(root_vault, "Old plan", "Retry budget")
+        text = (root_vault / page).read_text(encoding="utf-8")
+        (root_vault / page).write_text(
+            "".join(
+                line
+                for line in text.splitlines(keepends=True)
+                if not line.startswith(tuple(f"{key}:" for key in memory_refs.IDENTITY_KEYS))
+            ),
+            encoding="utf-8",
+        )
+        assert memory_refs.identity_from_markdown((root_vault / page).read_text(encoding="utf-8")) is None
+    find.clear_cache()
+
+    with request_scope(RESTRICTED_WRITER):
+        assert _planned_moves(root_vault, page) == {}
+
+
+def test_a_relocation_numbers_a_title_that_a_page_in_another_folder_holds(root_vault: Path) -> None:
+    """The rename took the per-folder rule, so a second `Retry budget.md` appeared beside the one in `Insights`."""
+    with library_scope():
+        held = _write(root_vault, "Retry budget", note_type="insight")
+        first = _retitled(root_vault, "Old plan", "Retry budget")
+        second = _retitled(root_vault, "Older plan", "Retry budget", note_type="insight")
+
+        moves = _planned_moves(root_vault, first, second)
+
+    assert held == "Insights/Retry budget.md"
+    # The two pages that this plan renames are in different folders and take distinct names.
+    assert moves == {
+        first: "Procedures/Retry budget (2).md",
+        second: "Insights/Retry budget (3).md",
+    }
+
+
+def test_a_page_that_holds_its_numbered_name_keeps_it_in_a_relocation(root_vault: Path) -> None:
+    """The page's own file name is free for it, or each relocation would number it again."""
+    with library_scope():
+        _write(root_vault, "Retry budget")
+        numbered = _write(root_vault, "Retry budget", note_type="insight")
+
+        assert numbered == "Insights/Retry budget (2).md"
+        assert _planned_moves(root_vault, numbered) == {}
+
+
+@pytest.mark.parametrize("namesake", [False, True], ids=["alone", "beside-a-withheld-namesake"])
+def test_a_restricted_retitling_write_suggests_the_same_name_whether_a_withheld_page_holds_it(
+    root_vault: Path, namesake: bool
+) -> None:
+    """The rename that a write suggests goes back to the writer, so a ` (2)` in it would name a withheld page."""
+    with library_scope():
+        page = _write(root_vault, "Early plan")
+        identity = _identity(root_vault, page)
+        if namesake:
+            _write(root_vault, "Retry budget", note_type="insight")
+    _withhold_from_external(root_vault, "Insights/Retry budget.md")
+
+    with request_scope(RESTRICTED_WRITER):
+        suggestion = writer_lease.invoke_command(
+            EDIT,
+            root_vault,
+            path=page,
+            operation={"kind": "patch_frontmatter", "field": "title", "value": "Retry budget"},
+            why="the page was retitled",
+            response_detail="full",
+        )["structure_suggestion"]
+
+    assert suggestion["planned_name"] == f"Retry budget ({identity.replace('-', '')[-16:]}).md"

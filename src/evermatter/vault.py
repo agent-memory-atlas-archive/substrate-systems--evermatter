@@ -1187,6 +1187,8 @@ def unique_vault_path(
     date_prefix: str = "",
     name_held: Callable[[str], bool],
     title_held: Callable[[str], bool] | None = None,
+    excluding: str | None = None,
+    folders: dict[Path, Callable[[str], bool]] | None = None,
 ) -> Path:
     """The path for a derived name in a `root` vault: a name no owned page holds anywhere in the vault.
 
@@ -1196,7 +1198,8 @@ def unique_vault_path(
     title part shrinks first (`fit_filename`). `name_held` says whether any owned page in the vault has
     a file name, under `vault_name_key`. The folder rules of `unique_path` still apply: a file on the
     folder's listing, a name that a live page's lineage claims (`prior_claims`), and `title_held`, which
-    says whether a stem is another live page's title.
+    says whether a stem is another live page's title. `excluding` and `folders` are `unique_path`'s: a
+    page being renamed passes its own vault path, and binds `name_held` to leave that page out as well.
     """
     if not stem.startswith(date_prefix):
         date_prefix = ""
@@ -1209,7 +1212,9 @@ def unique_vault_path(
         name = f"{candidate}{suffix}"
         if (
             not name_held(name)
-            and unique_path(directory, candidate, suffix, vault_root=vault_root).name == name
+            and unique_path(
+                directory, candidate, suffix, vault_root=vault_root, excluding=excluding, folders=folders
+            ).name == name
             and not (title_held is not None and title_held(candidate))
         ):
             return directory / name

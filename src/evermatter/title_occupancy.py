@@ -11,6 +11,7 @@ from __future__ import annotations
 import functools
 from collections.abc import Callable
 from pathlib import Path
+from typing import Protocol
 
 from . import find, kbdir, layout, obsidian_links, readiness
 from .held_fs import vault_name_key
@@ -58,9 +59,13 @@ def owned_pages(vault_root: Path) -> Callable[[str], bool]:
     return owned
 
 
+class NameHolder(Protocol):
+    def __call__(self, file_name: str, *, excluding: str | None = None) -> bool: ...
+
+
 def name_holder(
     vault_root: Path, resolver: Callable[[], WikilinkResolver | None]
-) -> Callable[[str], bool]:
+) -> NameHolder:
     """For one write, the question whether an owned page anywhere in the vault has a file name, under `vault_name_key`.
 
     A file-mode vault answers from the link index that the resolver which `resolver` returns keeps in step
@@ -69,18 +74,21 @@ def name_holder(
     Both count the same pages: the ones under the managed root. A page in an unmanaged folder or a folder that no tool reads
     never takes a name. Every owned page counts, whatever the writer may see: a name that a withheld page
     holds would make a bare link ambiguous for its owner, and the number tells the writer only that the
-    name is taken.
+    name is taken. `excluding` names the vault path of a page being renamed: its own file name is free
+    for it.
     """
     owned = owned_pages(vault_root)
 
-    def held(file_name: str) -> bool:
+    def held(file_name: str, *, excluding: str | None = None) -> bool:
         key = obsidian_links.basename_key(file_name)
         if store_mode_for_reads(vault_root):
             with snapshot(vault_root) as view:
                 candidates = page_name_paths(vault_root, view, key)
-            return any(owned(path) for path in candidates)
+            return any(owned(path) and path != excluding for path in candidates)
         answerer = resolver()
-        return answerer is not None and any(owned(path) for path in answerer.link_index.get(key, ()))
+        return answerer is not None and any(
+            owned(path) and path != excluding for path in answerer.link_index.get(key, ())
+        )
 
     return held
 
@@ -157,7 +165,7 @@ class TitleCheck:
         self._asked = False
         self._answerer: WikilinkResolver | None = None
         self._visible: Callable[[str], bool] | None = None
-        self._name_holder: Callable[[str], bool] | None = None
+        self._name_holder: NameHolder | None = None
         self._owned: Callable[[str], bool] | None = None
 
     def _resolver(self) -> WikilinkResolver | None:
@@ -207,11 +215,11 @@ class TitleCheck:
         """Whether this page's derived name is unique across the vault: a title-derived name in a `root` vault."""
         return self._derived and layout.of(self._root) is layout.Layout.ROOT
 
-    def name_held(self, file_name: str) -> bool:
+    def name_held(self, file_name: str, *, excluding: str | None = None) -> bool:
         """Whether an owned page anywhere in the vault has this file name; see `name_holder`."""
         if self._name_holder is None:
             self._name_holder = name_holder(self._root, self._resolver)
-        return self._name_holder(file_name)
+        return self._name_holder(file_name, excluding=excluding)
 
     @functools.cached_property
     def restricted_name_suffix(self) -> str:

@@ -112,9 +112,12 @@ def test_every_env_file_loader_reads_only_the_working_directory_env() -> None:
                 # Map the names of a path that their caller has already guarded;
                 # each caller is checked here, because both are loader names.
                 continue
-            if (name, function.name) == ("agenda_session.py", "_authority"):
-                # Reads the installer's service.env, never a working-directory file. The service loads that
-                # same file through its unit, so the guard adds nothing; its vault walk would load vault code.
+            if (name, function.name) == ("agenda_session.py", "_read_service_env"):
+                # The installer's service.env, located by `credentials.service_env_path()` (a caller-set
+                # EVERMATTER_SERVICE_ENV can name another file), never a working-directory `.env`. On
+                # systemd the service's unit loads the same file; launchd keeps the values set at install.
+                # Routing it through `dotenv_guard` would import vault code, which `evermatter agenda` must
+                # not load (`test_agenda_client.py::test_the_subcommand_loads_no_registry_vault_store_or_query_code`).
                 continue
             if (name, function.name) == ("managed_stop.py", "_file_placement"):
                 # Decodes the loaded unit's EnvironmentFile text only to compare its placement

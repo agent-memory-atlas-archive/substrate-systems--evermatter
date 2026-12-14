@@ -20,6 +20,7 @@ import asyncio
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
+from pathlib import Path
 
 from ._hooks import evermatter_local_credentials as credentials
 
@@ -92,8 +93,7 @@ def _authority():
     path = credentials.service_env_path()
     try:
         # is_file() itself raises PermissionError on Python 3.11 to 3.13 when a folder on the path is closed.
-        settings, conflicts = (env_compat.dotenv_settings(path) if path is not None and path.is_file()
-                               else (None, ()))
+        settings, conflicts = _read_service_env(path) if path is not None and path.is_file() else (None, ())
     except (OSError, UnicodeDecodeError) as error:
         reason = error.strerror if isinstance(error, OSError) and error.strerror else "not valid UTF-8"
         raise _Unavailable("session_settings", f"this user cannot read the service's settings file {path} "
@@ -122,6 +122,13 @@ def _authority():
     except (RuntimeError, ValueError) as error:
         raise _Unavailable("session_settings", f"{error}; {_REMEDY}") from None
     return authority, identity
+
+
+def _read_service_env(path: Path):
+    """The installer's `service.env` settings and conflicts; not through `dotenv_guard`, which imports vault code."""
+    from . import env_compat
+
+    return env_compat.dotenv_settings(path)
 
 
 def _store_message(error: BaseException) -> str:

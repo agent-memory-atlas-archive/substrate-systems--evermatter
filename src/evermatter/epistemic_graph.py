@@ -6202,6 +6202,7 @@ class EpistemicGraphIndex:
         )
         published: dict[str, int] | None = None
         paid_marker: tuple[int, int] | None = None
+        paid_receipts: list[deferred_index.DeferredReceipt] = []
         while attempts < REBUILD_PUBLICATION_ATTEMPTS:
             foreground_priority.check_cancelled()
             attempts += 1
@@ -6213,6 +6214,8 @@ class EpistemicGraphIndex:
             marker = deferred_index.graph_full_rebuild_details(self.vault_root)
             self._check_graph_rebuild_destination(marker)
             covered_marker = marker.token if marker is not None else None
+            # The same holds for the notes queued one by one, read at the same moment.
+            queued = deferred_index.snapshot_graph(self.vault_root)
             prepared_recall = freshness.prepare_recall_publication(self.vault_root, "vault")
             if prepared_recall is None:
                 self._reconcile_recall_publication()
@@ -6455,6 +6458,8 @@ class EpistemicGraphIndex:
                         # the replacement.
                         published = report
                         paid_marker = covered_marker
+                        # A behind publication is not current, so its queue is still owed.
+                        paid_receipts = [] if report.get("behind") else queued
                         break
                     finally:
                         _release_publication_hold(publication_hold)
@@ -6487,6 +6492,8 @@ class EpistemicGraphIndex:
                     live, self.vault_root, state_root=self._mutation_coordinator.state_root
                 )
         if published is not None:
+            # Before the marker, whose retirement wakes the drain.
+            self._clear_rebuilt_graph_receipts(paid_receipts)
             _retire_covered_full_marker(self.vault_root, paid_marker)
             self._forget_rebuilt_graph_failures()
             if not published.get("behind"):
@@ -7767,6 +7774,31 @@ class EpistemicGraphIndex:
                     )
             finally:
                 conn.close()
+
+    def _clear_rebuilt_graph_receipts(self, receipts: list[deferred_index.DeferredReceipt]) -> None:
+        """Clear the queued notes that a just-published whole-vault pass derived.
+
+        The receipts were read before the pass, and its ticket proved that the
+        vault did not move until the replacement, so the new rows hold what each
+        receipt asked for. Without this the drain derives every queued note a
+        second time, a bounded batch at a time: after a large import that takes
+        longer than the rebuild. A receipt renewed since has another revision and
+        stays, and so does one whose page has no rows: the per-path repair is what
+        records why. Never raises: a kept receipt costs a repeat, never the repair.
+        """
+        if not receipts:
+            return
+        try:
+            conn = self._connect_existing(readonly=True)
+            try:
+                derived = {row[0] for row in conn.execute("SELECT DISTINCT path FROM graph_nodes")}
+            finally:
+                conn.close()
+            deferred_index.clear_graph_receipts(
+                self.vault_root, [receipt for receipt in receipts if receipt.rel_path in derived]
+            )
+        except Exception:  # noqa: BLE001 - queued work stays durable and repeatable
+            log.warning("graph publication could not clear the receipts it covers", exc_info=True)
 
     def _forget_rebuilt_graph_failures(self) -> None:
         """Forget the failures of pages a just-published whole-vault pass derived.

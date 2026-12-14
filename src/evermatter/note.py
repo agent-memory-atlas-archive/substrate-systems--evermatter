@@ -1446,6 +1446,7 @@ def _resolve_path(
     topics: Sequence[str] = (),
     predecessor: str | None = None,
     title_check: title_occupancy.TitleCheck | None = None,
+    view_tag: str | None = None,
 ) -> Path:
     placement = _place(
         vault_root=vault_root,
@@ -1465,6 +1466,10 @@ def _resolve_path(
         vault_root, placement.folder.relative_to(vault_root).as_posix(), leaf_is_folder=True
     )
     stem = placement.stem
+    if view_tag is not None:
+        # Under a read view the name carries its draft's tag and is never numbered (read views design D6).
+        fitted = fit_filename(stem, extension=view_tag + ".md")
+        stem = f"{fitted[0] if fitted else stem}{view_tag}"
     from .governance import connector_boundary
 
     try:
@@ -1481,6 +1486,8 @@ def _resolve_path(
     if create_parents:
         # The held creator refuses a folder that would sit beside a variant spelling of itself.
         _create_parent_dirs_held(vault_root, folder, [])
+    if view_tag is not None:
+        return folder / f"{stem}.md"
     if title_check is None:
         return unique_path(folder, stem, vault_root=vault_root)
     return title_check.unique_page_path(
@@ -2236,6 +2243,12 @@ def note(
             raise NoteError(error.code, ["domain"], error.reason, error.details) from error
 
     identity = draft_id or memory_refs.new_id()
+    from .governance import connector_boundary, read_view
+
+    try:
+        view_tag = connector_boundary.view_name_tag(identity)
+    except ValueError as error:
+        raise NoteError("DRAFT_IDENTITY_MISMATCH", ["draft_id"], "draft identity must be a UUID") from error
     registrations = tuple(
         semantic_writes.DraftRegistration(item.key, item.category, item.folder)
         for item in key_plan.introductions
@@ -2279,6 +2292,7 @@ def note(
             topics=topics or (),
             predecessor=_predecessor_path,
             title_check=title_check,
+            view_tag=view_tag,
         )
         # Re-spell the destination to the real on-disk casing *before* it is
         # bound into the draft token: creating into an existing but
@@ -2439,7 +2453,9 @@ def note(
         title,
         slug,
         planned=name_prefix + filename_slug,
-        final=note_path.stem,
+        # A view's tag is no adjustment of the title's name, also on a commit without the view of its preview;
+        # a cut that made room for it still is.
+        final=note_path.stem.removesuffix(read_view.name_tag(identity) or ""),
         vault_root=vault_root,
         date_prefix=name_prefix,
     )

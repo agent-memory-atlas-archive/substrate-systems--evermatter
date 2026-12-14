@@ -421,7 +421,7 @@ def primary_admission(
     before_hash = _hash(current_source)
     proposed_hash = _hash(proposed_source)
 
-    def check_primary() -> tuple[policy.Policy, frozenset[str], tuple[membership.MetadataSubject, ...]]:
+    def check_primary() -> tuple[policy.Policy, connector_boundary.Ceiling, tuple[membership.MetadataSubject, ...]]:
         if effective_principal() != who:
             raise target_unavailable()
         # Current and proposed admission must precede a content-staleness result.
@@ -429,17 +429,18 @@ def primary_admission(
             raise target_unavailable()
         connector_boundary.require_write(root, primary_path, content=proposed_source.encode("utf-8"))
         compiled = policy.load(root)
-        boundary = connector_boundary.snapshot(root, compiled)
-        denied = boundary.denied_scopes(who) if boundary is not None else frozenset()
+        # A write admission: the caller's ceiling without its read view. The view's own write check decides
+        # the primary page in the semantic preflight; a bound auxiliary lies outside a view scope's selectors.
+        bound = connector_boundary.ceiling(root, who, compiled, view=False)
         admitted_subjects = tuple(subjects)
-        if denied & compiled.class_scope_ids:
+        if bound.denied & compiled.class_scope_ids:
             classes = membership.effective_classes(root, primary_path, compiled, before_hash)
             admitted_subjects = replace(subjects[0], sensitivity=classes), subjects[1]
-        # With no denied scope, unproven classes cannot affect the primary's admission.
-        if denied:
+        # With nothing withheld, unproven classes cannot affect the primary's admission.
+        if bound.restricts:
             try:
-                blocked = any(denied.intersection(membership.evaluate_metadata(subject, compiled))
-                              for subject in admitted_subjects)
+                blocked = not all(bound.admits(membership.evaluate_metadata(subject, compiled))
+                                  for subject in admitted_subjects)
             except membership.ClassesUnproven:
                 blocked = True
             if blocked:
@@ -451,20 +452,20 @@ def primary_admission(
         elif current_hash != proposed_hash:
             primary_guard.recheck(root)
             raise target_unavailable()
-        return compiled, denied, admitted_subjects
+        return compiled, bound, admitted_subjects
 
     def prepare() -> Callable[[str], bool]:
         # A census reuses one live Access decision and one primary proof for all its children.
         with state_paths.resolution_scope():
-            compiled, denied, admitted_subjects = check_primary()
+            compiled, bound, admitted_subjects = check_primary()
             _, indexable = access.indexable_filter(root)
 
         def admit(path: str) -> bool:
             # The auxiliary adds its own path selectors to the primary's admitted metadata.
             return (
                 (indexable is None or indexable(path))
-                and (not denied or all(
-                    not denied.intersection(membership.evaluate_metadata_selectors(replace(subject, path=path), compiled))
+                and (not bound.restricts or all(
+                    bound.admits(membership.evaluate_metadata_selectors(replace(subject, path=path), compiled))
                     for subject in admitted_subjects
                 ))
             )

@@ -152,6 +152,7 @@ _SCOPE_ALLOWED_FIELDS = frozenset(
         "constraint",
         "default_deny",
         "residual",
+        "serves_view",
         *_SCOPE_SELECTOR_FIELDS,
     }
 )
@@ -283,6 +284,9 @@ class Scope:
     #: other scope selects. A residual scope carries no selector or exclude
     #: fields, and a policy holds at most one (see `Policy.residual_scope_id`).
     residual: bool = False
+    #: The read view whose membership this scope declares (`read_view.SERVED`), or None. A policy
+    #: holds at most one scope per view, and the scope's selectors decide the view's pages.
+    serves_view: str | None = None
     paths: tuple[str, ...] = ()
     projects: tuple[str, ...] = ()
     tags: tuple[str, ...] = ()
@@ -817,11 +821,11 @@ def canonical_compiled_bytes(policy: Policy) -> bytes:
     value = {
         "schema": "exomem.compiled-policy/v1",
         "fingerprint": policy.fingerprint,
-        # `residual` and `sensitivity` join the bytes only when set, so a policy authored before
+        # `residual`, `serves_view` and `sensitivity` join the bytes only when set, so a policy authored before
         # the field existed keeps the authority bytes its stored digest was taken over.
         "scopes": [
             {key: value for key, value in dataclasses.asdict(scope).items()
-             if key not in {"residual", SENSITIVITY_SELECTOR} or value}
+             if key not in {"residual", "serves_view", SENSITIVITY_SELECTOR} or value}
             for _scope_id, scope in sorted(policy.scopes.items())
         ],
         "rules": [dataclasses.asdict(rule) for rule in policy.rules],
@@ -2054,6 +2058,7 @@ def _compile_document_bytes(
     rule_ids: set[str] = set()
     grant_ids: set[str] = set()
     residual_source: str | None = None
+    view_sources: dict[str, str] = {}
 
     recognized: list[tuple[str, str, bytes]] = []
     for relative, raw in sorted(documents.items()):
@@ -2109,6 +2114,17 @@ def _compile_document_bytes(
                         )
                     elif scope.residual:
                         residual_source = rel
+                    if scope.serves_view is not None and scope.serves_view in view_sources:
+                        findings.append(
+                            _finding(
+                                "duplicate_serves_view",
+                                rel,
+                                f"one scope serves the read view {scope.serves_view}; "
+                                f"{view_sources[scope.serves_view]} already does",
+                            )
+                        )
+                    elif scope.serves_view is not None:
+                        view_sources[scope.serves_view] = rel
         elif kind == "rules":
             rule, doc_findings = _parse_rule(data, rel)
             findings.extend(doc_findings)
@@ -2542,6 +2558,22 @@ def _parse_scope(data: dict[str, Any], rel: str) -> tuple[Scope | None, list[dic
                 _finding("invalid_field", f"{rel}:residual", "residual must be a boolean")
             )
 
+    serves_view = None
+    if "serves_view" in data:
+        from .read_view import SERVED
+
+        if isinstance(data["serves_view"], str) and data["serves_view"] in SERVED:
+            serves_view = data["serves_view"]
+        else:
+            # Presence-checked for the reason `default_deny` is: a mistyped kind must refuse the compile.
+            findings.append(
+                _finding(
+                    "invalid_field",
+                    f"{rel}:serves_view",
+                    f"serves_view must name a read view this release serves: {', '.join(SERVED)}",
+                )
+            )
+
     if doc_id is None:
         return None, findings
 
@@ -2552,6 +2584,7 @@ def _parse_scope(data: dict[str, Any], rel: str) -> tuple[Scope | None, list[dic
         constraint=constraint,
         default_deny=default_deny,
         residual=residual,
+        serves_view=serves_view,
         paths=_as_str_tuple(data.get("paths"), rel, "paths", findings),
         projects=_as_str_tuple(data.get("projects"), rel, "projects", findings),
         tags=_as_str_tuple(data.get("tags"), rel, "tags", findings),

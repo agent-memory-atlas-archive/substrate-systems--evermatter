@@ -153,10 +153,11 @@ class _ProducerSession:
             raise CollectionStoreError("COLLECTION_STORE_CUSTODY_REQUIRED", "session already has a writer")
         self.manager = manager
 
-    def runtime(self, *, retire=True, drain_seconds=0.0):
+    def runtime(self, *, retire=True, drain_seconds=0.0, drain_cause=connection.TAKEOVER_SETTLEMENT):
         """This session's runtime; ``retire`` closes its idle writer so a direct writer can open.
 
-        ``drain_seconds`` waits up to that long for the reads that borrow the store to return first.
+        ``drain_seconds`` waits up to that long for the reads that borrow the store to return first, and
+        ``drain_cause`` names what they wait for.
 
         The first live session in this process that binds a vault serves it: the export
         flush and the in-service owner route find its runtime through ``_SERVING``.
@@ -176,7 +177,7 @@ class _ProducerSession:
         if self.fence_client is not None and runtime._resolver is None:
             runtime._resolver = lambda: _resolve(self)
         runtime._publication_custody = lambda token: _publication_custody(self, token)
-        if retire and not runtime.retire_idle_handle(drain_seconds=drain_seconds):
+        if retire and not runtime.retire_idle_handle(drain_seconds=drain_seconds, drain_cause=drain_cause):
             raise CollectionStoreError("COLLECTION_STORE_BUSY", "runtime is still borrowed")
         return runtime
 
@@ -1564,7 +1565,10 @@ def _resume_locked(session, fence_client, *, preparation_token=None, on_admit=No
             capability.require_collections_migrate()
         else:
             capability.require_records_summary(session.root)
-    runtime = session.runtime()
+    # A served import's finish resumes its migration intent here too, so a read that the drain holds hears which.
+    migrating = intent is not None and intent["kind"] == authority.MIGRATE
+    runtime = _retire_for_create(session, manager,
+                                 cause=connection.IMPORT_DRAIN if migrating else connection.CREATE_DRAIN)
     with closing(connection.open_head_reader(session.path)) as reader:
         chain.verify_store_chain(reader)
         intent = authority.pending_create(reader)
@@ -1685,14 +1689,16 @@ def _attempt_deadline(manager, root):
     return time.monotonic() + _boundary_rest(manager, root) - ATTEMPT_MARGIN_SECONDS
 
 
-def _retire_for_create(session, manager):
-    """The session's runtime with its idle writer retired, for a create's request under the vault boundary.
+def _retire_for_create(session, manager, *, cause=connection.CREATE_DRAIN):
+    """The session's runtime with its idle writer retired, for a create's request, its resume or the store thread's
+    cutover, each under the vault boundary.
 
     A read beside the store thread borrows the store briefly without the boundary. Retiring at once would refuse
     the create whenever one is out, so steady reads starve it; it waits for them within the request's mutation
-    timeout, as source metadata does, and new borrows wait for that drain.
+    timeout, as source metadata does, and new borrows wait for that drain. ``cause`` is what a read that the drain
+    holds past its deadline hears.
     """
-    return session.runtime(drain_seconds=_boundary_rest(manager, session.root))
+    return session.runtime(drain_seconds=_boundary_rest(manager, session.root), drain_cause=cause)
 
 
 def create_wait(root, conn, runtime):
@@ -1942,7 +1948,7 @@ def cut_over_local(session, manager, *, fence_client):
     with manager.consistency_guard(session.root, operation="collection_store_cutover"), \
             manager.writer_authority_guard(vault_root=session.root):
         token = manager._fencing_token
-        runtime = session.runtime()
+        runtime = _retire_for_create(session, manager)
         if token is None or runtime._admitted_token != token:
             return None
         state_migration._require_collection_store_recovery(session, token)

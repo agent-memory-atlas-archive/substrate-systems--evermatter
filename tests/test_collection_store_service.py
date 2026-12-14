@@ -6147,7 +6147,9 @@ def test_a_publication_step_waiting_for_the_boundary_lets_its_holder_retire_the_
     with manager._mutation_coordinator_for(service.root).hold(timeout_seconds=5, operation="adopt_local"):
         stepper.start()
         _until(lambda: manager._store_publishing)
-        assert manager._collection_store.retire_idle_handle()
+        # Polled: a background tick can borrow the store for a moment. The defect refused for the step's
+        # whole patience (10 s), so a retire within 5 s still tells them apart.
+        _until(manager._collection_store.retire_idle_handle, seconds=5)
     stepper.join(10)
     assert outcome == ["held"]
 

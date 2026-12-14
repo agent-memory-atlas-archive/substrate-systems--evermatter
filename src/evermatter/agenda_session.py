@@ -104,9 +104,10 @@ def _authority():
         # is_file() itself raises PermissionError on Python 3.11 to 3.13 when a folder on the path is closed.
         settings, conflicts = (env_compat.dotenv_settings(path) if path is not None and path.is_file()
                                else (None, ()))
-    except OSError as error:
+    except (OSError, UnicodeDecodeError) as error:
+        reason = error.strerror if isinstance(error, OSError) and error.strerror else "not valid UTF-8"
         raise _Unavailable("session_settings", f"this user cannot read the service's settings file {path} "
-                           f"({error.strerror or error}); {_REMEDY}") from None
+                           f"({reason}); {_REMEDY}") from None
     if settings is not None:
         if conflicts:
             names = ", ".join(f"{conflict.alias} and {conflict.canonical}" for conflict in conflicts)

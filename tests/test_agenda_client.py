@@ -470,7 +470,7 @@ def test_an_expired_session_is_refused_at_the_local_door(tmp_path):
 
 
 @pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs a user that file modes bind")
-@pytest.mark.parametrize("closed", ["folder", "file"])
+@pytest.mark.parametrize("closed", ["folder", "file", "undecodable"])
 def test_a_user_that_cannot_read_the_service_settings_is_sent_to_a_token_file(closed, own_session, listener,
                                                                               tmp_path, monkeypatch, capsys):
     """A script under another user got a traceback, or an error that told it to loosen the settings file."""
@@ -480,7 +480,10 @@ def test_a_user_that_cannot_read_the_service_settings_is_sent_to_a_token_file(cl
     monkeypatch.setenv("EVERMATTER_SERVICE_ENV", str(folder / "service.env"))
     monkeypatch.setenv("EVERMATTER_LOCAL_PORT", str(listener.server_address[1]))
     target = folder if closed == "folder" else folder / "service.env"
-    target.chmod(0)
+    if closed == "undecodable":
+        target.write_bytes(b"EVERMATTER_JWT_SIGNING_KEY=\xff\xfe\n")
+    else:
+        target.chmod(0)
     try:
         code, printed = run(capsys)
     finally:

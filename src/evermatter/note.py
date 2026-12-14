@@ -1184,13 +1184,11 @@ def _validate(
                     ),
                 )
 
-    given = {
-        "started": started,
-        "duration": duration,
-        "severity": severity,
-        "pattern_type": pattern_type,
-    }
-    if (invalid := _typed_field_needs(note_type, definition, given, missing=missing, reasons=reasons)) is not None:
+    invalid = _typed_field_needs(
+        note_type, definition, started=started, duration=duration, severity=severity, pattern_type=pattern_type,
+        missing=missing, reasons=reasons,
+    )
+    if invalid is not None:
         return invalid
 
     if missing:
@@ -1226,8 +1224,10 @@ def type_field_refusal(
     _partition_needs(
         note_type, definition, project=project, domain=domain, medium=medium, missing=missing, reasons=reasons
     )
-    given = {"started": started, "duration": duration, "severity": severity, "pattern_type": pattern_type}
-    invalid = _typed_field_needs(note_type, definition, given, missing=missing, reasons=reasons)
+    invalid = _typed_field_needs(
+        note_type, definition, started=started, duration=duration, severity=severity, pattern_type=pattern_type,
+        missing=missing, reasons=reasons,
+    )
     if invalid is not None:
         return NoteError(invalid.code, invalid.missing, invalid.reason)
     return NoteError("INVALID_NOTE", missing, "; ".join(reasons)) if missing else None
@@ -1259,13 +1259,22 @@ def _partition_needs(
 def _typed_field_needs(
     note_type: str,
     definition: note_types.NoteType,
-    given: Mapping[str, str | None],
     *,
+    started: str | None,
+    duration: str | None,
+    severity: str | None,
+    pattern_type: str | None,
     missing: list[str],
     reasons: list[str],
 ) -> _Err | None:
-    """Add each required typed field that `given` lacks; an invalid value refuses at once."""
-    started = given.get("started")
+    """Add each required typed field that the note lacks; an invalid value refuses at once."""
+    # The typed fields this writer implements, by the names a note type's `fields` declares.
+    given = {  # nosemgrep: ep-word-dict -- the writer's own typed arguments, keyed by their field names.
+        "started": started,
+        "duration": duration,
+        "severity": severity,
+        "pattern_type": pattern_type,
+    }
     # A type's typed fields: each value is checked against the type's own accepted list,
     # a start date is an ISO date, and a required field must be named.
     for field_name in definition.fields:

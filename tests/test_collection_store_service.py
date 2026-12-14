@@ -5950,6 +5950,108 @@ def test_a_passive_read_declines_an_active_store_publication(service, monkeypatc
             assert pool.submit(read_beside_publication).result(timeout=1) == "COLLECTION_STORE_BUSY"
 
 
+def _replica_reaches(root, commit_seq):
+    head = json.loads(store_meta(root).get(schema.META_PUBLISHED_REPLICA_HEAD) or "null")
+    return head is not None and int(head["commit_seq"]) >= commit_seq
+
+
+def test_the_replica_publishes_while_the_store_thread_is_never_idle(service, monkeypatch):
+    """Defect: under back-to-back store requests and reads beside the store thread, an acknowledged row
+    never reaches the vault replica. Each publication step waited for an instant with no store borrower,
+    and the store thread borrows the store for each whole request, so that instant never came."""
+    root, manager = service.root, service.manager
+    server = runtime._SERVERS[root]
+    _published(SimpleNamespace(meta=lambda: store_meta(root)))
+    monkeypatch.setattr(runtime, "PUBLISH_INTERVAL_SECONDS", 1.0)  # due a moment after the row, not a minute
+    stop, turns = threading.Event(), []
+
+    def requests():
+        while not stop.is_set():
+            with suppress(OpError, CollectionStoreError):
+                server.call(lambda: time.sleep(0.02), wake_maintenance=False)
+                turns.append(1)
+
+    def reads_beside():
+        while not stop.is_set():
+            with suppress(OpError, CollectionStoreError), manager._collection_store_checkout():
+                time.sleep(0.04)
+
+    # Three callers keep the queue full, and three overlapping reads keep a borrower beside the thread.
+    load = [threading.Thread(target=work, daemon=True) for work in (requests,) * 3 + (reads_beside,) * 3]
+    for thread in load:
+        thread.start()
+    try:
+        _until(lambda: len(turns) > 20)
+        assert call(root, "record_memory", action="append", collection=CID, item={"title": "Under load"},
+                    item_key=LATER, why="a save under load")["outcome"] == "committed"
+        committed = int(store_meta(root)[schema.META_COMMIT_SEQ])
+        _until(lambda: _replica_reaches(root, committed), seconds=20)
+    finally:
+        stop.set()
+        for thread in load:
+            thread.join(10)
+
+
+def test_a_refused_swap_keeps_its_copy_and_publishes_it_once_the_store_drains(service, monkeypatch):
+    """Defect: a swap step that a read beside the store thread kept from draining threw the finished
+    copy away, and the next attempt copied the whole store again."""
+    root, manager = service.root, service.manager
+    _published(SimpleNamespace(meta=lambda: store_meta(root)))
+    monkeypatch.setattr(runtime, "PUBLISH_INTERVAL_SECONDS", 1.0)
+    publish = replica.publish_replica_concurrently
+    # A short drain, so a read held past it refuses the swap step at once.
+    monkeypatch.setattr(replica, "publish_replica_concurrently", lambda *a, **k: publish(*a, **{**k, "patience": 0.5}))
+    copies, staged, resume = [], threading.Event(), threading.Event()
+    stage = snapshot.staged_collection_snapshot
+
+    @contextmanager
+    def held_copy(*args, **kwargs):
+        with stage(*args, **kwargs) as artifact:
+            copies.append(artifact.path.name)
+            staged.set()
+            assert resume.wait(30)
+            yield artifact
+
+    monkeypatch.setattr(snapshot, "staged_collection_snapshot", held_copy)
+    refusals, window = [], manager._store_publication_window
+
+    @contextmanager
+    def observed(*args, **kwargs):
+        with ExitStack() as step:
+            try:
+                step.enter_context(window(*args, **kwargs))
+            except CollectionStoreError as error:
+                if staged.is_set():  # a refusal of the swap step, or of a step after it
+                    refusals.append(error.code)
+                raise
+            yield
+
+    monkeypatch.setattr(manager, "_store_publication_window", observed)
+    assert call(root, "record_memory", action="append", collection=CID, item={"title": "After the copy"},
+                item_key=LATER, why="a save the next copy carries")["outcome"] == "committed"
+    committed = int(store_meta(root)[schema.META_COMMIT_SEQ])
+    assert staged.wait(20)
+    reading, done = threading.Event(), threading.Event()
+
+    def read_beside():
+        with manager._collection_store_checkout():
+            reading.set()
+            done.wait(30)
+
+    reader = threading.Thread(target=read_beside, daemon=True)
+    reader.start()
+    try:
+        assert reading.wait(5)
+        resume.set()
+        _until(lambda: "COLLECTION_STORE_BUSY" in refusals)
+        assert not _replica_reaches(root, committed)
+    finally:
+        done.set()
+        reader.join(10)
+    _until(lambda: _replica_reaches(root, committed), seconds=20)
+    assert len(copies) == 1, copies
+
+
 def counted_appends(monkeypatch):
     from evermatter.collection_store.writer import CollectionWriter
 

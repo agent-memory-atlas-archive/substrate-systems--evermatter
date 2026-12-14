@@ -1,0 +1,68 @@
+# Design
+
+## Context
+
+ListenBrainz serves a user's listens at `GET https://api.listenbrainz.org/1/user/<name>/listens` with no token. With `min_ts`, the server selects `listened_at > min_ts ORDER BY listened_at ASC LIMIT count`, then returns the page newest first. Both bounds are exclusive, and the selection has no tiebreaker. `count` is at most 1,000. The API asks for one call per second and a contact `User-Agent`. A 429 carries `X-RateLimit-*` headers and no `Retry-After`.
+
+Soundiiz accepts `POST https://soundiiz.com/go/import-playlist` with JSON `{title, tracklist, destination?, description?}`, with 1 to 200 tracklist items of `{title, artists?, album?, isrc?}`. It needs no key. It answers 200 with `{status, nbTracks, shareUrl, expiresAt}`, where `expiresAt` is unix seconds and the link lasts 24 hours. It allows 10 requests a minute per IP, and a 429 carries `Retry-After`.
+
+A write command's leaf runs on the store writer's thread. A Cloud cell has no outbound network.
+
+## Decisions
+
+### D1: The outer call holds no writer boundary
+
+`refresh_source` fetches over the network, so its leaf cannot run on the store writer's thread. `commands.invocation_dispatches_write` classifies it the way it classifies a redeem: the outer call is a read for the lease, and every write it makes is its own keyed `invoke_command` under the caller's principal:
+
+- the Evidence preserve;
+- the manifest create or revise;
+- the import start.
+
+Each step's idempotency key derives from the provider, the collection and the SHA-256 of the preserved bytes, so a resend of the same fetch replays its steps.
+
+`deliver_list` writes nothing to the vault, so `commands.invocation_writes_outside_writer` lists it.
+
+### D2: The cursor comes from the data
+
+The refresh reads `max(cursor field)` through the query engine and subtracts the overlap. It keeps no window between calls. A refresh that stops early, fails, or loses its import leaves the stored maximum where the last completed import put it. The next call therefore covers the gap. The forward order from `min_ts` makes this hold. A backward walk with `max_ts` would raise the maximum before the older pages arrive.
+
+The next bound after a page is that page's newest value minus one unit, so a run of items sharing one second is fetched again across a page boundary. The natural key collapses the repeats. A full page whose items all share one value cannot advance, so the refresh stops with `CONNECTED_SOURCE_PAGE_STUCK` and names the value.
+
+### D3: One Evidence file and one import per refresh
+
+The raw page answers are joined, byte for byte, as `{"pages":[<page 1>,<page 2>,...]}`. The importer reads that document with `rows: pages[].payload.listens[]`. One file and one import job per refresh keep the importer's status as the one record of progress. A JSON document avoids the ZIP members flow, which needs a held upload. Before preserving, the refresh asks the store which of the fetched natural keys exist. When all exist, the refresh answers `up_to_date` and writes nothing, so a quiet day adds no file.
+
+### D4: The connection lives on the saved import
+
+`imports.<provider>` gains an optional `connection: {provider, account}`. The importer already validates saved imports at every create and revise, so the connection is checked in the same place. A collection is found by scanning the store's collections for a saved import with that connection. A new top-level manifest block would need its own parser and governance path for one string.
+
+### D5: Adoption and creation reuse the existing paths
+
+The row's template holds the manifest's `item_schema`, with field names that suit any listening history: `listened_at`, `recording_msid`, `artist`, `track`, `release`, `recording_mbid`, `release_mbid`, `artist_mbids` and `submission_client`. Creation sends `record_memory` create with `automatic: true`. The capture setting then decides as it decides any automatic create. A refusal returns the drafted create call. Adoption reads the collection's manifest, checks that each mapped target is declared, and sends `revise` with the saved import added. A collection that lacks a mapped field refuses with the fields it lacks and the revise that adds them.
+
+### D6: Unix time is a basis option
+
+`{instant: <path>, unix: seconds|milliseconds}` reads a number as an instant since the epoch at offset `+00:00`. It takes no zone, offset, floating flag or increment, because a unix time is already an instant. Any API source with epoch timestamps can use it.
+
+### D7: Requests use the shared guards, with redirects off
+
+`client_artifacts` validates the URL, resolves only global addresses and pins the connection. Its GET path forwards only a fixed set of headers and writes the body to a file. A small helper, `provider_request.py`, sends one GET or JSON POST through the same validation and pinned connection:
+
+- `max_redirects=0`;
+- the Evermatter `User-Agent`;
+- a byte cap;
+- an in-memory body;
+- the status, the `Retry-After` header and the `X-RateLimit-Reset-In` header.
+
+The helper refuses any host but the row's own.
+
+### D8: Ownership proof is required before Cloud
+
+On a personal server, the owner pulls their own history, so a named account needs no proof. On Cloud, any caller could name a stranger's account. The pack loader therefore refuses a source row with `credential: none` that is `on` in the `hosted` or `business` column. The later Cloud change adds the proof, which verifies a token once and keeps nothing. It also adds the egress route: a gateway grant, a per-URL acquire grant or a cell Job.
+
+## Risks
+
+- **Overlap rewrites.** A refresh rewrites the mapped fields of rows inside the overlap. A person's edit to a mapped field of a listen from the last 48 hours is replaced. The published contract says so.
+- **Deletions.** A listen deleted at the provider stays in the vault.
+- **Growth.** Each refresh with new listens adds one Evidence file of about the overlap's size. The overlap is 48 hours to keep that small.
+- **Shared rate limits.** On a personal server, Soundiiz's per-IP limit and ListenBrainz's per-client limit belong to one person.

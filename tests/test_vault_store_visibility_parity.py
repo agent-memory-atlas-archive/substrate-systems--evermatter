@@ -120,6 +120,7 @@ LINEAGE_REFUSALS: dict[str, str] = {
     "manage_faces:status": "FACES_OWNER_ONLY",
     **dict.fromkeys(("manage_packs:list", "manage_packs:preview"), "PACK_OWNER_ONLY"),
     "observe_transfer": "CLOUD_GATEWAY_REQUIRED",
+    "read_agenda": "AGENDA_OWNER_ONLY",
     "review_memory:procedure_approvals": "APPROVE_PROCEDURE_OWNER_ONLY",
     "review_memory:queued-write": "QUEUED_WRITE_OWNER_ONLY",
     "served_context": "owner_required",

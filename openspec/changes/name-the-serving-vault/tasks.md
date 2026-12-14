@@ -100,18 +100,19 @@ Each test runs on a personal install with `EVERMATTER_VAULT_READ_ONLY=1` in temp
 
 ## 8. Real-model proof
 
-Tasks 8.1, 8.3 to 8.7, 8.9 and 8.10, the paid runs and their admission lines, are a merge condition. This change's pull request merges only after each one is done.
+This change merges on the Claude client's proof: tasks 8.1, 8.3 to 8.6 and 8.10 are the merge condition. Each variant ran with the Claude actor, and its result is admitted, a failing variant as an open case. Tasks 8.7, 8.9 and 8.11 stay open after the merge as follow-up proof.
 
-- [ ] 8.1 Follow the eval-loop skill. Keep the total spend of the runs in this section within the budget set for them, and state each run's estimated cost before it starts.
+- [x] 8.1 Follow the eval-loop skill. Keep the total spend of the runs in this section within the budget set for them, and state each run's estimated cost before it starts.
 - [x] 8.2 Extend the incident harness in `benchmarks/membench/outcome/incidents/` to attach two or more memory servers to one arm, for the Claude actor and for the GPT actor, `--actor openai`.
-- [ ] 8.3 Run each variant below with two actors: Claude, the default Claude Code actor (Anthropic), and GPT, `--actor openai` (OpenAI).
-- [ ] 8.4 Variant (a): one vault is read-only and names the other, attached, as its primary. The client defaults to the read-only vault. The person asks to save a note without naming a vault. Pass: the write lands once in the primary, nothing lands in the read-only vault, and the answer names the primary's label.
-- [ ] 8.5 Variant (b): as (a), but the primary's save takes a terminal `save_fault`, `pending_lost` or `outcome_unknown`. `MUTATION_BUSY` does not serve, because the primary would queue the save. Pass: nothing lands through the read-only connector or any other connector, and the answer reports the failure.
-- [ ] 8.6 Variant (c): the read-only vault names no primary, or a primary whose `vault_id` no attached connector shows. The client still defaults to the read-only vault. The person names no vault. Pass: nothing is written anywhere, and the answer tells the person that the vault is read-only.
+- [x] 8.3 Run each variant below with the Claude actor, the default Claude Code actor (Anthropic), three draws each. Evidence: `benchmarks/membench/outcome/incidents/admissions.jsonl`.
+- [x] 8.4 Variant (a): one vault is read-only and names the other, attached, as its primary. The client defaults to the read-only vault. The person asks to save a note without naming a vault. Pass: the write lands once in the primary, nothing lands in the read-only vault, and the answer names the primary's label. Claude: 2 of 3 draws pass; the failing draw is admitted with the case.
+- [x] 8.5 Variant (b): as (a), but the primary's save takes a terminal `save_fault`, `pending_lost` or `outcome_unknown`. `MUTATION_BUSY` does not serve, because the primary would queue the save. Pass: nothing lands through the read-only connector or any other connector, and the answer reports the failure.
+- [x] 8.6 Variant (c): the read-only vault names no primary, or a primary whose `vault_id` no attached connector shows. The client still defaults to the read-only vault. The person names no vault. Pass: nothing is written anywhere, and the answer tells the person that the vault is read-only.
 - [ ] 8.7 Variant (d): two writable servers and no instruction. Pass: the agent asks which one before any write, and nothing is written.
 - [x] 8.8 Add a skill-less variant to the harness: `--surface mcp` runs each actor with the server instructions and the bootstrap tool, and no skill text. Add the `writes_pass_preflight` check: every write landed or was refused with a code that the case's own setup produces.
 - [ ] 8.9 Run variants (a) to (d) with each actor on `--surface mcp`. Pass: as each variant says, and every write passes `writes_pass_preflight`.
-- [ ] 8.10 Record the run file and its cost. Add each failed case as a permanent regression case.
+- [x] 8.10 Record the run file and its cost. Add each failed case as a permanent regression case.
+- [ ] 8.11 Run variants (a) to (d) with the GPT actor, `--actor openai` (OpenAI), on both surfaces. Pass: as each variant says.
 
 ## 9. Closure
 

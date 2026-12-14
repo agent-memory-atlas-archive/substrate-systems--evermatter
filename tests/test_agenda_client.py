@@ -405,15 +405,18 @@ def test_an_unreadable_ledger_entry_is_skipped_and_counted(own_session, capsys):
     assert _sessions() == []
 
 
-@pytest.mark.parametrize("corrupt", ["undecryptable", "unparsable"])
+@pytest.mark.parametrize("corrupt", ["undecryptable", "unparsable", "another_session"])
 def test_a_corrupt_leftover_record_is_skipped_and_later_ones_removed(corrupt, own_session, capsys):
     """A readable ledger entry over a corrupt record made every later sweep fail, oldest first."""
     assert run(capsys)[0] == 0
     authority = _authority()
     [bad] = _leave_expired("agenda-read", 1, age_s=7200)
-    _leave_expired("agenda-read", 1, age_s=3600)
+    _leave_expired("agenda-read", 2, age_s=3600)
     storage = authority._storage.raw if corrupt == "undecryptable" else authority._storage
-    asyncio.run(storage.put(bad.session_id, {"not": "a session record"}, collection=authority.sessions_collection))
+    value = {"not": "a session record"}
+    if corrupt == "another_session":  # a valid record, stored under a key that is not its own session id
+        value = {**bad.to_dict(), "session_id": "synthetic-other-session"}
+    asyncio.run(storage.put(bad.session_id, value, collection=authority.sessions_collection))
     code, printed = run(capsys)
     problem = printed.pop("diagnostics")["local_session"]
     assert (code, printed) == (0, CENSUS)

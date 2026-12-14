@@ -149,9 +149,10 @@ Decisions:
   short is finished by a later sweep.
 - The sweep lists only the ledger, which holds the sessions not yet removed. It picks `agenda-read`'s ended
   entries by their keys, so another client's entries cannot use up its limit, and reads at most three readable
-  ones, oldest first. It skips an unreadable entry, or an entry whose session record cannot be decrypted, so one
-  bad value cannot stop every later sweep. Such values come only from corruption: a change of signing key
-  starts a new ledger, since the collections' names derive from the key. Apart from them, its cost stays constant: each call adds one entry and removes its own, plus up to three left by earlier
+  ones, oldest first. It skips an unreadable entry, or an entry whose session or family record cannot be read:
+  undecryptable, unparsable or stored under another id. So one bad value cannot stop every later sweep. Such
+  values come from corruption, not from a change of signing key, which starts a new ledger, since the
+  collections' names derive from the key. Apart from them, its cost stays constant: each call adds one entry and removes its own, plus up to three left by earlier
   runs, so the ledger shrinks after any run of kills.
   - The session store had no cleanup of ended sessions to reuse, and its storage had no delete. The local file
     backend gains one that also removes the record's lock file; the remote store already has one.

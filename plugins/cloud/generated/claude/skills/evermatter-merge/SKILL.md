@@ -1,8 +1,8 @@
 ---
 name: evermatter-merge
-description: 'Merge duplicate, stale or conflicting memory in Evermatter while keeping history: fold together, supersede or leave alone. Use when the user asks to merge, reconcile, deduplicate or defrag notes, or asks what is stale or contradictory on a topic.'
+description: 'Merge duplicate, stale or conflicting notes in Evermatter while keeping history: fold together, supersede or leave alone. Use when the user asks to merge, reconcile, deduplicate or defrag notes, or asks what is stale or contradictory on a topic.'
 metadata:
-  skill_contract: a44c9a2f78e71238821295fe82a642825f8c29899ccff724f9563fba6d106ee4
+  skill_contract: b378d43c1c1a95af5e5702a48f14ea0cc01f64733a09fdb4e5fd280e173efefa
   version: "0.2.0"
 ---
 

@@ -8,11 +8,11 @@ Run `uv run python scripts/generate-capabilities.py --check` to verify it is cur
 
 ## Summary
 
-- Product commands: 47
-- Tier 1 commands: 42
+- Product commands: 48
+- Tier 1 commands: 43
 - Tier 2 commands: 5
 - Public MCP tools: 38
-- REST commands: 43
+- REST commands: 44
 - CLI commands: 43
 - Hand-registered MCP tools: none
 
@@ -110,7 +110,7 @@ REST and CLI calls keep the grouped commands in the following registry.
 | preserve_evidence | 1 | MCP, REST, CLI | write | no | - | preserve | scope*, category*, filename*, content*, description, raw_protection, sensitivity, response_detail | Preserve text as append-only proof. |
 | preserve_artifacts | 1 | MCP, REST, CLI | write | no | - | preserve | scope*, category*, files, adoption, transcriptions, raw_protection, archive, description, sensitivity, upload, response_detail | Preserve client file handles as append-only Evidence. |
 | transfer_artifact | 1 | MCP, REST, CLI | write | no | - | transfer_token | operation, lane, artifact, expected_sha256, hold, artifacts, uploads, import_identity, size_bytes, scope, category, description, filename, status, batch, response_detail | Prepare a file transfer, cancel owned waiting uploads or read one ticket's status. |
-| process_media | 1 | MCP, REST, CLI | write | no | - | - | path, paths, operation, language, multilingual, store, diarize, binary_sha256, binary_size, segments, turns, engine, asr, names, replace_labelled, renames, tracks, response_detail | Check governed media; retry after remediation; extract again; replicate originals; attach speech. |
+| process_media | 1 | MCP, REST, CLI | write | no | - | - | path, paths, operation, language, multilingual, store, diarize, binary_sha256, binary_size, segments, turns, engine, asr, names, replace_labelled, renames, tracks, readings, retract, reader, response_detail | Check governed media; retry after remediation; extract again; replicate originals; attach speech or readings. |
 | review_memory | 1 | MCP, REST, CLI | write | no | - | attention, audit, evolution, provenance_report, propose_compilation | mode, categories, limit, continuation, query, sources, suggested_title, tag, key, value, path, state, ref, detail, legacy_sample_limit, family, window_days, response_detail | Review health, provenance, drift and backlog. |
 | review_item_context | 1 | MCP, REST, CLI | read | no | ref | review_item_context | ref*, expected_fingerprint, max_body_chars, max_related_pages, max_graph_nodes, max_graph_edges, max_history, max_evolution_versions, continuation | Read one review item's target, provenance, relations and history. |
 | triage_memory | 1 | MCP, REST, CLI | write | no | ref | attention | ref, action, until, why, expected_fingerprint, source_path, decision, item_id, overrides, outcome, response_detail | Save review decisions or attention settings; use returned refs and fingerprints. |
@@ -123,6 +123,7 @@ REST and CLI calls keep the grouped commands in the following registry.
 | approve_procedure | 1 | MCP, REST, CLI | write | no | - | - | action*, ref, expected_version, response_detail | Approve, revoke or quarantine the owner's approval of a procedure page. |
 | manage_faces | 1 | MCP, REST, CLI | write | no | - | - | action*, state, thresholds, page, limit, cursor, group, person, face, name, clear, response_detail | Read or change the owner's face search: status, on or off, thresholds, names, delete. |
 | manage_packs | 1 | MCP, REST, CLI | write | no | - | - | action*, cursor, source, resolutions, plan_id, pack, selection, accept, to, response_detail | List, preview, install, upgrade, disable, enable or export a domain pack: collections, skills and vocabulary that the vault then owns. |
+| read_agenda | 1 | REST | read | no | - | read_agenda | - | Read the whole agenda of the owner's store collections in one reply, for a script. |
 | manage_memory_file | 2 | MCP, REST, CLI | write | yes | - | create_file, list_directory, move_file, delete, append_to_file, list_trash, recover_from_trash | operation, path, content, frontmatter, overwrite, allow_curated, kind, parents, recursive, include_hidden, old_path, new_path, source_kind, domain, artifact_path, reason, update_wikilinks, confirm, force_orphan, force_superseded, expected_dead_inbound, trash_path, restore_path, date, validate_only, draft_id, draft_hash, draft_token, semantic_transition_token, relation_disposition, relation_review_hash, relation_review_reason, promotion_reason, preview_digest, preview_run_id, cursor, sensitivity, revert_record, expected_hash, fields, response_detail | Manage files when typed tools do not fit. |
 | record_memory | 1 | MCP, REST, CLI | write | yes | - | record_memory | action*, collection, title, manifest_path, manifest_text, why, scaffold, view, filters, columns, sort_by, descending, limit, aggregate, date_from, date_to, date_column, expand_children, expand_child, continuation, include_agent_history, output_format, detail, item, item_key, expected_container_hash, expected_manifest_hash, acknowledged_gap_codes, body, delivery, changes, expected_item_version, refresh_presentation, held, hold, rows, source, on_reject, import_request, query, item_id, automatic, new_collection, new_fields, natural_key, effective_at, corrects, timeline, response_detail | Read or update observed state; Planning uses plan_memory; originals use Sources/Evidence. |
 | plan_memory | 1 | MCP, REST, CLI | write | yes | - | plan_memory | action*, collection, manifest_path, manifest_text, why, scaffold, view, filters, columns, sort_by, descending, limit, aggregate, date_from, date_to, date_column, lifecycle, hierarchy_mode, hierarchy_depth, hierarchy_limit, continuation, include_agent_history, output_format, item, plan_id, expected_manifest_hash, expected_container_hash, acknowledged_gap_codes, body, changes, transition, expected_item_version, item_id, response_detail | Manage intent; record_memory holds outcomes. |

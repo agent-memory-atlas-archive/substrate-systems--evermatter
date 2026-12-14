@@ -163,3 +163,14 @@ The hosted store-load drill (task 6.2) decides the first three choices below. It
 ## Migration Plan
 
 The owner version bump runs the owner pass once per store vault. The pass derives every page and binary, queues a debt row for every Records row, and sets the readiness mark at once, while every row still owes its proof. Until the store thread drains that debt, a vault with more than 2,048 owed rows refuses each filtering read under a class policy with the retry outcome ("more saved rows wait for lineage than one read can check"). Before the pass creates the lineage tables, and in that window, every restricted Records write that leaves a row in its collection, an import batch included, also answers with the retry outcome (D4). Once the tick derives them, a collection that holds a row with unknown classes refuses restricted writes with `ROW_SOURCES_UNKNOWN` until the owner repairs or retracts that row. A vault with fewer owed rows withholds each of them from filtering callers until the row tick derives it, and a restricted write to a collection that holds one retries until then. Behaviour changes only when an owner adds a class scope, with one exception: in a v2 vault, an exact approval of a registry save that is still pending at the upgrade stops matching (D8), and the owner approves the request again. Undo: the owner removes the class scope. After a code revert, the older build reads `sensitivity` as an unknown selector field and blocks the policy; its derivations leave debt rows that a roll-forward clears.
+
+## Delivery
+
+The design is settled, and the branch takes no further product edits. From here it only takes merges of `main` and the fixes those merges need. A branch this long-lived meets a fast-moving `main`, and the pull-request tier runs only the test modules that the pull request changes. This change changes the signatures of shared helpers, such as the settings sentences, which take the lineage view as a required argument. A test module that `main` adds and that calls such a helper the old way therefore stays green on the pull request and fails on `main`.
+
+So before each merge of this change, the author does two things at the candidate head:
+
+1. Scan every caller in `src`, `tests`, `benchmarks` and `scripts` of each function whose signature this change alters, and fix any call that the new signature refuses.
+2. Run, on a test host, the changed test modules and every module that the scan names.
+
+A required argument stays required: a default of `None` would let a later caller drop the lineage sentence without notice.

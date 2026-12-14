@@ -383,6 +383,19 @@ def test_a_relocation_numbers_a_title_that_a_page_in_another_folder_holds(root_v
     }
 
 
+def test_a_nested_relocation_keeps_the_dash_number(tmp_path: Path) -> None:
+    """Only a `root` vault numbers a relocated page ` (2)` and counts the vault: `nested` keeps `-2`."""
+    nested = tmp_path / "nestedvault"
+    shutil.copytree(FIXTURE_VAULT, nested)
+    initialize_vault_state_offline(nested, source="nested relocation fixture")
+
+    with library_scope():
+        _write(nested, "Retry budget", note_type="insight")
+        page = _retitled(nested, "Old plan", "Retry budget")
+
+        assert _planned_moves(nested, page) == {page: f"{page.rsplit('/', 1)[0]}/Retry budget-2.md"}
+
+
 def test_a_page_that_holds_its_numbered_name_keeps_it_in_a_relocation(root_vault: Path) -> None:
     """The page's own file name is free for it, or each relocation would number it again."""
     with library_scope():

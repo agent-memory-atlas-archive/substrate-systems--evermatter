@@ -122,10 +122,13 @@ one request, revoke it afterwards, and never write or print its token.
 
 #### Scenario: A mint failure answers an error naming what to fix
 - **WHEN** the CLI cannot mint its own session, because a setting such as `EVERMATTER_JWT_SIGNING_KEY` is
-  missing or the session store is unavailable
-- **THEN** the CLI prints the error envelope with `LOCAL_SESSION_UNAVAILABLE`, cause `session_settings` or
-  `session_store`, and a message that names the setting or the store to fix, or `EVERMATTER_LOCAL_TOKEN_FILE`
-  to set instead; it sends no request and exits 1
+  missing, the user cannot read the service's `service.env`, or the session store is unavailable
+- **THEN** the CLI prints the error envelope with `LOCAL_SESSION_UNAVAILABLE` and cause `session_settings` or
+  `session_store`, never a traceback
+- **AND** the message names what failed and leads its remedy with setting `EVERMATTER_LOCAL_TOKEN_FILE` or
+  running the command as the service's user, and never suggests handing the caller the signing key or loosening
+  the settings file's permissions
+- **AND** the CLI sends no request and exits 1
 
 #### Scenario: A token file, when set, is used
 - **WHEN** a script runs `evermatter agenda` with `EVERMATTER_LOCAL_TOKEN_FILE` set

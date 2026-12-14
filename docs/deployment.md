@@ -2173,7 +2173,8 @@ A client then points at `http://127.0.0.1:8764/mcp` with
     session only for a script that runs as the service's user. Give a script
     under another user, or in a sandbox, a token file instead, never the key.
   - When the command cannot open its session, it answers
-    `LOCAL_SESSION_UNAVAILABLE` with the setting or store to fix. When it
+    `LOCAL_SESSION_UNAVAILABLE`, names what failed, and tells you to set a
+    token file or run it as the service's user. When it
     cannot end the session, it keeps the answer and adds
     `diagnostics.local_session` with the session id; the session still
     expires by itself.

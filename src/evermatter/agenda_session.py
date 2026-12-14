@@ -36,6 +36,11 @@ CLEANUP_RESERVE_S = 1.0
 #: How many ended sessions of earlier runs each call removes. More than one, so the store shrinks after kills.
 SWEEP_LIMIT = 3
 _REVOKE_REASON = "agenda-read-finished"
+#: Every mint failure leads with this remedy. A failed mint never suggests handing the caller the signing key, or
+#: loosening `service.env`'s permissions: that key forges any owner session, so a script that cannot read the
+#: service's settings keeps a token file instead.
+_REMEDY = ("set EVERMATTER_LOCAL_TOKEN_FILE to a token from `evermatter auth issue-local`, or run the command as "
+           "the service's user")
 
 Reader = Callable[[credentials.Lane, float], tuple[int, dict]]
 
@@ -95,12 +100,14 @@ def _authority():
     from . import env_compat
 
     path = credentials.service_env_path()
-    if path is not None and path.is_file():
-        try:
-            settings, conflicts = env_compat.dotenv_settings(path)
-        except OSError as error:
-            raise _Unavailable("session_settings", f"the service's settings file {path} cannot be read "
-                               f"({error.strerror or error}); check its permissions") from None
+    try:
+        # is_file() itself raises PermissionError on Python 3.11 to 3.13 when a folder on the path is closed.
+        settings, conflicts = (env_compat.dotenv_settings(path) if path is not None and path.is_file()
+                               else (None, ()))
+    except OSError as error:
+        raise _Unavailable("session_settings", f"this user cannot read the service's settings file {path} "
+                           f"({error.strerror or error}); {_REMEDY}") from None
+    if settings is not None:
         if conflicts:
             names = ", ".join(f"{conflict.alias} and {conflict.canonical}" for conflict in conflicts)
             raise _Unavailable("session_settings", f"the service's settings file {path} sets {names} to different "
@@ -122,16 +129,13 @@ def _authority():
     except (SessionStoreUnavailable, OSError) as error:
         raise _Unavailable("session_store", _store_message(error)) from None
     except (RuntimeError, ValueError) as error:
-        raise _Unavailable("session_settings", f"{error}; set that in the environment or in the service's "
-                           "service.env, or set EVERMATTER_LOCAL_TOKEN_FILE to a token from "
-                           "`evermatter auth issue-local`") from None
+        raise _Unavailable("session_settings", f"{error}; {_REMEDY}") from None
     return authority, identity
 
 
 def _store_message(error: BaseException) -> str:
-    return (f"the session store cannot issue a session ({type(error).__name__}); check the session storage "
-            "settings and that the store is reachable, or set EVERMATTER_LOCAL_TOKEN_FILE to a token from "
-            "`evermatter auth issue-local`")
+    return (f"the session store cannot issue a session ({type(error).__name__}); {_REMEDY}, or check the session "
+            "storage settings and that the store is reachable")
 
 
 async def _mint_read_revoke(
@@ -189,8 +193,8 @@ async def _clean_up(authority, record, deadline: float) -> dict | None:
     problem = _problem(record, revoked=revoked, deleted=deleted, failure=failure)
     if skipped:
         problem = problem or {"code": "LOCAL_SESSION_LEDGER_UNREADABLE", "message": "the command's own session "
-                              "was removed, but records of earlier runs' sessions cannot be read; they stay "
-                              "in the session store"}
+                              "was removed, but records of earlier runs' sessions cannot be read, as after a "
+                              "change of signing key; they hold no usable session and stay in the session store"}
         problem["skipped_ledger_entries"] = skipped
     return problem
 

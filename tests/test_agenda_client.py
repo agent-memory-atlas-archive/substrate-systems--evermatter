@@ -469,6 +469,29 @@ def test_an_expired_session_is_refused_at_the_local_door(tmp_path):
     assert asyncio.run(door.verify(bearer)) is None
 
 
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0, reason="needs a user that file modes bind")
+@pytest.mark.parametrize("closed", ["folder", "file"])
+def test_a_user_that_cannot_read_the_service_settings_is_sent_to_a_token_file(closed, own_session, listener,
+                                                                              tmp_path, monkeypatch, capsys):
+    """A script under another user got a traceback, or an error that told it to loosen the settings file."""
+    folder = tmp_path / "config"
+    folder.mkdir()
+    (tmp_path / "service.env").rename(folder / "service.env")
+    monkeypatch.setenv("EVERMATTER_SERVICE_ENV", str(folder / "service.env"))
+    monkeypatch.setenv("EVERMATTER_LOCAL_PORT", str(listener.server_address[1]))
+    target = folder if closed == "folder" else folder / "service.env"
+    target.chmod(0)
+    try:
+        code, printed = run(capsys)
+    finally:
+        target.chmod(0o700)
+    message = printed["error"]["message"]
+    assert code == 1 and printed["error"]["code"] == "LOCAL_SESSION_UNAVAILABLE"
+    assert printed["error"]["details"] == {"cause": "session_settings"}
+    assert "EVERMATTER_LOCAL_TOKEN_FILE" in message and "permissions" not in message
+    assert own_session.checked == [] and own_session.seen == []
+
+
 @pytest.mark.parametrize("failure", ["no_signing_key", "store_unavailable"])
 def test_a_mint_failure_names_what_to_fix(failure, own_session, tmp_path, monkeypatch, capsys):
     from evermatter.auth_sessions import SessionAuthority, SessionStoreUnavailable

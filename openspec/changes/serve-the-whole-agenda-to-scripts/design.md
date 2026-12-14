@@ -146,9 +146,10 @@ Decisions:
   short is finished by a later sweep.
 - The sweep lists only the ledger, which holds the sessions not yet removed. It picks `agenda-read`'s ended
   entries by their keys, so another client's entries cannot use up its limit, and reads at most three readable
-  ones, oldest first. It skips an unreadable entry, or an entry whose session record cannot be decrypted, so one bad value cannot
-  stop every later sweep. Its cost stays constant: each call adds one entry and removes its own, plus up to
-  three left by earlier runs, so the ledger shrinks after any run of kills.
+  ones, oldest first. It skips an unreadable entry, or an entry whose session record cannot be decrypted, so one
+  bad value cannot stop every later sweep. Such values appear only after the signing key changes. Apart from
+  them, its cost stays constant: each call adds one entry and removes its own, plus up to three left by earlier
+  runs, so the ledger shrinks after any run of kills.
   - The session store had no cleanup of ended sessions to reuse, and its storage had no delete. The local file
     backend gains one that also removes the record's lock file; the remote store already has one.
   - A sweep that lists every session was rejected: its cost grows with the store.
@@ -164,8 +165,11 @@ Decisions:
   service's `service.env`, as it already finds the port.
 - It imports the session settings and the session store, and no vault, layout, governance, registry or query
   code. The session store holds sessions, not notes, so the command still opens nothing under the vault.
-- A mint that fails answers `LOCAL_SESSION_UNAVAILABLE` with cause `session_settings` or `session_store`, and a
-  message that names the setting or the store to fix, or the token file to set instead.
+- A mint that fails answers `LOCAL_SESSION_UNAVAILABLE` with cause `session_settings` or `session_store`, never a
+  traceback. Its message names what failed, then leads its remedy with the token file: set
+  `EVERMATTER_LOCAL_TOKEN_FILE`, or run the command as the service's user. A user that cannot read `service.env`
+  gets the same answer. No message suggests handing the caller the signing key or loosening the file's
+  permissions.
 - A set token file keeps the earlier behaviour: the command sends that token and mints nothing.
 - The whole call stays within its deadline. The command keeps the last second of it, or a quarter of a shorter
   deadline, for the cleanup. Setup, mint and request share what comes before, and the cleanup gets what remains.

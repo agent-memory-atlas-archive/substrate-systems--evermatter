@@ -80,7 +80,10 @@ Decisions:
   - 0 with the service's success envelope, `complete: false` answers included;
   - 1 with `{success: false, error: {code: "LOCAL_SERVICE_UNREACHABLE"}}` and the lookup's cause when there is
     no usable token or port, or when the connection fails or the service answers neither success nor a refusal;
-  - 1 with `LOCAL_SERVICE_REFUSED` when the listener answers HTTP 401 or 403;
+  - 1 with `LOCAL_SERVICE_REFUSED` when the listener answers HTTP 401 or 403. When the refused bearer is the
+    command's own session, the cause is `session_settings_differ`: the command and the running service read
+    different session settings, because the environment overrides `service.env` or the service started before
+    `service.env` changed. The message names those two fixes and no token file;
   - 1 with the service's own envelope when it refuses the caller (`AGENDA_OWNER_ONLY`,
     `AGENDA_BOUNDARY_UNREADABLE`);
   - 1 with `AGENDA_DEADLINE_PASSED` when the deadline passes before the answer is read;
@@ -147,8 +150,8 @@ Decisions:
 - The sweep lists only the ledger, which holds the sessions not yet removed. It picks `agenda-read`'s ended
   entries by their keys, so another client's entries cannot use up its limit, and reads at most three readable
   ones, oldest first. It skips an unreadable entry, or an entry whose session record cannot be decrypted, so one
-  bad value cannot stop every later sweep. Such values appear only after the signing key changes. Apart from
-  them, its cost stays constant: each call adds one entry and removes its own, plus up to three left by earlier
+  bad value cannot stop every later sweep. Such values come only from corruption: a change of signing key
+  starts a new ledger, since the collections' names derive from the key. Apart from them, its cost stays constant: each call adds one entry and removes its own, plus up to three left by earlier
   runs, so the ledger shrinks after any run of kills.
   - The session store had no cleanup of ended sessions to reuse, and its storage had no delete. The local file
     backend gains one that also removes the record's lock file; the remote store already has one.
@@ -173,9 +176,10 @@ Decisions:
 - A set token file keeps the earlier behaviour: the command sends that token and mints nothing.
 - The whole call stays within its deadline. The command keeps the last second of it, or a quarter of a shorter
   deadline, for the cleanup. Setup, mint and request share what comes before, and the cleanup gets what remains.
-  - The setup reads `service.env`, imports the session modules and builds the authority. It runs on a daemon
-    thread, so a settings file on a hung mount cannot hold the call: at the deadline the command answers
-    `AGENDA_DEADLINE_PASSED`.
+  - The setup reads `service.env`, imports the session modules, builds the authority and then looks up the
+    listener's port, which may also come from `service.env`. It runs on a daemon thread, so a settings file on a
+    hung mount cannot hold the call: at the deadline the command answers `AGENDA_DEADLINE_PASSED`, saying that
+    it sent no request. Any other setup error answers `AGENDA_READ_FAILED` with the error's type.
   - A cleanup cut short at the deadline leaves a session that expires by itself, and a later call removes it.
 - Any other error during the request ends as one `AGENDA_READ_FAILED` envelope, after the cleanup. Its message
   names the error's type only, since an exception's text may carry the request.

@@ -31,9 +31,9 @@ session's setup and cleanup by the deadline, so the deadline bounds the whole ca
   20-second scheduler budget
 
 #### Scenario: A stuck setup answers by the deadline
-- **WHEN** the command opens its own session and reading its settings hangs
-- **THEN** the CLI prints the error envelope with `AGENDA_DEADLINE_PASSED` by the deadline, sends no request and
-  exits 1
+- **WHEN** the command opens its own session and reading its settings or its port hangs
+- **THEN** the CLI prints the error envelope with `AGENDA_DEADLINE_PASSED` by the deadline, says that it sent no
+  request, sends none and exits 1
 
 #### Scenario: A lower deadline
 - **WHEN** a script runs `evermatter agenda --deadline 5` and the service has not answered after 5 seconds
@@ -76,6 +76,13 @@ a usage error.
 #### Scenario: The token is wrong
 - **WHEN** the listener refuses the token with HTTP 401
 - **THEN** the CLI prints the error envelope with `LOCAL_SERVICE_REFUSED` and exits 1
+
+#### Scenario: The service refuses the command's own session
+- **WHEN** the listener refuses the session the command opened with HTTP 401 or 403
+- **THEN** the CLI prints the error envelope with `LOCAL_SERVICE_REFUSED` and cause `session_settings_differ`
+- **AND** the message says that the command and the running service read different session settings, and names
+  unsetting the overriding environment settings or restarting the service, not a token file
+- **AND** the command still revokes and deletes its session, and exits 1
 
 #### Scenario: The service refuses the caller
 - **WHEN** the service answers with `AGENDA_BOUNDARY_UNREADABLE`

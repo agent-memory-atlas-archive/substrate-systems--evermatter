@@ -42,7 +42,9 @@ _REVOKE_REASON = "agenda-read-finished"
 _REMEDY = ("set EVERMATTER_LOCAL_TOKEN_FILE to a token from `evermatter auth issue-local`, or run the command as "
            "the service's user")
 
-Reader = Callable[[credentials.Lane, float], tuple[int, dict]]
+#: `read(lane, deadline, own_session=True)`: the census read, told that the bearer is this command's own session.
+Reader = Callable[..., tuple[int, dict]]
+_NO_SESSION_BY_DEADLINE = "the command could not open its own session by the call's deadline; it sent no request"
 
 
 class _Unavailable(Exception):
@@ -58,15 +60,21 @@ def read_with_own_session(read: Reader, deadline: float) -> tuple[int, dict]:
     """
     from . import agenda_client
 
-    origin, miss = credentials.listener_origin()
-    if origin is None:
-        return agenda_client.refusal("LOCAL_SERVICE_UNREACHABLE", miss.message, cause=miss.cause)
     work_deadline = deadline - min(CLEANUP_RESERVE_S, (deadline - time.monotonic()) / 4)
     try:
-        setup = _within(_authority, work_deadline)
-        if setup is None:
-            return agenda_client.deadline_passed()
-        return asyncio.run(_mint_read_revoke(*setup, origin, read, work_deadline, deadline))
+        # The port lookup reads service.env too, so it runs inside the bounded setup, after that file's own checks.
+        setup = _within(_setup, work_deadline)
+    except _Unavailable as error:
+        return agenda_client.refusal("LOCAL_SESSION_UNAVAILABLE", error.message, cause=error.cause)
+    except Exception as error:  # noqa: BLE001 - a script reads one JSON envelope, never a traceback
+        return agenda_client.refusal("AGENDA_READ_FAILED",
+                                     f"the command could not open its own session: {type(error).__name__}")
+    if setup is None:
+        return agenda_client.deadline_passed(_NO_SESSION_BY_DEADLINE)
+    if isinstance(setup, credentials.LocalMiss):
+        return agenda_client.refusal("LOCAL_SERVICE_UNREACHABLE", setup.message, cause=setup.cause)
+    try:
+        return asyncio.run(_mint_read_revoke(*setup, read, work_deadline, deadline))
     except _Unavailable as error:
         return agenda_client.refusal("LOCAL_SESSION_UNAVAILABLE", error.message, cause=error.cause)
 
@@ -93,6 +101,13 @@ def _within(work: Callable, deadline: float):
     if not succeeded:
         raise value
     return value
+
+
+def _setup():
+    """The session authority, owner identity and listener origin; or the listener miss when no port is set."""
+    authority, identity = _authority()
+    origin, miss = credentials.listener_origin()
+    return miss if origin is None else (authority, identity, origin)
 
 
 def _authority():
@@ -147,7 +162,7 @@ async def _mint_read_revoke(
 
     left = work_deadline - time.monotonic()
     if left <= 0:
-        return agenda_client.deadline_passed()
+        return agenda_client.deadline_passed(_NO_SESSION_BY_DEADLINE)
     try:
         # A mint cut short leaves records that expire with the session; a later call's sweep removes them.
         bearer, record = await asyncio.wait_for(
@@ -158,11 +173,12 @@ async def _mint_read_revoke(
             timeout=left,
         )
     except TimeoutError:
-        return agenda_client.deadline_passed()
+        return agenda_client.deadline_passed(_NO_SESSION_BY_DEADLINE)
     except Exception as error:  # noqa: BLE001 - any mint failure is the store's; the setup checked the settings
         raise _Unavailable("session_store", _store_message(error)) from None
     try:
-        code, envelope = await asyncio.to_thread(read, credentials.Lane("local", origin, bearer), work_deadline)
+        code, envelope = await asyncio.to_thread(
+            read, credentials.Lane("local", origin, bearer), work_deadline, own_session=True)
     finally:
         problem = await _clean_up(authority, record, deadline)
     if problem is not None:
@@ -194,8 +210,9 @@ async def _clean_up(authority, record, deadline: float) -> dict | None:
     problem = _problem(record, revoked=revoked, deleted=deleted, failure=failure)
     if skipped:
         problem = problem or {"code": "LOCAL_SESSION_LEDGER_UNREADABLE", "message": "the command's own session "
-                              "was removed, but records of earlier runs' sessions cannot be read, as after a "
-                              "change of signing key; they hold no usable session and stay in the session store"}
+                              "was removed, but records that earlier runs left are corrupt; they hold no usable "
+                              "session, stay in the session store and are skipped on every call, and need no "
+                              "action"}
         problem["skipped_ledger_entries"] = skipped
     return problem
 

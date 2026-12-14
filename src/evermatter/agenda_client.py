@@ -63,8 +63,11 @@ def run(argv: list[str], *, started: float) -> int:
     return code
 
 
-def read(lane: credentials.Lane, deadline: float) -> tuple[int, dict]:
-    """Post to the census route through `lane` by `deadline`, and return the exit code and the envelope to print."""
+def read(lane: credentials.Lane, deadline: float, *, own_session: bool = False) -> tuple[int, dict]:
+    """Post to the census route through `lane` by `deadline`, and return the exit code and the envelope to print.
+
+    `own_session` says the bearer is the session this command opened, which changes what a refusal tells the caller.
+    """
     try:
         status, body = _post(lane.request(lane.origin + ROUTE, b"{}"), deadline)
     except (OSError, http.client.HTTPException) as error:
@@ -76,6 +79,12 @@ def read(lane: credentials.Lane, deadline: float) -> tuple[int, dict]:
     except Exception as error:  # noqa: BLE001 - a script reads one JSON envelope, never a traceback
         # Only the type: an exception's text may carry the request, and so the token.
         return refusal("AGENDA_READ_FAILED", f"the call to {lane.origin} failed unexpectedly: {type(error).__name__}")
+    if status in (401, 403) and own_session:
+        return refusal("LOCAL_SERVICE_REFUSED", f"the running service refused the session this command opened "
+                       f"with HTTP {status}, so the command and the service read different session settings; "
+                       "unset any EVERMATTER_JWT_SIGNING_KEY, EVERMATTER_GITHUB_USER_ID or session storage "
+                       "setting this environment exports, since it overrides service.env, or restart the service "
+                       "if service.env changed after it started", cause="session_settings_differ")
     if status in (401, 403):
         return refusal("LOCAL_SERVICE_REFUSED", f"the local listener refused the token with HTTP {status}; "
                        "issue a new one with `evermatter auth issue-local`, or unset EVERMATTER_LOCAL_TOKEN_FILE "
@@ -92,8 +101,8 @@ def read(lane: credentials.Lane, deadline: float) -> tuple[int, dict]:
                    f"the service on {lane.origin} answered HTTP {status} with no census and no refusal")
 
 
-def deadline_passed() -> tuple[int, dict]:
-    return refusal("AGENDA_DEADLINE_PASSED", "the service did not answer by the call's deadline")
+def deadline_passed(message: str = "the service did not answer by the call's deadline") -> tuple[int, dict]:
+    return refusal("AGENDA_DEADLINE_PASSED", message)
 
 
 def refusal(code: str, message: str, *, cause: str | None = None) -> tuple[int, dict]:

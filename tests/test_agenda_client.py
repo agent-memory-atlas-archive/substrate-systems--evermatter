@@ -405,14 +405,15 @@ def test_an_unreadable_ledger_entry_is_skipped_and_counted(own_session, capsys):
     assert _sessions() == []
 
 
-def test_an_undecryptable_leftover_record_is_skipped_and_later_ones_removed(own_session, capsys):
-    """A readable ledger entry over a record that cannot be decrypted made every later sweep fail, oldest first."""
+@pytest.mark.parametrize("corrupt", ["undecryptable", "unparsable"])
+def test_a_corrupt_leftover_record_is_skipped_and_later_ones_removed(corrupt, own_session, capsys):
+    """A readable ledger entry over a corrupt record made every later sweep fail, oldest first."""
     assert run(capsys)[0] == 0
     authority = _authority()
     [bad] = _leave_expired("agenda-read", 1, age_s=7200)
     _leave_expired("agenda-read", 1, age_s=3600)
-    asyncio.run(authority._storage.raw.put(bad.session_id, {"not": "encrypted"},
-                                           collection=authority.sessions_collection))
+    storage = authority._storage.raw if corrupt == "undecryptable" else authority._storage
+    asyncio.run(storage.put(bad.session_id, {"not": "a session record"}, collection=authority.sessions_collection))
     code, printed = run(capsys)
     problem = printed.pop("diagnostics")["local_session"]
     assert (code, printed) == (0, CENSUS)
@@ -432,7 +433,44 @@ def test_a_stuck_setup_answers_by_the_deadline(own_session, monkeypatch, capsys)
     finally:
         release.set()
     assert code == 1 and printed["error"]["code"] == "AGENDA_DEADLINE_PASSED"
+    assert "sent no request" in printed["error"]["message"]
     assert own_session.seen == []
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a named pipe")
+def test_a_settings_file_that_never_answers_ends_by_the_deadline(own_session, tmp_path, monkeypatch, capsys):
+    """The port lookup read service.env before the deadline started, so a file that blocked held the call open."""
+    pipe = tmp_path / "blocking-service.env"
+    os.mkfifo(pipe)
+    monkeypatch.setenv("EVERMATTER_SERVICE_ENV", str(pipe))
+    started = time.monotonic()
+    code, printed = run(capsys, "--deadline", "1")
+    assert time.monotonic() - started < 3
+    assert code == 1 and printed["success"] is False
+    assert own_session.seen == []
+
+
+def test_a_setup_error_answers_one_envelope(own_session, monkeypatch, capsys):
+    """An import that failed inside the setup printed a traceback, and a script parsing stdout got nothing."""
+    from evermatter import agenda_session
+
+    def broken():
+        raise ImportError("synthetic missing module")
+
+    monkeypatch.setattr(agenda_session, "_authority", broken)
+    code, printed = run(capsys)
+    assert code == 1 and printed["error"]["code"] == "AGENDA_READ_FAILED"
+    assert own_session.seen == []
+
+
+def test_a_refused_own_session_names_the_settings_that_differ(own_session, capsys):
+    """The refusal told the caller to unset a token file it never set, and named no cause it could fix."""
+    own_session.answer = lambda handler: (own_session.seen.append(handler.path), (401, b""))[1]
+    code, printed = run(capsys)
+    assert code == 1 and printed["error"]["code"] == "LOCAL_SERVICE_REFUSED"
+    assert printed["error"]["details"] == {"cause": "session_settings_differ"}
+    assert "EVERMATTER_LOCAL_TOKEN_FILE" not in printed["error"]["message"]
+    assert _sessions() == []  # the refused session is still revoked and deleted
 
 
 def test_a_failed_revoke_keeps_the_census_and_names_the_session(own_session, monkeypatch, capsys):
@@ -477,8 +515,8 @@ def test_a_user_that_cannot_read_the_service_settings_is_sent_to_a_token_file(cl
     folder = tmp_path / "config"
     folder.mkdir()
     (tmp_path / "service.env").rename(folder / "service.env")
+    # The port too is only in service.env, as the documented setup has it: the miss must not hide the remedy.
     monkeypatch.setenv("EVERMATTER_SERVICE_ENV", str(folder / "service.env"))
-    monkeypatch.setenv("EVERMATTER_LOCAL_PORT", str(listener.server_address[1]))
     target = folder if closed == "folder" else folder / "service.env"
     if closed == "undecodable":
         target.write_bytes(b"EVERMATTER_JWT_SIGNING_KEY=\xff\xfe\n")

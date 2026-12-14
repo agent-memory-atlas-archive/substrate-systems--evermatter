@@ -2178,6 +2178,11 @@ A client then points at `http://127.0.0.1:8764/mcp` with
     cannot end the session, it keeps the answer and adds
     `diagnostics.local_session` with the session id; the session still
     expires by itself.
+  - When the service refuses the command's own session, it answers
+    `LOCAL_SERVICE_REFUSED` with cause `session_settings_differ`. Unset any
+    session setting your environment exports, since it overrides
+    `service.env`, or restart the service if `service.env` changed after it
+    started.
   - Each call revokes and deletes its session after the answer, and removes
     up to three ended sessions that killed runs left. So repeated calls
     leave no records behind.

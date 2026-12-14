@@ -1065,7 +1065,7 @@ class SessionAuthority:
         try:
             family = RefreshFamilyRecord.from_dict(raw)
         except ValueError as error:
-            raise SessionStoreUnavailable("refresh family record is corrupt") from error
+            raise _UnreadableRecord("refresh family record is corrupt") from error
         if family.family_id != family_id:
             raise SessionStoreUnavailable(
                 "refresh family record does not match its authoritative storage key"
@@ -1757,7 +1757,7 @@ class SessionAuthority:
         try:
             record = SessionRecord.from_dict(raw)
         except ValueError as error:
-            raise SessionStoreUnavailable("session record is corrupt") from error
+            raise _UnreadableRecord("session record is corrupt") from error
         if record.session_id != session_id:
             raise SessionStoreUnavailable("session record does not match its authoritative storage key")
         return record

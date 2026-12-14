@@ -532,3 +532,27 @@ def test_project_key_registration_reuses_an_existing_folder_spelling(vault: Path
         project_keys.plan_project_keys(
             vault, ["orchard-two"], folders={"orchard-two": "orchard notes"}
         )
+
+
+def test_a_note_moved_from_an_md_md_path_does_not_reserve_its_originals_name(tmp_path: Path) -> None:
+    """Defect: a capture note named `X.md.md` that moved reserved `X.md` too, the name of its own Markdown
+    original, so a folder merge refused to put the original back beside its note."""
+    from evermatter.prior_claims import PriorClaims
+
+    note = "Knowledge Base/Evidence/Q/Reviews/review.md.md"
+    claims = PriorClaims(tmp_path, False, [("Knowledge Base/Evidence/q/reviews/review.md.md", note, "review.md")])
+
+    assert claims.reserving("Knowledge Base/Evidence/Q/Reviews/review.md") == ()
+    assert claims.reserving("Knowledge Base/Evidence/q/reviews/review.md.md") == (note,)
+    assert claims.reserving("Knowledge Base/Evidence/Q/Reviews/review.md.md") == (note,)
+
+
+def test_a_page_that_left_an_uppercase_md_path_still_reserves_it(tmp_path: Path) -> None:
+    """The vault treats `Note.MD` as a page, so the path it left stays reserved in every spelling."""
+    from evermatter.prior_claims import PriorClaims
+
+    page = "Knowledge Base/Notes/Archive/ledger.md"
+    claims = PriorClaims(tmp_path, False, [("Knowledge Base/Notes/ledger.MD", page, "ledger.MD")])
+
+    assert claims.reserving("Knowledge Base/Notes/ledger.md") == (page,)
+    assert claims.reserving("Knowledge Base/Notes/ledger.MD") == (page,)

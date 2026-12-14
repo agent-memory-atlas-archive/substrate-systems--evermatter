@@ -276,10 +276,12 @@ def test_relayout_keeps_page_moves_records_and_rekeyed_projections_together(stor
         assert prepared.transfer.revision == snapshot.revision
         assert prepared.transfer.source.layout is layout.Layout.NESTED
         assert prepared.transfer.destination.layout is layout.Layout.ROOT
+        hub = f"{KB}/Notes/index.md"
+        assert [delete.rel for delete in prepared.change.deletes] == [hub]
         assert {move.src: move.dst for move in prepared.change.moves} | {
             move.src: move.dst for move in prepared.change.binary_moves
         } == {path: draft.moved[path] for path in (
-            *(page.path for page in snapshot.pages(f"{KB}/")),
+            *(page.path for page in snapshot.pages(f"{KB}/") if page.path != hub),
             *(binary.path for binary in snapshot.binaries(f"{KB}/")),
         )}
 
@@ -699,11 +701,12 @@ def test_relayout_cli_checks_the_backup_and_verifies_a_completed_move(stored, tm
     finally:
         client.release(held.fencing_token, collection_store_head=held.collection_store_head)
 
-    blocking_name = stored / "Notes"
+    # The nested hub no longer keeps a Notes folder in the root vault, so the blocking name is a page's own new name.
+    blocking_name = stored / "Alpha.md"
     blocking_name.mkdir()
     assert cli.main(apply) == 1
     error = capsys.readouterr().err
-    assert "RELAYOUT_PATH_COLLISION: Move the existing Notes" in error
+    assert "RELAYOUT_PATH_COLLISION: Move the existing Alpha.md" in error
     blocking_name.rmdir()
 
     with monkeypatch.context() as volume:
@@ -1035,8 +1038,25 @@ def test_the_relayout_removes_the_notes_hub_and_the_revert_brings_it_and_its_lin
     assert cli.main([*flags, "--verify", "--backup", str(backup)]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "verified"
 
+    assert not (stored / "Notes").exists()
     reverse_plan = planned_back(capsys, stored)
     assert reverse_plan["counts"]["restored_files"] == 1
+
+    def occupy_the_hub_path(_session, _token, owner, change):
+        write.commit(owner, change)
+        assert not projector.drain(stored, owner)
+        assert not derivation.drain(stored, owner).failed
+        return {"status": "written"}
+
+    # A page that the owner gave the hub's old name in the root layout would take the restored hub's path.
+    taken = write.StoreChange(write.Origin.GOVERNED, "Name a page like the hub", puts=(write.PagePut("Notes/index.md", b"# Mine\n"),))
+    assert admission.store_mode_route(stored, "relayout", lambda *args: occupy_the_hub_path(*args, taken))["status"] == "written"
+    blocked = plan(stored, layout.Layout.NESTED)
+    assert [(item.current_path, item.also) for item in blocked.unmappable] == [("Notes/index.md", (hub,))]
+    with pytest.raises(OpError, match="Resolve the placement of Notes/index.md"):
+        preflight.require_plan(blocked)
+    freed = write.StoreChange(write.Origin.GOVERNED, "Free the hub's name", deletes=(write.PageDelete("Notes/index.md"),))
+    assert admission.store_mode_route(stored, "relayout", lambda *args: occupy_the_hub_path(*args, freed))["status"] == "written"
     with read.snapshot(stored) as snapshot, closing(sqlite3.connect(reverse_backup)) as saved:
         snapshot.connection.backup(saved)
     assert cli.main([*flags, "--revert", "--backup", str(reverse_backup), "--why", "Use the nested paths again"]) == 0

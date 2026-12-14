@@ -380,6 +380,54 @@ def test_no_navigation_page_keeps_a_notes_folder_when_the_hub_is_the_only_one(va
     assert "keep a Notes folder" not in report["outcome"]
 
 
+def test_a_link_to_the_retired_hub_that_the_plan_cannot_turn_into_text_is_reported(vault, capsys):
+    """A frontmatter link or a link from outside the managed folder to the removed hub would dangle, so the plan says so."""
+    notes = vault / KB / "Notes"
+    (notes / "index.md").write_text("# Notes — Index\n")
+    (notes / "Reader.md").write_text('---\ntype: insight\ntitle: Reader\nrelated: "[[Notes/index]]"\n---\nBody.\n')
+    (vault / "Reference" / "Pointer.md").write_text("Start at [[Knowledge Base/Notes/index]].\n")
+    report = full_report(capsys, vault)
+
+    failures = report["diagnostics"]["pointer_failures"]
+    assert [(failure["page"], failure["value"]) for failure in failures] == [(f"{KB}/Notes/Reader.md", "Notes/index")]
+    assert "remove this link first" in failures[0]["reason"]
+    (outside,) = [link for link in items(report["outside_content"]["links_into_managed_folder"]) if link["page"] == "Reference/Pointer.md"]
+    assert (outside["new_target"], outside["breaks"]) == (None, True)
+
+
+def test_a_span_edited_after_the_move_keeps_its_edit_when_the_revert_relinks_the_others():
+    """The revert finds each unlinked hub span by its place in an untouched page and by its surroundings in an edited one."""
+    from dataclasses import asdict
+
+    from evermatter.relayout import repoint, reverse_links
+    from evermatter.relayout.links import LinkEdit
+
+    page = "Harbour log.md"
+    link = "[[Notes/index|the hub]]"
+    original = f"Start here.\n\nFirst read {link} before the trip.\n\nThen after the chart, see {link} again.\n".encode()
+    text = original.decode()
+    edits = [
+        LinkEdit(page, "body", link, "the hub", start, unlinks=True)
+        for start in (text.index(link), text.rindex(link))
+    ]
+    moved, inverse = repoint.prepare(page, original, links=edits, pointers=[])
+    image = reverse_links.capture_links(moved, edits, inverse)
+    recorded = reverse_links.RecordedLinks.read(page, image, [asdict(edit) for edit in inverse])
+
+    def relinked(body: str) -> str:
+        found, lost = recorded.relinks(body.encode(), body)
+        assert lost == ()
+        return repoint._splice(page, body, found)[0]
+
+    assert relinked(moved.decode()) == text
+    assert relinked("A line added later.\n" + moved.decode()) == "A line added later.\n" + text
+    both_edited = moved.decode().replace("First read the hub", "First read my own words")
+    assert relinked(both_edited) == both_edited.replace("see the hub again", f"see {link} again")
+    # Two copies of the same surroundings cannot say which span was the unlinked one, so the revert names the page.
+    doubled = moved.decode() * 2
+    assert recorded.relinks(doubled.encode(), doubled)[1] != ()
+
+
 def test_the_obsidian_config_location_is_reported_for_each_place_it_can_be(tmp_path, capsys):
     """Where the editor's config sits decides whether its settings survive the move."""
 

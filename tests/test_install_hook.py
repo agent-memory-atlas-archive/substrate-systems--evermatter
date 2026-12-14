@@ -2835,25 +2835,81 @@ def test_capture_reminder_names_the_lifecycle_classes() -> None:
     assert "outcome->records" in reminder
 
 
+_OWNER_WINDOWS = r'python -s -E "$env:USERPROFILE\.codex\hooks\evermatter_retrieve_nudge.py" --client codex --activation-mode mcp'
+
+
 @pytest.mark.skipif(os.name == "nt", reason="a Windows host writes its own native Windows command")
-def test_a_codex_reinstall_on_another_host_keeps_the_owners_windows_command(tmp_path: Path) -> None:
-    """A synced hooks file carries a Windows command set on Windows; a reinstall elsewhere must not replace it."""
+@pytest.mark.parametrize(
+    ("windows", "kept"),
+    [
+        pytest.param(_OWNER_WINDOWS, True, id="owner-command-kept"),
+        # An older release wrote this on Linux: a POSIX path that cannot run on Windows, and no isolation.
+        pytest.param("python /home/someone/.codex/hooks/evermatter_retrieve_nudge.py --client codex --activation-mode mcp", False, id="unrunnable-dropped"),
+        pytest.param(_OWNER_WINDOWS.replace("mcp", "working-set"), False, id="other-mode-dropped"),
+    ],
+)
+def test_a_codex_reinstall_on_another_host_keeps_only_a_windows_command_that_does_the_same_job(
+    tmp_path: Path, windows: str, kept: bool
+) -> None:
+    """A synced hooks file carries a Windows command; a reinstall elsewhere keeps it only when it runs the same hook."""
     hd, sp = tmp_path / "hooks", tmp_path / "hooks.json"
     hook_module.install_hook(hook_dir=hd, settings_path=sp, client="codex", activation_mode="mcp")
     data = json.loads(sp.read_text(encoding="utf-8"))
-    owned = r'python -s -E "$env:USERPROFILE\.codex\hooks\evermatter_retrieve_nudge.py" --client codex'
     for entry in _hook_entries(data, "UserPromptSubmit"):
         if "evermatter_retrieve_nudge.py" in entry["command"]:
-            entry["commandWindows"] = owned
+            # An entry an older release wrote: the reinstall must rewrite its command.
+            entry["command"] = entry["command"].replace(" -s -E", "")
+            entry["commandWindows"] = windows
     sp.write_text(json.dumps(data), encoding="utf-8")
 
     hook_module.install_hook(hook_dir=hd, settings_path=sp, client="codex", activation_mode="mcp")
 
     entries = [h for h in _hook_entries(json.loads(sp.read_text(encoding="utf-8")), "UserPromptSubmit")
                if "evermatter_retrieve_nudge.py" in h["command"]]
-    assert [h.get("commandWindows") for h in entries] == [owned]
+    assert [" -s -E " in h["command"] for h in entries] == [True]
+    assert [h.get("commandWindows") for h in entries] == [windows if kept else None]
     report = hook_module.check_hooks(clients=("codex",), hook_dir=hd, settings_path=sp, activation_mode="mcp")
     assert all(row["status"] != "fail" for row in report["clients"][0]["checks"] if row["id"].startswith("config."))
+
+
+@pytest.mark.parametrize("mode", ["working-set", None])
+def test_leaving_mcp_removes_refresh_entries_an_older_release_wrote(tmp_path: Path, mode: str | None) -> None:
+    """Refresh hooks left behind after a switch away from MCP would keep running on every tool call."""
+    hd, sp = tmp_path / "hooks", tmp_path / "hooks.json"
+    hook_module.install_hook(hook_dir=hd, settings_path=sp, client="codex", activation_mode="mcp", refresh_bindings=("evermatter",))
+    data = json.loads(sp.read_text(encoding="utf-8"))
+    for groups in data["hooks"].values():
+        for group in groups:
+            for entry in group["hooks"]:
+                if "--refresh-event" in entry["command"]:
+                    # The older shape: no isolation flags, and a Windows command written on this host.
+                    entry["command"] = entry["command"].replace(" -s -E", "")
+                    entry["commandWindows"] = entry["command"].replace("python3", "python")
+    sp.write_text(json.dumps(data), encoding="utf-8")
+
+    hook_module.install_hook(hook_dir=hd, settings_path=sp, client="codex", activation_mode=mode)
+
+    left = [entry for groups in json.loads(sp.read_text(encoding="utf-8"))["hooks"].values()
+            for group in groups for entry in group["hooks"] if "--refresh-event" in entry["command"]]
+    assert left == []
+
+
+def test_a_codex_reinstall_restores_the_home_of_a_profile_the_hook_cannot_find_by_itself(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without `--hook-home`, a hook in a non-default profile would read another profile's state."""
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "default"))
+    monkeypatch.delenv("EVERMATTER_HOOK_HOME", raising=False)
+    hd, sp = tmp_path / "other" / "hooks", tmp_path / "other" / "hooks.json"
+    hook_module.install_hook(hook_dir=hd, settings_path=sp, client="codex", activation_mode="mcp")
+    flag = f" --hook-home {shlex.quote(str(sp.parent.absolute()))}"
+    sp.write_text(sp.read_text(encoding="utf-8").replace(flag, ""), encoding="utf-8")
+
+    result = hook_module.install_hook(hook_dir=hd, settings_path=sp, client="codex", activation_mode="mcp")
+
+    assert result["config_changed"] is True
+    commands = [entry["command"] for entry in _hook_entries(json.loads(sp.read_text(encoding="utf-8")), "UserPromptSubmit")]
+    assert commands and all(flag in command for command in commands)
 
 
 def test_a_codex_reinstall_leaves_an_owners_entry_that_omits_the_default_home(

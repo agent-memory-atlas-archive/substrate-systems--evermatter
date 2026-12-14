@@ -185,10 +185,12 @@ def _default_home(client: str) -> Path:
 # Codex runs its hooks with `-s -E`: the bundled scripts need only the standard library, and a user's site
 # packages or PYTHONPATH must not shadow it inside a hook.
 _CODEX_PYTHON_FLAGS = "-s -E"
+# `-E` also drops PYTHONUTF8, so a Windows hook would read a non-ASCII prompt in the locale's code page.
+_CODEX_WINDOWS_PYTHON_FLAGS = f"{_CODEX_PYTHON_FLAGS} -X utf8"
 
 
 def _windows_python_command(script: Path) -> str:
-    return f'python {_CODEX_PYTHON_FLAGS} "{script}"'
+    return f'python {_CODEX_WINDOWS_PYTHON_FLAGS} "{script}"'
 
 
 def _quote_unix(value: str) -> str:
@@ -210,8 +212,11 @@ def _activation_mode(value: str | None) -> str | None:
 
 
 def _is_implicit_home(client: str, hook_home: Path | None) -> bool:
-    """True when the hook would resolve *hook_home* by itself, with no `--hook-home` argument."""
-    if hook_home is None:
+    """True when the hook would resolve *hook_home* by itself, with no `--hook-home` argument.
+
+    A shared home set in the installing shell may be absent where the client runs its hooks, so it never counts.
+    """
+    if hook_home is None or os.environ.get("EVERMATTER_HOOK_HOME") or os.environ.get("EXOMEM_HOOK_HOME"):
         return False
     return Path(hook_home).expanduser().absolute() == _default_home(client).absolute()
 
@@ -282,14 +287,9 @@ def _command_windows_for(
     if os.name != "nt":
         return None
     if activation_mode is not None:
-        try:
-            script_arg = _quote_windows(str((Path(hook_dir).expanduser() / script).absolute()))
-            home_arg = _quote_windows(str(hook_home))
-        except ValueError:
-            if os.name == "nt":
-                raise
-            return None
-        command = f"python {_CODEX_PYTHON_FLAGS} {script_arg} --client {client} --hook-home {home_arg}"
+        script_arg = _quote_windows(str((Path(hook_dir).expanduser() / script).absolute()))
+        home_arg = _quote_windows(str(hook_home))
+        command = f"python {_CODEX_WINDOWS_PYTHON_FLAGS} {script_arg} --client {client} --hook-home {home_arg}"
         if script != _CONTINUATION_SCRIPT:
             command += f" --activation-mode {activation_mode}"
         return command
@@ -631,7 +631,7 @@ def _continuation_items(
             "command": command,
             "commandWindows": command_windows,
             "timeout": 5,
-            "implicit_home": _is_implicit_home(client, hook_home),
+            "implicit_home": activation_mode is not None and _is_implicit_home(client, hook_home),
         }
         for event, matcher in _CONTINUATION_EVENTS[client]
     ]
@@ -661,7 +661,7 @@ def _nudge_item(
             hook_home=hook_home, activation_mode=activation_mode,
         ),
         "timeout": timeout,
-        "implicit_home": _is_implicit_home(client, hook_home),
+        "implicit_home": activation_mode is not None and _is_implicit_home(client, hook_home),
     }
 
 
@@ -758,6 +758,40 @@ def _configured_item(data: dict | None, item: dict) -> bool:
     return _holds_one_exact_entry(groups, item)
 
 
+def _hook_argv(command: object) -> tuple[list[str], list[str]] | None:
+    """Split a hook command into its launch (interpreter, flags, script) and the hook's own arguments."""
+    if not isinstance(command, str):
+        return None
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        return None
+    for index, token in enumerate(argv):
+        if token.endswith((".py", ".sh")):
+            return argv[: index + 1], argv[index + 1 :]
+    return None
+
+
+def _without_home(arguments: list[str]) -> list[str]:
+    if "--hook-home" not in arguments:
+        return arguments
+    at = arguments.index("--hook-home")
+    return arguments[:at] + arguments[at + 2 :]
+
+
+def _windows_command_fits(command_windows: object, item: dict) -> bool:
+    """True when an owner's Windows command runs isolated and passes the hook what the item's command passes.
+
+    Off Windows the installer cannot write a Windows command, so it keeps the owner's only when it does the same
+    job; a stale one (another mode, no isolation flags) is dropped and the Windows host writes a fresh one.
+    """
+    windows, expected = _hook_argv(command_windows), _hook_argv(item.get("command"))
+    if windows is None or expected is None:
+        return False
+    launch, arguments = windows
+    return {"-s", "-E"} <= set(launch[1:-1]) and _without_home(arguments) == _without_home(expected[1])
+
+
 def _same_command(command: object, item: dict) -> bool:
     """True when *command* runs what the item's command runs.
 
@@ -795,7 +829,11 @@ def _holds_one_exact_entry(groups: list, item: dict) -> bool:
             owned += 1
             # With no Windows command of its own (any client but Codex on Windows), the installer has no opinion on
             # the entry's: an owner's Windows command written on that host stands.
-            command_windows_exact = item.get("commandWindows") is None or entry.get("commandWindows") == item["commandWindows"]
+            command_windows_exact = (
+                entry.get("commandWindows") == item["commandWindows"]
+                if item.get("commandWindows") is not None
+                else "commandWindows" not in entry or _windows_command_fits(entry["commandWindows"], item)
+            )
             if (
                 matcher_exact
                 and entry.get("type") == "command"
@@ -1698,7 +1736,7 @@ def _merged_config(source: dict, installed: list[dict], timeout: int) -> dict:
             for hook in original:
                 if not (isinstance(hook, dict) and _is_matching_entry(hook, item)):
                     remaining.append(hook)
-                elif "commandWindows" not in entry and isinstance(hook.get("commandWindows"), str):
+                elif "commandWindows" not in entry and _windows_command_fits(hook.get("commandWindows"), item):
                     # This host cannot write a Windows command; keep the one the owner set on a Windows host.
                     entry["commandWindows"] = hook["commandWindows"]
             removed = len(remaining) != len(original)
@@ -2145,7 +2183,7 @@ def install_hook(
         _mark_restart_pending(home / "hooks" if activation_mode else hook_dir)
 
     result = {
-        "installed": installed,
+        "installed": [{key: value for key, value in item.items() if key != "implicit_home"} for item in installed],
         "wired": False,
         "settings": None,
         "client": client,
@@ -2651,6 +2689,12 @@ def _is_evermatter_entry(hook: dict) -> bool:
     return bool(_command_basenames(command).intersection(continuation))
 
 
+def _launch_without_flags(argv: list[str]) -> list[str]:
+    # Releases differ in the interpreter flags they write; the interpreter, script and arguments define ownership.
+    at = next((index for index, token in enumerate(argv) if token.endswith((".py", ".sh"))), len(argv))
+    return argv[:1] + argv[at:]
+
+
 def _is_refresh_entry(hook: dict, expected: list[dict]) -> bool:
     if hook.get("type") != "command":
         return False
@@ -2668,10 +2712,12 @@ def _is_refresh_entry(hook: dict, expected: list[dict]) -> bool:
             return False
         if not commands[field]:
             return False
+    # A field the expected item does not render (a Windows command, off Windows) cannot decide ownership.
     return "command" in commands and any(
         all(
-            isinstance(item.get(field), str) and argv == shlex.split(item[field])
+            _launch_without_flags(argv) == _launch_without_flags(shlex.split(item[field]))
             for field, argv in commands.items()
+            if isinstance(item.get(field), str)
         )
         for item in expected
     )

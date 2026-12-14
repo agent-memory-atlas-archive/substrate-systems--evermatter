@@ -6891,7 +6891,8 @@ def op_move_file(
             fields=fields,
         )
     except move_file_module.MoveFileError as e:
-        raise ValueError(f"{e.code}: {e.reason}") from e
+        # The outcome leads; a support code follows, marked as diagnostics.
+        raise ValueError(f"{e.code}: {e.reason}" + (f" (diagnostics: {e.diagnostics})" if e.diagnostics else "")) from e
     return result.as_dict()
 
 
@@ -14017,7 +14018,19 @@ def op_connect_memory(
             if not value
         ]
         if missing:
-            raise ValueError("INVALID_LINK: create-entity requires " + ", ".join(missing))
+            named = ", ".join(missing)
+            message = f"create-entity requires {named}."
+            if not entity_type:
+                # The registry that this creation would select, so the list names the types it accepts.
+                instance = link_module.entity_instance(
+                    vault_root, project=project, tags=tags, registry_scope=registry_scope
+                )
+                active = entity_types_module.load_entity_types(vault_root, registry_scope=instance).active_ids
+                message += " The active entity types are " + ", ".join(active) + "."
+            from .cli_ops import OpError
+
+            # The code's default remediation points at a command line; this one says what to add.
+            raise OpError("MISSING_ARGUMENT", message, remediation=f"Add {named} and call again.")
         return op_link(
             vault_root,
             entity_type=entity_type or "",
@@ -17868,7 +17881,7 @@ def _observation_argument_refusal(vault_root: Path, arguments: Mapping[str, Any]
 
 
 def _note_type_value_refusal(
-    vault_root: Path, arguments: Mapping[str, Any], budget: Any
+    vault_root: Path, arguments: Mapping[str, Any], budget: Any, *, basis: note_types.Basis | None = None
 ) -> Exception | None:
     """The refusal a save's note type gets from the vault's registry, or None.
 
@@ -17878,7 +17891,7 @@ def _note_type_value_refusal(
     """
     if (note_type := arguments.get("note_type")) is None:
         return None
-    basis = note_types.Basis(vault_root)
+    basis = basis or note_types.Basis(vault_root)
     resolution = basis.resolve(note_type)
     try:
         definition = resolution.require()
@@ -17889,6 +17902,70 @@ def _note_type_value_refusal(
         return None
     # The commit's own error for this refusal (`note._validate`), so the busy reply names the same field.
     return ValueError(_leaf_error_message(note_module.NoteError("INVALID_NOTE", ["note_type"], refusal)))
+
+
+def _new_note_refusal(
+    operation: Callable[..., Any],
+    profile_refusal: Callable[[Path, str, Mapping[str, Any], note_types.Basis], None],
+    *,
+    profile_first: bool,
+) -> Callable[[Path, Mapping[str, Any], Any], Exception | None]:
+    """The check before queueing for a save that writes a new note: the note type itself, the fields that the
+    type requires (`note.type_field_refusal`), and the save's profile refusal, in the order its commit runs them."""
+
+    def refusal_of(vault_root: Path, arguments: Mapping[str, Any], budget: Any) -> Exception | None:
+        basis = note_types.Basis(vault_root)
+        if (refusal := _note_type_value_refusal(vault_root, arguments, budget, basis=basis)) is not None:
+            return refusal
+        leaf = _arguments_with_defaults(operation, arguments)
+        note_type = leaf["note_type"]
+        try:
+            definition = basis.resolve(note_type).require()
+        except note_types.NoteTypeUnavailable:
+            return None
+
+        def fields() -> Any:
+            return note_module.type_field_refusal(
+                note_type, definition, project=leaf["project"], domain=leaf["domain"], medium=leaf["medium"],
+                started=leaf["started"], duration=leaf["duration"], severity=leaf["severity"],
+                pattern_type=leaf["pattern_type"],
+            )
+
+        def profile() -> Any:
+            try:
+                profile_refusal(vault_root, note_type, leaf, basis)
+            except semantic_writes_module.SemanticWriteError as error:
+                return note_module.semantic_note_error(error)
+            return None
+
+        checks = (profile, fields) if profile_first else (fields, profile)
+        refusal = next((found for check in checks if (found := check()) is not None), None)
+        return None if refusal is None else ValueError(_leaf_error_message(refusal))
+
+    return refusal_of
+
+
+def _unreviewed_profile_refusal(
+    vault_root: Path, note_type: str, leaf: Mapping[str, Any], basis: note_types.Basis
+) -> None:
+    """A new profile note's commit refuses it without the hash of its preview (`note.note`)."""
+    if not leaf["validate_only"]:
+        semantic_writes_module.require_profile_preview(
+            vault_root, note_type, previewed=leaf["draft_hash"] is not None, basis=basis
+        )
+
+
+def _profile_successor_refusal(
+    vault_root: Path, note_type: str, leaf: Mapping[str, Any], basis: note_types.Basis
+) -> None:
+    """A replacement's commit refuses a profile successor, before its fields (`replace.replace`). The predecessor's
+    type needs the page, so only the successor's counts here."""
+    semantic_writes_module.refuse_profile_supersession(vault_root, note_type, basis=basis)
+
+
+#: A `remember` commit validates the fields first; a replacement refuses a profile first.
+_note_value_refusal = _new_note_refusal(op_remember, _unreviewed_profile_refusal, profile_first=False)
+_replacement_value_refusal = _new_note_refusal(op_replace_memory, _profile_successor_refusal, profile_first=True)
 
 
 def _preview_remember(vault_root: Path, arguments: Mapping[str, Any]) -> None:
@@ -18220,8 +18297,8 @@ _DECLARED_VALUE_REFUSALS = MappingProxyType({
     operation_entries.RECORDS.command: record_memory_module.value_refusal,
     operation_entries.PLANS.command: plan_memory_module.value_refusal,
     # The registry's own command names whose `note_type` argument the declared check resolves.
-    "remember": _note_type_value_refusal,  # nosemgrep: ep-word-dict -- a registered command name.
-    "replace_memory": _note_type_value_refusal,  # nosemgrep: ep-word-dict -- a registered command name.
+    "remember": _note_value_refusal,  # nosemgrep: ep-word-dict -- a registered command name.
+    "replace_memory": _replacement_value_refusal,  # nosemgrep: ep-word-dict -- a registered command name.
 })
 
 

@@ -534,9 +534,13 @@ def view_answers(root, samples, written=None):
                     await asyncio.sleep(1)
                     reply, meta = await call(door, arguments)
                 replies[(operation, index)] = (comparable(reply), meta.get("io.exomem/read_view"))
-        # A resend sample's write starts a graph rebuild on its own thread. Joined only after the server stops, that
-        # rebuild is cancelled, and the next `build_indexes` re-raises the stop, so it is joined while the server runs.
-        await asyncio.to_thread(graph_sync.await_active_rebuild, root)
+        # A resend sample's write can start a graph rebuild on its own thread, which the server's shutdown would
+        # cancel mid-pass, so it ends while the server runs. A rebuild that published behind ends pending
+        # (`GraphRepairQueued`): its repair belongs to a background owner, and the next run rebuilds the graph anyway.
+        try:
+            await asyncio.to_thread(graph_sync.await_active_rebuild, root)
+        except graph_sync.GraphRebuildInProgress:
+            pass
         return replies
 
     clear_reader_caches(root)
@@ -584,7 +588,8 @@ def test_each_operation_under_the_view_answers_as_if_the_outside_pages_were_abse
     else:
         for path in gone:
             (vault / path).unlink()
-        build_indexes(vault)
+        # The first run's rebuild has ended, but a pending outcome stays on its coordinator, and a join re-raises it.
+        build_indexes(vault, join_active=False)
     twin = view_answers(vault, samples)
     differ = {key: (answer, twin[key]) for key, answer in full.items() if answer != twin[key]}
     assert not differ, json.dumps({f"{key}": value for key, value in differ.items()})[:6000]

@@ -11920,6 +11920,13 @@ def invoke_command(
     if selector_error is not None and command.name == "process_media":
         validate_process_media_operation(kwargs.get("operation", "process"))
 
+    if command.name == "read_agenda":
+        from . import agenda_census
+
+        # Before the disclosure boundary: its receipt would read the unreadable access boundary again and answer
+        # with that failure in place of the census's own refusal.
+        agenda_census.require_readable_boundary(Path(injected[0]))
+
     dispatch_command = command
     if job_start:
         # A job start returns a handle and a later poll reads the live state: replaying a

@@ -414,6 +414,27 @@ def test_rediarize_goes_on_past_a_recording_with_no_speech(vault, monkeypatch: p
     assert silent.read_text("utf-8") == before
 
 
+def test_retime_goes_on_past_a_recording_with_no_speech(vault, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The real extraction reads each recording; only the speech model is a stand-in.
+    monkeypatch.setenv("EVERMATTER_SEMANTIC_SEGMENTS", "1")
+    _, silent = _drop_audio_with_plain_transcript(vault, rel="Knowledge Base/Evidence/r/a-silent.wav")
+    _, spoken = _drop_audio_with_plain_transcript(vault, rel="Knowledge Base/Evidence/r/b-spoken.wav")
+    heard = SimpleNamespace(text="hello there", start=0.0, end=1.5)
+
+    class _Transcriber:
+        def transcribe(self, path, **_options):
+            return iter([] if "silent" in path.name else [heard]), "faster-whisper:large-v3"
+
+    monkeypatch.setattr(extract, "get_transcriber", lambda: _Transcriber())
+    before = silent.read_text("utf-8")
+
+    stats = backfill.backfill_media(vault, do_clip=False, retime=True, log_fn=_quiet)
+
+    assert stats.retimed == 1
+    assert "+timed" in spoken.read_text("utf-8")
+    assert silent.read_text("utf-8") == before
+
+
 def test_rediarize_does_not_rerun_clip(vault, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("EVERMATTER_DIARIZE", "1")
     rel = "Knowledge Base/Evidence/v/talk.mp4"

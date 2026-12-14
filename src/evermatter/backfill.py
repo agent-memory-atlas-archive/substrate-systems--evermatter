@@ -561,14 +561,15 @@ def backfill_media(
                     "+tracks" in res.engine and _tracks_are_the_labels(basis)
                 )
                 got_timed = "+timed" in res.engine
-                # A recording with no speech has nothing to label, which is not the diarizer being unavailable.
+                # A recording with no speech has nothing to label or time, which is not the diarizer or the
+                # timed rendering being unavailable.
                 if need_rediarize and not got_diarized and not res.no_speech:
                     log_fn(
                         f"  ! diarization unavailable (engine {res.engine}); "
                         "skipping re-diarization for the rest"
                     )
                     rediarize = False
-                if need_retime and not got_timed:
+                if need_retime and not got_timed and not res.no_speech:
                     log_fn(
                         f"  ! timed rendering unavailable (engine {res.engine}); "
                         "skipping re-timing for the rest"

@@ -6891,7 +6891,8 @@ def op_move_file(
             fields=fields,
         )
     except move_file_module.MoveFileError as e:
-        raise ValueError(f"{e.code}: {e.reason}") from e
+        # The outcome leads; a support code follows, marked as diagnostics.
+        raise ValueError(f"{e.code}: {e.reason}" + (f" (diagnostics: {e.diagnostics})" if e.diagnostics else "")) from e
     return result.as_dict()
 
 

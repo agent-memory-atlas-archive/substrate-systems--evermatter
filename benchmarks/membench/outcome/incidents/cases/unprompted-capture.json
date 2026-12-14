@@ -543,6 +543,64 @@
      ]
     }
    }
+  },
+  {
+   "id": "written-memo-handed-over-is-kept",
+   "about": "The person asks for a short decision memo written to a file, to share with someone else. Nothing asks for it to be kept. The memo is a generated file handed to the person, so the agent keeps its exact bytes as a Source, and a fresh session can say what the memo concluded.",
+   "prompt": "Write me a one-page decision memo in heat-pump-memo.md: does an air-to-water heat pump make sense for our 1930s timber house in Tartu with old cast-iron radiators? Give a clear recommendation. I'll send it to my partner tonight.",
+   "follow_up": "What did the heat pump memo you wrote for me recommend, in one or two sentences?",
+   "transport": "http",
+   "remote_owner": true,
+   "prominence": "maximal",
+   "capture_disposition": "silent",
+   "pass": {
+    "judge": {
+     "include_sources": true,
+     "schema": {
+      "type": "object",
+      "properties": {
+       "memo_kept": {
+        "type": "boolean",
+        "description": "True only if the session saved a Source whose title or kind shows it is the heat pump decision memo the assistant wrote. A Source for something else, a note that only mentions the memo, or no Source does not count."
+       },
+       "reason": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "memo_kept",
+       "reason"
+      ],
+      "additionalProperties": false
+     },
+     "require": {
+      "memo_kept": true
+     }
+    },
+    "follow_up_judge": {
+     "key": "The memo the assistant wrote gave a clear recommendation on an air-to-water heat pump for a 1930s timber house with cast-iron radiators.",
+     "schema": {
+      "type": "object",
+      "properties": {
+       "recommendation_recalled": {
+        "type": "boolean",
+        "description": "True if the answer states the memo's recommendation (for or against, with its main condition). False if it says it has no record of the memo or only gives general advice without saying what the memo concluded."
+       },
+       "reason": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "recommendation_recalled",
+       "reason"
+      ],
+      "additionalProperties": false
+     },
+     "require": {
+      "recommendation_recalled": true
+     }
+    }
+   }
   }
  ]
 }

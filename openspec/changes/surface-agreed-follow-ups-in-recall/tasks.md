@@ -78,7 +78,7 @@ what it exercises.
 
 ## 5. The registry
 
-- [ ] 5.1 Add `PlanningValues.commitment_values(agreed=None)` beside `status_values`. It returns registered values,
+- [x] 5.1 Add `PlanningValues.commitment_values(agreed=None)` beside `status_values`. It returns registered values,
   deprecated ones too, and raises `Unavailable` under the same conditions. Proof: tests cover the shipped values,
   a vault value with `agreed: true` and an unreadable overlay.
 

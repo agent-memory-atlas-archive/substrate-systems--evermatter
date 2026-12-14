@@ -4069,9 +4069,9 @@ def _identity_guarded_delta_source(root: Path, rel_path: str) -> str | None:
             and access.access_tier(root, rel_path) == access.TIER_READ_WRITE
         )
         code = (
-            "ACTIVATION_MANIFEST_PAGE_UNREADABLE"
+            activation_manifest.MANIFEST_PAGE_UNREADABLE
             if governed_writable
-            else "IDENTITY_CENSUS_PAGE_UNREADABLE"
+            else activation_manifest.CENSUS_PAGE_UNREADABLE
         )
         raise activation_manifest.ActivationManifestError(
             code,
@@ -6342,7 +6342,7 @@ def _read_loose_page(root: Path, rel_path: str, disk_path: Path) -> str | None:
             and access.access_tier(root, rel_path) == access.TIER_READ_WRITE
         ):
             raise activation_manifest.ActivationManifestError(
-                "ACTIVATION_MANIFEST_PAGE_UNREADABLE",
+                activation_manifest.MANIFEST_PAGE_UNREADABLE,
                 f"could not read governed semantic page {disk_path}: {error}",
             ) from error
         return None
@@ -6354,8 +6354,9 @@ def _read_corpus_source(root: Path, path: Path) -> str:
     return vault.read_guarded_text(root, path)[0]
 
 
-#: The codes of a refusal that names a Markdown page the census cannot read as UTF-8 text.
-UNREADABLE_PAGE_CODES = frozenset({"ACTIVATION_MANIFEST_PAGE_UNREADABLE", "IDENTITY_CENSUS_PAGE_UNREADABLE"})
+UNREADABLE_PAGE_CODES = frozenset(
+    {activation_manifest.MANIFEST_PAGE_UNREADABLE, activation_manifest.CENSUS_PAGE_UNREADABLE}
+)
 
 
 def _unreadable_identity_page(
@@ -6363,10 +6364,10 @@ def _unreadable_identity_page(
 ) -> activation_manifest.ActivationManifestError:
     """The refusal for a page that the identity census admits and cannot read."""
     code = (
-        "ACTIVATION_MANIFEST_PAGE_UNREADABLE"
+        activation_manifest.MANIFEST_PAGE_UNREADABLE
         if activation.is_managed_governed_path(root, path)
         and access.access_tier(root, rel) == access.TIER_READ_WRITE
-        else "IDENTITY_CENSUS_PAGE_UNREADABLE"
+        else activation_manifest.CENSUS_PAGE_UNREADABLE
     )
     return activation_manifest.ActivationManifestError(
         code,

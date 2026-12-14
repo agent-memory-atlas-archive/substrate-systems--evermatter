@@ -3283,7 +3283,9 @@ def accept_summary_markdown(report: dict[str, Any], totals: dict[str, Any]) -> s
         f"- Store-mode recovery: back after {totals['store_window_seconds']} s; the drain's lag "
         f"{totals['store_vector_lag_seconds']} s; reconcile needed: "
         f"{totals['store_window_needed_reconcile']}",
-        f"- File-mode recovery: back after {totals['file_window_seconds']} s",
+        f"- File-mode recovery: back after {totals['file_window_seconds']} s; reconcile needed: "
+        f"{totals['file_window_needed_reconcile']}; back after the reconcile: "
+        f"{(report.get('recovery_file') or {}).get('after_reconcile')}",
     ]
     for name in ("store_vectors", "store_vectors_again"):
         caught = report.get(name)

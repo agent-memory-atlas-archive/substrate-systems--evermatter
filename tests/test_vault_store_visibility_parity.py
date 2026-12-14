@@ -97,9 +97,11 @@ LINEAGE_REFUSALS: dict[str, str] = {
         "review_memory:relation-queue", "schema_memory:census", "schema_memory:diff", "schema_memory:infer", "schema_memory:preview-binding", "suggest_relations",
     ), "audience_restricted"),
     **dict.fromkeys((
-        "edit_memory", "manage_memory_file:append", "manage_memory_file:classify", "manage_memory_file:create",
+        "create_guarded_note", "edit_memory", "manage_memory_file:append", "manage_memory_file:classify",
+        "manage_memory_file:create",
         "manage_memory_file:move", "manage_memory_file:propose-reclassification", "observe_memory:assess",
         "observe_memory:supersede", "observe_memory:validate", "remember", "replace_memory",
+        "supersede_guarded_note",
     ), "WRITE_REFUSED"),
     **dict.fromkeys((
         "episode_memory:candidates", "episode_memory:coverage", "episode_memory:inspect", "episode_memory:material",

@@ -32,13 +32,13 @@ what it exercises.
 
 ## 2. Schema 25 and the upgrade
 
-- [ ] 2.1 Add `FOLLOW_UP_INDEX_SCHEMA_VERSION = 25`, point `SCHEMA_VERSION` at it, add the four columns, and add a
+- [x] 2.1 Add `FOLLOW_UP_INDEX_SCHEMA_VERSION = 25`, point `SCHEMA_VERSION` at it, add the four columns, and add a
   revision file that mirrors `versions/date_index.py`. Add no index. Proof: a fresh store and an upgraded store
   report the same columns and indexes.
-- [ ] 2.2 Reset every plan's `item_date_state` to warming with the cause `upgrade` in the same revision. Leave
+- [x] 2.2 Reset every plan's `item_date_state` to warming with the cause `upgrade` in the same revision. Leave
   Records state alone. Proof: an upgrade test, patterned on `test_date_index.py`, finds two plans warming, one
   Records collection ready, no row lost and a clean integrity check.
-- [ ] 2.3 Add the schema 25 paragraph to `docs/deployment.md`, in the form of the schema 24 paragraph. It says
+- [x] 2.3 Add the schema 25 paragraph to `docs/deployment.md`, in the form of the schema 24 paragraph. It says
   what the schema adds, that it rewrites no row, and that rollback needs a restore. It also says that during the
   backfill every plan reads as warming, so the agenda shows none of its parts, today, waiting and overdue
   included, until the backfill finishes. It names the mechanism: `backfill_derived` in `writer.py` builds each
@@ -46,14 +46,14 @@ what it exercises.
 
 ## 3. Index entries
 
-- [ ] 3.1 Carry the owner and deferral field names on a plan's effective declaration. Write the four values in
+- [x] 3.1 Carry the owner and deferral field names on a plan's effective declaration. Write the four values in
   `_entry` and `maintain_many`, with the deferral through `_instant` and a value that is not a non-empty string as
   null. Proof: a write test sets, moves and clears an owner and a deferral and finds the entry follow each change
   in the same transaction.
-- [ ] 3.2 Extend `_unchanged` for the two field names, with the rule the date roles use. Proof: a revise that
+- [x] 3.2 Extend `_unchanged` for the two field names, with the rule the date roles use. Proof: a revise that
   adds an owner field and `follow_up` stays ready, a revise that points `follow_up` at a populated field warms,
   and a revise of `vault_owner` or `vault_owner_default` does not warm.
-- [ ] 3.3 Make the backfill build the four columns from stored rows. Proof: after the upgrade, the backfill fills
+- [x] 3.3 Make the backfill build the four columns from stored rows. Proof: after the upgrade, the backfill fills
   them in batches and the plan turns ready.
 
 ## 4. The manifest keys

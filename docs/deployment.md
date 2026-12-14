@@ -2174,9 +2174,12 @@ A client then points at `http://127.0.0.1:8764/mcp` with
     cannot end the session, it keeps the answer and adds
     `diagnostics.local_session` with the session id; the session still
     expires by itself.
-  - Each call deletes its session from the session store after revoking it,
-    so repeated calls leave no records behind. If the delete fails,
-    `diagnostics.local_session` says so with `LOCAL_SESSION_NOT_REMOVED`.
+  - Each call revokes and deletes its session after the answer, and removes
+    up to three ended sessions that killed runs left. So repeated calls
+    leave no records behind.
+  - The whole call, the session's setup and cleanup included, ends by the
+    deadline. Any unexpected failure prints one JSON error envelope with
+    `AGENDA_READ_FAILED`, never a traceback.
 - `evermatter attach <file> --scope <scope> --category <category>` sends a file's
   bytes to the local `/upload` and prints the handle the service returns. It
   reads `EVERMATTER_LOCAL_TOKEN_FILE` and `EVERMATTER_LOCAL_PORT`, or `--token-file` and

@@ -21,8 +21,19 @@ use. When the helper finds no usable token or port, it SHALL report the cause.
 ### Requirement: The agenda subcommand works under one deadline
 `evermatter agenda` SHALL run under one deadline, counted from the entry module's first statement. The deadline
 SHALL be 18 seconds by default. `--deadline` SHALL lower it and SHALL refuse a higher value as a usage error. The
-CLI SHALL set the socket's timeout to the time that remains before each socket read, so the deadline bounds the
-whole call.
+CLI SHALL set the socket's timeout to the time that remains before each socket read, and SHALL end its own
+session's setup and cleanup by the deadline, so the deadline bounds the whole call.
+
+#### Scenario: The own session's steps share the deadline
+- **WHEN** the command opens its own session
+- **THEN** the setup, the mint and the request end by the deadline less a cleanup reserve of one second, or a
+  quarter of a shorter deadline, and the cleanup ends by the deadline: at most 18 seconds in all, inside a
+  20-second scheduler budget
+
+#### Scenario: A stuck setup answers by the deadline
+- **WHEN** the command opens its own session and reading its settings hangs
+- **THEN** the CLI prints the error envelope with `AGENDA_DEADLINE_PASSED` by the deadline, sends no request and
+  exits 1
 
 #### Scenario: A lower deadline
 - **WHEN** a script runs `evermatter agenda --deadline 5` and the service has not answered after 5 seconds
@@ -39,8 +50,14 @@ whole call.
 ### Requirement: The agenda subcommand exits 1 only when it gets no census
 `evermatter agenda` SHALL exit 0 and print the service's success envelope whenever the service answers with
 success, `complete: false` included. It SHALL exit 1 with one JSON error envelope only when the service is
-unreachable, refuses the caller, the deadline passes, or it cannot mint its own session. It SHALL exit 2 on a
-usage error.
+unreachable, refuses the caller, the deadline passes, it cannot mint its own session, or the request fails in any
+other way, which it SHALL answer with `AGENDA_READ_FAILED`. It SHALL never print a traceback. It SHALL exit 2 on
+a usage error.
+
+#### Scenario: An unexpected error during the request
+- **WHEN** the request raises an error that is neither a connection failure nor a timeout
+- **THEN** the CLI ends its own session first, then prints the error envelope with `AGENDA_READ_FAILED` naming
+  the error's type only, and exits 1
 
 #### Scenario: A partial census
 - **WHEN** the service answers with `complete: false` because a collection is warming
@@ -77,12 +94,22 @@ one request, revoke it afterwards, and never write or print its token.
 
 #### Scenario: The session is revoked when the request fails
 - **WHEN** the request with the command's own session raises an error
-- **THEN** the CLI revokes the session before the error ends the command
+- **THEN** the CLI revokes and deletes the session before it answers
+
+#### Scenario: A later call removes what a killed run left
+- **WHEN** an earlier run was killed after its mint, so its session and family stayed in the store, and both
+  have expired
+- **THEN** the next call removes their records and ledger entry, up to three such sessions per call, and leaves
+  every session it did not mint as it was
 
 #### Scenario: Ended agenda sessions leave no records behind
 - **WHEN** a script runs `evermatter agenda` with no token file set many times
 - **THEN** after each call the session store holds no record of that call's session or its refresh family, and
   every session the command did not mint stays as it was
+
+#### Scenario: The family expires with the session
+- **WHEN** the command mints its own session
+- **THEN** its refresh family carries the same expiry, and the store holds no active record of it without one
 
 #### Scenario: A failed revoke keeps the census
 - **WHEN** the service answers with a census and the session store refuses the revoke

@@ -84,6 +84,7 @@ Decisions:
   - 1 with the service's own envelope when it refuses the caller (`AGENDA_OWNER_ONLY`,
     `AGENDA_BOUNDARY_UNREADABLE`);
   - 1 with `AGENDA_DEADLINE_PASSED` when the deadline passes before the answer is read;
+  - 1 with `AGENDA_READ_FAILED` when the request fails in any other way;
   - 2 for a usage error.
 
 Timing, checked on a loaded host with a large seeded store, over a prototype route on a real loopback listener:
@@ -122,22 +123,34 @@ Decisions:
   module, `session_settings`. `server_auth`, `local_ingress` and `issue-local` read them from there, so each
   stays in one place.
 - The session is an access session with a refresh family of its own (`SessionAuthority.issue_expiring`). Its
-  client label is `agenda-read`. It expires 15 seconds after the call's deadline. No refresh token is handed out.
-- The command sends the session's token with its one request, then revokes the session (`tombstone`, which ends
-  the family too) whatever the request's outcome, under a bound of two seconds. A failed revoke leaves the outcome
-  as it is and adds `diagnostics.local_session` with the session id, its expiry and the command that ends it.
-- Right after the revoke, inside the same bound, the command deletes the session's record and its family's record
-  (`SessionAuthority.delete_expiring`). Otherwise each call would leave two records for good, and
-  `evermatter auth sessions` and `revoke --all`, which read every record, would grow with use. The delete takes
-  the one session id the command minted, so its cost stays constant. It refuses any record that is not an
-  `agenda-read` access session, revoked or expired; it deletes the family only when that family is revoked and
-  belongs to `agenda-read`. A failed delete adds `diagnostics.local_session` with `LOCAL_SESSION_NOT_REMOVED`.
-  - The session store has no cleanup of ended sessions to reuse, and its storage had no delete; the local file
-    backend gains one that also removes the record's lock file, and the remote store already has one.
-  - A sweep of every expired `agenda-read` record was rejected: it reads every key, so its cost grows with the
-    store. A session left by a killed run stays until `evermatter auth revoke` or a later sweep removes it.
+  client label is `agenda-read`. The session and its family expire together, 15 seconds after the call's
+  deadline, so no active record without an expiry exists at any step. No refresh token is handed out.
+  - The family's expiry is a new optional field. Every other family keeps its stored shape and stays without an
+    expiry. An expired family is inactive, so validation, refresh and issuance refuse it.
+- Before it writes either record, `issue_expiring` adds an entry to an expiring-session ledger, a collection of
+  its own keyed by expiry and session id. Whatever a mint cut short or a killed run leaves is therefore findable
+  without listing the sessions collection.
+- The command sends the session's token with its one request. Then, whatever the request's outcome, it cleans up:
+  1. It revokes the session (`tombstone`, which ends the family too).
+  2. It deletes the session's record, its family's record and its ledger entry (`delete_expiring`).
+  3. It removes up to three ended `agenda-read` sessions that earlier runs left (`sweep_expiring`).
+- Without the deletes, each call would leave its records for good, and `evermatter auth sessions` and
+  `revoke --all`, which read every record, would grow with use. Each removal checks every record before it
+  deletes one: the session must be an `agenda-read` access session and the family an `agenda-read` family, each
+  revoked or expired. A record of another client is left alone. The ledger entry goes last, so a removal cut
+  short is finished by a later sweep.
+- The sweep lists only the ledger, which holds the sessions not yet removed, and reads at most three ended
+  entries, oldest first. Its cost stays constant: each call adds one entry and removes its own, plus up to
+  three left by earlier runs, so the ledger shrinks after any run of kills.
+  - The session store had no cleanup of ended sessions to reuse, and its storage had no delete. The local file
+    backend gains one that also removes the record's lock file; the remote store already has one.
+  - A sweep that lists every session was rejected: its cost grows with the store.
+- A cleanup that fails leaves the outcome as it is and adds `diagnostics.local_session`:
+  `LOCAL_SESSION_NOT_REVOKED` with the session id, its expiry and the command that ends it now;
+  `LOCAL_SESSION_NOT_REMOVED` when the session was revoked but its record stays; or
+  `LOCAL_SESSION_SWEEP_FAILED` when only the sweep failed. A later call removes what stays.
 - The token stays in the process. It is never written to disk or printed. A run killed mid-call leaves a session
-  that expires within about half a minute.
+  that expires within about half a minute, and a later call removes it.
 - The command reads the session settings as the service does: each setting from its environment, else from the
   service's `service.env`, as it already finds the port.
 - It imports the session settings and the session store, and no vault, layout, governance, registry or query
@@ -145,7 +158,14 @@ Decisions:
 - A mint that fails answers `LOCAL_SESSION_UNAVAILABLE` with cause `session_settings` or `session_store`, and a
   message that names the setting or the store to fix, or the token file to set instead.
 - A set token file keeps the earlier behaviour: the command sends that token and mints nothing.
-- The mint shares the call's deadline. The revoke runs after the answer, under its own bound.
+- The whole call stays within its deadline. The command keeps the last second of it, or a quarter of a shorter
+  deadline, for the cleanup. Setup, mint and request share what comes before, and the cleanup gets what remains.
+  - The setup reads `service.env`, imports the session modules and builds the authority. It runs on a daemon
+    thread, so a settings file on a hung mount cannot hold the call: at the deadline the command answers
+    `AGENDA_DEADLINE_PASSED`.
+  - A cleanup cut short at the deadline leaves a session that expires by itself, and a later call removes it.
+- Any other error during the request ends as one `AGENDA_READ_FAILED` envelope, after the cleanup. Its message
+  names the error's type only, since an exception's text may carry the request.
 
 Rejected:
 - A scoped standing token: it never expires, and it needs a scope system that the local door does not have.

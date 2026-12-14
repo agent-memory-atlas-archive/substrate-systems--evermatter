@@ -2,14 +2,14 @@
 
 It finds the service's local listener as the hooks do and posts to `/api/read_agenda`. With
 `EVERMATTER_LOCAL_TOKEN_FILE` set it sends that token. Without it, it opens its own local owner session for the one
-request, then revokes and deletes it after the answer (`agenda_session`). Its code imports the standard library, the hook module
-and, for its own session, only the session settings and store; it never binds, opens or lists a vault, so a
-scheduled script can run it whatever `EVERMATTER_VAULT_PATH` says.
+request, then revokes and deletes it after the answer (`agenda_session`). Its code imports the standard library,
+the hook module and, for its own session, only the session settings and store; it never binds, opens or lists a
+vault, so a scheduled script can run it whatever `EVERMATTER_VAULT_PATH` says.
 
 Exit codes:
 - 0 with the service's success envelope, `complete: false` included;
 - 1 with one error envelope when there is no census: `LOCAL_SERVICE_UNREACHABLE`, `LOCAL_SESSION_UNAVAILABLE`,
-  `LOCAL_SERVICE_REFUSED`, the service's own refusal, or `AGENDA_DEADLINE_PASSED`;
+  `LOCAL_SERVICE_REFUSED`, the service's own refusal, `AGENDA_DEADLINE_PASSED`, or `AGENDA_READ_FAILED`;
 - 2 for a usage error.
 """
 
@@ -73,6 +73,9 @@ def read(lane: credentials.Lane, deadline: float) -> tuple[int, dict]:
         if isinstance(reason, TimeoutError):
             return deadline_passed()
         return refusal("LOCAL_SERVICE_UNREACHABLE", f"no service answered on {lane.origin}: {type(reason).__name__}")
+    except Exception as error:  # noqa: BLE001 - a script reads one JSON envelope, never a traceback
+        # Only the type: an exception's text may carry the request, and so the token.
+        return refusal("AGENDA_READ_FAILED", f"the call to {lane.origin} failed unexpectedly: {type(error).__name__}")
     if status in (401, 403):
         return refusal("LOCAL_SERVICE_REFUSED", f"the local listener refused the token with HTTP {status}; "
                        "issue a new one with `evermatter auth issue-local`, or unset EVERMATTER_LOCAL_TOKEN_FILE "

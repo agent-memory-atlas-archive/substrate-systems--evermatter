@@ -348,14 +348,56 @@ def test_no_token_file_mints_sends_and_revokes_an_expiring_session(own_session, 
     assert asyncio.run(_authority().validate(bearer)) is None
 
 
-def test_the_session_is_revoked_when_the_request_raises(own_session, monkeypatch, capsys):
+def test_an_unexpected_read_error_answers_one_envelope_after_the_cleanup(own_session, monkeypatch, capsys):
+    """A script parses stdout as JSON: a traceback there broke it, and could have skipped the session's cleanup."""
     def broken(request, deadline):
-        raise RuntimeError("synthetic transport fault")
+        raise RuntimeError("synthetic transport fault carrying the request")
 
     monkeypatch.setattr(agenda_client, "_post", broken)
-    with pytest.raises(RuntimeError, match="synthetic transport fault"):
-        agenda_client.run([], started=time.monotonic())
+    code, printed = run(capsys)
+    assert code == 1 and printed["error"]["code"] == "AGENDA_READ_FAILED"
+    assert "RuntimeError" in printed["error"]["message"] and "carrying" not in printed["error"]["message"]
     assert _sessions() == []
+
+
+def test_a_later_call_removes_what_a_killed_run_left(own_session, tmp_path, capsys):
+    """A run killed after its mint never cleans up; without a sweep its records stayed in the store for good."""
+    from evermatter import session_settings
+    from evermatter.auth_sessions import SessionIdentity
+
+    store = tmp_path / "fastmcp-home" / "oauth-sessions"
+
+    def files():
+        return sorted(str(path.relative_to(store)) for path in store.rglob("*") if path.is_file())
+
+    assert run(capsys)[0] == 0  # also loads the service settings the killed run used
+    clean = files()
+    killed = _authority()
+    killed.clock = lambda: time.time() - 3600  # minted an hour ago, so it has expired by now
+    owner = SessionIdentity(github_user_id=OWNER_ID, github_login="example-owner")
+    for _ in range(2):
+        _, record = asyncio.run(killed.issue_expiring(
+            client_id="agenda-read", scopes=session_settings.LOCAL_SCOPES, identity=owner, ttl_seconds=60,
+        ))
+    family = asyncio.run(killed._load_family(record.family_id))
+    assert (family.status, family.expires_at) == ("active", record.expires_at)  # no active record lives forever
+    assert files() != clean
+    assert run(capsys)[0] == 0
+    assert files() == clean
+
+
+def test_a_stuck_setup_answers_by_the_deadline(own_session, monkeypatch, capsys):
+    """A settings file on a hung mount kept the call open past the scheduler's budget."""
+    from evermatter import agenda_session
+
+    release = threading.Event()
+    monkeypatch.setattr(agenda_session, "_authority", lambda: release.wait(10))
+    try:
+        code, printed = run(capsys, "--deadline", "0.5")
+    finally:
+        release.set()
+    assert code == 1 and printed["error"]["code"] == "AGENDA_DEADLINE_PASSED"
+    assert own_session.seen == []
 
 
 def test_a_failed_revoke_keeps_the_census_and_names_the_session(own_session, monkeypatch, capsys):

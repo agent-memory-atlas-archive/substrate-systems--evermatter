@@ -41,7 +41,8 @@ what it exercises.
   sends its headers or its body a byte at a time past the deadline, each give exit 1 with
   `AGENDA_DEADLINE_PASSED` by the deadline; the trickle tests fail with one fixed timeout.
 - [x] 2.4 Map the outcomes to exit codes: 0 for a success envelope; 1 for `LOCAL_SERVICE_UNREACHABLE`,
-  `LOCAL_SERVICE_REFUSED`, the service's refusal envelope or `AGENDA_DEADLINE_PASSED`; 2 for a usage error.
+  `LOCAL_SERVICE_REFUSED`, the service's refusal envelope, `AGENDA_DEADLINE_PASSED` or `AGENDA_READ_FAILED`; 2 for a
+  usage error.
   Proof: one test per outcome, through a listener that answers as the case needs.
 
 - [x] 2.5 When no token file is set, mint the command's own local owner session in process, labelled
@@ -60,6 +61,13 @@ what it exercises.
   access session; give the local file backend a delete. Proof:
   `test_repeated_calls_leave_the_session_store_the_same_size` shows repeated calls leave the store's files
   unchanged and keep the sessions the command did not mint.
+- [x] 2.9 Give the family the session's expiry, write an expiring-session ledger entry before either record, and
+  sweep up to three ended `agenda-read` sessions per call (`sweep_expiring`). Proof:
+  `test_a_later_call_removes_what_a_killed_run_left`.
+- [x] 2.10 Keep the whole call within its deadline: run the setup on a daemon thread by the deadline less the
+  cleanup reserve, and bound the cleanup by the deadline. Answer any other request error with
+  `AGENDA_READ_FAILED` after the cleanup. Proof: `test_a_stuck_setup_answers_by_the_deadline` and
+  `test_an_unexpected_read_error_answers_one_envelope_after_the_cleanup`.
 
 ## 3. The command and its gate
 

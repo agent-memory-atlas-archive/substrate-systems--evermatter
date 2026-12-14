@@ -449,10 +449,14 @@ class RefreshFamilyRecord:
     status: SessionStatus
     revoked_at: float | None = None
     revocation_reason: str | None = None
+    #: Set only for an `issue_expiring` family; the family is inactive from then on.
+    expires_at: float | None = None
 
     def to_dict(self) -> dict[str, Any]:
         value = asdict(self)
         value["scopes"] = list(self.scopes)
+        if self.expires_at is None:
+            del value["expires_at"]  # every other family keeps its stored shape
         return value
 
     @classmethod
@@ -478,6 +482,7 @@ class RefreshFamilyRecord:
                     if value.get("revocation_reason") is None
                     else str(value["revocation_reason"])
                 ),
+                expires_at=None if value.get("expires_at") is None else float(value["expires_at"]),
             )
         except (KeyError, TypeError, ValueError) as error:
             raise ValueError("invalid refresh family record") from error
@@ -498,6 +503,8 @@ class RefreshFamilyRecord:
             return False
         if not self.github_login or not math.isfinite(self.created_at) or self.created_at <= 0:
             return False
+        if self.expires_at is not None and (not math.isfinite(self.expires_at) or self.expires_at <= 0):
+            return False
         if self.status == "active":
             return self.revoked_at is None and self.revocation_reason is None
         if self.status == "revoked":
@@ -507,6 +514,40 @@ class RefreshFamilyRecord:
                 and bool(self.revocation_reason)
             )
         return False
+
+
+@dataclass(frozen=True)
+class _ExpiringEntry:
+    """The expiring-session ledger's entry for one `issue_expiring` session, written before its records.
+
+    Its key starts with the expiry, rounded up and zero-padded, so a sorted key list puts the ended entries first
+    and the sweep reads only those.
+    """
+
+    client_id: str
+    session_id: str
+    family_id: str
+    expires_at: float
+
+    @property
+    def key(self) -> str:
+        return f"{math.ceil(self.expires_at):012d}.{self.session_id}"
+
+    @staticmethod
+    def expiry_of(key: str) -> int | None:
+        prefix, _, _ = key.partition(".")
+        return int(prefix) if prefix.isdigit() else None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"schema_version": 1, **asdict(self)}
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> _ExpiringEntry:
+        try:
+            return cls(str(value["client_id"]), str(value["session_id"]), str(value["family_id"]),
+                       float(value["expires_at"]))
+        except (KeyError, TypeError, ValueError) as error:
+            raise ValueError("invalid expiring-session ledger entry") from error
 
 
 @dataclass(frozen=True)
@@ -826,6 +867,8 @@ class SessionAuthority:
         self.refresh_grace_collection = (
             f"exomem-auth-refresh-grace-v2-{keys.fingerprint}"
         )
+        # Holds only the expiring sessions not yet removed, so the sweep never lists the sessions collection.
+        self.expiring_collection = f"exomem-auth-expiring-v1-{keys.fingerprint}"
         self._storage = _EncryptedStorage(storage, keys.storage_key)
         self._validation_cache = validation_cache
         self._stale_grace_seconds = float(stale_grace_seconds)
@@ -1023,6 +1066,7 @@ class SessionAuthority:
     async def _family_is_active(self, family: RefreshFamilyRecord) -> bool:
         return (
             family.status == "active"
+            and (family.expires_at is None or float(self.clock()) < family.expires_at)
             and family.issuer == self.issuer
             and family.audience == self.audience
             and self._identity_allowed(family.github_user_id)
@@ -1034,14 +1078,16 @@ class SessionAuthority:
         family: RefreshFamilyRecord,
         *,
         scopes: Sequence[str],
-        ttl_seconds: float = ACCESS_TOKEN_TTL_SECONDS,
+        issued: tuple[str, str, str] | None = None,
+        expires_at: float | None = None,
     ) -> tuple[str, SessionRecord]:
+        """Store an access session of `family`; `issued` and `expires_at` fix its ids and expiry beforehand."""
         normalized_scopes = self._normalize_scopes(scopes)
         if any(scope not in family.scopes for scope in normalized_scopes):
             raise InvalidRefreshToken("refresh scopes exceed the family grant")
         for _ in range(_MAX_ISSUANCE_ATTEMPTS):
             issued_at = float(self.clock())
-            bearer, session_id, digest = self.access_codec.issue()
+            bearer, session_id, digest = issued if issued is not None else self.access_codec.issue()
             record = SessionRecord(
                 schema_version=_ACCESS_SCHEMA_VERSION,
                 session_id=session_id,
@@ -1055,7 +1101,7 @@ class SessionAuthority:
                 issued_at=issued_at,
                 generation=family.generation,
                 status="active",
-                expires_at=issued_at + ttl_seconds,
+                expires_at=issued_at + ACCESS_TOKEN_TTL_SECONDS if expires_at is None else expires_at,
                 family_id=family.family_id,
             )
             created = await self._storage.put_if_absent(
@@ -1064,6 +1110,8 @@ class SessionAuthority:
                 collection=self.sessions_collection,
             )
             if not created:
+                if issued is not None:  # its ids are already in the expiring-session ledger
+                    raise SessionStoreUnavailable("an access session ID collided")
                 continue
             current_family = await self._load_family(family.family_id)
             if current_family is not None and await self._family_is_active(current_family):
@@ -1087,47 +1135,7 @@ class SessionAuthority:
             raise ValueError("offline issuance requires the offline_access scope")
         if not isinstance(identity, SessionIdentity):
             raise TypeError("session identity is required")
-        return await self._issue_family(
-            client_id=client_id,
-            scopes=normalized_scopes,
-            identity=identity,
-            ttl_seconds=ACCESS_TOKEN_TTL_SECONDS,
-        )
 
-    async def issue_expiring(
-        self,
-        *,
-        client_id: str,
-        scopes: Sequence[str],
-        identity: SessionIdentity,
-        ttl_seconds: float,
-    ) -> tuple[str, SessionRecord]:
-        """Issue a session that expires `ttl_seconds` from now, for one short task, and hand out no refresh token.
-
-        It is an access session with a refresh family of its own: a durable session (schema 1) cannot carry an
-        expiry, and every release that reads access sessions refuses one after its expiry. Revoking it with
-        `tombstone` ends its family too.
-        """
-        if not client_id:
-            raise ValueError("session client ID is required")
-        if not math.isfinite(ttl_seconds) or ttl_seconds <= 0:
-            raise ValueError("a session's lifetime must be a positive number of seconds")
-        normalized_scopes = self._normalize_scopes(scopes)
-        if not isinstance(identity, SessionIdentity):
-            raise TypeError("session identity is required")
-        bearer, record, _ = await self._issue_family(
-            client_id=client_id, scopes=normalized_scopes, identity=identity, ttl_seconds=ttl_seconds,
-        )
-        return bearer, record
-
-    async def _issue_family(
-        self,
-        *,
-        client_id: str,
-        scopes: tuple[str, ...],
-        identity: SessionIdentity,
-        ttl_seconds: float,
-    ) -> tuple[str, SessionRecord, str]:
         for _ in range(_MAX_ISSUANCE_ATTEMPTS):
             generation = await self.current_generation()
             refresh_token, family_id = self.refresh_codec.issue()
@@ -1135,7 +1143,7 @@ class SessionAuthority:
                 schema_version=_ACCESS_SCHEMA_VERSION,
                 family_id=family_id,
                 client_id=client_id,
-                scopes=scopes,
+                scopes=normalized_scopes,
                 issuer=self.issuer,
                 audience=self.audience,
                 github_user_id=identity.github_user_id,
@@ -1157,13 +1165,64 @@ class SessionAuthority:
             try:
                 access_token, access_record = await self._issue_access_for_family(
                     family,
-                    scopes=scopes,
-                    ttl_seconds=ttl_seconds,
+                    scopes=normalized_scopes,
                 )
             except InvalidRefreshToken:
                 continue
             return access_token, access_record, refresh_token
         raise SessionStoreUnavailable("could not issue a generation-stable refresh family")
+
+    async def issue_expiring(
+        self,
+        *,
+        client_id: str,
+        scopes: Sequence[str],
+        identity: SessionIdentity,
+        ttl_seconds: float,
+    ) -> tuple[str, SessionRecord]:
+        """Issue a session that expires `ttl_seconds` from now, for one short task, and hand out no refresh token.
+
+        It is an access session with a refresh family of its own, both expiring at the same instant: a durable
+        session (schema 1) cannot carry an expiry. Its ids go into the expiring-session ledger before either record
+        is written, so `sweep_expiring` finds whatever a cut-short mint or a killed run leaves behind.
+        """
+        if not client_id:
+            raise ValueError("session client ID is required")
+        if not math.isfinite(ttl_seconds) or ttl_seconds <= 0:
+            raise ValueError("a session's lifetime must be a positive number of seconds")
+        normalized_scopes = self._normalize_scopes(scopes)
+        if not isinstance(identity, SessionIdentity):
+            raise TypeError("session identity is required")
+        generation = await self.current_generation()
+        expires_at = float(self.clock()) + ttl_seconds
+        _, family_id = self.refresh_codec.issue()
+        issued = self.access_codec.issue()
+        entry = _ExpiringEntry(client_id, issued[1], family_id, expires_at)
+        await self._storage.put(entry.key, entry.to_dict(), collection=self.expiring_collection)
+        family = RefreshFamilyRecord(
+            schema_version=_ACCESS_SCHEMA_VERSION,
+            family_id=family_id,
+            client_id=client_id,
+            scopes=normalized_scopes,
+            issuer=self.issuer,
+            audience=self.audience,
+            github_user_id=identity.github_user_id,
+            github_login=identity.github_login,
+            created_at=float(self.clock()),
+            generation=generation,
+            status="active",
+            expires_at=expires_at,
+        )
+        if not await self._storage.put_if_absent(
+            family_id, family.to_dict(), collection=self.refresh_families_collection,
+        ):
+            raise SessionStoreUnavailable("a refresh family ID collided")
+        if generation != await self.current_generation():
+            await self._revoke_family(family_id, reason="generation-changed-during-issuance")
+            raise SessionStoreUnavailable("the session generation changed during issuance")
+        return await self._issue_access_for_family(
+            family, scopes=normalized_scopes, issued=issued, expires_at=expires_at,
+        )
 
     async def validate_refresh(
         self,
@@ -1628,34 +1687,81 @@ class SessionAuthority:
         return True
 
     async def delete_expiring(self, session_id: str, *, client_id: str) -> bool:
-        """Delete an `issue_expiring` session of `client_id`, and its family, once it is revoked or expired.
+        """Delete an `issue_expiring` session of `client_id`, its family and its ledger entry, once it has ended.
 
-        Without it, each short session would leave two records in the store for good. It refuses every other
-        session: one of another client, a durable session, or one still active before its expiry.
+        Without it, each short session would leave its records in the store for good. It returns False and deletes
+        nothing while the session or its family is still active before its expiry.
         """
         raw = await self._storage.get(session_id, collection=self.sessions_collection)
         if raw is None:
             return False
+        record = self._parse_record(raw, session_id)
+        if record.client_id != client_id or record.family_id is None or record.expires_at is None:
+            return False
+        return await self._remove_expiring(
+            _ExpiringEntry(client_id, session_id, record.family_id, record.expires_at)
+        )
+
+    async def sweep_expiring(self, client_id: str, *, limit: int) -> int:
+        """Remove up to `limit` ended `issue_expiring` sessions of `client_id`, oldest first; return how many.
+
+        It reads the expiring-session ledger, which holds only sessions not yet removed, and at most `limit` of
+        its entries, so its cost stays constant. It removes what a killed run or a cut-short mint left behind.
+        """
+        now = float(self.clock())
+        removed = examined = 0
+        for key in sorted(await self._storage.list_keys(collection=self.expiring_collection)):
+            expiry = _ExpiringEntry.expiry_of(key)
+            if expiry is None or expiry > now or examined >= limit:
+                break
+            examined += 1
+            raw = await self._storage.get(key, collection=self.expiring_collection)
+            if raw is None:
+                continue
+            try:
+                entry = _ExpiringEntry.from_dict(raw)
+            except ValueError as error:
+                raise SessionStoreUnavailable("expiring-session ledger entry is corrupt") from error
+            if entry.client_id == client_id and entry.key == key:
+                removed += await self._remove_expiring(entry)
+        return removed
+
+    def _parse_record(self, raw: Mapping[str, Any], session_id: str) -> SessionRecord:
         try:
             record = SessionRecord.from_dict(raw)
         except ValueError as error:
             raise SessionStoreUnavailable("session record is corrupt") from error
-        ended = record.status == "revoked" or (
-            record.expires_at is not None and float(self.clock()) >= record.expires_at
+        if record.session_id != session_id:
+            raise SessionStoreUnavailable("session record does not match its authoritative storage key")
+        return record
+
+    async def _remove_expiring(self, entry: _ExpiringEntry) -> bool:
+        """Delete the entry's session and family when each is ended or absent, then the entry itself.
+
+        A record of another client, or a durable session, under the entry's ids is left alone.
+        """
+        now = float(self.clock())
+        raw = await self._storage.get(entry.session_id, collection=self.sessions_collection)
+        record = None if raw is None else self._parse_record(raw, entry.session_id)
+        ours = (
+            record is not None
+            and record.client_id == entry.client_id
+            and record.schema_version == _ACCESS_SCHEMA_VERSION
+            and record.family_id == entry.family_id
         )
-        if (
-            record.session_id != session_id
-            or record.client_id != client_id
-            or record.schema_version != _ACCESS_SCHEMA_VERSION
-            or record.family_id is None
-            or not ended
-        ):
+        if ours and record.status != "revoked" and (record.expires_at is None or now < record.expires_at):
             return False
-        family = await self._load_family(record.family_id)
-        # A revoked family of the same client can issue nothing more, so deleting it loses nothing.
-        if family is not None and family.client_id == client_id and family.status == "revoked":
-            await self._storage.delete(record.family_id, collection=self.refresh_families_collection)
-        return await self._storage.delete(session_id, collection=self.sessions_collection)
+        family = await self._load_family(entry.family_id)
+        family_ours = family is not None and family.client_id == entry.client_id
+        if family_ours and family.status != "revoked" and (family.expires_at is None or now < family.expires_at):
+            return False
+        if ours:
+            await self._storage.delete(entry.session_id, collection=self.sessions_collection)
+        if family_ours:
+            await self._storage.delete(entry.family_id, collection=self.refresh_families_collection)
+        # The entry goes last: a removal cut short keeps it, so a later sweep finishes the job.
+        await self._storage.delete(entry.key, collection=self.expiring_collection)
+        return True
 
     async def list_sessions(self) -> list[SessionRecord]:
         keys = await self._storage.list_keys(collection=self.sessions_collection)

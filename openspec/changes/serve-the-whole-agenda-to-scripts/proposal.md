@@ -33,7 +33,8 @@ No current path gives that answer:
   - It is dispatched before any vault binding. It imports neither the command registry nor the vault code.
   - It works under one deadline from its start, 18 seconds by default. `--deadline` can lower it.
   - It exits 0 whenever the service answers with success, a partial answer included. It exits 1 only when the
-    service is unreachable, refuses the caller, the deadline passes, or it cannot mint its own session.
+    service is unreachable, refuses the caller, the deadline passes, it cannot mint its own session, or the request
+    fails unexpectedly. Every exit 1 prints one JSON error envelope, never a traceback.
 - **A REST-only census command.** `read_agenda` returns every agenda row of the owner's store collections in one
   reply. It is on REST only, listed as a service command, and only the owner can run it. It is not on MCP or the
   registry CLI.

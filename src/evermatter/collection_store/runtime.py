@@ -1068,10 +1068,17 @@ class CollectionStoreRuntime:
                                     schema_guard=lambda version: self._record_schema(token, version, progress=True)) as writer:
             yield writer
 
+    def _store_thread_server(self):
+        """The store server whose thread serves this runtime, unless the caller is that thread, else None."""
+        with _SERVERS_LOCK:
+            server = next((server for server in _SERVERS.values() if server.runtime is self), None)
+        return None if server is None or server.thread is threading.current_thread() else server
+
     def publish(self, token, *, deadline, stage_new=True):
         """Coalesced publication (A9): verify outside exclusion and revalidate before effects.
 
-        Each boundary step is brief and taken at an idle instant. Each resumed step first
+        Each boundary step is brief and runs between two turns of the store thread, which it
+        holds meanwhile (`StoreServer.publication_turn`). Each step with patience first
         renews the lease with the coordinator, so a host that lost it while copying
         abandons the swap. Returns the published head (possibly older than the live one),
         or None when the store is busy or a verification-only attempt needs a retry.
@@ -1090,9 +1097,14 @@ class CollectionStoreRuntime:
                     raise connection.CollectionStoreError(
                         "COLLECTION_STORE_LEASE_REQUIRED", "the writer lease was lost during the copy"
                     ) from error
-            with manager._store_publication_window(token, patience=patience, cancelled=cancelled):
-                with self._publication_writer(token, borrow_cached=True) as writer:
-                    yield writer, lambda: self._authority(token, progress=True)
+            server = self._store_thread_server()
+            with (nullcontext() if server is None
+                  else server.publication_turn(until=deadline, cancelled=cancelled or (lambda: False))):
+                with manager._store_publication_window(
+                        token, patience=patience, cancelled=cancelled,
+                        waits_on_store=None if server is None else server.waits_for_thread):
+                    with self._publication_writer(token, borrow_cached=True) as writer:
+                        yield writer, lambda: self._authority(token, progress=True)
 
         try:
             result = replica.publish_replica_concurrently(
@@ -1101,9 +1113,11 @@ class CollectionStoreRuntime:
                 # Asks the coordinator, so this copy never removes its stage after the lease is lost.
                 lease=lambda: manager.validate_fencing_token(token),
                 stage_new=stage_new,
+                swap_retry=(WATCH_SECONDS, PUBLISH_INTERVAL_SECONDS),
             )
         except connection.CollectionStoreError as error:
-            if error.code == "COLLECTION_STORE_BUSY":
+            # A step that held the gate and could not drain raises on, so the publisher backs off before gating again.
+            if error.code == "COLLECTION_STORE_BUSY" and not getattr(error, "gate_held", False):
                 return None
             raise
         if not stage_new and result.status == "retry_pending":
@@ -2323,6 +2337,46 @@ class StoreServer:
     def call_store_unit(self, work, *, wake_maintenance=True):
         """Return one unit's result, failure and commit observation after checkout cleanup finishes."""
         return self.call(work, wake_maintenance=wake_maintenance, _execution="unit")
+
+    @contextmanager
+    def publication_turn(self, *, until, cancelled):
+        """Hold this thread between two of its turns while one replica publication step runs on the caller.
+
+        The thread borrows the store for each whole request, so under back-to-back requests a step that
+        waits for no borrower never starts. Queued here, the step waits for the turns queued before it,
+        and the requests queued after it wait for the step. The step's work stays on its caller: it
+        leaves the boundary to hash and fsync the copy (`replica._Publisher.outside`), which must not
+        hold this thread. Raises COLLECTION_STORE_BUSY when ``until`` passes, ``cancelled`` fires or the
+        store closes before this thread takes the step; it then never runs.
+        """
+        released = threading.Event()
+        request = _Call(released.wait, wake_maintenance=False, read_only=True, execution="publication",
+                        site="replica_publication")
+        request.checkpoint = None  # no read budget: the step's own patience bounds it
+        with self._condition:
+            request.queued_at = time.monotonic()
+            self._requests.append(request)
+            self._condition.notify_all()
+            # The wait has no shorter bound: the step starts after the turn before it however long that runs.
+            while not request.taken and not self._closed:
+                if cancelled() or (remaining := until - time.monotonic()) <= 0:
+                    self._requests.remove(request)
+                    break
+                self._condition.wait(min(0.05, remaining))
+            # `_close` marks the requests it refuses taken.
+            started = request.taken and not request.done.is_set()
+        if not started:
+            raise connection.CollectionStoreError(
+                "COLLECTION_STORE_BUSY", "the store thread did not reach the publication step")
+        try:
+            yield
+        finally:
+            released.set()
+
+    def waits_for_thread(self, threads):
+        """Whether a request from one of ``threads`` waits in this thread's queue now."""
+        with self._condition:
+            return any(request.thread in threads for request in self._requests)
 
     def read_write_terminal(self, work):
         """Release a write over a snapshot of its store, or queue the same work before it starts."""
@@ -3729,6 +3783,9 @@ class StoreServer:
                         if request.execution == "record":
                             self._start_record_request(request)
                             continue
+                        if request.execution == "publication":
+                            self._hold_for_publication(request)
+                            continue
                         self._serve(request)
                     served = self._served_at = time.monotonic()
                     if request.wake_maintenance:
@@ -3942,6 +3999,16 @@ class StoreServer:
                 request.receipt.release()
         elif request.attempt is not None and request.attempt.abandoned:
             keep_abandoned_request(request.attempt, request.error)
+
+    def _hold_for_publication(self, request):
+        """Wait, borrowing nothing, until the publication step that queued ``request`` ends (`publication_turn`)."""
+        try:
+            request.work()
+        finally:
+            with self._condition:
+                self._running = None
+                request.done.set()
+                self._condition.notify_all()
 
     def _start_record_request(self, request):
         """Accepted execution owns its slot and inputs after a caller's acknowledgement deadline."""

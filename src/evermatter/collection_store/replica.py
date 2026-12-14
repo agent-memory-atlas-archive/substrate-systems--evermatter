@@ -1663,12 +1663,12 @@ def _publisher(root, writer, authority_check, deadline, cancelled):
 
 
 def publish_replica_concurrently(
-    vault_root, *, step, deadline, cancelled=None, lease=None, patience=5.0, stage_new=True,
+    vault_root, *, step, deadline, cancelled=None, lease=None, patience=5.0, stage_new=True, swap_retry=None,
 ) -> PublicationResult:
     """Coalesced publication (A9) with witnessed, optimistic boundary steps.
 
     ``step(patience, cancelled)`` is the caller's context manager for one brief
-    boundary step: at an idle instant it holds the boundary, rechecks lease and
+    boundary step: within ``patience`` seconds it holds the boundary, rechecks lease and
     custody, and yields this vault's writer with its authority check, which must
     validate the fencing token with the lease coordinator (A3). Copying,
     byte verification and file fsync run outside canonical and identity exclusion.
@@ -1677,6 +1677,9 @@ def publish_replica_concurrently(
 
     With stage_new disabled, settle the recorded replica and verify filenames without building another copy.
     ``lease`` asks the coordinator and raises once the lease is lost; an unclaimed stage is retired only after it passes.
+    ``swap_retry`` is ``(first, longest)``: a swap step refused as busy before it entered is tried
+    again with the finished copy kept, after a pause that starts at ``first`` seconds and doubles up
+    to ``longest``, until the deadline or a stop. None tries it once.
 
     The result can carry a head older than the live one: the next window or orderly
     boundary publishes the newer head. Orderly publication in this process stops the
@@ -1693,7 +1696,7 @@ def publish_replica_concurrently(
 
         with reserved_paths._subsystem_authority_scope(_OWNER):
             with ExitStack() as steps:
-                writer, authority_check = steps.enter_context(step(0.0, stop))
+                writer, authority_check = steps.enter_context(step(patience, stop))
                 publisher = _publisher(root, writer, authority_check, deadline, stop)
                 del writer, authority_check
                 publisher.steps, publisher.step, publisher.patience = steps, step, patience
@@ -1717,7 +1720,7 @@ def publish_replica_concurrently(
                 ))
                 with ExitStack() as steps:
                     publisher.steps = steps
-                    publisher.enter_step()
+                    _enter_swap_step(publisher, swap_retry, stop)
                     return _outcome(None, lambda: publisher.swap(pending, artifact, staging.close),
                                     metadata=lambda: publisher.metadata)
     except connection.CollectionStoreError as error:
@@ -1738,6 +1741,31 @@ def publish_replica_concurrently(
         if publisher is not None:
             publisher.writer = publisher.authority_check = None
         serial.lock.release()
+
+
+def _enter_swap_step(publisher, retry, stop):
+    """Enter the swap step, keeping the finished copy while the store stays too busy for the step.
+
+    A refused step has no effect, and the copy took long to make. The kept copy is tried in this call:
+    between ticks an orderly publication could settle and retire its stage under the open copy. The
+    swap rechecks metadata, topology and versions before any effect, so a copy gone stale fails there.
+    """
+    pause = None if retry is None else retry[0]
+    while True:
+        try:
+            publisher.enter_step()
+            return
+        except connection.CollectionStoreError as error:
+            if (pause is None or error.code != "COLLECTION_STORE_BUSY"
+                    or time.monotonic() + pause >= publisher.deadline):
+                raise
+            refused = error
+        resume = time.monotonic() + pause
+        while (left := resume - time.monotonic()) > 0:
+            if stop():
+                raise refused
+            time.sleep(min(0.05, left))
+        pause = min(pause * 2, retry[1])
 
 
 class _Serial:

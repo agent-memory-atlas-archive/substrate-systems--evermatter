@@ -573,3 +573,24 @@ def _reply(outcome: str, sentence: str, connected: _Connected, fetched: _Fetched
         **({"import": {"continuation": continuation}} if continuation else {}),
         "diagnostics": diagnostics,
     }
+
+
+def contract() -> dict[str, Any]:
+    """What `read_instructions(topic="records.refresh_source")` adds: the sources, the outcomes and the limits."""
+    return {
+        **connected_sources.contract("source"),
+        "connection": "{provider, account?}. Send account once, on the first refresh; later calls leave it out.",
+        "outcomes": {
+            REFRESHED: "the new items are saved; import names the job's counts",
+            IMPORTING: "the import is still running; poll records.import mode status with import.continuation",
+            UP_TO_DATE: "nothing new; nothing was written",
+        },
+        "more_available": "true when the call stopped before the newest items: refresh again",
+        "never": [
+            "stores a password or token: the account is a public username",
+            "removes a stored item when the source deletes one",
+            "keeps a window between calls: the next call starts from the newest stored item, less the overlap",
+        ],
+        "overlap": "each call fetches again from shortly before the newest stored item, so a late item is kept and "
+                   "an item that the source changed there is updated",
+    }

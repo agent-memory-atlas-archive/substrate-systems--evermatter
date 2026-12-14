@@ -36,6 +36,12 @@ The raw page answers are joined, byte for byte, as `{"pages":[<page 1>,<page 2>,
 
 `imports.<provider>` gains an optional `connection: {provider, account}`. The importer already validates saved imports at every create and revise, so the connection is checked in the same place. A collection is found by scanning the store's collections for a saved import with that connection. A new top-level manifest block would need its own parser and governance path for one string.
 
+### D4a: Reads take the store's last commit, and stored items are found by item key
+
+A refresh dispatches its writes, so the dispatcher binds it to no store snapshot. Each read runs on one snapshot of the store's last commit (`runtime.read_served`), outside the call's own ownership scope, so a read after a create sees the new collection. The stored-item check derives each fetched item's item key from the natural key and looks the keys up. An automatically created collection declares no index on the cursor field, and every collection can filter on the item key.
+
+A refresh does not detect an import that an earlier refresh left running. It waits a bounded time for its own import and otherwise answers `importing`. A refresh that starts meanwhile imports the overlap again, and the natural key absorbs it.
+
 ### D5: Adoption and creation reuse the existing paths
 
 The row's template holds the manifest's `item_schema`, with field names that suit any listening history: `listened_at`, `recording_msid`, `artist`, `track`, `release`, `recording_mbid`, `release_mbid`, `artist_mbids` and `submission_client`. Creation sends `record_memory` create with `automatic: true`. The capture setting then decides as it decides any automatic create. A refusal returns the drafted create call. Adoption reads the collection's manifest, checks that each mapped target is declared, and sends `revise` with the saved import added. A collection that lacks a mapped field refuses with the fields it lacks and the revise that adds them.

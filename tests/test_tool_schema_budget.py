@@ -157,7 +157,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 # list it (carry-dated-agenda-in-recall); the total and both ceilings round the measured wire up to 10.
 # Domain packs share the read and write tools; `media.attach_readings` joined the write door's enum on 2026-12-13
 # (keep-originals-exact-to-the-agent), 18 B. The total rounds the measured wire up to 10.
-TOTAL_BUDGET = 39_720
+# `records.refresh_source` and `records.deliver_list` joined the write door's enum (add-connected-sources), 48 B;
+# the total and the manage_memory ceiling round the measured wire up to 10.
+TOTAL_BUDGET = 39_770
 
 #: Per-tool ceilings for the tools that discovery lists.
 TOOL_CEILINGS: dict[str, int] = {
@@ -189,7 +191,8 @@ TOOL_CEILINGS: dict[str, int] = {
     # `pack.install`, `pack.upgrade`, `pack.disable`, `pack.enable` and `pack.export` joined the write door
     # (add-domain-packs): 2,897 B.
     # `media.attach_readings` joined it (keep-originals-exact-to-the-agent): 2,921 B.
-    "manage_memory": 2930,
+    # `records.refresh_source` and `records.deliver_list` joined it (add-connected-sources): 2,969 B.
+    "manage_memory": 2970,
     "memory_settings": 1030,
     "query_plan_items": 1050,
     # `options` names `query`, the typed version-1 query that a derived collection also answers, added 32 B on

@@ -225,3 +225,22 @@ def provider(key: object, role: str) -> Provider | None:
 
 def keys(role: str) -> list[str]:
     return [row.key for row in rows() if row.role == role]
+
+
+def contract(role: str) -> dict[str, Any]:
+    """The providers of `role` and whether each is on here, for `read_instructions` on the action that uses them."""
+    from . import acquisition_policy
+
+    setting = acquisition_policy.load_setting()
+    listed = []
+    for row in rows():
+        if row.role != role:
+            continue
+        on = row.state(setting.column) == "on" and acquisition_policy.host_override(row.host, setting) is None
+        entry: dict[str, Any] = {"provider": row.key, "name": row.label, "available_here": on}
+        if role == "source":
+            entry.update({"account": row.account, "collection": row.collection_title})
+        else:
+            entry.update({"item_keys": list(row.item_keys), "max_items": row.max_items})
+        listed.append(entry)
+    return {"providers": listed}

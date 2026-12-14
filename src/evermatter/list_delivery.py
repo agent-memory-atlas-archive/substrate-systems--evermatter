@@ -118,3 +118,20 @@ def _message(body: bytes) -> str | None:
     except (ValueError, AttributeError):
         return None
     return message[:300] if isinstance(message, str) else None
+
+
+def contract() -> dict[str, Any]:
+    """What `read_instructions(topic="records.deliver_list")` adds: the destinations, the outcomes and the limits."""
+    return {
+        **connected_sources.contract("destination"),
+        "connection": "{provider, destination?, description?}; title names the list and rows holds its items",
+        "outcomes": {
+            DELIVERED: "link opens the import page until expires_at; give the person the link",
+            RETRY_LATER: "the destination is busy: wait retry_after_seconds, then send the same call",
+            FAILED: "the destination did not answer; nothing was delivered",
+        },
+        "never": [
+            "writes to the vault: record the link yourself where it belongs",
+            "learns which items the destination matched: the person sees that on the import page",
+        ],
+    }

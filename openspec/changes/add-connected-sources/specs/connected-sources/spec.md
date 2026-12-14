@@ -106,15 +106,15 @@ When at least one fetched item is not stored yet, a refresh SHALL preserve the r
 
 ### Requirement: A refresh writes nothing when nothing is new
 
-When every fetched item is already stored, the refresh SHALL preserve nothing, import nothing and answer `up_to_date`. When an import that an earlier refresh started on the collection is still running, the refresh SHALL fetch nothing and answer with that import's status.
+When every fetched item is already stored, the refresh SHALL preserve nothing, import nothing and answer `up_to_date`. A refresh SHALL wait a bounded time for the import it started. When that import is still running, the refresh SHALL answer `importing` with the import's continuation, which the import's status mode reads.
 
 #### Scenario: Nothing is new
 - **WHEN** an agent refreshes twice and no listen arrived between the calls
 - **THEN** the second reply is `up_to_date`, and no Evidence file or import is added
 
 #### Scenario: An import is still running
-- **WHEN** the previous refresh's import has not finished
-- **THEN** the next refresh answers with that import's ref and progress and fetches nothing
+- **WHEN** the refresh's own import has not finished within the wait
+- **THEN** the reply is `importing` and carries the continuation that reads the import's progress
 
 ### Requirement: A refresh reaches only the provider's documented address
 
@@ -174,7 +174,7 @@ A 429 SHALL answer `retry_later` with the provider's wait. A 400 SHALL refuse an
 
 ### Requirement: An import time basis reads unix time
 
-An import time basis SHALL accept `unix: seconds` or `unix: milliseconds` with an `instant` base and no zone, offset, floating flag or increment. It SHALL read a JSON number as the time since 1970-01-01T00:00:00Z in that unit, and give the UTC instant with offset `+00:00`. A value that is not a finite number SHALL be refused as `TIME_BASIS_INVALID`.
+An import time basis SHALL accept `unix: seconds` or `unix: milliseconds` with an `instant` base and no zone, offset, floating flag or increment. It SHALL read a JSON number as the time since 1970-01-01T00:00:00Z in that unit, and give the UTC instant with offset `+00:00`. A value that is not a finite number SHALL be refused as `TIME_BASIS_INVALID`. A mapping whose every basis is unix SHALL need no `local_date` target.
 
 #### Scenario: A listen's timestamp
 - **WHEN** a mapping declares `time: {from: [{instant: listened_at, unix: seconds}], instant: listened_at}` and a row has `listened_at: 1765695360`

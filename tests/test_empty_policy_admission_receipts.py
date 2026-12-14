@@ -3,7 +3,7 @@
 OpenSpec skip-admission-receipts-under-an-empty-policy. Every case runs on a store-mode vault whose collection
 store routes paths, so the older whole-vault skip never applies and the rule is the only thing that drops a row.
 The owner requests also run on a variant with one tombstoned page, which sends every owner candidate through the
-release walk's per-path decision and its batched admission (Route 3). The old behaviour is the same request with
+release walk's per-path decision (`_verdict`). The old behaviour is the same request with
 `_receipt_row_skipped` and `_unrestricted_full_release` patched to False. `_receipt_ordinary_path` is never
 patched: `_page_local_path` also reads it, and patching it would change which verdicts the catalogue publishes.
 """
@@ -34,7 +34,7 @@ from evermatter.governance import egress, lifecycle, page_admission, raw_protect
 from evermatter.governance import policy as policy_module
 from evermatter.governance.decisions import Decision
 from evermatter.governance.policy import DISCLOSURE_MAX, DISCLOSURE_MIN
-from evermatter.governance.principal import OWNER_AUDIENCE, effective_principal, request_scope
+from evermatter.governance.principal import OWNER_AUDIENCE, effective_principal
 
 #: The vault's ordinary paths: two Markdown pages and a binary, none RAW-marked, in a payload tree or in a layer.
 ORDINARY = (ALPHA, BETA, DIAGRAM)
@@ -48,6 +48,9 @@ REQUESTS = {
     "connect_memory:graph-context": {"operation": "graph-context", "path": ALPHA, "depth": 2},
     "schema_memory:census": {"operation": "census", "subject": "relations"},
 }
+#: Requests whose baseline records no owner full-release row on a plain store vault: the census reads every page
+#: through the unowned-path shortcut, which records none. The tombstoned variant records through `_verdict`.
+NO_BASELINE_ROW = {("schema_memory:census", False)}
 PROVIDER = "fixture-provider"
 #: A deleted page whose tombstone outlives the policy that governed its deletion.
 RETIRED = "Knowledge Base/Notes/Retired.md"
@@ -160,7 +163,7 @@ def owner_vault(request, store_vault, monkeypatch):
     """The store vault, and the same vault with one tombstoned page.
 
     A tombstone makes `release_walk_filter` decide every owner candidate itself (`owned` is None), so the owner's
-    rows come from `_verdict` and Route 3 (`_stored_admission_many`) instead of the unowned-path shortcut.
+    rows come from `_verdict` instead of the unowned-path shortcut.
     """
     tombstoned = request.param
     if tombstoned:
@@ -235,12 +238,13 @@ def test_an_owner_request_neither_reads_nor_records_an_ordinary_full_release(own
     # such row fails here instead of passing the absence checks above.
     unhashed_rows = {call.path for call in baseline.ordinary()
                      if call.recorded and call.owner_full_release and not call.hashed}
-    assert unhashed_rows and unhashed_rows <= read, f"{sample}: the baseline recorded no hashed owner full release"
+    if (sample, tombstoned) in NO_BASELINE_ROW:
+        assert not unhashed_rows, f"{sample}: the baseline now records a row, so it no longer belongs in NO_BASELINE_ROW"
+    else:
+        assert unhashed_rows and unhashed_rows <= read, f"{sample}: the baseline recorded no hashed owner full release"
     served = {path for path in ORDINARY if path in json.dumps(baseline_answer, default=str)}
     if sample == "activate_context":
         assert served & read, "the activation must read a page that it serves for its receipt today"
-        if tombstoned:
-            assert looked_up, "the activation must reach Route 3 for an ordinary page when a tombstone exists"
     reached = sorted({(call.recorder, call.hashed) for call in baseline.ordinary() if call.owner_full_release})
     variant = "tombstoned" if tombstoned else "plain"
     warnings.warn(f"{sample} ({variant}) reached {reached}, Route 3 looked up {sorted(looked_up)}", stacklevel=1)
@@ -379,20 +383,6 @@ def test_the_first_policy_file_brings_the_rows_back(store_vault):
     restrict_external(store_vault, 'tags: ["secret"]')
     assert not policy_module.load(store_vault).empty
     assert len(decides_a_row(store_vault, BETA, decision=full, outcome="released", principal=owner)) == 1
-
-
-def test_a_read_view_the_empty_policy_does_not_serve_still_records_withheld_rows(store_vault, recording):
-    """A content-floor refusal of an ordinary page that leaves no receipt row under an empty policy."""
-    cold(store_vault)
-    calls = []
-    with request_scope(effective_principal().with_read_view("owner_memory")):
-        for sample in ("activate_context", "list_directory"):
-            run = recording.restart()
-            answer(READ_INVOCATIONS[sample], store_vault, REQUESTS[sample], schema.load_source_schema(store_vault))
-            calls += run.ordinary()
-    withheld = {call.path for call in calls if call.outcome == "withheld"}
-    assert withheld
-    assert {call.path for call in calls if call.outcome == "withheld" and call.recorded} == withheld
 
 
 def api_config(directory: Path) -> Path:

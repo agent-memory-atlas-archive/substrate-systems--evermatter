@@ -1717,7 +1717,7 @@ class SessionAuthority:
         It lists the expiring-session ledger, which holds only sessions not yet removed, picks `client_id`'s ended
         entries by their keys and reads at most `limit` readable ones, so its cost stays constant. It removes what
         a killed run or a cut-short mint left behind. It returns how many it removed and how many unreadable
-        entries it skipped: one bad entry must not stop every later sweep.
+        entries or records it skipped: one bad value must not stop every later sweep.
         """
         now = float(self.clock())
         prefix = _ExpiringEntry.prefix(client_id)
@@ -1743,8 +1743,14 @@ class SessionAuthority:
             if entry.client_id != client_id or entry.key != key:
                 skipped += 1
                 continue
+            try:
+                removed += await self._remove_expiring(entry)
+            except _UnreadableRecord:
+                # A readable entry over an undecryptable record would otherwise fail every later sweep, oldest first.
+                # Not counted toward `limit`, as for a bad entry: counting it lets `limit` bad records stall the sweep.
+                skipped += 1
+                continue
             attempted += 1
-            removed += await self._remove_expiring(entry)
         return removed, skipped
 
     def _parse_record(self, raw: Mapping[str, Any], session_id: str) -> SessionRecord:

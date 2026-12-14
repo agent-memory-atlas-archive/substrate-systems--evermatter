@@ -368,12 +368,15 @@ def _leave_expired(client_id: str, count: int, *, age_s: float) -> None:
     killed = _authority()
     killed.clock = lambda: time.time() - age_s
     owner = SessionIdentity(github_user_id=OWNER_ID, github_login="example-owner")
+    records = []
     for _ in range(count):
         _, record = asyncio.run(killed.issue_expiring(
             client_id=client_id, scopes=session_settings.LOCAL_SCOPES, identity=owner, ttl_seconds=60,
         ))
         family = asyncio.run(killed._load_family(record.family_id))
         assert (family.status, family.expires_at) == ("active", record.expires_at)  # no active record lives forever
+        records.append(record)
+    return records
 
 
 def test_a_later_call_removes_what_a_killed_run_left(own_session, capsys):
@@ -400,6 +403,22 @@ def test_an_unreadable_ledger_entry_is_skipped_and_counted(own_session, capsys):
     assert (code, printed) == (0, CENSUS)
     assert problem["code"] == "LOCAL_SESSION_LEDGER_UNREADABLE" and problem["skipped_ledger_entries"] == 1
     assert _sessions() == []
+
+
+def test_an_undecryptable_leftover_record_is_skipped_and_later_ones_removed(own_session, capsys):
+    """A readable ledger entry over a record that cannot be decrypted made every later sweep fail, oldest first."""
+    assert run(capsys)[0] == 0
+    authority = _authority()
+    [bad] = _leave_expired("agenda-read", 1, age_s=7200)
+    _leave_expired("agenda-read", 1, age_s=3600)
+    asyncio.run(authority._storage.raw.put(bad.session_id, {"not": "encrypted"},
+                                           collection=authority.sessions_collection))
+    code, printed = run(capsys)
+    problem = printed.pop("diagnostics")["local_session"]
+    assert (code, printed) == (0, CENSUS)
+    assert problem["code"] == "LOCAL_SESSION_LEDGER_UNREADABLE" and problem["skipped_ledger_entries"] == 1
+    left = asyncio.run(authority._storage.list_keys(collection=authority.sessions_collection))
+    assert list(left) == [bad.session_id]
 
 
 def test_a_stuck_setup_answers_by_the_deadline(own_session, monkeypatch, capsys):

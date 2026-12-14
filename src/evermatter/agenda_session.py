@@ -189,7 +189,7 @@ async def _clean_up(authority, record, deadline: float) -> dict | None:
     problem = _problem(record, revoked=revoked, deleted=deleted, failure=failure)
     if skipped:
         problem = problem or {"code": "LOCAL_SESSION_LEDGER_UNREADABLE", "message": "the command's own session "
-                              "was removed, but entries for earlier runs' sessions cannot be read; they stay "
+                              "was removed, but records of earlier runs' sessions cannot be read; they stay "
                               "in the session store"}
         problem["skipped_ledger_entries"] = skipped
     return problem

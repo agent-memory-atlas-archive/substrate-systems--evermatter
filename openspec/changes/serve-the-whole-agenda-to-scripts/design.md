@@ -146,7 +146,8 @@ Decisions:
   short is finished by a later sweep.
 - The sweep lists only the ledger, which holds the sessions not yet removed. It picks `agenda-read`'s ended
   entries by their keys, so another client's entries cannot use up its limit, and reads at most three readable
-  ones, oldest first. It skips an unreadable entry, so one bad entry cannot stop every later sweep. Its cost stays constant: each call adds one entry and removes its own, plus up to
+  ones, oldest first. It skips an unreadable entry, or an entry whose session record cannot be decrypted, so one bad value cannot
+  stop every later sweep. Its cost stays constant: each call adds one entry and removes its own, plus up to
   three left by earlier runs, so the ledger shrinks after any run of kills.
   - The session store had no cleanup of ended sessions to reuse, and its storage had no delete. The local file
     backend gains one that also removes the record's lock file; the remote store already has one.
@@ -155,7 +156,7 @@ Decisions:
   `LOCAL_SESSION_NOT_REVOKED` with the session id, its expiry and the command that ends it now;
   `LOCAL_SESSION_NOT_REMOVED` when the session was revoked but its record stays; or
   `LOCAL_SESSION_SWEEP_FAILED` when only the sweep failed. A later call removes what stays. When the sweep
-  skipped unreadable ledger entries, the diagnostics carry `skipped_ledger_entries` with their count, under
+  skipped unreadable entries or records, the diagnostics carry `skipped_ledger_entries` with their count, under
   `LOCAL_SESSION_LEDGER_UNREADABLE` when nothing else failed.
 - The token stays in the process. It is never written to disk or printed. A run killed mid-call leaves a session
   that expires within about half a minute, and a later call removes it.

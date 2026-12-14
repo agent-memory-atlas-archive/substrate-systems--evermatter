@@ -941,6 +941,18 @@ def unowned_sweep(conn: Connection) -> dict:
     return found if isinstance(found, dict) else {}
 
 
+#: The ``store_meta`` key of the listing cache's mismatch record: ``{"device", "at", "folder"}``. A server
+#: process that compared a folder's listing and found names changed under an unchanged key writes it, and
+#: every server process honours it before its cache turns on (``listing_cache``). No revision tracks it.
+LISTING_MISMATCH = "vault_store_listing_mismatch"
+
+
+def listing_mismatch_value(conn: Connection) -> str | None:
+    """The listing cache's mismatch record exactly as stored, or None when the vault has none."""
+    row = conn.execute("SELECT value FROM store_meta WHERE key = ?", (LISTING_MISMATCH,)).fetchone()
+    return None if row is None else row[0]
+
+
 #: The one sentence for each registry state that every store reader (search, graph or links)
 #: attaches unchanged while the pass runs or its state is unknown: an agent can repeat it as is,
 #: and the figures go in ``lag``. It names every derived row that the pass rewrites, so no reader

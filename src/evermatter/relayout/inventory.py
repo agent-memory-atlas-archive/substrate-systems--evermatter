@@ -170,7 +170,7 @@ def _walk_managed(
         except OSError:
             skipped[f"managed:{SKIPPED_UNREADABLE}"] += 1
             continue
-        kind = entry_kind(entry.path, info)
+        kind = entry_kind(info)
         if entry.name.startswith(".") and not in_part_folder:
             if kind is EntryKind.DIRECTORY and _is_part_folder(entry.name):
                 yield from _walk_managed(
@@ -204,7 +204,7 @@ def _walk_outside(
             continue
         rel = f"{rel_dir}/{child.name}"
         try:
-            kind = entry_kind(child.path, os.lstat(child.path))
+            kind = entry_kind(os.lstat(child.path))
         except OSError:
             skipped[f"outside:{SKIPPED_UNREADABLE}"] += 1
             continue
@@ -237,7 +237,7 @@ def _list_vault(root: Path, view: read.StoreSnapshot | None) -> Inventory:
                     managed[item.path] = item
             continue
         try:
-            kind = entry_kind(entry.path, os.lstat(entry.path))
+            kind = entry_kind(os.lstat(entry.path))
         except OSError:
             skipped[f"outside:{SKIPPED_UNREADABLE}"] += 1
             continue

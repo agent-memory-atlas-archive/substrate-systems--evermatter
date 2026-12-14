@@ -2,13 +2,17 @@
 
 ### Requirement: A separate process serves the resident search indexes of a rust vault
 
-For each vault whose read engine resolves to `rust`, a supervised read-core child process SHALL hold the vault's resident vector chunk matrix, semantic-unit matrix, admitted lexical postings and statistics, and CLIP matrix. The serving process SHALL NOT hold a resident copy of those indexes for that vault while the core serves it. The child SHALL start only when at least one vault resolves to `rust`.
+For each vault whose read engine resolves to `rust`, a read-core child process that the managed serving process supervises SHALL hold the vault's resident vector chunk matrix, semantic-unit matrix, admitted lexical postings and statistics, and CLIP matrix. The serving process SHALL NOT hold a resident copy of those indexes for that vault, and its whole-index load paths SHALL refuse for it. The child SHALL start only when at least one vault resolves to `rust`.
 
 #### Scenario: A rust vault keeps one resident copy
 
-- **WHEN** a vault on `rust` serves find and activation after its feed completes
-- **THEN** the core holds the vault's vector, unit, lexical and CLIP indexes
-- **AND** the serving process holds none of them for that vault
+- **WHEN** a vault on `rust` serves find and activation after its vector feed completes
+- **THEN** the core holds the vault's vector, unit, lexical and CLIP indexes, and the serving process holds none of them
+
+#### Scenario: A missed reader fails instead of loading a second copy
+
+- **WHEN** code in the serving process calls a whole-index load path for a vault on `rust`
+- **THEN** the call raises, and no resident copy is built
 
 #### Scenario: No rust vault, no child
 
@@ -17,7 +21,7 @@ For each vault whose read engine resolves to `rust`, a supervised read-core chil
 
 ### Requirement: The serving process feeds the core, and the core opens no database file
 
-The core SHALL open no database file. The serving process SHALL feed it the rows that today's cache-maintenance code reads, in bounded batches off the request path. The core SHALL apply a change only when it continues the state that the core holds.
+The core SHALL open no database file. The serving process SHALL feed it vector rows from today's cache-maintenance reads, and stemmed texts on request, in bounded frames off the request path. A change larger than one frame SHALL be staged and applied atomically. The core SHALL apply a vector patch only when it continues the token that the core holds, and otherwise SHALL reply `stale_base`.
 
 #### Scenario: A sidecar is rebuilt
 
@@ -28,10 +32,15 @@ The core SHALL open no database file. The serving process SHALL feed it the rows
 
 The core SHALL hold no admission logic. The serving process SHALL decide the admitted set and send its content digest, and the full set only when the core does not hold that digest. The core SHALL compute statistics and rank over the admitted set only. It SHALL filter vector, unit and CLIP search by the allowed, withheld, cut and stale sets that Python sends.
 
-#### Scenario: Both engines return the same result
+#### Scenario: Both engines return the same lexical result
 
-- **WHEN** the same request at the same snapshot runs on `python` and on `rust`, for an owner or a restricted caller, with tombstones, Records, released cuts, withheld rows or stale paths present
+- **WHEN** the same lexical request at the same snapshot runs on `python` and on `rust`, for an owner or a restricted caller, with tombstones, Records, released cuts or withheld rows present
 - **THEN** both return the same candidates, scores, order and incomplete flags
+
+#### Scenario: Vector results agree within the stated tolerance
+
+- **WHEN** the same vector request runs on both engines
+- **THEN** the scores agree within `1e-5`, the order agrees outside ties within `1e-5`, and a threshold flips only for a score within `1e-5` of it
 
 #### Scenario: A withheld page never moves a rust score
 
@@ -40,68 +49,93 @@ The core SHALL hold no admission logic. The serving process SHALL decide the adm
 
 ### Requirement: Python decides every candidate that the core returns
 
-Python SHALL decide every candidate that the core returns again, through the same admission and receipt path as the Python engine, before it releases anything. Registry behaviours, roles and learned cues SHALL cross as request data. Every core read operation SHALL be registered with the governance kernel's canary run.
+Python SHALL decide every candidate that the core returns again, through the same admission and receipt path as the Python engine, before it releases anything. It SHALL count any candidate that this decision rejects. Registry behaviours, roles and learned cues SHALL cross as request data. The governance kernel's canary run and the read-surface equality checks SHALL also run with the read engine forced to `rust`.
 
-#### Scenario: A new core read joins the canary run
+#### Scenario: The canary runs on the rust engine
 
-- **WHEN** the core gains a read operation
-- **THEN** the canary run enumerates it with its argument generator, and fails if it returns a withheld page to a filtering caller
+- **WHEN** the canary run executes with the read engine forced to `rust`
+- **THEN** it fails if any surface command returns a withheld page to a filtering caller
 
-### Requirement: A lexical read is served at exactly the caller's snapshot
+### Requirement: A lexical read can only be served at the caller's snapshot
 
-A lexical read on `rust` SHALL be served at the caller's pinned snapshot, named by the catalogue epoch and journal position, and never at a newer one. Each reply SHALL name the snapshot it served. Python SHALL discard a reply that names another snapshot. When the core cannot serve that snapshot, it SHALL reply `unavailable` with a reason, and the stage SHALL degrade visibly.
+A lexical statistics entry on `rust` SHALL be keyed by the fingerprint of the admitted rows' paths and identities at the caller's pinned snapshot, and by a digest of the row attributes that the identity does not cover. The core SHALL serve a lexical read only from an entry under both keys. When it lacks the entry, or the text of an identity, it SHALL ask Python for the rows or texts instead of serving another snapshot.
 
 #### Scenario: A commit lands during a request
 
 - **WHEN** a page changes after a request pinned its snapshot and before the core answers
 - **THEN** the core ranks with the page as it stood at the pinned snapshot
 
-#### Scenario: The snapshot is too old
+#### Scenario: A cold core
 
-- **WHEN** a request's snapshot lies before every state the core retains, and its gap cannot be named
-- **THEN** the core replies `unavailable`, and the lexical stage is reported as stopped, as a missed deadline is
+- **WHEN** a lexical request reaches a core that holds no entry or text for the vault
+- **THEN** Python sends the admitted rows and the missing texts, and the request is served with today's result
 
-### Requirement: Vector and CLIP reads on rust never wait for a load
+### Requirement: No rust read waits for a load, and an unread index stays visible
 
-A vector, unit or CLIP read on `rust` SHALL be served from the index the core holds now. It SHALL mask the paths whose vectors lag within today's catch-up bounds. When the index is cold or lags beyond those bounds, the lane SHALL report itself cold or degraded with a reason while a background feed fills it.
+A vector or CLIP read on `rust` SHALL be served from the token that the core holds. It SHALL mask lagging paths only within today's catch-up bounds. A unit read SHALL be served only when the core holds Python's exact read token. Otherwise the lane SHALL report `cold` or `lagging` while a background feed fills the index. A sweep that cannot read SHALL report `not_checked` with a reason, never an empty result.
 
 #### Scenario: A cold CLIP index on rust
 
 - **WHEN** a find runs on `rust` before the vault's CLIP index has been fed
-- **THEN** the CLIP lane reports itself degraded with a reason, and the other lanes answer
+- **THEN** the CLIP lane reports itself cold, and the other lanes answer
 - **AND** no load runs on the request thread
 
-### Requirement: Request reads run ahead of worker reads
+#### Scenario: Audit on a cold core
 
-The core SHALL run a queued request read before any queued worker read. The feed SHALL never take a thread that serves reads.
+- **WHEN** audit's contradiction sweep runs on a `rust` vault whose vector index the core has not filled
+- **THEN** audit reports the sweep as not checked, not as finding no contradictions
+
+### Requirement: Request reads run ahead of worker reads, and worker reads still progress
+
+The core SHALL run a queued request read before a queued worker read. A worker read that has waited 2 seconds SHALL run at the next free pool thread. Staged feeds SHALL be assembled off the threads that serve reads.
 
 #### Scenario: A background pass and a request read at once
 
 - **WHEN** the derived drain's advisory and an activation both wait in the core's queues
-- **THEN** the activation's read runs first
+- **THEN** the activation's read runs first, and the advisory runs within 2 seconds of its arrival under continuous request load
 
-### Requirement: Core failures degrade visibly and fall back cold
+### Requirement: Core failures degrade visibly
 
-A reply that misses its stage deadline SHALL degrade that stage as a budget skip does. An exit, a protocol error, a failed handshake or an unanswered ping SHALL count as a fault, and the supervisor SHALL restart the core with capped backoff. Three faults within 10 minutes SHALL switch the affected vaults to the Python read path until the setting is written again or the service restarts. On a switch, the core SHALL drop the vault before Python loads its indexes.
+A reply that misses its stage deadline SHALL degrade that stage as a budget skip does. These SHALL count as faults:
+- an exit;
+- a protocol error;
+- a failed handshake;
+- an unanswered ping, which the core answers whatever its load;
+- five consecutive missed deadlines.
+
+The supervisor SHALL restart the core with capped backoff after a fault.
+
+#### Scenario: The core wedges under load
+
+- **WHEN** the core stops answering pings while requests keep arriving
+- **THEN** the supervisor kills and restarts it, and the index stages report degraded until it is fed again
+
+### Requirement: Repeated faults fall back cold to Python
+
+Three faults within 10 minutes SHALL switch the affected vaults to the Python read path until the setting is written again or the service restarts. On a switch, the core SHALL drop the vault before Python loads its indexes.
 
 #### Scenario: The core crashes repeatedly
 
 - **WHEN** the core exits three times within 10 minutes
-- **THEN** status reports the vault on `python` with the reason `faults`
-- **AND** reads keep their results, served by the Python path
+- **THEN** status reports the vault on `python` with the reason `faults`, and reads take the Python path
 
 ### Requirement: Status names the read engine
 
-Status SHALL show, for each vault, the read-engine setting, the engine in use, any fallback reason, recent faults and restarts. For each index it SHALL show the snapshot or token held, the boundaries and superseded bytes, the rows and bytes held, and the feed lag. A value the service cannot read SHALL show as unknown, never as zero.
+Status SHALL show, for each vault, the read-engine setting, the engine in use, any fallback reason, and recent faults and restarts. For each index it SHALL show what the core holds and its lag or cache figures. A value the service cannot read SHALL show as unknown, never as zero.
 
 #### Scenario: The owner checks status during a fallback
 
 - **WHEN** a vault set to `rust` serves on `python` after repeated faults
 - **THEN** `evermatter status` shows the setting `rust`, the engine `python` and the reason
 
-### Requirement: The read engine is a per-vault setting
+### Requirement: The read engine is a per-vault setting that only the managed service honours
 
-The machine config SHALL hold the read engine per vault, keyed by the vault's state key, with `python` as the default. An invalid value SHALL read as `python`, with a reason in status. A change SHALL take effect without a service restart. Switching a vault back to `python` SHALL need no data conversion.
+The machine config SHALL hold the read engine per vault, keyed by the vault's state key, with `python` as the default. An invalid value SHALL read as `python`, with a reason in status. Only the managed serving process SHALL honour `rust`, and a one-shot command SHALL read through the Python path. A change SHALL take effect without a service restart. Switching a vault back to `python` SHALL need no data conversion.
+
+#### Scenario: A one-shot find on a rust vault
+
+- **WHEN** the owner runs a one-shot CLI find on a vault set to `rust`
+- **THEN** the command reads through the Python path, starts no core, and returns today's result
 
 #### Scenario: Switching back
 

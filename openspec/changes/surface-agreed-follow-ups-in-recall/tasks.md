@@ -120,11 +120,13 @@ what it exercises.
 
 ## 9. The hook and the packaged copies
 
-- [ ] 9.1 Add the part to the hook's part list, tally and render lines. Render it after the dated lines as one header
-  line with the part's count and the gap counts folded in, then the `move` line, then the rows. Make the cut's marker
-  line and `no_rows_shown` count row lines only, and name follow-ups apart from dated items. Proof: a hook test finds
-  the header, the `move` line and the rows, and at every cut length that keeps a row, `move` shows. A short ceiling
-  reports the dropped rows with follow-ups named apart from dated items.
+- [ ] 9.1 Add the part to the hook's part list, tally and render lines. Render the lines in this order: the heading;
+  the part's header line with the part's count and the gap counts folded in; `move`; the part's first row; the dated
+  lines; the part's second and third rows. Drop `move` when no part row is kept. Make the cut's marker line and
+  `no_rows_shown` count row lines only, and name follow-ups apart from dated items. Proof: a hook test finds the
+  header, the `move` line and the rows. At every cut length, the lines the hook keeps equal the server's cut of the
+  same reading, and `move` shows whenever a follow-up row shows. A short ceiling reports the dropped rows with
+  follow-ups named apart from dated items.
 - [ ] 9.2 Extend the hook pin test in `tests/test_agenda.py` (the lines that compare `hook._AGENDA_PARTS` and
   `hook._AGENDA_ENDED` with the agenda's) to the new part. Proof: renaming the part in the agenda alone fails the
   test.

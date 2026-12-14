@@ -233,13 +233,16 @@ Block shape:
 - `limits` says that the agenda shows up to three of a plan's agreed follow-ups with no date besides its dated and
   waiting items.
 - The hook keeps its own part list. It gains the new part, the tally and the render lines, cut by whole line as
-  today. The part's lines follow the dated lines, in this order: one header line with the part's count and the gap
-  counts folded in (for example "follow-ups for you: 5; not checked: 2 plans without an owner declaration"), then
-  the `move` line, then the rows. The hook's cut keeps lines from the first and drops from the end
-  (`_cut_whole_lines`), so it drops rows before `move` and never shows a row without it. A hook client skips
-  `recall_context` when a hook injected the turn's context (`SERVER_INSTRUCTIONS` in `server.py`), so the header is
-  where it sees a gap. The hook's not-shown counts, in the cut's marker line and in `no_rows_shown`, count row lines
-  only, so the header and `move` lines are never items, and they name follow-ups apart from dated items.
+  today. It orders its lines so that its end-first cut equals the block's cut order (decision 9; the hook renders no
+  `read` line): the heading; the part's header line with the part's count and the gap counts folded in (for example
+  "follow-ups for you: 5; not checked: 2 plans without an owner declaration"); the `move` line; the part's first row;
+  the dated lines; then the part's second and third rows. The hook's cut keeps lines from the first and drops from
+  the end (`_cut_whole_lines`), so it drops the third and second rows, then dated lines from the end, then the first
+  row, and it drops `move` with that row. `move` shows whenever a follow-up row shows, and not without one. A hook
+  client skips `recall_context` when a hook injected the turn's context (`SERVER_INSTRUCTIONS` in `server.py`), so
+  the header is where it sees a gap. The hook's not-shown counts, in the cut's marker line and in `no_rows_shown`,
+  count row lines only, so the header and `move` lines are never items, and they name follow-ups apart from dated
+  items.
 - The planning guidance in the scaffold gains how to declare `vault_owner` and `vault_owner_default`, how to record
   done, dropped and deferred, and "never invent a deferral date". It tells the agent to set the owner value on each
   agreed item that it saves in a plan with an owner field, so that the plan's list or default can place the item.

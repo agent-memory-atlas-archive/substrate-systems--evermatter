@@ -251,10 +251,10 @@ Because the agenda shows only a plan's dated and waiting items and up to three a
 
 ### Requirement: Hook sessions carry the agenda
 A client whose hook gives it recall context, and that skips `recall_context`, SHALL still receive the agenda's
-counts line and its rows, within the hook's own size ceiling. The hook SHALL carry `agreed_undated` as one header
-line with the part's count and the gap counts, then the `move` line, then the rows. The header and `move` SHALL always
-precede the rows, so the cut drops rows first and never shows a row without `move`. Its part list SHALL name every
-part that recall names.
+counts line and rows, within the hook's own size ceiling. The hook SHALL order its lines so its end-first cut
+equals the block's cut order: heading, the part's header (count and gap counts), `move`, the part's first row, the
+dated lines, then its second and third rows. `move` SHALL show whenever a part row shows, and not without one. Its
+part list SHALL name each part that recall names.
 
 #### Scenario: A hook session asks what is on today
 - **WHEN** a hook-driven session receives its session context
@@ -262,7 +262,8 @@ part that recall names.
 
 #### Scenario: A hook session with agreed follow-ups
 - **WHEN** a hook-driven session starts and the owner has agreed follow-ups with no date
-- **THEN** the context carries the header with their count, the `move` line, then their rows
+- **THEN** the context carries the header with their count, the `move` line and the first row before the dated
+  lines, and the other rows after them
 
 #### Scenario: A hook session with a gap
 - **WHEN** a hook-driven session starts and a plan declares no `vault_owner` and holds an agreed, open item with no
@@ -270,8 +271,8 @@ part that recall names.
 - **THEN** the header carries the gap counts, and the context holds no separate gap line
 
 #### Scenario: A hook session with a short ceiling
-- **WHEN** the hook's ceiling leaves room for fewer lines than the part holds
-- **THEN** the context drops rows before `move`, and shows no row without the `move` line
+- **WHEN** the hook's ceiling leaves room for fewer lines than the agenda holds
+- **THEN** the context drops the third and second rows, then dated lines from the end, then the first row with `move`
 
 ### Requirement: The agenda states what it could not check
 The agenda SHALL state the time zone it used, or that it used the UTC date. It SHALL name each declaring collection

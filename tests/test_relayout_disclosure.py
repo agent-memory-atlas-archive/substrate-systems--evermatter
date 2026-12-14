@@ -446,4 +446,7 @@ def test_a_class_scope_leaves_every_moved_page_resolved(stored, capsys):  # noqa
     assert disclosure["files_evaluated"] > 0
     not_evaluated = disclosure["files_not_evaluated"]
     assert (not_evaluated["membership_unresolved_today"], not_evaluated["membership_unresolved_after"]) == (0, 0)
+    # The class scope is named as not evaluated, never reported as an evaluated scope with 0 members.
+    assert disclosure["scopes"]["not_evaluated_class_scopes"] == ["01ARZ3NDEKTSV4RRFFQ69G5FAV"]
+    assert "01ARZ3NDEKTSV4RRFFQ69G5FAV" not in {item["scope"] for item in disclosure["scopes"]["items"]["items"]}
     preflight.require_plan(plan(stored))

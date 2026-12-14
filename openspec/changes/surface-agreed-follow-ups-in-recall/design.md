@@ -233,7 +233,8 @@ Block shape:
 - `limits` says that the agenda shows up to three of a plan's agreed follow-ups with no date besides its dated and
   waiting items.
 - The hook keeps its own part list. It gains the new part, the tally and the render lines, cut by whole line as
-  today. It orders its lines so that its end-first cut equals the block's cut order (decision 9; the hook renders no
+  today. It orders its lines so that its end-first cut follows the block's cut order (the order, not the sizes: the server
+  measures serialized JSON, the hook rendered lines) (decision 9; the hook renders no
   `read` line): the heading; the part's header line with the part's count and the gap counts folded in (for example
   "follow-ups for you: 5; not checked: 2 plans without an owner declaration"); the `move` line; the part's first row;
   the dated lines; then the part's second and third rows. The hook's cut keeps lines from the first and drops from

@@ -251,7 +251,7 @@ Because the agenda shows only a plan's dated and waiting items and up to three a
 
 ### Requirement: Hook sessions carry the agenda
 A client whose hook gives it recall context, and that skips `recall_context`, SHALL still receive the agenda's
-counts line and rows, within the hook's own size ceiling. The hook SHALL order its lines so its end-first cut
+counts line and rows, within the hook's size ceiling. The hook SHALL order its lines so its end-first cut
 equals the block's cut order: heading, the part's header (count and gap counts), `move`, the part's first row, the
 dated lines, then its second and third rows. `move` SHALL show whenever a part row shows, and not without one. Its
 part list SHALL name each part that recall names.

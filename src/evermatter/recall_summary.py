@@ -506,10 +506,25 @@ def _reduce_candidate(item: Any) -> Any:
 def _dropped_candidate_fields(item: Any) -> dict[str, Any]:
     dropped = _dropped_item_fields(item, CANDIDATE_ITEM_KEEP)
     links = item.get("links") if isinstance(item, Mapping) else None
-    # `expand` merges an item's dropped fields over its kept ones, so a link the compact reply trimmed returns whole.
-    if isinstance(links, list) and any(_dropped_item_fields(link, LINK_KEEP) for link in links):
-        dropped["links"] = links
+    # The compact reply serves each link's kept fields, so only the trimmed ones go here, link by link:
+    # repeating the whole list would carry every `why` twice. `_restore_item` puts them back.
+    trimmed = [_dropped_item_fields(link, LINK_KEEP) for link in links] if isinstance(links, list) else []
+    if any(trimmed):
+        dropped["links"] = trimmed
     return dropped
+
+
+def _restore_item(item: Any, extra: Any) -> Any:
+    """An item with its dropped fields merged back; a candidate's per-link dropped fields merge link by link."""
+    if not isinstance(item, Mapping) or not isinstance(extra, Mapping):
+        return item
+    restored = {**item, **extra}
+    if isinstance(item.get("links"), list) and isinstance(extra.get("links"), list):
+        restored["links"] = [
+            {**link, **more} if isinstance(link, Mapping) and isinstance(more, Mapping) else link
+            for link, more in zip(item["links"], extra["links"], strict=False)
+        ]
+    return restored
 
 
 def _compact_block(name: str, block: Any) -> dict[str, Any] | None:
@@ -698,8 +713,6 @@ def expand(reply: Mapping[str, Any]) -> dict[str, Any]:
                 continue
             items = merged.get(list_name)
             if isinstance(items, list) and isinstance(dropped, list):
-                merged[list_name] = [
-                    {**item, **extra} for item, extra in zip(items, dropped, strict=False)
-                ]
+                merged[list_name] = [_restore_item(item, extra) for item, extra in zip(items, dropped, strict=False)]
         packet[name] = merged
     return packet

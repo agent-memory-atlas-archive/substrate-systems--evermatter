@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from evermatter import recall_summary
@@ -726,4 +728,5 @@ def test_a_lead_keeps_its_trimmed_links_and_expand_restores_them_whole():
     assert lead["links"] == [{key: link[key] for key in ("target_ref", "title", "why")}]
     assert lead["links_omitted"] == 2
     full = recall_summary.project(packet, "full")
+    assert "The dog lives at the stable." not in json.dumps(full["diagnostics"])
     assert recall_summary.expand(full)["task_context"]["candidates"][0]["links"] == [link]

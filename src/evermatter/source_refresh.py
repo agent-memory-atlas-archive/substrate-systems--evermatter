@@ -295,7 +295,8 @@ def _fetch(row: connected_sources.Provider, account: str, lower: int | None) -> 
         if fetched.requests:
             time.sleep(row.interval_ms / 1000)
         try:
-            answer = provider_request.send(f"{base}?{query}", host=row.host, port=row.port, max_bytes=row.max_bytes)
+            answer = provider_request.send(f"{base}?{query}", host=row.host, port=row.port, max_bytes=row.max_bytes,
+                                           wait_header=row.wait_header)
         except artifacts.SafeFetchError as error:
             if fetched.pages:
                 fetched.stopped = "unreadable"
@@ -365,8 +366,8 @@ def _saved_import(row: connected_sources.Provider, account: str) -> dict[str, An
 def _create(vault_root: Path, row: connected_sources.Provider, account: str, key: str) -> _Connected:
     from . import envelope
 
-    # The capture setting decides a create, so it is part of the key: a refusal kept under the key replays only
-    # while the setting that refused it holds. The id derives from the key, so a resend sends the same manifest.
+    # The capture setting decides a create, so it is part of the key: a resend under another setting is a new
+    # request, not a reuse of the key with other input. The id derives from the key, so a resend sends the same manifest.
     key = f"{key}:create:{envelope.active().get('proactive_capture')}"
     schema = json.loads(json.dumps(row.item_schema))
     natural_key = schema["natural_key"]

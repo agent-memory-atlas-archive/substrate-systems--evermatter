@@ -28,7 +28,7 @@ UNITS = {"seconds": 1, "milliseconds": 1000}
 STATES = ("on", "off")
 #: The deployment columns that may reach a provider with no ownership proof: a personal server serves its owner only.
 _OWNER_ONLY_COLUMNS = ("personal",)
-_COMMON = {"role", "credential", "url", "deployments", "reason", "max_bytes"}
+_COMMON = {"role", "credential", "url", "deployments", "reason", "max_bytes", "wait_header"}
 #: Only a source paces its requests: it sends several in one call, and a delivery sends one.
 _SOURCE = _COMMON | {"interval_ms", "account", "cursor", "page", "overlap_seconds", "max_pages", "collection", "import"}
 _DESTINATION = _COMMON | {"request", "item_keys", "max_items", "answer"}
@@ -57,6 +57,8 @@ class Provider:
     reason: str | None
     interval_ms: int
     max_bytes: int
+    #: The provider's own answer header that names the seconds to wait, read after `Retry-After`; "" for none.
+    wait_header: str = ""
     # A source row's attributes.
     account: str = ""
     cursor: Cursor | None = None
@@ -120,7 +122,7 @@ def _row(entry: registry.Entry) -> Provider:
     allowed = _SOURCE if role == "source" else _DESTINATION
     if unknown := set(attributes) - allowed:
         raise _invalid(key, f"remove the attribute {sorted(unknown)[0]}")
-    if missing := (allowed - {"reason"}) - set(attributes):
+    if missing := (allowed - {"reason", "wait_header"}) - set(attributes):
         raise _invalid(key, f"a {role} row names {sorted(missing)[0]}")
     if attributes["credential"] not in CREDENTIALS:
         raise _invalid(key, f"credential must be one of {', '.join(CREDENTIALS)}")
@@ -150,6 +152,7 @@ def _row(entry: registry.Entry) -> Provider:
         key=key, label=entry.label or key, role=role, url=url, host=template.hostname, port=template.port or 443,
         deployments=tuple((column, states[column]) for column in link_providers.COLUMNS), reason=reason,
         max_bytes=_whole(key, attributes, "max_bytes", 1, MAX_ROW_BYTES),
+        wait_header=_text(key, attributes["wait_header"], "wait_header") if "wait_header" in attributes else "",
     )
     if role == "source":
         return _source(key, attributes, common)

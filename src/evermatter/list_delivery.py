@@ -77,7 +77,8 @@ def deliver(connection: Any, title: Any, rows: Any) -> dict[str, Any]:
             body[request[name]] = value
     diagnostics: dict[str, Any] = {"provider": row.key, "tracks": len(body[request["items"]])}
     try:
-        answer = provider_request.send(row.url, host=row.host, port=row.port, max_bytes=row.max_bytes, json_body=body)
+        answer = provider_request.send(row.url, host=row.host, port=row.port, max_bytes=row.max_bytes, json_body=body,
+                                       wait_header=row.wait_header)
     except artifacts.SafeFetchError as error:
         return {"outcome": FAILED, "message": f"{row.label} could not be reached; try again in a minute.",
                 "diagnostics": {**diagnostics, "cause": error.cause, "status": error.status}}

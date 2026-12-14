@@ -150,11 +150,19 @@ The service SHALL build each request from the row's URL template, with the accou
 
 ### Requirement: Every outcome leads with a sentence the agent can repeat
 
-A reply of `refresh_source` or `deliver_list` SHALL lead with an `outcome` and one plain sentence for the person. Error codes, provider status, request counts and import job details SHALL sit in a `diagnostics` part. A refusal SHALL name what to change. The outcomes of `refresh_source` SHALL be `refreshed` (naming how many items were saved), `importing`, `up_to_date`, `retry_later`, `import_failed` and the refusals. `more_available` SHALL be true whenever paging stopped before the newest items.
+A reply of `refresh_source` or `deliver_list` SHALL lead with an `outcome` and one plain sentence for the person. Codes, provider status and job details SHALL sit in `diagnostics`. A refusal SHALL name what to change.
 
 #### Scenario: A mistyped account
 - **WHEN** an agent connects an account that the provider does not know
 - **THEN** the reply refuses with `CONNECTED_SOURCE_ACCOUNT_NOT_FOUND`, asks the person to check the name, and nothing is written
+
+### Requirement: A refresh names its outcome
+
+The outcomes of `refresh_source` SHALL be `refreshed` (with the import's count), `importing`, `up_to_date`, `retry_later`, `import_failed` and the refusals. `more_available` SHALL be true whenever paging stopped before the newest items, except a stall at one second (a stated limit).
+
+#### Scenario: Paging stops at the page cap
+- **WHEN** a refresh reaches its page cap with newer items left
+- **THEN** the reply is `refreshed` with the import's count and `more_available` true
 
 ### Requirement: A rate limit keeps what was fetched
 

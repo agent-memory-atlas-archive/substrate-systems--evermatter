@@ -8,7 +8,8 @@ registry: connected-sources
 # Common attributes: `role` (source or destination), `credential` (none: the only kind the service implements),
 # `url` (the HTTPS template; a source row's `{account}` is percent-encoded into one path segment), `deployments`
 # (`on` or `off` per column, quoted because YAML reads a bare on as true), `reason` (one line, when a column is off),
-# and `max_bytes` (the largest answer read). A source row also sets `interval_ms`, the least time between its requests.
+# `max_bytes` (the largest answer read) and, optionally, `wait_header` (the provider's own header naming the seconds
+# to wait after a 429, read when `Retry-After` is absent). A source row also sets `interval_ms`, the least time between its requests.
 #
 # A source row adds: `account` (what the person calls their account there), `cursor` (`param`, the query parameter
 # that takes the lower bound; `item`, the item's own path of the cursor value; `field`, the collection field that
@@ -34,6 +35,7 @@ entries:
       reason: A Cloud vault cannot reach ListenBrainz yet.
       interval_ms: 1000
       max_bytes: 8388608
+      wait_header: X-RateLimit-Reset-In
       account: ListenBrainz username
       cursor: {param: min_ts, item: listened_at, field: listened_at, unit: seconds}
       page: {param: count, size: 1000, items: 'payload.listens[]'}

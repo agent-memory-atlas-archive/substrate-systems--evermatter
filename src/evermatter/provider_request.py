@@ -26,13 +26,13 @@ TIMEOUT_SECONDS = 20.0
 class Answer:
     status: int
     body: bytes
-    #: Seconds the provider asks the caller to wait (`Retry-After`, else `X-RateLimit-Reset-In`), or None.
+    #: Seconds the provider asks the caller to wait (`Retry-After`, else the row's own wait header), or None.
     wait_seconds: int | None
 
 
-def _wait(headers: Mapping[str, str]) -> int | None:
-    for name in ("retry-after", "x-ratelimit-reset-in"):
-        value = headers.get(name)
+def _wait(headers: Mapping[str, str], wait_header: str) -> int | None:
+    for name in ("retry-after", wait_header.lower()):
+        value = headers.get(name) if name else None
         if value is None:
             continue
         try:
@@ -51,6 +51,7 @@ def send(
     port: int,
     max_bytes: int,
     json_body: Any = None,
+    wait_header: str = "",
     timeout: float = TIMEOUT_SECONDS,
 ) -> Answer:
     """Send one GET, or one POST of `json_body`, to `url` on exactly `host`:`port`, and read at most `max_bytes`.
@@ -89,7 +90,7 @@ def send(
         if len(data) > max_bytes:
             raise artifacts.SafeFetchError(
                 "SAFE_FETCH_FAILED", "the provider's answer is larger than allowed", cause="too_large")
-        return Answer(response.status, data, _wait(names))
+        return Answer(response.status, data, _wait(names, wait_header))
     except artifacts.SafeFetchError:
         raise
     except (OSError, http.client.HTTPException) as error:

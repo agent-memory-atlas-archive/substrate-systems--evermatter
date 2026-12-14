@@ -55,7 +55,9 @@ Decisions:
 - `evermatter agenda` is a subcommand of the entry module, outside the command registry. `_main` dispatches it
   first, ahead of the lean commands, because `_run_command` imports vault code.
 - Its code lives in a new module, `evermatter/agenda_client.py`. That module imports the standard library and the
-  hook module only. Its one job: find the listener, post `{}` to `/api/read_agenda`, print one JSON object.
+  hook module only. Its one job: find the listener, post `{}` to `/api/read_agenda`, print one JSON object. With
+  no token file, it also loads `agenda_session`, which imports the session settings and store only (see "The
+  command's own session").
 - The listener comes from the hook module's one lookup, so the CLI and the hooks share the `service.env` port
   fallback. The subcommand takes no token or port flags.
 - That lookup gains the cause of a miss: no token file set, an unreadable token file, an empty token, or no port.
@@ -78,10 +80,14 @@ Decisions:
   - 0 with the service's success envelope, `complete: false` answers included;
   - 1 with `{success: false, error: {code: "LOCAL_SERVICE_UNREACHABLE"}}` and the lookup's cause when there is
     no usable token or port, or when the connection fails or the service answers neither success nor a refusal;
-  - 1 with `LOCAL_SERVICE_REFUSED` when the listener answers HTTP 401 or 403;
+  - 1 with `LOCAL_SERVICE_REFUSED` when the listener answers HTTP 401 or 403. When the refused bearer is the
+    command's own session, the cause is `session_settings_differ`: the command and the running service read
+    different session settings, because the environment overrides `service.env` or the service started before
+    `service.env` changed. The message names those two fixes and no token file;
   - 1 with the service's own envelope when it refuses the caller (`AGENDA_OWNER_ONLY`,
     `AGENDA_BOUNDARY_UNREADABLE`);
   - 1 with `AGENDA_DEADLINE_PASSED` when the deadline passes before the answer is read;
+  - 1 with `AGENDA_READ_FAILED` when the request fails in any other way;
   - 2 for a usage error.
 
 Timing, checked on a loaded host with a large seeded store, over a prototype route on a real loopback listener:
@@ -96,6 +102,92 @@ Rejected:
 
 The nearest published guidance is "Writing effective tools for agents", for its rule that a tool is one obvious
 operation. No roster row fits a deterministic service read for a script more closely.
+
+### The command's own session
+
+A script may run `evermatter agenda` unattended and repeatedly. A token file is a setup step, and the session it
+holds, issued by `evermatter auth issue-local`, never expires. So when `EVERMATTER_LOCAL_TOKEN_FILE` is not set, the
+command opens its own session for its one request. That session ends with the call.
+
+The mint reads the service's signing key, `EVERMATTER_JWT_SIGNING_KEY`, from the environment or `service.env`. That
+key can forge any owner session. So the own session suits a script that runs as the service's user, which can
+already read `service.env`: there it adds no exposure. A script under another user or in a sandbox keeps a token
+file, because one revocable owner session is the narrower credential. Never give such a script the signing key.
+
+Checked facts:
+- Read from the code: a durable session (schema 1, what `evermatter auth issue-local` writes) cannot carry an
+  expiry. `SessionRecord.structurally_valid` refuses one with `expires_at` set, so a stored one would read as
+  corrupt, and `evermatter auth sessions` of the previous release would fail on it.
+- Read from the code: an access session (schema 2) carries `expires_at` and a refresh family. The session
+  authority refuses it once the clock reaches `expires_at`, in `_validate_record_authoritatively` and in the
+  stale-cache check. The local door's verifier calls that same `validate`, so every release that reads access
+  sessions refuses an expired one at the local listener. No change to the check was needed.
+- Checked: importing `server_auth` loads the vault, layout and governance modules. The settings that the local
+  authority needs, and the local issuer, audience and scopes, read nothing of them.
+
+Decisions:
+- The command mints the session in process, through the local session authority that `evermatter auth
+  issue-local` uses, with no subprocess. The session settings and the local door's constants move into a lean
+  module, `session_settings`. `server_auth`, `local_ingress` and `issue-local` read them from there, so each
+  stays in one place.
+- The session is an access session with a refresh family of its own (`SessionAuthority.issue_expiring`). Its
+  client label is `agenda-read`. The session and its family expire together, 15 seconds after the call's
+  deadline, so no active record without an expiry exists at any step. No refresh token is handed out.
+  - The family's expiry is a new optional field. Every other family keeps its stored shape and stays without an
+    expiry. An expired family is inactive, so validation, refresh and issuance refuse it.
+- Before it writes either record, `issue_expiring` adds an entry to an expiring-session ledger, a collection of
+  its own keyed by a tag of the client, the expiry and the session id. Whatever a mint cut short or a killed run leaves is therefore findable
+  without listing the sessions collection.
+- The command sends the session's token with its one request. Then, whatever the request's outcome, it cleans up:
+  1. It revokes the session (`tombstone`, which ends the family too).
+  2. It deletes the session's record, its family's record and its ledger entry (`delete_expiring`).
+  3. It removes up to three ended `agenda-read` sessions that earlier runs left (`sweep_expiring`).
+- Without the deletes, each call would leave its records for good, and `evermatter auth sessions` and
+  `revoke --all`, which read every record, would grow with use. Each removal checks every record before it
+  deletes one: the session must be an `agenda-read` access session and the family an `agenda-read` family, each
+  revoked or expired. A record of another client is left alone. The ledger entry goes last, so a removal cut
+  short is finished by a later sweep.
+- The sweep lists only the ledger, which holds the sessions not yet removed. It picks `agenda-read`'s ended
+  entries by their keys, so another client's entries cannot use up its limit, and reads at most three readable
+  ones, oldest first. It skips an unreadable entry, or an entry whose session record cannot be decrypted, so one
+  bad value cannot stop every later sweep. Such values come only from corruption: a change of signing key
+  starts a new ledger, since the collections' names derive from the key. Apart from them, its cost stays constant: each call adds one entry and removes its own, plus up to three left by earlier
+  runs, so the ledger shrinks after any run of kills.
+  - The session store had no cleanup of ended sessions to reuse, and its storage had no delete. The local file
+    backend gains one that also removes the record's lock file; the remote store already has one.
+  - A sweep that lists every session was rejected: its cost grows with the store.
+- A cleanup that fails leaves the outcome as it is and adds `diagnostics.local_session`:
+  `LOCAL_SESSION_NOT_REVOKED` with the session id, its expiry and the command that ends it now;
+  `LOCAL_SESSION_NOT_REMOVED` when the session was revoked but its record stays; or
+  `LOCAL_SESSION_SWEEP_FAILED` when only the sweep failed. A later call removes what stays. When the sweep
+  skipped unreadable entries or records, the diagnostics carry `skipped_ledger_entries` with their count, under
+  `LOCAL_SESSION_LEDGER_UNREADABLE` when nothing else failed.
+- The token stays in the process. It is never written to disk or printed. A run killed mid-call leaves a session
+  that expires within about half a minute, and a later call removes it.
+- The command reads the session settings as the service does: each setting from its environment, else from the
+  service's `service.env`, as it already finds the port.
+- It imports the session settings and the session store, and no vault, layout, governance, registry or query
+  code. The session store holds sessions, not notes, so the command still opens nothing under the vault.
+- A mint that fails answers `LOCAL_SESSION_UNAVAILABLE` with cause `session_settings` or `session_store`, never a
+  traceback. Its message names what failed, then leads its remedy with the token file: set
+  `EVERMATTER_LOCAL_TOKEN_FILE`, or run the command as the service's user. A user that cannot read `service.env`
+  gets the same answer. No message suggests handing the caller the signing key or loosening the file's
+  permissions.
+- A set token file keeps the earlier behaviour: the command sends that token and mints nothing.
+- The whole call stays within its deadline. The command keeps the last second of it, or a quarter of a shorter
+  deadline, for the cleanup. Setup, mint and request share what comes before, and the cleanup gets what remains.
+  - The setup reads `service.env`, imports the session modules, builds the authority and then looks up the
+    listener's port, which may also come from `service.env`. It runs on a daemon thread, so a settings file on a
+    hung mount cannot hold the call: at the deadline the command answers `AGENDA_DEADLINE_PASSED`, saying that
+    it sent no request. Any other setup error answers `AGENDA_READ_FAILED` with the error's type.
+  - A cleanup cut short at the deadline leaves a session that expires by itself, and a later call removes it.
+- Any other error during the request ends as one `AGENDA_READ_FAILED` envelope, after the cleanup. Its message
+  names the error's type only, since an exception's text may carry the request.
+
+Rejected:
+- A scoped standing token: it never expires, and it needs a scope system that the local door does not have.
+- A mint by the caller for each pass: a process per pass is slow, and a killed pass leaks a session that never
+  expires.
 
 ### The command
 
@@ -414,6 +506,8 @@ through. C4: absent.
 
 ## Debt (reported, not changed here)
 
+- The command's own session is the short-term answer. The long-term one is a same-user Unix socket that checks
+  its peer's credentials, so a local caller needs no token at all.
 - `local_transfer_client.local_listener` is a second listener lookup, without the `service.env` port fallback.
   It should move onto the hook module's helper.
 - `__main__._core_op_main` picks the transport for `transfer_artifact` by its name and its `--operation` value.

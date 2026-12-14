@@ -6802,6 +6802,9 @@ class LeaseManager:
         # collection-store fence setters are not counted (see that guard).
         # Shared grant claims also protect commands in other local processes.
         self._active_mutations = 0
+        # The threads that hold those guards, each with its count: a publication step ends early when one of
+        # them waits for the store thread that the step holds (`_publication_drain`).
+        self._mutation_threads: dict[int, int] = {}
         # Whole guard lifetimes include claim acquisition and release, beyond captured fence work.
         self._active_authority_guards = 0
         self._last_activity_monotonic = time.monotonic()
@@ -7667,7 +7670,7 @@ class LeaseManager:
         """
         fence_context: Token[tuple[Any, int] | None] | None = None
         file_context = None
-        counted = False
+        counted = None  # the ident of the thread whose guard this counts
         renewal_stop = None
         renewer = None
         admission_now = int(time.time()) if attachment_now is None else attachment_now
@@ -7740,8 +7743,9 @@ class LeaseManager:
                                 self, self._file_store_acquisition, self._file_store_marker,
                             ))
                         self._active_mutations += 1
+                        counted = threading.get_ident()
+                        self._mutation_threads[counted] = self._mutation_threads.get(counted, 0) + 1
                         self._last_activity_monotonic = time.monotonic()
-                    counted = True
                 try:
                     if (fence_context is not None and self._collection_store is None
                             and (self._renewer is None or not self._renewer.is_alive())):
@@ -7767,9 +7771,11 @@ class LeaseManager:
                         _ACTIVE_COLLECTION_FILE_WRITE.reset(file_context)
                     if fence_context is not None:
                         _ACTIVE_WRITE_FENCE.reset(fence_context)
-                    if counted:
+                    if counted is not None:
                         with self._lock:
                             self._active_mutations -= 1
+                            if (left := self._mutation_threads.pop(counted) - 1) > 0:
+                                self._mutation_threads[counted] = left
                             self._last_activity_monotonic = time.monotonic()
                             self._store_condition.notify_all()
         finally:
@@ -10190,11 +10196,12 @@ class LeaseManager:
 
         Setting the gate makes new checkouts and mutation guards wait for the step (bounded); a thread
         already holding a boundary passes it. The borrowers and mutations already in flight then drain
-        and the boundary is taken in short tries, all within ``patience`` seconds. The caller holds the
-        store thread between two of its turns (`StoreServer.publication_turn`), so that thread, which
-        borrows for each whole request, is no borrower here. ``waits_on_store(threads)`` says whether
-        a request from one of ``threads`` (a borrower beside it, or the boundary's holder) waits for the
-        store thread: that thread cannot drain while the step holds the store thread, so the step ends.
+        and the boundary is taken in short tries, all within half of ``patience`` seconds. The caller holds
+        the store thread between two of its turns (`StoreServer.publication_turn`), so that thread, which
+        borrows for each whole request, is no borrower here. ``waits_on_store(threads)`` says whether a
+        request from one of ``threads`` (a borrower beside it, a mutation's holder, or the boundary's
+        holder) waits for the store thread: that thread cannot drain while the step holds the store
+        thread, so the step ends.
 
         A step that cannot drain ends the gate, so every checkout waiting at it goes on. It raises
         COLLECTION_STORE_BUSY naming what stayed (``gate_held`` set), or that ``cancelled`` fired, and
@@ -10209,7 +10216,8 @@ class LeaseManager:
             return error
 
         mutation = self._mutation_coordinator_for(self._collection_store.root)
-        until = time.monotonic() + patience
+        # Half: an arrival waits at the gate for one mutation timeout, and the step's own work follows the drain.
+        until = time.monotonic() + patience / 2
         with ExitStack() as held:
             with self._store_condition:
                 if self._fencing_token != token or self._store_closed:
@@ -10241,7 +10249,7 @@ class LeaseManager:
                     raise refused("the vault boundary stayed held")
                 time.sleep(0.01)
             # A boundary holder that checked out before this step is unwinding.
-            if (cause := self._publication_drain(time.monotonic() + 1.0, cancelled, None)) is not None:
+            if (cause := self._publication_drain(time.monotonic() + 1.0, cancelled, waits_on_store)) is not None:
                 raise refused(cause)
             yield
 
@@ -10253,15 +10261,16 @@ class LeaseManager:
         """
         while True:
             with self._store_condition:
-                borrowers = set(self._store_borrowers)
-                if not borrowers and not self._active_mutations:
+                if not self._store_borrowers and not self._active_mutations:
                     return None
-                cause = "a store borrower did not finish" if borrowers else "a mutation in flight did not finish"
+                cause = ("a store borrower did not finish" if self._store_borrowers
+                         else "a mutation in flight did not finish")
                 if (remaining := until - time.monotonic()) <= 0 or (cancelled and cancelled()):
                     return cause
                 self._store_condition.wait(min(0.05, remaining))
+                holders = {*self._store_borrowers, *self._mutation_threads}
             # Asked off the manager's lock: the store queue's lock is never taken under it.
-            if waits_on_store is not None and waits_on_store(borrowers):
+            if waits_on_store is not None and waits_on_store(holders):
                 return f"{cause}: it waits for the store thread"
 
     def _end_store_publication(self):

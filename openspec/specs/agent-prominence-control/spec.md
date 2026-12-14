@@ -311,13 +311,13 @@ Each hook SHALL resolve its level from the operator environment, then the level 
 - **WHEN** the stored level is `off` and the hook home received it less than five minutes ago
 - **THEN** the prompt hook injects nothing and makes no session fetch
 
-#### Scenario: A stored level dated in the future stops outranking the configuration
-- **WHEN** the stored level is `maximal`, its receipt time is later than the hook's clock, and the machine configuration says `light`
-- **THEN** both hooks resolve `light`
+#### Scenario: A stored Off dated in the future holds until the service answers
+- **WHEN** the stored level is `off`, its receipt time and file time are later than the hook's clock, and the service cannot be reached
+- **THEN** the prompt hook injects nothing and both hooks resolve `off`
 
-#### Scenario: A stored level dated in the future still reaches the hooks under a configured Off
-- **WHEN** the stored level is `maximal`, its receipt time is later than the hook's clock, and the machine configuration says `off`
-- **THEN** the next prompt hook session fetch outside the five-minute window stores the saved level, and the hooks run at it
+#### Scenario: A stored Off whose file time is in the future still asks
+- **WHEN** the stored level is `off`, its file time is later than the hook's clock, and the person has since saved `light`
+- **THEN** the next prompt hook session fetch stores `light`, and the hooks run at `light`
 
 #### Scenario: A fetch that carries Off marks nothing as shown
 - **WHEN** a prompt hook session fetch carries the saved level `off` with session context

@@ -1919,31 +1919,21 @@ def hook_cadence_path(hook_home: Path) -> Path:
     return hook_home / ".cache" / "exomem-nudge" / "hook_cadence"
 
 
-def _hook_cadence_record(hook_home: Path) -> dict | None:
-    """The stored record as written, whatever its time says, or None. Never raises."""
-    try:
-        data = json.loads(read_nudge_file(hook_cadence_path(hook_home), HOOK_CADENCE_MAX_BYTES, private=True))
-    except Exception:  # noqa: BLE001 - a missing or damaged record is no record
-        return None
-    return data if isinstance(data, dict) else None
-
-
-def hook_cadence_dated_ahead(hook_home: Path) -> bool:
-    """Whether the stored record names a saved level and a receipt time later than now: the clock was set back."""
-    data = _hook_cadence_record(hook_home)
-    received = data.get("received_at") if data else None
-    return type(received) is int and received > time.time() and data.get("source") in HOOK_CADENCE_SOURCES
-
-
 def stored_hook_cadence(hook_home: Path, *, max_age: int = HOOK_CADENCE_MAX_AGE_SECONDS) -> dict | None:
     """The last answer within the requested age, including an explicit clearance without a level.
 
     Each hook checks the level against its own table. Only a saved preference may supply a level.
     """
-    data = _hook_cadence_record(hook_home)
-    received = data.get("received_at") if data else None
-    # A record dated in the future (a clock set back) is no record: it would otherwise stay "recent" for days.
-    if type(received) is not int or not 0 <= time.time() - received <= max_age:
+    try:
+        data = json.loads(read_nudge_file(hook_cadence_path(hook_home), HOOK_CADENCE_MAX_BYTES, private=True))
+    except Exception:  # noqa: BLE001 - a missing or damaged record is no record
+        return None
+    if not isinstance(data, dict):
+        return None
+    received = data.get("received_at")
+    # A record dated in the future (a clock set back) stays in force: refusing it would drop a saved Off whenever
+    # the next fetch fails. The next answer replaces it, and the Off refresh asks despite a future file time.
+    if type(received) is not int or time.time() - received > max_age:
         return None
     if data.get("source") == HOOK_CADENCE_NONE:
         return {"source": HOOK_CADENCE_NONE}

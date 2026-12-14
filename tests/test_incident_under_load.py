@@ -7,6 +7,7 @@ own and is passed off as mid-turn, a hook whose fetch can never succeed but look
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import subprocess
 import sys
@@ -15,7 +16,7 @@ from pathlib import Path
 
 import pytest
 from membench.outcome.incidents import __main__ as incidents
-from membench.outcome.incidents.hook_log import retrieve_fetches
+from membench.outcome.incidents.hook_log import ANSWERED, retrieve_fetches
 from membench.outcome.incidents.queued_turn import play_queued_turn, queued_delivery
 from membench.outcome.incidents.sibling_stop import SiblingStop
 from membench.outcome.incidents.turns import transcript
@@ -124,7 +125,19 @@ def test_a_hook_that_logged_no_context_packet_did_not_fetch(tmp_path: Path) -> N
 
 
 def test_a_hook_that_never_ran_is_not_a_failed_fetch(tmp_path: Path) -> None:
-    assert retrieve_fetches(tmp_path) == {"rows": 0, "lanes": {}, "sessions": {}, "succeeded": False}
+    assert retrieve_fetches(tmp_path) == {"rows": 0, "lanes": {}, "sessions": {}, "succeeded": None}
+
+
+def test_the_log_reader_reads_the_rows_the_real_hook_writes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A renamed outcome token or a changed row would make every unit record a failed fetch, silently."""
+    monkeypatch.setenv("EVERMATTER_HOOK_HOME", str(tmp_path))
+    spec = importlib.util.spec_from_file_location("retrieve_hook", REPO_ROOT / "src/evermatter/_hooks/evermatter_retrieve_nudge.py")
+    hook = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hook)
+    assert ANSWERED == (hook._SESSION_READY, hook._SESSION_UNCHANGED)
+    hook._log("p", "mcp", 2, hook._SESSION_UNCHANGED)
+
+    assert retrieve_fetches(tmp_path) == {"rows": 1, "lanes": {"mcp": 1}, "sessions": {"unchanged": 1}, "succeeded": True}
 
 
 def _case_file(tmp_path: Path, *cases: dict) -> Path:
@@ -196,4 +209,4 @@ def test_the_hooks_get_the_unit_servers_port_and_key_and_never_a_live_service(mo
     assert env["EVERMATTER_REST_API_KEY"] == served["rest_api_key"] != ""
     assert not Path(env["EVERMATTER_SERVICE_ENV"]).exists()
     assert record["hook_service_route"] == "unit-loopback-rest"
-    assert record["retrieve_fetch"]["succeeded"] is False  # the stand-in ran no hook: rows 0, not a success
+    assert record["retrieve_fetch"]["succeeded"] is None  # the stand-in ran no hook: rows 0, unknown

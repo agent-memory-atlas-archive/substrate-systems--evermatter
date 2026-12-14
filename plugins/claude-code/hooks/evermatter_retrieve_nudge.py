@@ -4956,11 +4956,7 @@ def _refresh_saved_cadence(session_id: str, data: dict) -> None:
     service costs no more than it does at any other level. Never raises.
     """
     try:
-        if _canonical_level(os.environ.get("EVERMATTER_PROMINENCE")):
-            return
-        # A saved level dated ahead (a clock set back) is refused, so the config's off decides: ask, or a saved
-        # level other than off would stay unheard until the clock catches up.
-        if _stored_cadence() is None and not _state_core().hook_cadence_dated_ahead(_hook_home()):
+        if _canonical_level(os.environ.get("EVERMATTER_PROMINENCE")) or _stored_cadence() is None:
             return
         # Under Off only, even a failed attempt starts the next quiet window.
         # A file time in the future (a clock set back) ends the window, or off would never ask again until then.

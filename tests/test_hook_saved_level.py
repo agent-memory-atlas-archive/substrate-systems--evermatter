@@ -352,17 +352,16 @@ def test_the_first_prompt_after_a_saved_off_expired_injects_nothing_when_the_fet
     assert _both_levels(env) == ("off", "off")
 
 
-def test_a_stored_level_dated_in_the_future_stops_outranking_the_config(tmp_path):
-    """A clock set back would keep a future-dated record "recent" for as long as the clock lags, so it must count as none."""
-    (tmp_path / "config.json").write_text(json.dumps({"prominence": "light"}), encoding="utf-8")
-    env = _env(tmp_path)
+def test_a_saved_off_dated_in_the_future_stays_silent_when_the_service_cannot_answer(tmp_path):
+    """With the clock set back, refusing the future-dated record would fall back to the default and speak under off."""
+    stored = checkpoint.hook_cadence_path(tmp_path / "state")
     ahead = int(time.time()) + 3600
-    checkpoint.write_nudge_file(
-        checkpoint.hook_cadence_path(tmp_path / "state"),
-        json.dumps({"level": "maximal", "source": SAVED, "received_at": ahead}).encode(),
-    )
+    checkpoint.write_nudge_file(stored, json.dumps({"level": "off", "source": SAVED, "received_at": ahead}).encode())
+    os.utime(stored, (ahead, ahead))
+    env = _env(tmp_path)  # port 1: nothing answers
 
-    assert _both_levels(env) == ("light", "light")
+    assert _prompt(env) == ""
+    assert _both_levels(env) == ("off", "off")
 
 
 def test_a_saved_off_whose_file_time_is_in_the_future_still_asks_the_service(tmp_path):
@@ -377,22 +376,6 @@ def test_a_saved_off_whose_file_time_is_in_the_future_still_asks_the_service(tmp
 
     assert len(service.requests) == 2
     assert _both_levels(env) == ("light", "light")
-
-
-def test_a_saved_level_dated_in_the_future_under_a_config_off_still_asks_the_service(tmp_path):
-    """The refused record leaves the config's off in charge; without a fetch the saved level waits for the clock."""
-    (tmp_path / "config.json").write_text(json.dumps({"prominence": "off"}), encoding="utf-8")
-    stored = checkpoint.hook_cadence_path(tmp_path / "state")
-    ahead = int(time.time()) + 3600
-    checkpoint.write_nudge_file(stored, json.dumps({"level": "maximal", "source": SAVED, "received_at": ahead}).encode())
-    # Written while the clock ran ahead, so the file time is ahead too.
-    os.utime(stored, (ahead, ahead))
-    with _Service([_carried("maximal")]) as service:
-        env = _env(tmp_path, service.port)
-        assert _prompt(env) == ""
-
-    assert len(service.requests) == 1
-    assert _both_levels(env) == ("maximal", "maximal")
 
 
 def test_a_fetch_that_carries_off_marks_nothing_as_shown(tmp_path):

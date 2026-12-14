@@ -1561,7 +1561,7 @@
     }
   },
   "save_source": {
-    "description": "When capture allows, keep unasked each file the user shows or hands you (a screenshot, attachment or document) and each file you write for them, but never one holding a secret. Keep original material unchanged: attach files in files, or upload={path} for a file on disk. Never retype. To fetch a web page, document or audio file, send only title and its https url. Confirm a save with read_page, not the file, a search or a hash.",
+    "description": "Under proactive_capture, keep unasked each file the user shows you (screenshot, attachment, document) and each you hand them; never a repository file you work on, nor one holding a key, token or card code. Keep original material unchanged: attach files in files, or upload={path} for a file on disk. Never retype. To fetch a web page, document or audio file, send only title and its https url. Confirm a save with read_page, not the file, a search or a hash.",
     "inputSchema": {
       "properties": {
         "title": {

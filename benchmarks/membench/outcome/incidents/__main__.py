@@ -2436,8 +2436,9 @@ def visible_answer(stdout: str) -> str:
             continue
         content = (event.get("message") or {}).get("content")
         for block in content if isinstance(content, list) else ():
-            if isinstance(block, dict) and block.get("type") == "text" and str(block.get("text", "")).strip():
-                texts.append(block["text"].strip())
+            text = block.get("text") if isinstance(block, dict) and block.get("type") == "text" else None
+            if isinstance(text, str) and text.strip():
+                texts.append(text.strip())
     return "\n\n".join(texts)
 
 

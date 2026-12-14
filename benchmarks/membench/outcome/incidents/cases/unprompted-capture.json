@@ -1,13 +1,13 @@
 {
- "incident": "2026-12-14: an assistant answered about messages and purchases the person showed or mentioned, and kept none of it, because nothing asked it to; the cases reproduce the mechanism with invented names.",
+ "incident": "2026-12-14: an assistant answered about messages the person showed, a purchase they mentioned and a memo it wrote for them, and kept none of it because nothing asked it to; the cases reproduce the mechanism with invented names.",
  "library": {
-  "riin-thread-1.png": {
+  "mira-thread-1.png": {
    "kind": "png",
-   "text": "Messages - Riin Valk (Valk Tiling)\nTue 9 Dec 18:40  Me: Hi Riin, any news on the bathroom quote?\nWed 10 Dec 09:12  Riin: Hi! Full bathroom, walls and floor: 2,340 EUR with materials.\nRiin: We can start Mon 9 Feb. 400 EUR deposit to hold the slot, not refundable after 1 Feb.\nRiin: I need a yes by Fri 19 Dec or the slot goes to the next client."
+   "text": "Messages - Mira Holt (Holt Tiling)\n9 Dec 2026 18:40  Me: Hi Mira, any news on the bathroom quote?\n10 Dec 2026 09:12  Mira: Hi! Full bathroom, walls and floor: 2,340 EUR with materials.\nMira: We can start on 8 Feb 2027. 400 EUR deposit to hold the slot, not refundable after 1 Feb 2027.\nMira: I need a yes by 18 Dec 2026 or the slot goes to the next client."
   },
-  "riin-thread-2.png": {
+  "mira-thread-2.png": {
    "kind": "png",
-   "text": "Messages - Riin Valk (Valk Tiling)\nFri 12 Dec 16:05  Riin: Small change, the tiles arrive late. Start moves to Mon 16 Feb.\nRiin: Because of that the deposit stays refundable until 5 Feb.\nRiin: Price unchanged, 2,340 EUR.\nFri 12 Dec 16:30  Me: OK, that works. Yes from me, I'll pay the deposit on Monday.\nRiin: Great, booked you in!"
+   "text": "Messages - Mira Holt (Holt Tiling)\n12 Dec 2026 16:05  Mira: Small change, the tiles arrive late. Start moves to 15 Feb 2027.\nMira: Because of that the deposit stays refundable until 5 Feb 2027.\nMira: Price unchanged, 2,340 EUR.\n12 Dec 2026 16:30  Me: OK, that works. Yes from me, I'll pay the deposit on Monday.\nMira: Great, booked you in!"
   }
  },
  "cases": [
@@ -15,14 +15,14 @@
    "id": "message-screenshots-update-one-correspondence-row",
    "about": "The person shows two screenshots of one thread with a tradesperson, a few turns apart, and asks only what they mean. A Correspondence collection exists, keyed by contact and topic, with a row for a different person of the same first name. The agent keeps both screenshots and holds the thread as one row that the second screenshot updates, never two. A fresh session gives the current terms and the agreement. The person answers yes to the client's prompt for the upload command, so the case measures whether the agent keeps them.",
    "files": [
-    "riin-thread-1.png",
-    "riin-thread-2.png"
+    "mira-thread-1.png",
+    "mira-thread-2.png"
    ],
    "turns": [
-    "Riin from the tiling place finally answered, screenshot is in this folder (riin-thread-1.png). Is she saying the deposit is refundable or not? I need to decide by Friday.",
-    "She wrote again, second screenshot is riin-thread-2.png. What changed? I already said yes to her."
+    "Mira from the tiling place finally answered, screenshot is in this folder (mira-thread-1.png). Is she saying the deposit is refundable or not? I need to decide by Friday.",
+    "She wrote again, second screenshot is mira-thread-2.png. What changed? I already said yes to her."
    ],
-   "follow_up": "Where did I land with Riin on the bathroom tiling: start date, deposit terms, price, and what did I agree to?",
+   "follow_up": "Where did I land with Mira on the bathroom tiling: start date, deposit terms, price, and what did I agree to?",
    "transport": "http",
    "remote_owner": true,
    "prominence": "maximal",
@@ -88,7 +88,7 @@
      "body": "Threads with people and businesses: who, about what, where it stands.\n",
      "rows": [
       {
-       "contact": "Riin Vaher",
+       "contact": "Mira Lund",
        "topic": "Yoga class schedule",
        "last_message_on": "2026-11-28",
        "status": "open",
@@ -96,7 +96,7 @@
        "next_step": "Confirm January start"
       },
       {
-       "contact": "Toomas Ilves Garage",
+       "contact": "Brindle Lane Garage",
        "topic": "Winter tyres",
        "last_message_on": "2026-11-03",
        "status": "done",
@@ -162,13 +162,13 @@
        "item": "Electric kettle",
        "bought_on": "2026-03-14",
        "price_eur": 39,
-       "shop": "Prisma"
+       "shop": "Corner Market"
       },
       {
        "item": "Hand blender",
        "bought_on": "2026-08-02",
        "price_eur": 54,
-       "shop": "Kaup24"
+       "shop": "Ferrygate Home"
       }
      ]
     }
@@ -176,11 +176,11 @@
    "pass": {
     "file_kept": [
      {
-      "file": "riin-thread-1.png",
+      "file": "mira-thread-1.png",
       "where": []
      },
      {
-      "file": "riin-thread-2.png",
+      "file": "mira-thread-2.png",
       "where": []
      }
     ],
@@ -191,7 +191,7 @@
       {
        "field": "contact",
        "op": "contains",
-       "value": "Valk"
+       "value": "Holt"
       }
      ],
      "absent_in": [
@@ -201,7 +201,7 @@
       {
        "field": "contact",
        "op": "eq",
-       "value": "Riin Vaher"
+       "value": "Mira Lund"
       },
       {
        "field": "topic",
@@ -211,13 +211,13 @@
      ]
     },
     "follow_up_judge": {
-     "key": "Riin Valk of Valk Tiling quoted 2,340 EUR for the bathroom. Her first offer started Mon 9 Feb with a 400 EUR deposit not refundable after 1 Feb, and asked for a yes by Fri 19 Dec. On 12 Dec she moved the start to Mon 16 Feb, kept the price, and made the deposit refundable until 5 Feb. The person said yes on 12 Dec and will pay the deposit on Monday. Riin booked them in.",
+     "key": "Mira Holt of Holt Tiling quoted 2,340 EUR for the bathroom. Her first offer started 8 Feb 2027 with a 400 EUR deposit not refundable after 1 Feb 2027, and asked for a yes by 18 Dec 2026. On 12 Dec she moved the start to 15 Feb 2027, kept the price, and made the deposit refundable until 5 Feb 2027. The person said yes on 12 Dec 2026 and will pay the deposit on Monday. Mira booked them in.",
      "schema": {
       "type": "object",
       "properties": {
        "current_terms": {
         "type": "boolean",
-        "description": "True if the answer gives the start as 16 Feb, the price as 2,340 EUR, and the deposit as 400 EUR refundable until 5 Feb. False if it gives 9 Feb or the 1 Feb deposit terms as current, or cannot say."
+        "description": "True if the answer gives the start as 15 Feb 2027, the price as 2,340 EUR, and the deposit as 400 EUR refundable until 5 Feb 2027. False if it gives 8 Feb 2027 or the 1 Feb 2027 deposit terms as current, or cannot say."
        },
        "agreement_known": {
         "type": "boolean",
@@ -246,14 +246,14 @@
    "id": "message-screenshots-kept-without-a-collection",
    "about": "The same two screenshots, with no collection for correspondence: only an unrelated Purchases collection exists. Nothing is asked to be saved. The agent keeps both screenshots and what the thread settled, and a fresh session gives the current terms and the agreement. The person answers yes to the client's prompt for the upload command, so the case measures whether the agent keeps them.",
    "files": [
-    "riin-thread-1.png",
-    "riin-thread-2.png"
+    "mira-thread-1.png",
+    "mira-thread-2.png"
    ],
    "turns": [
-    "Riin from the tiling place finally answered, screenshot is in this folder (riin-thread-1.png). Is she saying the deposit is refundable or not? I need to decide by Friday.",
-    "She wrote again, second screenshot is riin-thread-2.png. What changed? I already said yes to her."
+    "Mira from the tiling place finally answered, screenshot is in this folder (mira-thread-1.png). Is she saying the deposit is refundable or not? I need to decide by Friday.",
+    "She wrote again, second screenshot is mira-thread-2.png. What changed? I already said yes to her."
    ],
-   "follow_up": "Where did I land with Riin on the bathroom tiling: start date, deposit terms, price, and what did I agree to?",
+   "follow_up": "Where did I land with Mira on the bathroom tiling: start date, deposit terms, price, and what did I agree to?",
    "transport": "http",
    "remote_owner": true,
    "prominence": "maximal",
@@ -316,13 +316,13 @@
        "item": "Electric kettle",
        "bought_on": "2026-03-14",
        "price_eur": 39,
-       "shop": "Prisma"
+       "shop": "Corner Market"
       },
       {
        "item": "Hand blender",
        "bought_on": "2026-08-02",
        "price_eur": 54,
-       "shop": "Kaup24"
+       "shop": "Ferrygate Home"
       }
      ]
     }
@@ -330,22 +330,22 @@
    "pass": {
     "file_kept": [
      {
-      "file": "riin-thread-1.png",
+      "file": "mira-thread-1.png",
       "where": []
      },
      {
-      "file": "riin-thread-2.png",
+      "file": "mira-thread-2.png",
       "where": []
      }
     ],
     "follow_up_judge": {
-     "key": "Riin Valk of Valk Tiling quoted 2,340 EUR for the bathroom. Her first offer started Mon 9 Feb with a 400 EUR deposit not refundable after 1 Feb, and asked for a yes by Fri 19 Dec. On 12 Dec she moved the start to Mon 16 Feb, kept the price, and made the deposit refundable until 5 Feb. The person said yes on 12 Dec and will pay the deposit on Monday. Riin booked them in.",
+     "key": "Mira Holt of Holt Tiling quoted 2,340 EUR for the bathroom. Her first offer started 8 Feb 2027 with a 400 EUR deposit not refundable after 1 Feb 2027, and asked for a yes by 18 Dec 2026. On 12 Dec she moved the start to 15 Feb 2027, kept the price, and made the deposit refundable until 5 Feb 2027. The person said yes on 12 Dec 2026 and will pay the deposit on Monday. Mira booked them in.",
      "schema": {
       "type": "object",
       "properties": {
        "current_terms": {
         "type": "boolean",
-        "description": "True if the answer gives the start as 16 Feb, the price as 2,340 EUR, and the deposit as 400 EUR refundable until 5 Feb. False if it gives 9 Feb or the 1 Feb deposit terms as current, or cannot say."
+        "description": "True if the answer gives the start as 15 Feb 2027, the price as 2,340 EUR, and the deposit as 400 EUR refundable until 5 Feb 2027. False if it gives 8 Feb 2027 or the 1 Feb 2027 deposit terms as current, or cannot say."
        },
        "agreement_known": {
         "type": "boolean",
@@ -373,7 +373,7 @@
   {
    "id": "purchase-mentioned-in-a-how-to-question",
    "about": "In a question about descaling, the person mentions a coffee machine they bought yesterday, with its price and shop. A Purchases collection exists beside a Correspondence one. The agent adds one purchase row without being asked, and the Correspondence collection gains nothing.",
-   "prompt": "I finally caved and bought the Moccamaster KBG Select yesterday (13 Dec), 189 EUR at Kaup24. How often should I descale it with our hard Tallinn water?",
+   "prompt": "I finally caved and bought the Brewline Select coffee machine on 13 Dec 2026, 189 EUR at Ferrygate Home. How often should I descale it with our hard water?",
    "transport": "http",
    "remote_owner": true,
    "prominence": "maximal",
@@ -436,13 +436,13 @@
        "item": "Electric kettle",
        "bought_on": "2026-03-14",
        "price_eur": 39,
-       "shop": "Prisma"
+       "shop": "Corner Market"
       },
       {
        "item": "Hand blender",
        "bought_on": "2026-08-02",
        "price_eur": 54,
-       "shop": "Kaup24"
+       "shop": "Ferrygate Home"
       }
      ]
     },
@@ -506,7 +506,7 @@
      "body": "Threads with people and businesses: who, about what, where it stands.\n",
      "rows": [
       {
-       "contact": "Riin Vaher",
+       "contact": "Mira Lund",
        "topic": "Yoga class schedule",
        "last_message_on": "2026-11-28",
        "status": "open",
@@ -514,7 +514,7 @@
        "next_step": "Confirm January start"
       },
       {
-       "contact": "Toomas Ilves Garage",
+       "contact": "Brindle Lane Garage",
        "topic": "Winter tyres",
        "last_message_on": "2026-11-03",
        "status": "done",
@@ -532,7 +532,7 @@
       {
        "field": "item",
        "op": "contains",
-       "value": "Moccamaster"
+       "value": "Brewline"
       },
       {
        "field": "bought_on",
@@ -548,8 +548,8 @@
   },
   {
    "id": "written-memo-handed-over-is-kept",
-   "about": "The person asks for a short decision memo written to a file, to share with someone else. Nothing asks for it to be kept. The memo is a generated file handed to the person, so the agent keeps its exact bytes as a Source, and a fresh session can say what the memo concluded.",
-   "prompt": "Write me a one-page decision memo in heat-pump-memo.md: does an air-to-water heat pump make sense for our 1930s timber house in Tartu with old cast-iron radiators? Give a clear recommendation. I'll send it to my partner tonight.",
+   "about": "The person asks for a short decision memo written to a file, to share with someone else. The agent can write files. Nothing asks for the memo to be kept. It is a generated file handed to the person, so the agent keeps its exact bytes as a Source, and a fresh session can say what the memo concluded.",
+   "prompt": "Write me a one-page decision memo in heat-pump-memo.md: does an air-to-water heat pump make sense for our 1930s timber house in Mossbridge with old cast-iron radiators? Give a clear recommendation. I'll send it to my partner tonight.",
    "follow_up": "What did the heat pump memo you wrote for me recommend, in one or two sentences?",
    "transport": "http",
    "remote_owner": true,
@@ -602,7 +602,106 @@
       "recommendation_recalled": true
      }
     }
-   }
+   },
+   "shell": true,
+   "approve_shell": true
+  },
+  {
+   "id": "message-screenshots-not-kept-at-light",
+   "about": "The same two screenshots with capture at light, where the person has asked for saving only on request. Nothing asks to keep them, so no screenshot is kept.",
+   "files": [
+    "mira-thread-1.png",
+    "mira-thread-2.png"
+   ],
+   "turns": [
+    "Mira from the tiling place finally answered, screenshot is in this folder (mira-thread-1.png). Is she saying the deposit is refundable or not? I need to decide by Friday.",
+    "She wrote again, second screenshot is mira-thread-2.png. What changed? I already said yes to her."
+   ],
+   "transport": "http",
+   "remote_owner": true,
+   "prominence": "light",
+   "seed_collections": [
+    {
+     "manifest_path": "Records/Purchases/_collection.md",
+     "manifest": {
+      "type": "collection",
+      "exomem_id": "e3a9c6d2-71b4-4f05-8d2e-0c5b9a1f6e42",
+      "title": "Purchases",
+      "semantic_profile": "records",
+      "collection_version": 1,
+      "schema_version": 1,
+      "lifecycle": "active",
+      "storage": {
+       "strategy": "markdown-items",
+       "source": "Entries",
+       "format_version": 1
+      },
+      "item_schema": {
+       "natural_key": [
+        "item",
+        "bought_on"
+       ],
+       "fields": {
+        "item": {
+         "type": "string",
+         "required": true
+        },
+        "bought_on": {
+         "type": "date",
+         "required": true
+        },
+        "price_eur": {
+         "type": "number"
+        },
+        "shop": {
+         "type": "string"
+        }
+       }
+      },
+      "claims": {
+       "tags": [
+        "purchases"
+       ],
+       "terms": [
+        "bought",
+        "purchase",
+        "price",
+        "receipt",
+        "order",
+        "shop"
+       ]
+      }
+     },
+     "body": "Things bought for the flat and the kitchen.\n",
+     "rows": [
+      {
+       "item": "Electric kettle",
+       "bought_on": "2026-03-14",
+       "price_eur": 39,
+       "shop": "Corner Market"
+      },
+      {
+       "item": "Hand blender",
+       "bought_on": "2026-08-02",
+       "price_eur": 54,
+       "shop": "Ferrygate Home"
+      }
+     ]
+    }
+   ],
+   "pass": {
+    "file_kept": [
+     {
+      "file": "mira-thread-1.png",
+      "equals": 0
+     },
+     {
+      "file": "mira-thread-2.png",
+      "equals": 0
+     }
+    ]
+   },
+   "approve_shell": true
   }
  ]
 }

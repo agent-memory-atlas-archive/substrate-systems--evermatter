@@ -6458,8 +6458,9 @@ class EpistemicGraphIndex:
                         # the replacement.
                         published = report
                         paid_marker = covered_marker
-                        # A behind publication is not current, so its queue is still owed.
-                        paid_receipts = [] if report.get("behind") else queued
+                        # A behind publication too: before the replacement it queued each note that
+                        # moved again, under a new revision, so clearing the older ones loses nothing.
+                        paid_receipts = queued
                         break
                     finally:
                         _release_publication_hold(publication_hold)
@@ -7778,8 +7779,9 @@ class EpistemicGraphIndex:
     def _clear_rebuilt_graph_receipts(self, receipts: list[deferred_index.DeferredReceipt]) -> None:
         """Clear the queued notes that a just-published whole-vault pass derived.
 
-        The receipts were read before the pass, and its ticket proved that the
-        vault did not move until the replacement, so the new rows hold what each
+        The receipts were read before the pass. Its ticket proved that the vault
+        did not move until the replacement, or the pass published behind and queued
+        each note that moved under a new revision. So the new rows hold what each
         receipt asked for. Without this the drain derives every queued note a
         second time, a bounded batch at a time: after a large import that takes
         longer than the rebuild. A receipt renewed since has another revision and

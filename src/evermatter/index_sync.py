@@ -1302,9 +1302,8 @@ def _drain_graph_work(
                 result.code,
             )
             return 0
-        # Whole-vault convergence covers every receipt in this exact snapshot;
-        # compare-and-swap receipt clearing preserves anything newer.
-        return 1 + deferred_index.clear_graph_receipts(vault_root, receipts)
+        # The publication cleared each queued note that it derived. What is left is owed per path.
+        return 1
     processed, raced = _drain_graph_receipts(vault_root, index, receipts)
     graph_drain.note_per_path_race(vault_root, raced=raced)
     return processed

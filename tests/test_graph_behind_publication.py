@@ -213,6 +213,30 @@ def test_a_body_edit_mid_pass_publishes_behind_and_drains_to_a_fresh_rebuild(
     _assert_published_behind_then_converges(vault, passes, fenced, {PAGE_B})
 
 
+def test_a_write_during_the_rebuild_leaves_only_its_own_page_and_the_underived_queued(
+    vault: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A large import queues more notes than one drain batch; one write mid-rebuild must not requeue them all."""
+    monkeypatch.setattr(graph_drain, "DRAIN_LIMIT", 1)
+    absent = "Knowledge Base/Notes/Insights/behind-absent.md"
+    deferred_index.add_graph(vault, [absent, PAGE_A, PAGE_B, PAGE_C])
+
+    def edit_b(_number: int) -> None:
+        _governed_write(vault, PAGE_B, _page("B", "B now cites [[behind-c]]."))
+
+    passes = _Passes(monkeypatch, after=edit_b)
+    fenced = _replacements(monkeypatch, vault)
+    _owe_a_whole_vault_rebuild(vault)
+
+    graph_drain._work_once(vault)
+
+    assert fenced == [True]
+    assert set(deferred_index.list_graph_paths(vault)) == {PAGE_B, absent}
+    _drain_to_empty(vault)
+    assert passes.count == 1
+    _assert_matches_a_fresh_rebuild(vault)
+
+
 def test_a_drain_batch_that_leaves_repair_queued_does_not_publish_current(
     vault: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

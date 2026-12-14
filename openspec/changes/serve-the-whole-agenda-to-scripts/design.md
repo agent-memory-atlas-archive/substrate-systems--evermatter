@@ -113,6 +113,10 @@ operation. No roster row fits a deterministic service read for a script more clo
     - an access boundary that cannot be read, with `AGENDA_BOUNDARY_UNREADABLE`, because the gate cannot tell
       whether the caller is unrestricted.
   - The leaf and recall's block call one gate, `agenda.withheld`. Each maps its outcome to its own answer.
+  - The dispatcher refuses an unreadable boundary before its disclosure boundary opens. Checked: with that
+    refusal only in the leaf, the boundary's receipt read the access boundary again and answered
+    `BoundaryUnavailable` in its place. The refusal reads nothing and takes no input, so it needs no receipt.
+    The other refusals stay in the leaf, where every registered read takes its store snapshot.
 - Release: the reply holds rows of the owner's collections, so `read_agenda` is a content command. It is a leaf
   of the command registry, as `record_memory` is, with the `structure` projector and receipt outcome. It never
   joins the metadata-only list.
@@ -165,8 +169,8 @@ The census read is incremental by slice, so a timeout keeps what was titled:
 - An earlier prototype that read one collection at a time served the finished collections' rows when the bound
   was lowered; the slice walk is proven by task 5.6's test, not by that prototype.
 - A stop before the counts are done reads no rows. The reply is a success with `complete: false`,
-  `session_timeout` or `session_cost_limit` for the whole store, no rows, null counts and null coverage.
-- Other failures answer success with `complete: false`, no rows, null counts and null coverage:
+  `session_timeout` or `session_cost_limit` for the whole store, null rows, null counts and null coverage.
+- Other failures answer success with `complete: false`, null rows, null counts and null coverage:
   - `QUERY_BUSY` gives `store_busy`;
   - a vault with no store file gives `no_store`;
   - any other store error gives `store_unavailable`.
@@ -367,7 +371,7 @@ The CLI prints the shared envelope, `{success: true, data: {...}}`. The contract
 - `complete`, `unchecked` and `coverage`;
 - `counts`: one exact count per part, or null for each when the read stopped before its counts were done;
 - `row_schema`: the parts in order, the row kinds, the state classes and the meaning of `last_change_age_s`;
-- `rows`.
+- `rows`: the served rows, or null when the read stopped before its counts were done or the store was not read.
 
 ### Scale
 
@@ -415,6 +419,8 @@ through. C4: absent.
   It should move onto the hook module's helper.
 - `__main__._core_op_main` picks the transport for `transfer_artifact` by its name and its `--operation` value.
 - `agenda._titles` asks for each collection's admission a second time after `read` already did.
+- `agenda_client._DeadlineSocket` keeps the reader's reference count through the socket's private `_io_refs` and
+  `_decref_socketios`, which a later Python may change.
 - Recall's read files a deadline that passes while a collection is admitted as `busy`, and loses every row read
   when the deadline passes in `_titles`. Recall keeps that read here; the census does not use it.
 - Planning validation names shipped values in code (C4): `planning._validate_lifecycle` names `candidate`,

@@ -32,8 +32,10 @@ from test_vault_store_readers import restrict_external
 
 from evermatter.cli_ops import OpError
 from evermatter.governance import lifecycle, raw_protection
+from evermatter.governance import policy as governance_policy
 from evermatter.governance.principal import library_scope
-from evermatter.relayout import disclosure as disclosure_module, plan, preflight
+from evermatter.relayout import disclosure as disclosure_module
+from evermatter.relayout import plan, preflight
 
 
 @pytest.fixture
@@ -454,6 +456,10 @@ def test_a_class_scope_leaves_every_moved_page_resolved(stored, capsys):  # noqa
 def test_a_class_scope_that_a_binding_places_by_path_is_counted(stored, capsys, monkeypatch):  # noqa: F811
     """A registry binding keyed by a class scope places files by path; the plan once crashed on that scope's id."""
     restrict_external(stored, 'sensitivity: ["health"]')
+    # A real vault holds path scopes beside its class scopes; with none, the move's policy would be empty.
+    (governance_policy.governance_root(stored) / "scopes" / "notes.yaml").write_text(
+        'governance_version: 1\nid: 01ARZ3NDEKTSV4RRFFQ69G5FB1\nname: Notes\npaths: ["Notes/**"]\n'
+    )
     capsys.readouterr()  # the migration's own report
     class_scope = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
     real = disclosure_module._assignment

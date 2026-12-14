@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: The hook checks a question against standing decisions before the person sees it
-In Claude Code native activation mode, the retrieve hook SHALL run on `PreToolUse` for `AskUserQuestion` and recall with the questions and option labels as the turn, within `QUESTION_CHECK_BUDGET_SECONDS`. It SHALL deny the call when a served lead carries a standing unit, at most once per user prompt. Every failure SHALL let the question pass.
+In Claude Code native activation mode, the retrieve hook SHALL run on `PreToolUse` for `AskUserQuestion` and, when the session's last activation packet advertised the standing marker, recall with the questions and option labels as the turn, within `QUESTION_CHECK_BUDGET_SECONDS`. It SHALL deny the call when a served lead carries a standing unit, at most once per user prompt. Every failure SHALL let the question pass.
 
 #### Scenario: A decided question is held back once
 - **WHEN** an agent asks a question and a served lead carries a standing unit
@@ -15,6 +15,10 @@ In Claude Code native activation mode, the retrieve hook SHALL run on `PreToolUs
 #### Scenario: A position does not trigger the check
 - **WHEN** the reply serves recorded positions but no standing unit
 - **THEN** the call passes unchanged
+
+#### Scenario: An older service costs no wait
+- **WHEN** the session's last activation packet did not advertise the standing marker
+- **THEN** the call passes at once, without a recall
 
 #### Scenario: A failure lets the question pass
 - **WHEN** the recall times out or errs, or the effective level is `off`, or the disable switch is set

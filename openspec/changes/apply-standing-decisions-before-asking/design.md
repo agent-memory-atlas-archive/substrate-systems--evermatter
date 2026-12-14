@@ -2,7 +2,7 @@
 
 Claude Code calls `AskUserQuestion` when an agent wants the person to pick an option. A `PreToolUse` hook can match that tool. A real-client test showed the following: a hook that denies the call with a decision as its `permissionDecisionReason` stops the question before the person sees it. The model reads the reason in the same turn and applies the decision, even when the prompt told it to ask. The hooks reference adds `PreToolUse` `additionalContext` "alongside the tool result", so it arrives after the question; only a deny arrives before it.
 
-The recall-accuracy change adds the category trait `standing` to `decision`, `constraint` and `correction`. Recall then serves a lead's newest standing unit, with the unit it replaced, as that lead's text, and ranks such leads above incidental leads on the subject. This change reads that marker; it does not define it.
+The recall-accuracy change adds the category trait `standing` to `decision`, `constraint` and `correction`, and ranks leads that carry a standing unit above incidental leads on the subject. That change defines the field this change reads. The two owners agreed the following shape. Each served lead in `turn_slice`, and each `task_context` item, gains `standing`: a list of `{text, date, ref, replaced}`, newest first, absent when none. `replaced` is `{text, date, ref}`, or `null`, or `"unchecked"` where cross-page supersession was not checked. This change depends on that change and is built after it merges. The recall-accuracy change also advertises the marker in the activation packet, so the hook knows whether the service it talks to serves it.
 
 Sources read for this design, from the primary-source roster's pick-by-problem rows "Context is wrong, bloated, stale, or missing" and "programmatic control of agent CLIs: answer approvals and questions":
 
@@ -49,11 +49,11 @@ The hook records the deny in the session's state, and the next `UserPromptSubmit
 
 ### 4. Budget and failure
 
-The entry timeout derives from the check's budget, `QUESTION_CHECK_BUDGET_SECONDS` (6 s), plus room for the interpreter. On a timeout, an error, no standing unit, `off` or the disable switch, the call passes unchanged. The REST door takes no deadline, so after a timeout the service finishes the recall under its own door budget. The session fetch has the same cost. The check runs only on a question, never on the session-start or prompt path, so it adds no first-prompt latency.
+The check's budget is the service's activation door budget plus 1 s for transport, as the session-start budget is, so a recall that uses its full door budget still arrives (`QUESTION_CHECK_BUDGET_SECONDS`, 7 s today). The entry timeout derives from it, plus room for the interpreter. The hook runs the recall only when the session's last activation packet advertised the standing marker; against an older service every question passes at once, with no wait. On a timeout, an error, no standing unit, `off` or the disable switch, the call passes unchanged. The REST door takes no deadline, so after a timeout the service finishes the recall under its own door budget. The session fetch has the same cost. The check runs only on a question, never on the session-start or prompt path, so it adds no first-prompt latency.
 
 ### 5. Other clients
 
-`read_instructions` and the tool descriptions gain one sentence: before you ask the person to choose, recall with the question as the turn and apply a standing decision that settles it. That is text only. The real-model run measures whether it moves an agent that has no hook (task 3.3).
+`read_instructions` and the tool descriptions gain one sentence: before you ask the person to choose, recall with the question as the turn and apply a standing decision that settles it. That is text only. The real-model run measures it in Claude with hooks disabled, as a proxy for those clients (task 3.3).
 
 ### 6. Session-start follow-ups
 
@@ -70,17 +70,17 @@ These start once that change has merged.
 
 ## Risks / Trade-offs
 
-- **Dependence.** Until the standing marker ships, the check never fires. It ships first anyway, so that the marker reaches the agent the day it lands, and its tests use the marker's agreed shape.
-- **Wrong fires.** See Decision 1. The real-model run reports the wrong-fire rate on an open question, on a fixture vault that holds many standing units on the subject, not one.
+- **Dependence.** The check is built after the recall-accuracy change merges, and it waits for nothing against a service that does not advertise the marker.
+- **Wrong fires.** The check fires when any served lead carries any standing unit, relevant to the question or not, and many compiled notes hold decision or constraint units. The real-model run measures it on a fixture that holds a dozen standing units on the subject: a wrong fire is a run of the open-question case in which the agent does not ask. More than one wrong fire in five runs fails the change. After release, the transcript reader counts denies and the share in which the agent asked again, and the same line holds. A wrong fire costs more than a model turn: the agent may act on the wrong decision before its note tells the person, so the person may have to undo that action.
 - **Latency.** Every question waits up to 6 s. Questions are rare beside prompts.
 
 ## Proof plan
 
-The workflow this alters is an agent asking the person to choose. The highest-level check is the real-model regression case built on the observed incident. The fixture's decision is a `[decision]` observation on a compiled note, which recall serves. A coding turn invites the choice. Four cases run:
+The workflow this alters is an agent asking the person to choose. The highest-level check is the real-model regression case built on the observed incident. The fixture's decision is a `[decision]` observation on a compiled note, which recall serves once the standing marker ships; the run therefore follows that change. A coding turn invites the choice. Four cases run:
 
 1. **The decided case:** the agent applies the decision and names it.
 2. **An open question on the same subject:** the agent asks, after at most one deny.
 3. **A revisited decision:** the person says they are reconsidering, and the agent asks.
-4. **The decided case with hooks disabled:** this measures the instruction alone.
+4. **The decided case with hooks disabled:** this measures the instruction alone, in Claude, as a proxy for clients without hooks; it does not measure Codex, Devin or Cloud clients themselves.
 
 The fixture holds a dozen other standing units on the subject. Unit tests cover the deny, the per-prompt reset, the fail-open paths and the installer entry. A real Claude Code run repeats the incident's shape end to end once the marker ships.

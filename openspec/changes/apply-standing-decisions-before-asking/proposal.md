@@ -30,5 +30,5 @@ None.
 ## Impact
 
 - The retrieve hook, its installer and the client instructions.
-- The check reads the standing marker that the recall-accuracy change adds to served leads. Until that marker ships, the check finds no standing unit and every question passes unchanged.
-- A question waits up to 6 s for the recall. A wrongly fired deny costs one model turn, and the agent's note tells the person which decision it applied, so the person can correct it.
+- The check reads the standing marker that the recall-accuracy change adds to served leads, and is built after that change merges. Against a service that does not advertise the marker, every question passes at once.
+- A question waits up to 7 s for the recall. A wrongly fired deny costs one model turn, and the agent's note tells the person which decision it applied, so the person can correct it.

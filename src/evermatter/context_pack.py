@@ -565,25 +565,21 @@ class _UnitPackPlan:
     dropped_fields: int = 0
 
 
-def _newest_first_within(
-    units: list[semantic_units.SemanticUnit], *, room: int,
-) -> list[semantic_units.SemanticUnit]:
+def _newest_first_within(units: list[semantic_units.SemanticUnit]) -> list[semantic_units.SemanticUnit]:
     """The units that fill the page's cap: its undated units in document order, then its dated units newest first.
 
     An append-only page records its current state in its last dated units, so filling in document order dropped
     exactly the unit a reader needs. An undated unit (a summary, the page's structure) keeps its document place and
     comes first, so a page with no dates packs as before. A unit's own date ranks it (`occurred_at`, else `as_of`).
-    The kept units are listed in document order; the rest follow in fill order. The cap and the omitted count stay
-    the caller's.
+    The units come back in fill order, and the caller packs them in that order: under the shared character cap a
+    document-order pass would lose the newest unit first. The cap and the omitted count stay the caller's.
     """
     def dated(place: int) -> str:
         return units[place].occurred_at or units[place].as_of or ""
 
     undated = [place for place in range(len(units)) if not dated(place)]
     newest = sorted((place for place in range(len(units)) if dated(place)), key=lambda place: (dated(place), place), reverse=True)
-    order = undated + newest
-    kept = set(order[: max(room, 0)])
-    return [units[place] for place in sorted(kept)] + [units[place] for place in order if place not in kept]
+    return [units[place] for place in undated + newest]
 
 
 # ----------------------------- neighbourhood -----------------------------
@@ -1190,8 +1186,7 @@ def assemble_pack(
                     parent=parent,
                     selected=selected,
                     fillers=_newest_first_within(
-                        [unit for unit in units if id(unit) not in selected_ids],
-                        room=max_units_per_page - len(selected),
+                        [unit for unit in units if id(unit) not in selected_ids]
                     ) if page.rel_path in original_paths else [],
                     dropped_provenance=dropped_provenance,
                     whole=whole,

@@ -35,7 +35,9 @@ from pathlib import Path
 import pytest
 from test_collection_store_migration import stop_writer
 from test_managed_collections_migration import OPERATOR_SECRET, coordinator_url  # noqa: F401
-from test_served_write_load import Save, remember, save
+from test_collection_store_s1_gate import _until
+from test_records_contention_drill import views_settled
+from test_served_write_load import Save, remember, save, warm_half
 from test_vault_store_graph_readers import (
     CLAIM,
     EVIDENCE,
@@ -143,6 +145,11 @@ def verdict(arms, first, second, *, repeats):
     figures["median_memory_ratio"] = statistics.median(memory) if memory else None
     figures["leaked_withheld_paths"] = sum(arm.get("leaked_withheld_paths", 0) for arm in arms.values())
     checks = {
+        # A pair that did not run, or has an unmeasured figure, leaves the median to the pairs that did: unknown fails.
+        "every_pair_measured": len(ratios) == repeats and all(
+            pair is not None and all(pair[stage] is not None for stage in ("activation/owner", "activation/restricted", "find"))
+            for pair in figures["pairs"]
+        ),
         "activation_p95_within_bound": figures["median_p95_ratio"]["activation/owner"] is not None
         and figures["median_p95_ratio"]["activation/owner"] <= BOUND,
         "find_p95_within_bound": figures["median_p95_ratio"]["find"] is not None
@@ -323,7 +330,7 @@ def rss_mb():
 
 def run_arm(root, output, kind, seconds, pages):
     """Warm as a service warms, then run the mix for `seconds` under the background load, and write the report."""
-    from evermatter import index_sync, lexstore, read_engine, readiness, runtime_resources, warmup
+    from evermatter import index_sync, lexstore, read_engine, readiness, runtime_resources, warmup, writer_lease
     from evermatter.vault_store import projector
 
     timings = Timings()
@@ -431,6 +438,14 @@ def run_arm(root, output, kind, seconds, pages):
         projections = projector.Projector(root)
         projections.start()
         try:
+            # The store-mode start of the Records and served save drills: the store is admitted, the projector runs,
+            # the vault's history pages are published, and a save has committed, so the writer lease is held and no
+            # handoff is open when the window begins. A request before that answers COLLECTION_STORE_BUSY, and the
+            # store's scope pass refuses to write without the lease.
+            _until(lambda: writer_lease.get_manager().status().get("collection_store", {}).get("status") == "admitted",
+                   seconds=1800)
+            _until(lambda: views_settled(root), seconds=1800)
+            warm_half(root, (kind,), "read-engine-drill")
             service_warm_up(root)
             # One pass of the mix before the window, so every engine reads warm caches and a recording run has
             # seen each query. The warm-up's own requests are not in the figures.
@@ -529,6 +544,9 @@ def test_read_engine_contention_drill(stored, tmp_path, monkeypatch, coordinator
     from evermatter import state_paths
     from evermatter.writer_lease import LeaseConfig, LeaseCoordinatorClient
 
+    # As the served save and Records drills run: the suite's corpus cache is off, and each save would then build the
+    # whole corpus on the store thread and outlast its wait. The arms inherit this environment.
+    monkeypatch.delenv("EVERMATTER_DISABLE_CORPUS_CACHE", raising=False)
     assert len(ENGINES) == 2 and set(ENGINES) <= {"python", "oracle"}, ENGINES
     first, second = ENGINES
     pages = GENERATED

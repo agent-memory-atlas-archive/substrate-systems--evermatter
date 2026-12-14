@@ -17,7 +17,7 @@
 - [x] 3.2 (The rank-gate refusal is superseded by 7.3.) Test the refusals: a recording outside the rank gate, a recording that the caller may not read, and an explicit `prefer_compiled`. Expect no placement and the outcome that the spec names.
 - [x] 3.3 Test that `passage_in` without `whole_lines` returns what it returned before, so projected passages do not change.
 - [x] 3.4 Test the outcomes `none_listed` and `skipped_deadline`.
-- [ ] 3.5 Run the real-model incident replay case `rainwater-recollection-reports-the-recordings-passage-with-time-and-label` over repeats on `main` and on this change, after section 4. Compare the pass rate and how directly the answer quotes the moment. Assert `cited_recording.outcome` from each run's recall reply. Expect the agent to paraphrase the moment from the passage.
+- [x] 3.5 Run the real-model incident replay case `rainwater-recollection-reports-the-recordings-passage-with-time-and-label` over repeats on `main` and on this change, after section 4. Compare the pass rate and how directly the answer quotes the moment. Assert `cited_recording.outcome` from each run's recall reply. Expect the agent to paraphrase the moment from the passage.
 - [x] 3.6 Compare the retrieval goldens before and after, and report how often the step fires. Run a paired latency measurement, before and after, on a reference where the step fires. Evidence: a run file, noted in the PR.
 
 ## 4. Cited recording in recall

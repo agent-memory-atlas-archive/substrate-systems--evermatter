@@ -232,9 +232,16 @@ import json, sys
 status = json.load(sys.stdin)
 phase = status.get("phase")
 pending = status.get("pending") or {}
-if phase == "ready":
+last = status.get("last_transition") or {}
+waited = (last.get("handoff") or {}).get("background_work") if not last.get("ok") else None
+if phase == "ready" and isinstance(waited, dict):
+    # The supervisor held background work back for its whole wait and changed nothing.
+    print("deferred")
+    names = [name for name in waited.get("holders") or [] if isinstance(name, str)]
+    print("the serving worker kept background work{} running for {}s; the current worker is still serving".format(
+        " (" + ", ".join(names) + ")" if names else "", waited.get("waited_s", "unknown")))
+elif phase == "ready":
     print("serving")
-    last = status.get("last_transition") or {}
     drain = (last.get("handoff") or {}).get("drain") or {} if not last.get("ok") else {}
     holders = [holder for holder in drain.get("holders") or [] if isinstance(holder, dict)]
     held = ""
@@ -281,6 +288,10 @@ else:
     else
         state=unknown
         advice="could not read --status; inspect it with: $VENV_PYTHON -m exomem.service_upgrade --runtime-dir $RUNTIME_DIR --status"
+    fi
+    if [[ "$state" == deferred ]]; then
+        ! unattended_active || unattended_defer "$advice" serving
+        state=serving
     fi
     if unattended_active; then
         unattended_outcome "$state" "$advice"

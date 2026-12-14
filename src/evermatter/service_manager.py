@@ -444,6 +444,7 @@ class Supervisor:
         clock: Callable[[], float] = time.monotonic,
         drain_timeout: float = DRAIN_SECONDS,
         drain_start_age: float = DRAIN_START_AGE_SECONDS,
+        stop_drain_timeout: float = managed_stop.STOP_DRAIN_SECONDS,
     ):
         self.records = ReleaseRecords(directory)
         self.initial_target = initial_target
@@ -462,6 +463,7 @@ class Supervisor:
         )
         self.drain_timeout = drain_timeout
         self.drain_start_age = drain_start_age
+        self.stop_drain_timeout = stop_drain_timeout
         self.lock = asyncio.Lock()
         self.phase = "unavailable"
         self.transition_task: asyncio.Task | None = None
@@ -942,45 +944,92 @@ class Supervisor:
         if candidate.placement != expected:
             raise StopRepairTargetError("standby uses a different vault or state directory")
 
-    def _reserve_serving_stop(
-        self, target: dict[str, Any], *, standby: bool, expected: str | None,
-    ) -> managed_stop.StopReservation | None:
-        directory = self.records.directory
-        intent = managed_stop.read_intent(directory)
+    def _serving_stop_worker(self, expected: str | None) -> managed_stop.WorkerIdentity | None:
+        """The serving worker a stop reservation would name, or None for a legacy launcher."""
         protocol = (self.records.active() or {}).get("stop_reservation_protocol")
         if protocol is None:
-            if intent is not None:
-                raise ValueError("a managed stop reservation already needs recovery")
-            if standby and expected is not None:
-                self._require_standby_placement(target, expected)
             return None
         if protocol != managed_stop.PROTOCOL:
             raise ValueError("the launcher does not support the serving worker's stop reservation")
-        worker = managed_stop.serving_worker(directory, self.runtime.pid)
+        worker = managed_stop.serving_worker(self.records.directory, self.runtime.pid)
         if worker is None:
             raise ValueError("could not verify stop reservation for the serving worker")
         if worker.placement != expected:
             raise ValueError("the serving worker's placement changed before stop reservation")
-        if standby and worker.placement is not None:
-            self._require_standby_placement(target, worker.placement)
-        if intent is not None:
-            if (
-                intent.phase is not managed_stop.StopPhase.PREPARED or intent.unit is not None
-                or intent.worker != worker or intent.boot != managed_stop.boot_identity()
-                or self.records.pending() is not None
-            ):
-                raise ValueError("a managed stop reservation already needs recovery")
-            abandoned = managed_stop.resume_stop(directory, intent)
-            if abandoned is None:
-                raise BlockingIOError("the serving worker has background work in progress")
+        return worker
+
+    async def _drain_background_work(self, expected: str | None) -> int | None:
+        """Hold new background work back and wait, within a bound, for the running units to end.
+
+        Runs before the ingress pause, whose transition deadline is shorter than this bound. Returns
+        the exclusive stop lock, which keeps background work out until the reservation takes it over.
+        Raises `managed_stop.BackgroundWorkBusy` when the bound passes; work then resumes at once.
+        """
+        try:
+            worker = self._serving_stop_worker(expected)
+        except (OSError, ValueError):
+            return None  # The reservation repeats these checks and reports the failure.
+        if worker is None:
+            return None
+        drain = managed_stop.StopDrain(self.records.directory, worker, self.stop_drain_timeout)
+        try:
+            drain.begin()
+            while (descriptor := drain.poll()) is None:
+                await asyncio.sleep(managed_stop.STOP_DRAIN_POLL_SECONDS)
+        except managed_stop.BackgroundWorkBusy:
+            raise
+        except (OSError, ValueError):
+            log.warning("could not hold background work back for the stop", exc_info=True)
+            return None
+        finally:
             try:
-                abandoned.clear()
-            finally:
-                abandoned.close()
-        reservation = managed_stop.reserve_stop(directory, worker)
-        if reservation is None:
-            raise BlockingIOError("the serving worker has background work in progress")
-        return reservation
+                drain.withdraw()
+            except OSError:
+                log.warning("could not withdraw the stop marker; it expires on its own", exc_info=True)
+        return descriptor
+
+    def _reserve_serving_stop(
+        self, target: dict[str, Any], *, standby: bool, expected: str | None, held: int | None = None,
+    ) -> managed_stop.StopReservation | None:
+        """Reserve the stop. `held` is the exclusive lock from `_drain_background_work`; this call owns it."""
+        try:
+            self._require_stop_repair_target(target, expected)
+            directory = self.records.directory
+            intent = managed_stop.read_intent(directory)
+            worker = self._serving_stop_worker(expected)
+            if worker is None:
+                if intent is not None:
+                    raise ValueError("a managed stop reservation already needs recovery")
+                if standby and expected is not None:
+                    self._require_standby_placement(target, expected)
+                return None
+            if standby and worker.placement is not None:
+                self._require_standby_placement(target, worker.placement)
+            if intent is not None:
+                if (
+                    intent.phase is not managed_stop.StopPhase.PREPARED or intent.unit is not None
+                    or intent.worker != worker or intent.boot != managed_stop.boot_identity()
+                    or self.records.pending() is not None
+                ):
+                    raise ValueError("a managed stop reservation already needs recovery")
+                abandoned = managed_stop.resume_stop(directory, intent, descriptor=held)
+                held = None
+                if abandoned is None:
+                    raise BlockingIOError("the serving worker has background work in progress")
+                try:
+                    abandoned.clear()
+                    # The new reservation keeps the lock, so background work cannot slip in between.
+                    held, abandoned.descriptor = abandoned.descriptor, None
+                finally:
+                    abandoned.close()
+            reservation = managed_stop.reserve_stop(directory, worker, descriptor=held)
+            held = None
+            if reservation is None:
+                raise BlockingIOError("the serving worker has background work in progress")
+            return reservation
+        finally:
+            if held is not None:
+                os.close(held)
 
     def _resume_reserved_stop(self, pending: dict[str, Any], *, expected: str | None) -> managed_stop.StopReservation | None:
         directory = self.records.directory
@@ -1203,8 +1252,23 @@ class Supervisor:
                 paused_at = time.monotonic()
                 self.ingress.pause()
             else:
-                drained = await self._drain(handoff, standby)
+                try:
+                    held = await self._drain_background_work(expected_placement)
+                except managed_stop.BackgroundWorkBusy as error:
+                    # Nothing was paused; the marker is withdrawn, so the work goes on.
+                    handoff["background_work"] = {"waited_s": self.stop_drain_timeout, "holders": list(error.holders)}
+                    self.phase = "ready"
+                    await self._discard_standby(standby)
+                    return {"ok": False, "error": f"{error}; wait for it to finish and retry", "handoff": handoff}
+                try:
+                    drained = await self._drain(handoff, standby)
+                except BaseException:
+                    if held is not None:
+                        os.close(held)
+                    raise
                 if isinstance(drained, str):
+                    if held is not None:
+                        os.close(held)
                     # Admission is already open again; the standby has no use left.
                     if standby is not None:
                         cleaned = await self._discard_standby(standby)
@@ -1216,9 +1280,8 @@ class Supervisor:
                 # nobody is served between it and the resume below.
                 deadline, paused_at = drained
                 try:
-                    self._require_stop_repair_target(target, expected_placement)
                     reservation = self._reserve_serving_stop(
-                        target, standby=standby is not None, expected=expected_placement,
+                        target, standby=standby is not None, expected=expected_placement, held=held,
                     )
                 except (OSError, ValueError) as error:
                     self.ingress.resume()

@@ -4421,6 +4421,14 @@ def _check_unattended_upgrade() -> DoctorCheck:
             f"the last unattended install {refreshed}completed",
             details=report,
         )
+    if report.get("outcome") == "deferred":
+        # scripts/_unattended-upgrade.sh writes `deferred` for a run that waited for a busy service and changed nothing.
+        return _check(
+            "upgrade.unattended",
+            "pass",
+            "the last unattended install waited for the busy service and changed nothing; the next run retries",
+            details=report,
+        )
     step = report.get("step") or "an unnamed step"
     if report.get("outcome") == "running":
         message = (

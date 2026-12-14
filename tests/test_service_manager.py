@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1673,6 +1674,7 @@ def test_managed_background_work_keeps_the_serving_worker_attached(tmp_path):
         runtime.pid = worker.pid
         target["stop_reservation_protocol"] = stop.PROTOCOL
         manager.records.accept(target)
+        manager.stop_drain_timeout = 0.3
         work = stop.try_lock(directory, worker.lock, exclusive=False)
         assert work is not None
         try:
@@ -1681,9 +1683,62 @@ def test_managed_background_work_keeps_the_serving_worker_attached(tmp_path):
             os.close(work)
 
         assert not result["ok"] and "background work" in result["error"]
-        assert runtime.events == ["inspect"] and "detach" not in ingress.events
-        assert manager.phase == "ready" and ingress.events[-1] == ("resume", None)
+        assert result["handoff"]["background_work"]["waited_s"] == 0.3
+        assert runtime.events == ["inspect"] and "pause" not in ingress.events
+        assert manager.phase == "ready"
         assert manager.records.pending() is None and stop.read_intent(directory) is None
+        assert not (directory / stop.STOP_WANTED_NAME).exists()
+
+    asyncio.run(scenario())
+
+
+def test_a_handoff_wins_the_stop_while_background_work_claims_without_a_break(tmp_path):
+    """Units that overlap keep a shared claim on the stop lock at every instant. Fails when the handoff needs
+    one moment with no claim at all, which a busy vault never gives, and so refuses every install."""
+    stop = _manager().managed_stop
+    finished = threading.Event()
+    units = []
+
+    def background_work(reservation):
+        # Each unit claims the next before it releases its own, as concurrent jobs do.
+        held = None
+        while not finished.is_set():
+            permit = reservation.claim()
+            if held is not None:
+                held.close()
+                units.append(1)
+            held = permit
+            time.sleep(0.02)
+        if held is not None:
+            held.close()
+
+    async def scenario():
+        manager, ingress, runtime, target = _supervisor(tmp_path)
+        directory = manager.records.directory
+        worker = stop.register_worker(directory / stop.WORKER_SOCKET_NAME, repair_key="")
+        runtime.pid = worker.pid
+        target["stop_reservation_protocol"] = stop.PROTOCOL
+        manager.records.accept(target)
+        manager.stop_drain_timeout = 10
+        reservation = stop.WorkerReservation(directory, worker, stop.boot_identity(), stop.control_group(worker.pid))
+        jobs = [threading.Thread(target=background_work, args=(reservation,)) for _ in range(2)]
+        for job in jobs:
+            job.start()
+        try:
+            while len(units) < 4:
+                await asyncio.sleep(0.01)
+            started = time.monotonic()
+            result = await manager.upgrade(target)
+            waited = time.monotonic() - started
+        finally:
+            finished.set()
+            for job in jobs:
+                job.join()
+
+        assert result["ok"], result
+        assert runtime.events.count("stop") == 1
+        assert waited < manager.stop_drain_timeout
+        assert not (directory / stop.STOP_WANTED_NAME).exists()
 
     asyncio.run(scenario())
 

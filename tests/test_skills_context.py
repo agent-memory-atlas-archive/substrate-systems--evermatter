@@ -818,3 +818,16 @@ def test_a_restricted_caller_never_reuses_the_owners_held_verdicts(governed_skil
     assert _names(owner) == ["alpha", "mid", "zeta"] and owner_units["held"] == 3
     assert _names(restricted) == ["alpha", "zeta"]
     assert restricted_units == again_units == {"held": 0, "live": 0}
+
+
+def test_a_records_collection_is_decided_live_on_every_listing_and_the_skills_stay_held(governed_skills_vault):
+    """A collection's verdict reads the store's rows beside its page, so it is never held."""
+    root = governed_skills_vault
+    _collection(root, "Depot Stock", "Depot stock", DEPOT_BODY)
+    _refresh(root)
+    _listing(root)
+
+    block, units = _listing(root)
+
+    assert _names(block) == ["alpha", "mid", "zeta", "Depot stock"]
+    assert units == {"held": 3, "live": 1}

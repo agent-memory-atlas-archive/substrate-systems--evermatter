@@ -445,11 +445,22 @@ def test_a_settings_file_that_never_answers_ends_by_the_deadline(own_session, tm
     """The port lookup read service.env before the deadline started, so a file that blocked held the call open."""
     pipe = tmp_path / "blocking-service.env"
     os.mkfifo(pipe)
+    # The session settings in the environment, so the setup gets past them to the port lookup, which opens the pipe.
+    for name, value in (("EVERMATTER_JWT_SIGNING_KEY", "synthetic-signing-root"),
+                        ("EVERMATTER_GITHUB_USER_ID", str(OWNER_ID)), ("EVERMATTER_GITHUB_USERNAME", "example-owner")):
+        monkeypatch.setenv(name, value)
     monkeypatch.setenv("EVERMATTER_SERVICE_ENV", str(pipe))
     started = time.monotonic()
-    code, printed = run(capsys, "--deadline", "1")
-    assert time.monotonic() - started < 3
-    assert code == 1 and printed["success"] is False
+    try:
+        code, printed = run(capsys, "--deadline", "1")
+        elapsed = time.monotonic() - started
+    finally:
+        try:  # a writer that opens and closes ends the left-behind setup thread's read
+            os.close(os.open(pipe, os.O_WRONLY | os.O_NONBLOCK))
+        except OSError:
+            pass
+    assert code == 1 and printed["error"]["code"] == "AGENDA_DEADLINE_PASSED"
+    assert elapsed < 1.5, elapsed
     assert own_session.seen == []
 
 

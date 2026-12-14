@@ -542,6 +542,25 @@ def test_a_guarded_create_inside_the_view_commits_and_one_outside_refuses_in_pre
     assert not [w for w in created["warnings"] + elsewhere["warnings"] if "FILENAME_ADJUSTED" in w], (created, elsewhere)
 
 
+
+def test_a_view_write_on_a_vault_with_a_class_scope_commits_inside_the_view(vault):
+    """A view write on a vault whose policy holds a class scope was refused as outside the view: the view check
+    read the proposed bytes' classes from stored lineage, which new bytes do not have yet."""
+    _declare(vault)
+    (vault / SCOPES / "health.yaml").write_text(
+        'governance_version: 1\nid: 01ARZ3NDEKTSV4RRFFQ69G5FAV\nsensitivity: ["health"]\n', encoding="utf-8",
+    )
+
+    async def scenario(call):
+        return await _guarded_create(call, "Harbour tide shift")
+
+    preview, committed = _serve(scenario)
+    assert "error" not in preview, preview
+    assert committed is not None, preview
+    created, meta = committed
+    assert created["already_committed"] is False and meta.get(read_view.META_KEY) == VIEW, created
+    assert created["path"].startswith("Knowledge Base/Notes/Insights/"), created
+
 def test_a_supersede_whose_successor_leaves_the_view_refuses_and_changes_nothing(vault):
     """A supersede under a view that retires an inside note in favour of one the view cannot read."""
     _declare(vault)

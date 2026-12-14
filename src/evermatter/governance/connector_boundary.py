@@ -716,7 +716,8 @@ def require_in_view(root: Path, path: str, *, content: bytes) -> None:
     compiled = policy.load(Path(root))
     try:
         bound = ceiling(root, who, compiled)
-        sets = _membership_sets(Path(root), path, compiled, who=who, content=content)
+        sets = _membership_sets(Path(root), path, compiled, who=who, content=content,
+                                authored=bool(compiled.class_scope_ids))
     except _ADMISSION_REFUSALS:
         sets = ()
     if not sets or not all(bound.view in scopes for scopes in sets):

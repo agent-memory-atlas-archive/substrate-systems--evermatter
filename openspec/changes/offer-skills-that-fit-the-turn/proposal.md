@@ -17,7 +17,7 @@ Today it is less capable than a client's own skill in two ways:
 - **Malformed front matter.** The common YAML reader limits merge expansion. If the reader reaches its limit or rejects a value, catalogue and lexical refresh continue with the other pages. The extension and inspection also limit the work of representing a skill's front matter.
 - **Use evidence.** The use report counts reads of skill pages as `extension_reads`. The installed check observes whether the client loads and follows a skill.
 
-The skill leads and the hook's render are unchanged. The catalogue records the fold basis that built it (`context_catalogue.FOLD_BASIS`), kept apart from the search index's parser version, so only a change to how a fold reads page bytes refolds it. This change bumps the fold basis once, and the page-admission facts and parser versions once each.
+The skill leads and the hook's render are unchanged. The catalogue records the fold basis that built it (`context_catalogue.FOLD_BASIS`), kept apart from the search index's parser version, so only a change to how a fold reads page bytes refolds it. This change keeps the fold basis at 1, so an installed catalogue does not refold; it bumps the page-admission facts and parser versions once each.
 
 No per-turn model judgment is added. The judgment's recorded results are in the archived change `deliver-session-context-and-skills`, and the latency bar is in the design, D6.
 
@@ -40,4 +40,4 @@ The extension and inspection share the front-matter checks in `skill_serving`. I
 
 The change adds no model call, ranker or threshold for deciding fit. The author's description stays the only text that decides fit, and the agent decides, as it does for a client's own skill. The client limits, with the file types a scanned connector passes and the dependency lock-file names, live in one data file, `claude_skill_limits.json`; the lock-file names go beyond what the client documentation lists.
 
-Undo: revert the change. It changes no stored schema, and the invocation rows it adds are additive; a reverted build leaves them unread (design, D7). Applying it makes an installed store derive its page rows again and the catalogue refold once, and a revert does both once more. While the catalogue refolds, map, domain, topic and profile views abstain and the extension lists no skills.
+Undo: revert the change. It changes no stored schema, and the invocation rows it adds are additive; a reverted build leaves them unread (design, D7). Applying it makes an installed store derive its page rows again, and a revert does so once more. The catalogue keeps its fold basis, so neither refolds it.

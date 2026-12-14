@@ -2931,7 +2931,7 @@ def _custody_marked(content: bytes) -> bool:
         return vault_module.opens_frontmatter_fence(text)
     try:
         frontmatter = vault_module.yaml_safe_load(fm_match.group(1)) or {}
-    except vault_module.MALFORMED_FRONTMATTER_ERRORS + (yaml.YAMLError,):
+    except vault_module.FRONTMATTER_PARSE_ERRORS:
         return True
     return isinstance(frontmatter, dict) and frontmatter.get("custody_only") is True
 

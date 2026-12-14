@@ -9268,6 +9268,12 @@ def parse_frontmatter(
                 f"frontmatter is not valid safe YAML{_frontmatter_line(getattr(error, 'problem_mark', None))}",
             ) from error
         fm = {}
+    except RecursionError:
+        # Depth depends on the caller's stack as well as the text, so a custody or strict caller must not read it
+        # as malformed text: a custody caller would drop a retirement witness instead of failing.
+        if strict or custody:
+            raise
+        fm = {}
     except FRONTMATTER_PARSE_ERRORS as error:
         if strict or reject_invalid_values:
             raise FrontmatterError("INVALID_FRONTMATTER", "frontmatter is not valid safe YAML") from error

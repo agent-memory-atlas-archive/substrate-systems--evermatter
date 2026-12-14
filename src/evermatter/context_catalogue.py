@@ -1434,16 +1434,17 @@ class _Fold:
         return updates
 
 
-#: Bump when a fold reads page bytes differently, so a row an older fold admitted is read again.
-#: Version 2: a skill header beyond the bounded YAML merge reader is refused, not folded.
+#: Bump when a fold reads page bytes differently in a way a served answer depends on.
 #: Kept apart from `semantic_index.PARSER_VERSION`, which moves for index-only reasons: each bump
 #: here empties the catalogue for one full fold, while map, domain, topic and profile views abstain.
-FOLD_BASIS = 2
+#: Still 1 under the bounded YAML merge reader: the only rows it would refuse are headers past its
+#: merge budget, and the skills extension re-reads every served header through that reader anyway.
+FOLD_BASIS = 1
 
 
 def _built_basis() -> str:
-    """Make updates and rollbacks refold entries that another fold basis read."""
-    return f"fold:{FOLD_BASIS}"
+    """Make updates and rollbacks refold entries that another fold basis read; basis 1 keeps the stored "1"."""
+    return str(FOLD_BASIS)
 
 
 def _read_page(absolute: Path, vault_root: Path) -> Any:

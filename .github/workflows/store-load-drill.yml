@@ -26,6 +26,10 @@
 # branch's drill module on the merge base with main, on the same runner, and uploads that report as the "before".
 # A dispatch that names `records_base`, on main too, runs that "before" on the named ref instead, such as the
 # released package's tag.
+#
+# A dispatch that names `skills_report_recipient` runs only the skills job: the skills list, a cold list page,
+# a held list and a skill page read at the load target, on the branch and on the merge base, on one runner.
+# It encrypts both reports to that age recipient before upload, so the measurements stay private.
 name: Store load drill
 
 on:

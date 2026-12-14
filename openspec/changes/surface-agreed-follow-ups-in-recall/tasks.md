@@ -120,10 +120,11 @@ what it exercises.
 
 ## 9. The hook and the packaged copies
 
-- [ ] 9.1 Add the part to the hook's part list, tally and render lines, and the `move` line. Add one short line of
-  gap counts after the part's rows when any gap exists, cut before the rows by the hook's whole-line cut. Proof: a
-  hook test finds the rows, the `move` line and the gap line in the context, and the gap line is the first line that
-  a short ceiling drops.
+- [ ] 9.1 Add the part to the hook's part list, tally and render lines. Render it after the dated lines as one header
+  line with the part's count and the gap counts folded in, then the `move` line, then the rows. Make the cut's marker
+  line and `no_rows_shown` count row lines only, and name follow-ups apart from dated items. Proof: a hook test finds
+  the header, the `move` line and the rows, and at every cut length that keeps a row, `move` shows. A short ceiling
+  reports the dropped rows with follow-ups named apart from dated items.
 - [ ] 9.2 Extend the hook pin test in `tests/test_agenda.py` (the lines that compare `hook._AGENDA_PARTS` and
   `hook._AGENDA_ENDED` with the agenda's) to the new part. Proof: renaming the part in the agenda alone fails the
   test.
@@ -135,9 +136,10 @@ what it exercises.
 
 - [ ] 10.1 Edit the scaffold `planning-records.md`: how to declare `vault_owner` and `vault_owner_default`; to set
   the owner value when an agent saves an agreed item in a plan that has an owner field; how to record done,
-  dropped and deferred; where a dated later goes (`deferred_until`, else `window_start` alone, with no
-  `window_end` even for a single day, because the item would then sit in `ended_open` after that day, and nothing
-  only when the product refuses the write); "never invent a date"; "never raise follow-ups in a crisis turn or in an agent-only session"; and that follow-ups
+  dropped and deferred; where a dated later goes (`deferred_until`, else the plan's start field alone, which is
+  `dated.starts` when declared, else `window_start`, with no end even for a single day, because the item would then
+  sit in `ended_open` after that day, and nothing when the plan has no start field or the product refuses the
+  write); "never invent a date"; "never raise follow-ups in a crisis turn or in an agent-only session"; and that follow-ups
   belong in plan items. Proof: the scaffold leak test passes, and step 9.3 regenerates the copies.
 - [ ] 10.2 Add one file under `user-notes/`, written as `user-notes/README.md` says. Proof: the user-note check
   passes.

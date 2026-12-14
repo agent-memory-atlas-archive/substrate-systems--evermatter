@@ -233,10 +233,13 @@ Block shape:
 - `limits` says that the agenda shows up to three of a plan's agreed follow-ups with no date besides its dated and
   waiting items.
 - The hook keeps its own part list. It gains the new part, the tally and the render lines, cut by whole line as
-  today. It renders the rows, the `move` line and, when any gap exists, one short line of gap counts. The gap line
-  follows the part's rows, so the hook's cut, which keeps lines from the first, drops it before them. A hook client
-  skips `recall_context` when a hook injected the turn's context (`SERVER_INSTRUCTIONS` in `server.py`), so without
-  this line it would never see a gap. The line is not the counts line.
+  today. The part's lines follow the dated lines, in this order: one header line with the part's count and the gap
+  counts folded in (for example "follow-ups for you: 5; not checked: 2 plans without an owner declaration"), then
+  the `move` line, then the rows. The hook's cut keeps lines from the first and drops from the end
+  (`_cut_whole_lines`), so it drops rows before `move` and never shows a row without it. A hook client skips
+  `recall_context` when a hook injected the turn's context (`SERVER_INSTRUCTIONS` in `server.py`), so the header is
+  where it sees a gap. The hook's not-shown counts, in the cut's marker line and in `no_rows_shown`, count row lines
+  only, so the header and `move` lines are never items, and they name follow-ups apart from dated items.
 - The planning guidance in the scaffold gains how to declare `vault_owner` and `vault_owner_default`, how to record
   done, dropped and deferred, and "never invent a deferral date". It tells the agent to set the owner value on each
   agreed item that it saves in a plan with an owner field, so that the plan's list or default can place the item.
@@ -264,12 +267,15 @@ subject, and this change does not widen them. A hook client gets the rows at ses
 - "Not now" with no date stops the reminders for the conversation, writes nothing and invents no date. The agent
   may ask for a date.
 - A dated "later" goes to `deferred_until` when the plan declares it, with the person's words in `deferral_note`
-  when the plan declares that. Otherwise the agent writes `window_start` alone and no `window_end`. A plan write
-  that sets either window field adds both to a plan that lacks them, with no confirmed revise (`planning.py`
+  when the plan declares that. Otherwise the agent writes the plan's effective start field alone and no end:
+  `dated.starts` when the plan declares it, else `window_start` (`date_index.effective`: the window fields apply
+  only when the plan declares neither `dated.starts` nor `dated.ends`). A plan that declares `dated.ends` and no
+  `dated.starts` has no start field, so the agent tells the person and writes nothing. A plan write that sets
+  either window field adds both to a plan that lacks them, with no confirmed revise (`planning.py`
   `window_fields_to_add`; the scaffold says so). The scaffold's rule that a single day sets both fields does not
   apply here: an end on that day would put the item in `ended_open` after it (`_ENDED`). With a start alone the
-  item is in `today` on that day and returns to `agreed_undated` after it. Only a write that the product refuses,
-  for example for a plan manifest whose `fields` are in flow style, ends with the agent telling the person and
+  item is in `today` on that day and returns to `agreed_undated` after it. A write that the product refuses, for
+  example for a plan manifest whose `fields` are in flow style, also ends with the agent telling the person and
   writing nothing.
 - "Stop reminding me" gets one question: done, dropped, or put off to a date.
 

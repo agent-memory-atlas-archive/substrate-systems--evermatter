@@ -30,8 +30,8 @@ So the owner must remember to ask for these items. A conversation that never ask
 - **Recall serves the part.** The reply carries the exact count and up to three rows with ids. Their order is a hash
   of the owner's local day and the row id, so the rows change from day to day and no read writes. It also carries
   the exact remainder with a ready `query_plan_items` call, the count put off by a deferral, and one `move` line
-  for the agent. The counts line, the hook and `limits` say the same. The hook also carries one short line of gap
-  counts when any gap exists.
+  for the agent. The counts line, the hook and `limits` say the same. The hook carries the part as a header line with
+  the count and the gap counts, then `move`, then the rows.
 - **Visible gaps, inside the block.** `owner_not_declared`, `unknown_commitment` and `follow_ups_in_records` name
   what the part could not check, as counts inside the part's object. They are not in the counts line or in
   `user_summary`. Agreed follow-ups kept as Records rows stay named as not checked, whether or not the Records
@@ -41,8 +41,8 @@ So the owner must remember to ask for these items. A conversation that never ask
 - **Agent guidance, with no server cadence.** The agent raises the items once per conversation, never in a crisis
   turn and never in an autonomous or agent-only session. "Not now" with no date stops the reminders for that
   conversation, writes nothing and invents no date. A dated "later" becomes a deferral write that keeps the
-  person's words, or a `window_start` alone when the plan has no deferral field. The agent writes nothing only
-  when the product refuses the write.
+  person's words, or the plan's start field alone (`dated.starts`, else `window_start`) when the plan has no
+  deferral field. The agent writes nothing only when the plan has no start field or the product refuses the write.
 
 ## Capabilities
 

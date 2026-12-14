@@ -572,7 +572,7 @@ def linked_frames(vault_root: Path, frames: Sequence[StoredFrame]) -> set[str]:
 def trash_scene_frame(vault_root: Path, frame: StoredFrame) -> bool:
     """Move one frame's JPEG and page to the vault trash under one name, as `delete_file` does; the
     caller holds the boundary. False, with nothing moved, when a page links to the JPEG."""
-    from . import delete_file
+    from . import delete_file, graph_sync
 
     root = Path(vault_root)
     # One clock names both halves. The JPEG goes first: a page moved first takes the JPEG's companion
@@ -582,7 +582,10 @@ def trash_scene_frame(vault_root: Path, frame: StoredFrame) -> bool:
     for first, path in ((True, frame.jpg), (False, frame.sidecar)):
         rel = path.relative_to(root).as_posix()
         try:
-            delete_file.delete_file(root, path=rel, confirm=True, now=now, _scene_frame=True)
+            # Nobody waits on this background trash, so it leaves graph repair queued. Without the waiver,
+            # a long run outgrows the graph debt record and each frame joins a whole-graph rebuild in its hold.
+            with graph_sync.standalone_join_waived():
+                delete_file.delete_file(root, path=rel, confirm=True, now=now, _scene_frame=True)
         except delete_file.DeleteFileError as error:
             if error.code == "NOT_FOUND":
                 continue  # the other half of a frame whose page or JPEG is already gone

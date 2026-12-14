@@ -25,9 +25,11 @@ from test_speech_attach_door import build as build  # noqa: F401 - the fixture, 
 from evermatter import (
     backfill,
     commands,
+    deferred_index,
     delete_file,
     embeddings,
     extract,
+    graph_sync,
     media_jobs,
     media_worker,
     memory_refs,
@@ -897,6 +899,33 @@ def test_a_save_during_the_trash_step_waits_for_one_frame_at_most(vault, monkeyp
         TRASH, "foreground_save", TRASH, TRASH
     ]
     assert video.scene_status()["last_redetection"]["trashed"] == 3
+
+
+def test_trashing_frames_past_the_graph_debt_limit_never_waits_for_a_whole_graph_rebuild(vault, monkeypatch, holds) -> None:
+    """Catches a long re-detection whose queued graph work outgrows the debt record: each later frame then
+    joined a rebuild of the whole graph inside its hold, and every foreground save waited for it."""
+    monkeypatch.setattr(deferred_index, "MAX_GRAPH_DEBT_GENERATIONS", 4)
+    video = _Video(vault, monkeypatch)
+    video.times = _slides(4)
+    worker = video.process()
+    video.times = [t + 4.0 for t in _slides(4)]
+    video.redetect()
+    recorder = holds(video)
+    waits: list[float | None] = []
+    real = graph_sync.wait_for_registered
+
+    def wait(vault_root, timeout=None, **kwargs):
+        if recorder.opened[-1:] and recorder.opened[-1][0] == TRASH:
+            waits.append(timeout)
+        return real(vault_root, 0.0, **kwargs)
+
+    monkeypatch.setattr(graph_sync, "wait_for_registered", wait)
+
+    video.process(worker)
+
+    assert video.frame_ms() == [4_000, 14_000, 24_000, 34_000]
+    assert len(video.trashed()) == 8
+    assert waits and set(waits) == {0.0}  # a rebuild was due, and no trash hold waited for it
 
 
 def test_trashing_an_evicted_frame_fetches_its_picture_before_the_hold(

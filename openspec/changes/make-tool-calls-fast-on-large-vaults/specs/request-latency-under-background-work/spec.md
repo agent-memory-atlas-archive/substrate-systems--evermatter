@@ -1,0 +1,66 @@
+## ADDED Requirements
+
+### Requirement: Read tools report against their observed bars
+
+The request latency contract SHALL hold per-span CPU budgets for the hot read spans and a threshold for `activation-observed`. A release that changes a read path SHALL report each read tool's observed percentiles against `watch-ordinary`, `watch-deep` or `activation-observed`, and each hot span's own CPU against its budget.
+
+#### Scenario: A read runs while background work runs
+
+- **WHEN** a read tool answers on a service whose background work is running
+- **THEN** the call ledger records the call's wall time, its own CPU and its waits
+- **AND** the release report compares the tool's percentiles with its bar and each hot span's CPU with its budget, and names a miss
+
+### Requirement: The store thread never waits on the resolver lock
+
+The store thread's commit hooks SHALL NOT block on the resolver lock. When another thread holds it, a hook SHALL leave the recall resolver for its next reader. Time spent waiting on a lock SHALL NOT count toward the derivation's cost per page.
+
+#### Scenario: A resolver rebuild holds the lock when a save commits
+
+- **WHEN** a save commits while another thread holds the resolver lock
+- **THEN** the store thread's commit hook returns without waiting
+- **AND** the next save on the store thread does not wait for the rebuild
+
+### Requirement: The sweep re-reads only what moved
+
+The periodic store sweep SHALL skip opening a file when the stat taken by its walk matches the version that it last recorded. It SHALL record a version only when the newer of the file's modification and change times is older than the hash time minus the settling window. It SHALL still compare every path with the store's known hashes and held deletes. A full-hash pass SHALL run at least once a day.
+
+#### Scenario: An unchanged page is not opened
+
+- **WHEN** a sweep walks a page whose stat matches its recorded version
+- **THEN** the sweep does not open the page
+- **AND** a stored change or a held delete for that path is still found
+
+#### Scenario: A write in the same clock tick as the hash is not trusted
+
+- **WHEN** a page is written in the same clock tick as the sweep hashes it, and its size does not change
+- **THEN** the sweep records no version for it
+- **AND** the next pass opens and hashes it again
+
+#### Scenario: An edit that keeps every field is caught by the daily pass
+
+- **WHEN** a page's bytes change while every field of its version stays the same
+- **THEN** the next daily full-hash pass settles the difference
+
+### Requirement: A busy boundary does not end a sweep's follow-up
+
+A busy vault boundary in the sweep's media recovery SHALL leave that step's work for its next run, and SHALL NOT stop the pass's import follow-up, comparison finish, census or binding recovery.
+
+#### Scenario: A maintenance job holds the boundary at the end of a sweep
+
+- **WHEN** the sweep's media recovery meets a busy boundary
+- **THEN** the pass completes its follow-up
+- **AND** the media recovery runs again on a later pass
+
+### Requirement: The catalogue advance folds only the changed pages
+
+In store mode, the context catalogue's advance SHALL fold the pages that the store's change log names since its last fold, including deleted and moved pages. It SHALL fall back to a whole-vault fold, and log the trigger, when the log cannot name the changed pages, when more pages changed than its limit, or when the registry, the overlay, the policy or the store lineage changed.
+
+#### Scenario: A page is deleted
+
+- **WHEN** a page is deleted after the catalogue's last fold
+- **THEN** the next advance removes the page from the catalogue without a whole-vault fold
+
+#### Scenario: The policy changes
+
+- **WHEN** the governance policy changes after the catalogue's last fold
+- **THEN** the next advance folds the whole vault and logs that the policy changed

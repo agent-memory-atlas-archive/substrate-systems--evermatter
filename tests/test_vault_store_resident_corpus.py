@@ -12,6 +12,8 @@ import hashlib
 import os
 import shutil
 import stat
+import threading
+import time
 import types
 from contextlib import closing
 from pathlib import Path
@@ -24,8 +26,13 @@ from test_collection_link_values import ALPHA as TARGET_ID
 from test_collection_link_values import _ready, append, log_text
 from test_collection_row_references import path as collection_path
 from test_managed_collections_migration import coordinator_url  # noqa: F401
-from test_vault_store_migration import ALPHA, build_indexes, migrate_apply, rollback_apply
-from test_vault_store_migration import vault  # noqa: F401  (the fixture that `stored` builds on)
+from test_vault_store_migration import (
+    ALPHA,
+    build_indexes,
+    migrate_apply,
+    rollback_apply,
+    vault,  # noqa: F401  (the fixture that `stored` builds on)
+)
 from test_vault_store_served import worker_writes
 from test_vault_store_write_cost import create, edit, grow
 
@@ -48,6 +55,7 @@ from evermatter.collection_store import connection
 from evermatter.governance.principal import owner_principal, request_scope
 from evermatter.vault_store import (
     derivation,
+    derive,
     held,
     importer,
     mode,
@@ -420,6 +428,72 @@ def test_a_reader_advances_by_the_audit_log_when_no_hook_ran(warm, writer, monke
     assert walks == 0, "the reader walked the vault and reconciled every stored page"
     assert resident.pages[page].title == "Recorded only"
     assert resident.as_dict() == full_build(warm, monkeypatch).as_dict()
+
+
+def test_a_save_does_not_wait_for_a_reader_that_holds_the_resolver_lock(served, writer):  # noqa: F811
+    """Defect that this guards: the commit hook waited for the resolver lock, which a whole-vault resolver
+    build holds for the whole build, so the save, and each save queued behind it on the store thread, waited
+    for the build. The hook leaves the resolver while another thread holds the lock, and the next reader
+    gets a resolver that holds the saved page."""
+    with read.request_snapshot(served):
+        find.recall_resolver_snapshot(served)  # a resident resolver for the save to move
+    holding, release, released = threading.Event(), threading.Event(), threading.Event()
+
+    def build():  # a reader's whole-vault build, which holds the lock until it ends
+        with find._RESOLVER_LOCK:
+            holding.set()
+            release.wait(10)
+        released.set()
+
+    reader = threading.Thread(target=build, daemon=True)
+    reader.start()
+    assert holding.wait(10)
+    page = f"{KB}/Notes/Saved during a build.md"
+    try:
+        write.commit(writer, read_write.put(page, b"---\ntitle: Saved during a build\n---\n# Saved during a build\n"))
+        assert not released.is_set(), "the save waited for the reader's resolver build"
+    finally:
+        release.set()
+        reader.join(10)
+
+    with read.request_snapshot(served):
+        resolver = find.recall_resolver_snapshot(served)
+    assert page.removesuffix(".md") in resolver.full_paths
+
+
+def test_a_batch_that_waits_on_a_readers_corpus_build_keeps_its_cost_per_page(
+    served, writer, corpus_cache_on, monkeypatch  # noqa: F811
+):
+    """Defect that this guards: the hook after a derivation batch waits on the corpus lock while a reader
+    builds the corpus, and the drain counted that wait as the batch's own time. Each later batch of the slice
+    then took one page. The cost per page leaves the wait out."""
+    hold = 4.0
+    derivation.drain(served.resolve(), writer)  # so that the page below is the only batch, and the last one measured
+    with monkeypatch.context() as scoped:
+        scoped.setattr(derivation, "drain", lambda *_arguments, **_keywords: derivation.Drained())
+        write.commit(writer, read_write.put(f"{KB}/Notes/Derived during a build.md", b"# Derived during a build\n"))
+    holding = threading.Event()
+
+    def build():  # a reader's corpus build, which holds the lock until it ends
+        with semantic_contract._CORPUS_CONTEXT_UPDATE_LOCK:
+            holding.set()
+            time.sleep(hold)
+
+    derive_paths = derive.derive_paths
+
+    def derive_while_a_reader_builds(*arguments, **keywords):
+        if not holding.is_set():
+            threading.Thread(target=build, daemon=True).start()
+            assert holding.wait(10)
+        return derive_paths(*arguments, **keywords)
+
+    monkeypatch.setattr(derive, "derive_paths", derive_while_a_reader_builds)
+    began = time.monotonic()
+    derivation.drain(served.resolve(), writer, deadline=began + 60)
+
+    assert time.monotonic() - began >= hold, "the batch's hook did not wait on the corpus lock, so this proved nothing"
+    assert writer.handle.derivation_page_seconds is not None
+    assert writer.handle.derivation_page_seconds < hold / 4
 
 
 @pytest.mark.parametrize("switch", [True, False], ids=["worker-writes", "switch-off"])

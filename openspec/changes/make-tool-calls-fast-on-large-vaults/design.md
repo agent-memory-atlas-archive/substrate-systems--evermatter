@@ -1,0 +1,113 @@
+## Context
+
+One worker process serves MCP requests for a vault and runs its background work. The background work covers:
+- the store thread's maintenance ticks and derivation;
+- the periodic sweep;
+- the derived drain;
+- embedding inference;
+- replica publication;
+- the matrix catch-up;
+- the review pass;
+- fixity and media scans.
+
+The store keeps one writer. The writer lease and the vault boundary enforce it, and `docs/agent-guidance/live-cell.md` treats an out-of-process writer as a hazard.
+
+Background threads already give way between units while a request runs. These hooks are `foreground_priority.yielding_in_bulk`, the store thread's `yield_to_foreground`, and its `_tick_may_start` gate. Three costs remain that the hooks cannot reach.
+
+1. **A read's own work.** The call ledger records each span's CPU on its own thread. Lexical scoring, the semantic masks and session-start context each spend more than a sub-second answer allows.
+2. **Lock waits inside store-thread units.** Derivation already slices each turn by time and sizes its batches from the measured cost per page. But a commit hook, `find.on_store_commit`, takes `_RESOLVER_LOCK` on the store thread. While another thread holds that lock, a one-page unit waits. Every save queued behind it waits too, and the wait is counted into the cost per page, which shrinks later batches.
+3. **Whole-vault work.**
+   - The query resolver's warm-up rebuilds the whole `WikilinkResolver` while it holds `_RESOLVER_LOCK`. The store thread's commit hook, the derived drain and `read_beside` all wait on that lock.
+   - In store mode, `_kb_delta_bridges` returns False, so every catalogue advance becomes `_fold_all`, which diffs the whole vault against the stored rows.
+
+The ledger's `thread_waits` field separates the two kinds of blocking. Reads show waits typical of the interpreter lock: many short waits. Saves show a few long waits, typical of a queue or a lock.
+
+## Goals / Non-Goals
+
+**Goals:**
+- A read tool answers within the observed read bar of the request latency contract while background work runs.
+- A save waits at most one bounded store-thread unit.
+- Background passes stop redoing work that nothing changed.
+
+**Non-Goals:**
+- A second writer, or serving requests from a second process.
+- Changing what a derivation, sweep or fold decides. This change only alters how much it does at once and how it gets there.
+
+## Decisions
+
+### D1. The read tools' hot spans come within a per-span CPU budget
+
+The read bar already exists. `watch-ordinary` in `request_latency_contract.json` holds the ordinary read tools to their p90 on the `observed-service` reference, and `watch-deep` holds the deep reads. This change sets the threshold of `activation-observed`, which is still pending. It also adds per-span CPU budgets as contract data beside the bars, one for each hot span below.
+
+The spans come within budget in this order. A profile of the released build sets the order, and each fix is measured against its own span in the ledger.
+1. **Lexical scoring.** Score candidates with array operations over integer ids, not per-candidate `split()` and Python BM25. Keep the admitted statistics across writes that do not touch them.
+2. **The semantic masks.** Build the eligibility masks with array operations over integer page ids. A catch-up that only appends rows keeps the memo.
+3. **Session-start context.** Profile it, then apply the same rules.
+
+Native code is used only for a loop that a profile shows cannot be expressed with arrays.
+
+Rust is not the first lever. Native code can release the interpreter lock. But the work that holds the lock is spread over many Python subsystems, and the hot native-able work, hashing and inference, already releases it.
+
+### D2. The store thread never waits on the resolver lock
+
+The store thread's commit hooks try `_RESOLVER_LOCK` without blocking. These are `find.on_store_commit`, which is called from `_advance` and from `_derive` after their transactions. When another thread holds the lock, the hook leaves the recall resolver to its next reader, as the docstring of `on_store_commit` already allows. That reader rebuilds or patches it.
+
+The derivation's cost-per-page estimate leaves out time spent waiting on a lock, so a wait no longer shrinks later batches.
+
+The corpus-advance half of the cache advance gets its own span. Whether it needs a bound is decided from that span.
+
+### D3. The catalogue folds only what changed
+
+The query resolver's whole-vault warm-up still holds `_RESOLVER_LOCK` while it builds. D2 already keeps the store thread from waiting on it. This change does not rebuild the resolver off its lock. Task 4.1 measures how long readers wait on that warm-up. If the wait matters, a follow-up builds off the lock and catches up from the sources that already name changes: `read.StoreSnapshot.pages_changed_since` in store mode and `freshness.delta_since` in file mode. It publishes at the point it reached, and never replays the path lists that the hooks receive.
+
+**The catalogue.** In store mode, the catalogue advance reads the changed pages from `read.StoreSnapshot.pages_changed_since`. That is the source `advance_corpus_to_audit_point` already uses, and it names deletes and moves. The advance falls back to `_fold_all`, and logs which trigger fired, when:
+- more pages changed than its limit;
+- the log cannot name the pages;
+- the registry, the overlay, the policy or the store lineage changed;
+- the tags are not filled.
+
+### D4. The sweep compares the walk's stat with the version it last hashed
+
+The walk already `lstat`s each owned entry (`OwnedFile.stat`). The sweep keeps an in-memory record of the version that it hashed for each path whose hash matched the store's record. The version is identity, size, modification time and change time. The decision runs in this order:
+1. **The versions match.** The sweep skips the file's open and observation. It still checks the path against the store's known hashes and held deletes, so a stored change and a pending delete are still found.
+2. **The versions differ, or the path has no recorded version.** The sweep observes and hashes the file as today.
+
+The sweep records a version only when the newer of the file's modification and change times is older than the hash time minus the settling window. This is git's racy-clean rule. A write in the same clock tick as the hash then leaves no record, so the next pass hashes the file again.
+
+The record lives in memory, so the first pass after each start hashes everything. The importer still hashes on every file event. A full-hash pass runs once a day and yields to requests between files.
+
+Per-path ownership classification reads the vault layout once per pass, not once per path.
+
+### D5. A busy boundary in the sweep's media step is not fatal
+
+The sweep ends by recovering media through `media.recover`, which enqueues offloads under the consistency guard. When the boundary is busy, that step raises, and the pass then skips:
+- its import follow-up;
+- the comparison's finish;
+- the census;
+- binding recovery.
+
+The media step now treats a busy boundary as `BOUNDARY_BUSY`. It leaves the offloads for its next run, and the pass completes its follow-up.
+
+### D6. A second process only for a measured, Python-bound job
+
+The ledger and repeated thread dumps attribute interpreter-lock time per thread. A job moves to a separate compute-only process only when two things hold:
+- it holds the lock for a measured share of a read's wall time;
+- it can compute without the store.
+
+Such a process starts as the media child starts. It takes `--parent-pid` and lowers its own priority with `os.nice`. A unit's CPU weight would not separate it, because a child shares its parent's cgroup. It returns results that carry their input version and producer, and it never opens the store. The serving process commits a result only while its input version still matches. When the child is unavailable, the parent queues the job and does not run it in the serving process.
+
+This change builds no such process. The gate is in tasks 4.1 and 4.2.
+
+## Risks / Trade-offs
+
+- **The sweep version test trusts a file system's timestamps.** The racy-clean rule keeps a coarse clock from hiding a write made in the same tick as the hash. A change that keeps every field waits for the daily pass. The importer still hashes on file events.
+- **A commit hook that skips the busy resolver lock leaves the recall resolver stale until its next reader.** That reader rebuilds or patches it, which the docstring of `on_store_commit` already allows.
+- **The read bar is a target, not a guarantee.** On a host that is short of memory, page faults can outweigh CPU, and the observed reference does not exclude such samples. The release report names memory pressure beside the bar.
+
+## Migration Plan
+
+1. Release D4 and D5, the sweep slice. It needs no data migration.
+2. Release D1, the read spans, D2, the store thread off the resolver lock, and D3, the catalogue fold, as each passes its scoped proof. Each comes with a before-and-after measurement on the owner's service.
+3. Decide D6 from the attribution after steps 1 and 2.
+
+Rollback for any slice: an earlier release does the work as before.

@@ -1,0 +1,27 @@
+## 1. Sweep (first release)
+
+- [x] 1.1 The sweep compares the walk's stat with the version it last hashed and skips the open and observation on a match, and records a version only when its newer timestamp is older than the hash time minus the settling window. It still checks known hashes and held deletes. Ownership reads the layout once per pass. A daily full-hash pass yields to requests (D4).
+      Verify: `test_a_sweep_opens_no_file_whose_walk_shows_the_version_it_hashed_before`, `test_a_sweep_that_trusts_a_files_version_still_settles_a_lost_page_and_a_held_delete`, `test_a_sweep_hashes_again_a_file_written_within_the_settling_window_of_its_hash` and `test_a_full_hash_pass_opens_every_file_whatever_its_version_shows` pass.
+- [x] 1.2 A busy boundary in the sweep's media step leaves its offloads for the next run, and the pass completes its follow-up (D5).
+      Verify: `test_a_busy_boundary_in_the_sweeps_media_recovery_lets_the_pass_finish_its_follow_up` passes.
+
+## 2. Read spans
+
+- [x] 2.1 Set the `activation-observed` threshold, and add per-span CPU budgets for the hot read spans to `request_latency_contract.json` (D1).
+      Verify: `test_each_hot_read_span_has_a_cpu_budget_that_its_read_bar_can_judge` passes.
+- [ ] 2.2 Profile lexical scoring, the semantic masks and session-start context on the released build. Record each span's own CPU.
+- [ ] 2.3 Bring lexical scoring within budget with array scoring over integer ids and statistics that survive writes (D1).
+- [ ] 2.4 Build the semantic masks with array operations, and keep the memo across an append-only catch-up (D1).
+- [ ] 2.5 Bring session-start context within budget (D1).
+
+## 3. Store thread and shared locks
+
+- [x] 3.1 The store thread's commit hooks try the resolver lock without blocking, lock waits leave the cost-per-page estimate, and the corpus advance gets its own span (D2).
+      Verify: `test_a_save_does_not_wait_for_a_reader_that_holds_the_resolver_lock` and `test_a_batch_that_waits_on_a_readers_corpus_build_keeps_its_cost_per_page` pass.
+- [x] 3.2 In store mode, fold the catalogue from `pages_changed_since`. Fall back to the whole-vault fold, logging the trigger, on the named triggers (D3).
+      Verify: `test_a_deleted_and_a_moved_page_leave_the_catalogue_without_a_whole_vault_fold` and `test_a_policy_change_folds_the_whole_vault_and_logs_that_the_policy_changed` pass.
+
+## 4. Measure and decide
+
+- [ ] 4.1 After each release, measure on the owner's service: each read tool's latency percentiles, the share of a read's wall time off its own CPU, each save's store-queue wait, each thread's CPU and lock-holding time, and readers' waits on the resolver warm-up. Keep the numbers in private evidence.
+- [ ] 4.2 Decide D6 from 4.1. If a read's own CPU stays under half its wall time after sections 1 to 3, attribute the lock time per thread. Move only a Python-bound job that can compute without the store to a separate process. Otherwise close D6 with the measurement.

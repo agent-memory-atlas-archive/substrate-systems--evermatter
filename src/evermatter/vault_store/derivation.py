@@ -408,9 +408,26 @@ def _advance(root: Path, writer: CollectionWriter) -> None:
     if not contiguous or revision is None or revision[0] != commits[-1][1][1]:
         return
     paths = tuple(dict.fromkeys(rel for _before, _after, named in commits for rel in named))
-    began = time.monotonic()
-    find.on_store_commit(root, commits[0][0], commits[-1][1], (), (), paths)
-    _note_long("cache advance", len(paths), "pages", time.monotonic() - began)
+    _advance_caches(root, commits[0][0], commits[-1][1], paths=paths)
+
+
+def _advance_caches(
+    root: Path, before: tuple, after: tuple, entries: tuple = (), deleted: tuple = (),
+    paths: tuple[str, ...] = (), result: Drained | None = None,
+) -> None:
+    """Move the resolver and corpus contexts across a commit (``find.on_store_commit``).
+
+    The hook's time off this thread's CPU stands for its wait on a lock that another thread holds,
+    such as the corpus lock during a reader's whole-vault build: the locks are taken deep in the hook's
+    callees. ``result.lock_waits`` keeps that wait out of the cost per page, so that one reader's build
+    does not shrink the batches after it.
+    """
+    began, cpu = time.monotonic(), time.thread_time()
+    find.on_store_commit(root, before, after, entries, deleted, paths)
+    seconds = time.monotonic() - began
+    if result is not None:
+        result.lock_waits += max(0.0, seconds - (time.thread_time() - cpu))
+    _note_long("cache advance", len(paths) + len(entries) + len(deleted), "pages", seconds)
 
 
 _DUE = "(retry_at IS NULL OR retry_at <= ?)"
@@ -722,6 +739,8 @@ class Drained:
     cut: bool = False
     dependency_batches: int = 0
     name_lookup_work: bool = False
+    #: Seconds that the commit hooks waited on a lock, which the cost per page leaves out (``_advance_caches``).
+    lock_waits: float = 0.0
 
 
 def drain(
@@ -777,7 +796,7 @@ def drain(
                 # A turn that would yield before its first page would let a slow page starve.
                 limit = 1
             try:
-                began = time.monotonic()
+                began, waited = time.monotonic(), result.lock_waits
                 batch = _next_batch(writer, from_revision, limit, whole_through=kept, wait=taken)
                 if batch is None:
                     # The next revision fits a slice but not what is left of this one.
@@ -798,7 +817,7 @@ def drain(
                         break
                     continue
                 completed = _derive(root, writer, batch, result)
-                _measured(writer, len(batch), time.monotonic() - began, deadline)
+                _measured(writer, len(batch), time.monotonic() - began, result.lock_waits - waited, deadline)
                 taken = True
                 if deadline is not None and result.name_lookup_work:
                     # The next name batch may have more expensive pages than this one.
@@ -810,9 +829,9 @@ def drain(
                 for intent in batch:
                     if result.stopped or not _batch_limit(writer, deadline):
                         break
-                    began = time.monotonic()
+                    began, waited = time.monotonic(), result.lock_waits
                     _derive(root, writer, [intent], result)
-                    _measured(writer, 1, time.monotonic() - began, deadline)
+                    _measured(writer, 1, time.monotonic() - began, result.lock_waits - waited, deadline)
             except connection.CollectionStoreError:
                 result.stopped = True
     due_now = _owe_remaining(root, writer, stopped=result.stopped)
@@ -841,10 +860,12 @@ def _estimated_pages(writer: CollectionWriter, seconds: float) -> int:
     return min(BATCH_PAGES, int(seconds / page)) if page else BATCH_PAGES
 
 
-def _measured(writer: CollectionWriter, pages: int, seconds: float, deadline: float | None) -> None:
-    """Size the next batch from selection and derivation time per page in this one."""
+def _measured(
+    writer: CollectionWriter, pages: int, seconds: float, waits: float, deadline: float | None,
+) -> None:
+    """Size the next batch from selection and derivation time per page in this one, less its lock ``waits``."""
     if deadline is not None:
-        writer.handle.derivation_page_seconds = seconds / max(pages, 1)
+        writer.handle.derivation_page_seconds = max(0.0, seconds - waits) / max(pages, 1)
     _note_long("batch", pages, "pages", seconds)
 
 
@@ -1029,7 +1050,7 @@ def _derive(root: Path, writer: CollectionWriter, batch: list[_Intent], result: 
     _forget([intent.path for intent in batch])
     # After the transaction: a reader that meets the advanced catalogue must see this revision.
     resident_catalogue.remember(root, after, delta.catalogue)
-    find.on_store_commit(root, before, after, delta.entries, delta.deleted, ())
+    _advance_caches(root, before, after, delta.entries, delta.deleted, result=result)
     _signal()
     return True
 
@@ -1075,7 +1096,7 @@ def _derive_dependency_pass(
         return False
     result.batches += 1
     resident_catalogue.advance(root, before, after)
-    find.on_store_commit(root, before, after, (), (), ())
+    _advance_caches(root, before, after, result=result)
     result.dependency_batches += 1
     _signal()
     return True
@@ -1134,7 +1155,7 @@ def _step_name_walks(root: Path, writer: CollectionWriter, result: Drained, keys
         return True
     result.batches += 1
     resident_catalogue.advance(root, before, after)
-    find.on_store_commit(root, before, after, (), (), ())
+    _advance_caches(root, before, after, result=result)
     _signal()
     return True
 

@@ -392,6 +392,7 @@ The names are stable and are the vocabulary a latency diagnosis uses:
 | `recall.due_state.promotions` | Proving and serving the open promotion notices inside the due-state block. Each open edge notice is re-proved on every serve, against the process-shared link index. |
 | `recall.due_state.emit` | Deciding whether that block is new to the session and recording its delivery. |
 | `recall.working_set.carry.phrase`, `recall.working_set.carry.title` | An activation's retrieval carry, one span per rung inside `recall.working_set.carry`: the phrase rung, which names pages by a phrase of distinctive words, and the title rung, which lists pages whose title the turn says. Fields: `admitted` (the request's admitted pages), `stem_rows` (admitted catalogue rows its per-word rarity counts examined, summed over the words), `candidates` (rows its corroboration test examined), `stats_rebuilt` (1 when the rung rebuilt ranking statistics over the admitted pages instead of reusing them; summed over calls) and `pages_tokenized` (pages that rebuild tokenized: a full rebuild tokenizes every admitted page, an incremental one only the pages that changed). An owner whose configuration can withhold no page (no governance policy, collection-store marker or lifecycle marker) ranks on the catalogue's own statistics, so its `stats_rebuilt` stays 0. A restricted reader, and the owner under a governance policy, ranks on its admitted pages and rebuilds once per catalogue revision, whether or not any page is withheld. |
+| `recall.working_set.skills_held`, `recall.working_set.skills_live` | The owner's skills listing, split by how each unit's release verdict was reached. `skills_held` counts the units whose kept, page-local verdict from an earlier listing was reused because the release identity, the membership inputs, the unit, the page's stat and the catalogue signature all match (field `units`). `skills_live` counts the units decided afresh in one pass (field `units`): every refusal, every unit that links another page, every Records collection, every unit whose page cannot be read, and any unit whose input changed. A caller that is restricted records neither span: a file-mode caller other than the owner, or any caller while a bound collection writer serves the request. With an empty policy, an authorization session, or a policy, caller or connector boundary that cannot be named, `skills_held` is 0 and every unit is live. |
 | `activation.request_snapshot`, `activation.subject_records_reserve`, `activation.subject_records`, `activation.sensed_model`, `activation.cite_leads`, `activation.owner_page`, `activation.vocabulary_delta`, `activation.registry_notice` | The activation carriers that run after the map is compiled, one span each, so a slow one is named instead of hiding in the call's remainder. Each span counts against the per-call name bound. |
 | `recall.working_set.lanes.<position>` | One activation role lane, named by its position, never by its role. Fields: `rows_read` (rows the lane's maintained-catalogue reads returned), `pages_parsed` (unit-parent pages it read from Markdown and parsed), `catalogue_ms` and `hydration_ms` (whole milliseconds inside those two reads, rounded down). The rest of the lane's duration is its own selection work. |
 | `runtime.gc` | Garbage-collection pauses inside one `recall_context` call: the duration is the pause time and `collections` the number of collections. A collection stops every thread, so the pauses counted are those inside the call's interval, whichever thread triggered them. Absent when no collection ran. |
@@ -478,6 +479,21 @@ blame the GIL for a high count.
 Nested stage measurements overlap; do not add them. These fields do not change
 public wall-time diagnostics. Outside MCP, recall does not sample this CPU clock.
 Missing CPU fields leave consumption unknown.
+
+On Linux, a command whose wall time reaches 10 seconds adds a `cpu_sample` to its ledger row.
+It names the window and its source (`proc_task`), the command thread's CPU during the command, the
+process CPU and up to six other threads with the largest positive CPU deltas. A thread that serves many
+requests, such as the collection store's, carries `shared`. `residual_cpu_ms` is the process CPU less
+every matched thread's delta over the window, the command thread's included; it holds threads that
+exited or that no earlier snapshot matched, such as a finished `rerank-scorer`. Threads match on native
+id and start time, so a reused id is never attributed or marked `shared`. A label is the thread name
+cut at its first dash-, underscore- or dot-separated part that holds a digit, at most 32 characters,
+so `maintenance-job-ab12cd` reads `maintenance-job`. `omitted_threads`
+counts the tail beyond six. `coverage` is `complete`, `partial` or `unavailable`; a missing figure is
+never a zero. Counters tick at `resolution_ms`. The window starts at the shared task snapshot, taken at most once a second
+across the process, so it can begin up to a second before the command. The sample shows CPU that
+overlapped the command; it does not prove that another thread delayed it. A hosted or
+content-private worker records no sample, and neither does a ledger that is off.
 
 The existing retrieval-refusal log names its validated site and the bound MCP
 `request_id`. Direct calls and invalid request IDs report `unbound`; they do not

@@ -9846,7 +9846,7 @@ class LeaseManager:
         if vault_or_cell is not None:
             store_mode = False
             try:
-                from . import epistemic_graph, graph_sync
+                from . import epistemic_graph, graph_sync, listing_cache
                 from .vault_store import graph_state, mode, read
 
                 vault_root = Path(vault_or_cell)
@@ -9861,6 +9861,11 @@ class LeaseManager:
                     }
                     with read.snapshot(vault_root) as view:
                         diagnostics["vault_store"] = {"state": "available", "revision": view.revision}
+                        mismatch = listing_cache.record_from(read.listing_mismatch_value(view.connection))
+                    # This server process's own listing cache; the record's folder is left out of this surface.
+                    if isinstance(mismatch, dict):
+                        mismatch = {key: value for key, value in mismatch.items() if key != "folder"}
+                    diagnostics["vault_store"]["listing_cache"] = listing_cache.status(vault_root, mismatch)
                 else:
                     graph_status = graph_sync.status(vault_root)
                 if not store_mode and graph_status["state"] == "current":
@@ -11919,6 +11924,13 @@ def invoke_command(
     # reserved-path routing has had its required first refusal opportunity.
     if selector_error is not None and command.name == "process_media":
         validate_process_media_operation(kwargs.get("operation", "process"))
+
+    if command.name == "read_agenda":
+        from . import agenda_census
+
+        # Before the disclosure boundary: its receipt would read the unreadable access boundary again and answer
+        # with that failure in place of the census's own refusal.
+        agenda_census.require_readable_boundary(Path(injected[0]))
 
     dispatch_command = command
     if job_start:

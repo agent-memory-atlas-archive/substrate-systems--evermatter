@@ -58,17 +58,20 @@ delivery.
 `cloudGateway.uploadAllCells` selects every cell, including cells enrolled later, and the list
 is then ignored. The chart renders it as `EVERMATTER_CLOUD_UPLOAD_ALL_CELLS` on the gateway and
 `CELLCTL_UPLOAD_ALL_CELLS` on cellctl, and cellctl gives every cell the upload key. It needs the
-same prerequisites as the list. Turn it on only after the canary has run a full upload and
-download. Resumable sessions stay per cell. Without it, uploads follow the list only. A cell
+same prerequisites as the list. Turn it on only after the gateway runs a release that reads
+`EVERMATTER_CLOUD_UPLOAD_ALL_CELLS` and the canary has run a full upload and download; with an older
+gateway, the switch gives every cell the tools while the gateway selects none. Every cell that the list
+did not already name restarts once when the switch goes on, and once more when it goes off. Resumable
+sessions stay per cell. Without it, uploads follow the list only. A cell
 in the list restarts once when the list first names it, and again when the
 signing pair rotates. Every cell restarts once when cellctl first renders the
 proof key, and again when the signing pair rotates. The chart sets
 `CELLCTL_UPLOAD_PUBLIC_KEY` whenever the gateway holds the signing key, that is,
-when `cloudGateway.artifactTransportEnabled` is true or
-`cloudGateway.uploadCellIds` is not empty. A platform with artifact transport
+when `cloudGateway.artifactTransportEnabled` is true,
+`cloudGateway.uploadCellIds` is not empty or `cloudGateway.uploadAllCells` is true. A platform with artifact transport
 and an empty list therefore gives every cell the proof key and no cell the upload key.
 
-The chart refuses to render a non-empty list unless these hold:
+The chart refuses to render a non-empty list, or `uploadAllCells`, unless these hold:
 
 - `cloudGateway.enabled` and `cellctl.enabled` are true.
 - When `cloudIngress.enabled` is true,
@@ -92,7 +95,7 @@ download stream with an idle bound (default 60 seconds) and a total cap (default
 
 A file larger than the 101 MiB one-request cap goes in parts through an upload
 session. `cloudGateway.uploadSessions.cellIds` lists the upload cells that also
-serve sessions; each must also be in `uploadCellIds`. It is empty by default.
+serve sessions; each must also be in `uploadCellIds`, unless `uploadAllCells` is on. It is empty by default.
 `maxGiB` (default 4) is the largest file one session commits. It is a ceiling,
 not a promise: a file needs about three times its size free on the cell's
 volume, for its parts and two copies, on a cell that keeps shared originals,

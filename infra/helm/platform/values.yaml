@@ -538,9 +538,9 @@ artifactBroker:
   cellIds: []
   allCells: false
   # The public half of the gateway's artifact signing pair. The broker verifies grants with it.
-  # cellctl holds it whenever the gateway signs (cloudGateway.artifactTransportEnabled or a
-  # non-empty cloudGateway.uploadCellIds), gives every cell it as the proof key, and gives the
-  # cells cloudGateway.uploadCellIds selects it as the upload key too.
+  # cellctl holds it whenever the gateway signs (cloudGateway.artifactTransportEnabled, a
+  # non-empty cloudGateway.uploadCellIds or cloudGateway.uploadAllCells), gives every cell it as the proof
+  # key, and gives the cells cloudGateway.uploadCellIds selects, or every cell under uploadAllCells, the upload key too.
   publicKeySecretName: exomem-artifact-broker-public-key
   publicKeySecretKey: public-key
   # acquire-sources-from-links D11: the link-fetch pools, apart from attachment fetches, and the table of
@@ -656,8 +656,9 @@ cloudGateway:
   # and cellctl does not start without the public-key Secret whenever the gateway signs.
   uploadCellIds: []
   # Selects every cell for uploads and downloads, as the list would if it named each cell, and
-  # for cells enrolled later. The list is then ignored. Same prerequisites as the list. Every
-  # cell restarts once when cellctl first renders the upload key. Turn it on after the canary has
+  # for cells enrolled later. The list is then ignored. Same prerequisites as the list. Each
+  # cell that the list did not already name restarts once when the switch goes on, and once when it goes off.
+  # Turn it on after the gateway reads EVERMATTER_CLOUD_UPLOAD_ALL_CELLS and the canary has
   # run a full upload and download. Resumable sessions stay per cell (uploadSessions.cellIds).
   uploadAllCells: false
   # add-cloud-upload-sessions: the upload cells in cellIds also serve resumable upload sessions

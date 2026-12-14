@@ -718,7 +718,7 @@ spec:
             {{- if include "exomem.gatewaySigns" . }}
             # The gateway signs proofs for every cell whenever it holds the private key, under this same
             # helper (templates/_gateway-signing.tpl). cellctl then gives every cell the public half as its
-            # proof key, and only the cells in the upload list also get it as their upload key. The Secret
+            # proof key, and only the cells in the upload list, or every cell under uploadAllCells, also get it as their upload key. The Secret
             # entry is the compatibility path. The chart values pin the proof keys ready for rotation.
             - name: CELLCTL_UPLOAD_PUBLIC_KEY
               {{- if $proofKeys }}

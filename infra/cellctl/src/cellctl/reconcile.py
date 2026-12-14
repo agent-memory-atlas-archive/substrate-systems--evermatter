@@ -687,9 +687,9 @@ class ClusterConfig:
     media_slot_all_cells: bool = False
     # The cells that serve the upload handoff, and the PEM public key each receives.
     # The chart's one list also feeds the gateway, so the two selections stay equal.
-    # The gateway has no all-cells switch for uploads, so there is none here.
+    # upload_all_cells is the gateway's EVERMATTER_CLOUD_UPLOAD_ALL_CELLS: every cell is then selected.
     # Every cell receives the same key as its proof key (contain-cloud-controller-compromise D1);
-    # only a listed cell also receives it as its upload key, which is the upload switch.
+    # only a listed cell, or any cell under upload_all_cells, also receives it as its upload key, which is the upload switch.
     upload_cell_ids: tuple[str, ...] = ()
     upload_all_cells: bool = False
     # add-cloud-upload-sessions D4: the upload cells that also serve sessions, and their cap. A list,

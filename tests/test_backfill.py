@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -388,6 +389,28 @@ def test_rediarize_soft_fail_leaves_sidecar_and_stops(vault, monkeypatch: pytest
     assert len(calls) == 1  # circuit-breaker: stop after the first soft-fail
     assert s1.read_text("utf-8") == before1
     assert s2.read_text("utf-8") == before2
+
+
+def test_rediarize_goes_on_past_a_recording_with_no_speech(vault, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The real extraction reads each recording; only the speech model and the diarizer are stand-ins.
+    monkeypatch.setenv("EVERMATTER_DIARIZE", "1")
+    _, silent = _drop_audio_with_plain_transcript(vault, rel="Knowledge Base/Evidence/r/a-silent.wav")
+    _, spoken = _drop_audio_with_plain_transcript(vault, rel="Knowledge Base/Evidence/r/b-spoken.wav")
+    heard = SimpleNamespace(text="hello there", start=0.0, end=1.5)
+
+    class _Transcriber:
+        def transcribe(self, path, **_options):
+            return iter([] if "silent" in path.name else [heard]), "faster-whisper:large-v3"
+
+    monkeypatch.setattr(extract, "get_transcriber", lambda: _Transcriber())
+    monkeypatch.setattr(extract, "_run_diarization", lambda _path: [(0.0, 2.0, "SPEAKER_00")])
+    before = silent.read_text("utf-8")
+
+    stats = backfill.backfill_media(vault, do_clip=False, rediarize=True, log_fn=_quiet)
+
+    assert stats.rediarized == 1
+    assert "extracted_by: faster-whisper:large-v3+diarized" in spoken.read_text("utf-8")
+    assert silent.read_text("utf-8") == before
 
 
 def test_rediarize_does_not_rerun_clip(vault, monkeypatch: pytest.MonkeyPatch) -> None:

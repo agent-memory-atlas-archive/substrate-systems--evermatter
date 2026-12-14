@@ -2056,8 +2056,8 @@ def _move_file_local(
                         raise MoveFileError(
                             "MOVE_FAILED",
                             f"the {_named_half('Markdown original', vault_root, binary_rel)} is not UTF-8 text, so the "
-                            "vault cannot read it and refuses its writes. Put back the bytes the capture recorded, "
-                            "from a backup, then move the capture",
+                            "vault cannot read it and refuses its writes. If it changed after its capture, put back the "
+                            "recorded bytes from a backup; otherwise converting it to UTF-8 changes the capture's bytes",
                             diagnostics=error.code,
                         ) from error
                     raise

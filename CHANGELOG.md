@@ -5,6 +5,36 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.244.0](https://github.com/substrate-systems/evermatter/compare/v0.243.0...v0.244.0) (2026-12-14)
+
+
+### Features
+
+* **agenda:** let a script read the whole agenda from the running service ([#4107](https://github.com/substrate-systems/evermatter/issues/4107)) ([2e2197d](https://github.com/substrate-systems/evermatter/commit/2e2197dfc199a0a075228e7b4b65aecc76daa053))
+* **layout:** move and verify a vault at its root ([#4114](https://github.com/substrate-systems/evermatter/issues/4114)) ([4d3ea91](https://github.com/substrate-systems/evermatter/commit/4d3ea91a49d067e020f3ceb930285ab7643157d1))
+* **media:** keep readings of image regions and search their current text ([#4116](https://github.com/substrate-systems/evermatter/issues/4116)) ([3fe0823](https://github.com/substrate-systems/evermatter/commit/3fe08231506bdc675bbc33f0dbbd78dd3aba1546))
+
+
+### Bug Fixes
+
+* **agenda:** keep the census's own refusals and unknowns, and print on any console ([#4133](https://github.com/substrate-systems/evermatter/issues/4133)) ([ec4bce0](https://github.com/substrate-systems/evermatter/commit/ec4bce03f461996151dffb1678a0d8322c933556))
+* **budget:** show which stage ran past the deadline and keep the reserve for every count ([#4140](https://github.com/substrate-systems/evermatter/issues/4140)) ([c5caf55](https://github.com/substrate-systems/evermatter/commit/c5caf55f8aa343b2491417dd73401a1f7f2f26a7))
+* **records:** serve delegated sessions and lifecycle markers on the snapshot route ([#4120](https://github.com/substrate-systems/evermatter/issues/4120)) ([7559387](https://github.com/substrate-systems/evermatter/commit/75593870feb27a78c0643f3e77bd27c68bccf911))
+* **records:** serve reads under a policy the bounded check cannot prove on the snapshot route ([#4135](https://github.com/substrate-systems/evermatter/issues/4135)) ([a0bc43f](https://github.com/substrate-systems/evermatter/commit/a0bc43f2ba32313dfc3d7b02140ff653dd44dedb))
+* **search:** answer on time when the reranker is cold or busy, and show slow-call CPU ([#4126](https://github.com/substrate-systems/evermatter/issues/4126)) ([bfcce91](https://github.com/substrate-systems/evermatter/commit/bfcce919a38623f08719554a51ff797ec58248e7))
+* **settings:** count review items under the request deadline ([#4130](https://github.com/substrate-systems/evermatter/issues/4130)) ([4b42892](https://github.com/substrate-systems/evermatter/commit/4b4289212397f983e03b6f1711472218a1537145))
+* **store:** let a create wait for the reads that borrow the store ([#4124](https://github.com/substrate-systems/evermatter/issues/4124)) ([af84cad](https://github.com/substrate-systems/evermatter/commit/af84cad6167c6344e35e7451d2497d4a5bcc7e54))
+* **store:** migrate root-layout vaults and keep page edits off the full link rebuild ([#4137](https://github.com/substrate-systems/evermatter/issues/4137)) ([7d2db3c](https://github.com/substrate-systems/evermatter/commit/7d2db3cfebc407219d67d2667dee93d28f689621))
+* **store:** say what held the store when a save or read is refused busy ([#4125](https://github.com/substrate-systems/evermatter/issues/4125)) ([a76bd6f](https://github.com/substrate-systems/evermatter/commit/a76bd6fca95a75bdbf2eb781f864b87d208d69d8))
+
+
+### Performance
+
+* **service:** defer reranker loading and pin managed Linux installs ([#4063](https://github.com/substrate-systems/evermatter/issues/4063)) ([78a5603](https://github.com/substrate-systems/evermatter/commit/78a5603a10d4ff3f02e9c6187352410f19a98cc4))
+* **skills:** open no page for a cold skills listing's readability proof ([#4139](https://github.com/substrate-systems/evermatter/issues/4139)) ([70d38be](https://github.com/substrate-systems/evermatter/commit/70d38be16bb4f979f997f88c416c6c7482160faa))
+* **skills:** stop deciding each listed skill's release again on every request ([#4128](https://github.com/substrate-systems/evermatter/issues/4128)) ([62c1478](https://github.com/substrate-systems/evermatter/commit/62c14787195fb44d3d83d26d395b8ffa93874d57))
+* **store:** share one corpus walker and build the guarded listing cache, serving nothing yet ([#4104](https://github.com/substrate-systems/evermatter/issues/4104)) ([272985f](https://github.com/substrate-systems/evermatter/commit/272985fea09f13f6e027dfd11fd8809ce9ee0453))
+
 ## [0.243.0](https://github.com/substrate-systems/evermatter/compare/v0.242.0...v0.243.0) (2026-12-14)
 
 

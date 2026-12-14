@@ -25,7 +25,7 @@ A recording where speakers switch between languages for long stretches, such as 
 - Hosts that run faster-whisper only. A Cloud host (onnx-asr) and a Mac (mlx-whisper) refuse a set.
 - A recording uses the path only when a process or reprocess request declares a set, or a pin from one does. Recordings that arrive without such a request (uploads, drops, sync, reconcile) decode as today. A recording already transcribed changes only through an explicit reprocess.
 - The `media` extra's floor rises to faster-whisper 1.2, the release line the decoding policy is checked on.
-- Cost: one detection pass per declared-set recording, one encode per voting window. A recording that switches decodes one clip per run, so its decode work grows with its number of runs. Task 3.2 measured it: a set costs markedly more than today's decode on CUDA and more on the CPU, so the user note names computers with an NVIDIA GPU.
+- Cost: one detection pass per declared-set recording, one encode per voting window. A recording that switches decodes one clip per run, so its decode work grows with its number of runs. Task 3.2 measured it on CUDA and the CPU; the CPU result narrows the user note to computers with an NVIDIA GPU, and the design's Risks state the cost.
 
 ## Deferred
 

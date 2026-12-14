@@ -24,5 +24,5 @@
 ## 4. Delivery
 
 - [ ] 4.1 PR with a user note; blind review; merge and release.
-- [ ] 4.2 Ask the operator which recordings to reprocess with a set, and state the cost of task 3.2 in the question; do only what the operator chooses. After each reprocess, compare `asr_languages` with the languages the operator expects; where a one-language recording shows seconds in another language, restore the prior extraction.
+- [ ] 4.2 Ask the operator which recordings to reprocess with a set, and state the cost of task 3.2 in the question; do only what the operator chooses. After each reprocess, compare `asr_languages` with the languages the operator expects; where a one-language recording shows seconds in another language, reprocess it with its one `language`.
 - [ ] 4.3 Archive the change after delivery.

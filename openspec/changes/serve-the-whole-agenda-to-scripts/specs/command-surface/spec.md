@@ -77,11 +77,18 @@ a usage error.
 - **WHEN** the listener refuses the token with HTTP 401
 - **THEN** the CLI prints the error envelope with `LOCAL_SERVICE_REFUSED` and exits 1
 
+#### Scenario: The listener's door refuses the call
+- **WHEN** the local listener answers HTTP 403, which its door sends only for its own ingress check, before it
+  reads any credential
+- **THEN** the CLI prints the error envelope with `LOCAL_SERVICE_REFUSED`, whose message names that refusal and
+  no token or session settings remedy, and exits 1
+
 #### Scenario: The service refuses the command's own session
-- **WHEN** the listener refuses the session the command opened with HTTP 401 or 403
+- **WHEN** the listener refuses the session the command opened with HTTP 401
 - **THEN** the CLI prints the error envelope with `LOCAL_SERVICE_REFUSED` and cause `session_settings_differ`
 - **AND** the message says that the command and the running service read different session settings, and names
-  unsetting the overriding environment settings or restarting the service, not a token file
+  unsetting the overriding environment settings, `FASTMCP_HOME` among them, or restarting the service, not a
+  token file
 - **AND** the command still revokes and deletes its session, and exits 1
 
 #### Scenario: The service refuses the caller

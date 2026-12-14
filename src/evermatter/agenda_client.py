@@ -79,20 +79,27 @@ def read(lane: credentials.Lane, deadline: float, *, own_session: bool = False) 
     except Exception as error:  # noqa: BLE001 - a script reads one JSON envelope, never a traceback
         # Only the type: an exception's text may carry the request, and so the token.
         return refusal("AGENDA_READ_FAILED", f"the call to {lane.origin} failed unexpectedly: {type(error).__name__}")
-    if status in (401, 403) and own_session:
-        return refusal("LOCAL_SERVICE_REFUSED", f"the running service refused the session this command opened "
-                       f"with HTTP {status}, so the command and the service read different session settings; "
-                       "unset any EVERMATTER_JWT_SIGNING_KEY, EVERMATTER_GITHUB_USER_ID or session storage "
-                       "setting this environment exports, since it overrides service.env, or restart the service "
-                       "if service.env changed after it started", cause="session_settings_differ")
-    if status in (401, 403):
-        return refusal("LOCAL_SERVICE_REFUSED", f"the local listener refused the token with HTTP {status}; "
-                       "issue a new one with `evermatter auth issue-local`, or unset EVERMATTER_LOCAL_TOKEN_FILE "
-                       "so the command opens its own session")
     try:
         answer = json.loads(body)
     except ValueError:
         answer = None
+    if status == 403:
+        # The local door answers 403 only for its own ingress check, before it reads any bearer.
+        why = answer.get("reason") if isinstance(answer, dict) else None
+        return refusal("LOCAL_SERVICE_REFUSED", f"the listener on {lane.origin} refused the call at its door with "
+                       f"HTTP 403{f' ({why})' if isinstance(why, str) else ''}, before it checked any credential; "
+                       "check that EVERMATTER_LOCAL_PORT names the service's local listener, and that nothing "
+                       "between this command and that listener, such as a proxy, changes the request")
+    if status == 401 and own_session:
+        return refusal("LOCAL_SERVICE_REFUSED", "the running service refused the session this command opened "
+                       "with HTTP 401, so the command and the service read different session settings; unset any "
+                       "EVERMATTER_JWT_SIGNING_KEY, EVERMATTER_GITHUB_USER_ID, FASTMCP_HOME or other session "
+                       "storage setting this environment exports, since it overrides service.env, or restart the "
+                       "service if service.env changed after it started", cause="session_settings_differ")
+    if status == 401:
+        return refusal("LOCAL_SERVICE_REFUSED", "the local listener refused the token with HTTP 401; issue a new "
+                       "one with `evermatter auth issue-local`, or unset EVERMATTER_LOCAL_TOKEN_FILE so the "
+                       "command opens its own session")
     if isinstance(answer, dict) and answer.get("success") is True and status == 200:
         return 0, answer
     if isinstance(answer, dict) and answer.get("success") is False and isinstance(answer.get("error"), dict):

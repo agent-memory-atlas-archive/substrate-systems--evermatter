@@ -80,10 +80,12 @@ Decisions:
   - 0 with the service's success envelope, `complete: false` answers included;
   - 1 with `{success: false, error: {code: "LOCAL_SERVICE_UNREACHABLE"}}` and the lookup's cause when there is
     no usable token or port, or when the connection fails or the service answers neither success nor a refusal;
-  - 1 with `LOCAL_SERVICE_REFUSED` when the listener answers HTTP 401 or 403. When the refused bearer is the
-    command's own session, the cause is `session_settings_differ`: the command and the running service read
-    different session settings, because the environment overrides `service.env` or the service started before
-    `service.env` changed. The message names those two fixes and no token file;
+  - 1 with `LOCAL_SERVICE_REFUSED` when the listener answers HTTP 401 or 403. A 401 refuses the bearer. When
+    that bearer is the command's own session, the cause is `session_settings_differ`: the command and the running
+    service read different session settings, because the environment overrides `service.env` or the service
+    started before `service.env` changed. The message names those two fixes and no token file. The local door
+    sends a 403 only for its own ingress check (host, origin, transit or stamp), before it reads any bearer, so
+    that message names the door's refusal and neither a token nor the session settings;
   - 1 with the service's own envelope when it refuses the caller (`AGENDA_OWNER_ONLY`,
     `AGENDA_BOUNDARY_UNREADABLE`);
   - 1 with `AGENDA_DEADLINE_PASSED` when the deadline passes before the answer is read;

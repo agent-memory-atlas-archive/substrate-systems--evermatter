@@ -466,12 +466,16 @@ def test_a_setup_error_answers_one_envelope(own_session, monkeypatch, capsys):
     assert own_session.seen == []
 
 
-def test_a_refused_own_session_names_the_settings_that_differ(own_session, capsys):
-    """The refusal told the caller to unset a token file it never set, and named no cause it could fix."""
-    own_session.answer = lambda handler: (own_session.seen.append(handler.path), (401, b""))[1]
+@pytest.mark.parametrize("status", [401, 403])
+def test_a_refused_own_session_names_the_settings_that_differ(status, own_session, capsys):
+    """The refusal told the caller to unset a token file it never set, and named no cause it could fix.
+
+    A 403 is the local door's own ingress check, which reads no session: it must not send the caller to the settings.
+    """
+    own_session.answer = lambda handler: (own_session.seen.append(handler.path), (status, b""))[1]
     code, printed = run(capsys)
     assert code == 1 and printed["error"]["code"] == "LOCAL_SERVICE_REFUSED"
-    assert printed["error"]["details"] == {"cause": "session_settings_differ"}
+    assert printed["error"].get("details") == ({"cause": "session_settings_differ"} if status == 401 else None)
     assert "EVERMATTER_LOCAL_TOKEN_FILE" not in printed["error"]["message"]
     assert _sessions() == []  # the refused session is still revoked and deleted
 

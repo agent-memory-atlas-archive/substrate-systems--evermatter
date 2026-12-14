@@ -798,15 +798,18 @@ class Supervisor:
         return self._environment_notes({"standby": f"cold:{reason}"}), None
 
     async def _drain(
-        self, handoff: dict[str, Any], standby: Any
-    ) -> tuple[Deadline, float] | str:
+        self, handoff: dict[str, Any], standby: Any, expected: str | None,
+    ) -> tuple[Deadline, float, int | None] | str:
         """Pause ingress and drain it, retrying a held drain with the standby kept warm.
 
         Returns the transition deadline and pause time of the attempt that drained,
-        with ingress paused. Once the attempts or the patience window run out, or
+        with ingress paused, and the exclusive stop lock that `_drain_background_work`
+        took before that pause. Once the attempts or the patience window run out, or
         the standby stops on its own, it returns the error to report instead, with
         admission open again. `handoff["drain"]` records the attempts and the
-        requests that held the last failed one, labelled only then.
+        requests that held the last failed one, labelled only then. Raises
+        `managed_stop.BackgroundWorkBusy` with admission open when background work
+        outlasts its one budget, which all attempts share.
         """
         held = "active requests exceeded the drain budget; current worker is still serving"
         gone = "the standby exited before the drain finished; current worker is still serving"
@@ -822,6 +825,7 @@ class Supervisor:
         # The patience window equals the warm budget, and `_transition_budget()`
         # in `service_upgrade` grows by the same amount for the polling operator.
         patience = time.monotonic() + self.standby_warm_timeout
+        background_ends = time.monotonic() + self.stop_drain_timeout
         while record["attempts"] < DRAIN_ATTEMPTS:
             while (age := self.ingress.oldest_age()) is not None and age >= self.drain_start_age:
                 remaining = patience - time.monotonic()
@@ -837,6 +841,11 @@ class Supervisor:
             # pause and again after its drain, which is the last point before the stop.
             if standby_exited():
                 return gone
+            # Taken here, after the wait for quiet ingress, so background work is held out only from
+            # just before the pause to the stop, not for the whole patience window.
+            stop_lock = await self._drain_background_work(
+                expected, max(background_ends - time.monotonic(), managed_stop.STOP_DRAIN_POLL_SECONDS),
+            )
             deadline = Deadline(self.transition_timeout)
             paused_at = time.monotonic()
             self.ingress.pause()
@@ -845,11 +854,17 @@ class Supervisor:
                 drained = await self.ingress.drain(deadline.remaining(self.drain_timeout))
             except TimeoutError:
                 drained = False
-            if drained and standby_exited():
+            except BaseException:
+                if stop_lock is not None:
+                    os.close(stop_lock)
+                raise
+            if drained and not standby_exited():
+                return deadline, paused_at, stop_lock
+            if stop_lock is not None:
+                os.close(stop_lock)
+            if drained:
                 self.ingress.resume()
                 return gone
-            if drained:
-                return deadline, paused_at
             # Labelled before the resume, while the requests that held it still run.
             record["holders"] = self.ingress.holders(DRAIN_HOLDERS)
             self.ingress.resume()
@@ -958,8 +973,8 @@ class Supervisor:
             raise ValueError("the serving worker's placement changed before stop reservation")
         return worker
 
-    async def _drain_background_work(self, expected: str | None) -> int | None:
-        """Hold new background work back and wait, within a bound, for the running units to end.
+    async def _drain_background_work(self, expected: str | None, seconds: float) -> int | None:
+        """Hold new background work back and wait up to `seconds` for the running units to end.
 
         Runs before the ingress pause, whose transition deadline is shorter than this bound. Returns
         the exclusive stop lock, which keeps background work out until the reservation takes it over.
@@ -971,7 +986,7 @@ class Supervisor:
             return None  # The reservation repeats these checks and reports the failure.
         if worker is None:
             return None
-        drain = managed_stop.StopDrain(self.records.directory, worker, self.stop_drain_timeout)
+        drain = managed_stop.StopDrain(self.records.directory, worker, seconds)
         try:
             drain.begin()
             while (descriptor := drain.poll()) is None:
@@ -1012,8 +1027,10 @@ class Supervisor:
                     or self.records.pending() is not None
                 ):
                     raise ValueError("a managed stop reservation already needs recovery")
-                abandoned = managed_stop.resume_stop(directory, intent, descriptor=held)
-                held = None
+                # The callee owns the lock from here and closes it when it fails; a second close could
+                # hit a descriptor another thread has opened since.
+                adopted, held = held, None
+                abandoned = managed_stop.resume_stop(directory, intent, descriptor=adopted)
                 if abandoned is None:
                     raise BlockingIOError("the serving worker has background work in progress")
                 try:
@@ -1022,8 +1039,8 @@ class Supervisor:
                     held, abandoned.descriptor = abandoned.descriptor, None
                 finally:
                     abandoned.close()
-            reservation = managed_stop.reserve_stop(directory, worker, descriptor=held)
-            held = None
+            adopted, held = held, None
+            reservation = managed_stop.reserve_stop(directory, worker, descriptor=adopted)
             if reservation is None:
                 raise BlockingIOError("the serving worker has background work in progress")
             return reservation
@@ -1253,22 +1270,14 @@ class Supervisor:
                 self.ingress.pause()
             else:
                 try:
-                    held = await self._drain_background_work(expected_placement)
+                    drained = await self._drain(handoff, standby, expected_placement)
                 except managed_stop.BackgroundWorkBusy as error:
-                    # Nothing was paused; the marker is withdrawn, so the work goes on.
+                    # Admission is open again; the marker is withdrawn, so the work goes on.
                     handoff["background_work"] = {"waited_s": self.stop_drain_timeout, "holders": list(error.holders)}
                     self.phase = "ready"
                     await self._discard_standby(standby)
                     return {"ok": False, "error": f"{error}; wait for it to finish and retry", "handoff": handoff}
-                try:
-                    drained = await self._drain(handoff, standby)
-                except BaseException:
-                    if held is not None:
-                        os.close(held)
-                    raise
                 if isinstance(drained, str):
-                    if held is not None:
-                        os.close(held)
                     # Admission is already open again; the standby has no use left.
                     if standby is not None:
                         cleaned = await self._discard_standby(standby)
@@ -1278,7 +1287,7 @@ class Supervisor:
                     return {"ok": False, "error": drained, "handoff": handoff}
                 # The window operators care about runs from the pause that drained:
                 # nobody is served between it and the resume below.
-                deadline, paused_at = drained
+                deadline, paused_at, held = drained
                 try:
                     reservation = self._reserve_serving_stop(
                         target, standby=standby is not None, expected=expected_placement, held=held,

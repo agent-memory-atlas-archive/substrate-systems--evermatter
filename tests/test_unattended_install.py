@@ -230,11 +230,15 @@ def systemd_run(args):
             environment[key] = value
         if argument.startswith("--working-directory="):
             cwd = argument.partition("=")[2]
+    succeeded = {0}
+    for argument in args[: args.index("--")]:
+        if argument.startswith("--property=SuccessExitStatus="):
+            succeeded.update(int(status) for status in argument.partition("SuccessExitStatus=")[2].split())
     state["transient"] = "active"
     save(state)
     status = subprocess.run(args[args.index("--") + 1:], env=environment, cwd=cwd, check=False).returncode
     state = load()
-    state["transient"] = "failed" if status else "inactive"
+    state["transient"] = "inactive" if status in succeeded else "failed"
     save(state)
     return 0
 
@@ -1166,8 +1170,9 @@ def test_a_worker_from_before_stop_reservation_refuses_a_refresh_it_cannot_defer
 def test_background_work_that_does_not_pause_defers_the_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refused_at: str,
 ) -> None:
-    """A busy service is not a broken install. Fails when the run reports `failed` or exits 1, so a scheduled
-    caller treats a refusal that changed nothing as an install it has to repair."""
+    """A busy service is not a broken install. Fails when the run reports `failed`, exits 1 or leaves its unit
+    failed, so a scheduled caller treats a refusal that changed nothing as an install it has to repair, or when
+    deferrals that go on for a day stay green in doctor."""
     require_posix_executable_scripts()
     world = _world(tmp_path)
     if refused_at == "launcher_refresh":
@@ -1181,7 +1186,8 @@ def test_background_work_that_does_not_pause_defers_the_run(
 
     assert result.returncode == 75, result.stderr + result.stdout
     report = world.report()
-    assert report["outcome"] == "deferred"
+    assert report["outcome"] == "deferred" and report["deferred_since"] == report["started_at"]
+    assert world.state()["transient"] == "inactive"
     assert world.stops() == [] and world.state()["service"]["state"] == "active"
     if refused_at == "handoff":
         assert report["unit_state"] == "serving" and "example-warm" in report["detail"]
@@ -1189,6 +1195,13 @@ def test_background_work_that_does_not_pause_defers_the_run(
         assert report["unit_state"] == "unchanged" and world.receipt() is None
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     assert doctor_module._check_unattended_upgrade().status == "pass"
+
+    # The next deferral keeps the start of the run of deferrals, so doctor can age it.
+    first = world.runtime / managed_runtime.UNATTENDED_REPORT
+    first.write_text(json.dumps(dict(report, started_at="2000-01-01T00:00:00Z", deferred_since=None)), encoding="utf-8")
+    assert world.run("--unattended").returncode == 75
+    assert world.report()["deferred_since"] == "2000-01-01T00:00:00Z"
+    assert doctor_module._check_unattended_upgrade().status == "warn"
 
 
 def test_a_control_group_that_cannot_be_read_stops_nothing(tmp_path: Path) -> None:

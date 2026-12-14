@@ -568,9 +568,12 @@ class WorkerReservation:
     boot: str
     control_group: str
 
-    def claim(self) -> WorkPermit | None:
-        """Return a permit, or None when the work has to wait for a stop or for a reservation it cannot verify."""
-        if (token := _stop_wanted(self)) is not None:
+    def claim(self, *, past_stop_marker: bool = False) -> WorkPermit | None:
+        """Return a permit, or None when the work has to wait for a stop or for a reservation it cannot verify.
+
+        `past_stop_marker` lets a short unit through a waiting stop's marker; the exclusive lock still refuses it.
+        """
+        if not past_stop_marker and (token := _stop_wanted(self)) is not None:
             _publish_holders(self.directory, token)
             return None
         try:
@@ -582,7 +585,7 @@ class WorkerReservation:
         if descriptor is None:
             return None
         # A marker posted between the first check and the lock: refuse now, not after the stop waits out one more unit.
-        if (token := _stop_wanted(self)) is not None:
+        if not past_stop_marker and (token := _stop_wanted(self)) is not None:
             os.close(descriptor)
             _publish_holders(self.directory, token)
             return None
@@ -663,7 +666,7 @@ def _settle_repair_record(record: Path, attempt: str, lag_only: bool | None) -> 
         write_record(record, {"lag_only": previous is not False and lag_only is not False, "owner": None})
 
 
-def claim_work() -> WorkPermit | None:
+def claim_work(*, past_stop_marker: bool = False) -> WorkPermit | None:
     reservation = _worker_reservation
     if reservation is None:
         return _unmanaged
@@ -672,7 +675,7 @@ def claim_work() -> WorkPermit | None:
 
     if service_standby.in_standby():
         return _unmanaged
-    return reservation.claim()
+    return reservation.claim(past_stop_marker=past_stop_marker)
 
 
 def start_work_thread(

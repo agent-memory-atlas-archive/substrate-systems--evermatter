@@ -975,7 +975,8 @@ def _serving_reservation(directory: Path) -> managed_stop.WorkerReservation:
 
 
 def test_a_stop_that_waits_out_its_bound_names_the_work_and_lets_it_resume(tmp_path: Path) -> None:
-    """Fails when a timed-out stop leaves new background work held back, or reports no holder it could name."""
+    """Fails when a timed-out stop leaves new background work held back, or reports no holder it could name, or
+    when the shutdown's repair record cannot get past the marker and the queued repair is lost."""
     reservation = _serving_reservation(tmp_path)
     finish = threading.Event()
     long_unit = reservation.claim()
@@ -987,6 +988,10 @@ def test_a_stop_that_waits_out_its_bound_names_the_work_and_lets_it_resume(tmp_p
     def claim_while_the_stop_waits() -> None:
         time.sleep(0.1)
         refused.append(reservation.claim())
+        shutdown = reservation.claim(past_stop_marker=True)
+        refused.append(shutdown is not None)
+        if shutdown is not None:
+            shutdown.close()
 
     newcomer = threading.Thread(target=claim_while_the_stop_waits)
     newcomer.start()
@@ -998,7 +1003,7 @@ def test_a_stop_that_waits_out_its_bound_names_the_work_and_lets_it_resume(tmp_p
         finish.set()
         running.join()
 
-    assert refused == [None], "new work waits while the stop does"
+    assert refused == [None, True], "new work waits while the stop does; the shutdown's record write does not"
     assert "example-long-unit" in busy.value.holders
     assert "example-long-unit" in str(busy.value)
     assert not (tmp_path / managed_stop.STOP_WANTED_NAME).exists()

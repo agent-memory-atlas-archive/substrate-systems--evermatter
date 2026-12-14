@@ -1743,6 +1743,56 @@ def test_a_handoff_wins_the_stop_while_background_work_claims_without_a_break(tm
     asyncio.run(scenario())
 
 
+def test_a_reservation_that_fails_after_taking_the_drained_lock_closes_it_once(tmp_path, monkeypatch):
+    """The reservation owns the lock that the drain hands it and closes it when it fails. Fails when the supervisor
+    closes the same descriptor again, which raises EBADF over the real error or closes another thread's file."""
+    stop = _manager().managed_stop
+    drained, closes = [], []
+    poll, real_close = stop.StopDrain.poll, os.close
+
+    def recording_poll(self):
+        descriptor = poll(self)
+        if descriptor is not None:
+            drained.append(descriptor)
+        return descriptor
+
+    def recording_close(descriptor):
+        closes.append(descriptor)
+        real_close(descriptor)
+
+    def worker_changed(*_args, **_kwargs):
+        raise ValueError("the serving worker changed before stop reservation")
+
+    monkeypatch.setattr(stop.StopDrain, "poll", recording_poll)
+    monkeypatch.setattr(stop, "_prepare_stop", worker_changed)
+
+    async def scenario():
+        manager, ingress, runtime, target = _supervisor(tmp_path)
+        directory = manager.records.directory
+        worker = stop.register_worker(directory / stop.WORKER_SOCKET_NAME, repair_key="")
+        runtime.pid = worker.pid
+        target["stop_reservation_protocol"] = stop.PROTOCOL
+        manager.records.accept(target)
+        reserve = manager._reserve_serving_stop
+
+        def recording_reserve(*args, **kwargs):
+            monkeypatch.setattr(os, "close", recording_close)
+            try:
+                return reserve(*args, **kwargs)
+            finally:
+                monkeypatch.setattr(os, "close", real_close)
+
+        monkeypatch.setattr(manager, "_reserve_serving_stop", recording_reserve)
+        result = await manager.upgrade(target)
+
+        assert not result["ok"] and manager.phase == "ready"
+        assert ingress.events[-1] == ("resume", None)
+        assert drained and closes.count(drained[-1]) == 1
+        assert stop.read_intent(directory) is None
+
+    asyncio.run(scenario())
+
+
 def test_fresh_upgrade_can_withdraw_its_orphaned_prepared_intent(tmp_path, monkeypatch):
     stop = _manager().managed_stop
 

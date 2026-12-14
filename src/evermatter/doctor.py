@@ -20,6 +20,7 @@ coordinator. Without the flag, doctor performs zero network calls.
 
 from __future__ import annotations
 
+import calendar
 import importlib
 import importlib.util
 import json
@@ -101,6 +102,8 @@ _DEFERRED_BACKLOG_FAIL_TOTAL = 300
 #: abandoned rebuilds with nothing reaping them.
 _REBUILD_TEMP_ORPHAN_FAIL_COUNT = 5
 _REBUILD_TEMP_ORPHAN_FAIL_BYTES = 50 * 1024 * 1024
+# Unattended installs that keep deferring this long mean the service is never idle long enough to update.
+_UNATTENDED_DEFERRAL_WARN_HOURS = 24
 
 #: Age (by mtime) above which a matching rebuild-temp file is treated as an
 #: orphan candidate rather than a legitimate in-flight rebuild. Below this
@@ -4422,7 +4425,23 @@ def _check_unattended_upgrade() -> DoctorCheck:
             details=report,
         )
     if report.get("outcome") == "deferred":
-        # scripts/_unattended-upgrade.sh writes `deferred` for a run that waited for a busy service and changed nothing.
+        # scripts/_unattended-upgrade.sh writes `deferred` for a run that waited for a busy service and changed nothing,
+        # with `deferred_since` from the first deferral in a row.
+        since = report.get("deferred_since")
+        try:
+            hours = (time.time() - calendar.timegm(time.strptime(since, "%Y-%m-%dT%H:%M:%SZ"))) / 3600
+        except (TypeError, ValueError):
+            hours = None
+        if hours is not None and hours >= _UNATTENDED_DEFERRAL_WARN_HOURS:
+            return _check(
+                "upgrade.unattended",
+                "warn",
+                f"unattended installs have deferred since {since} ({hours:.0f} h): background work never paused "
+                "within the wait, so the service stays on its current release",
+                "Run `bash scripts/upgrade.sh --unattended` at a quiet time; the report's detail names the work "
+                "that held it.",
+                details=report,
+            )
         return _check(
             "upgrade.unattended",
             "pass",

@@ -36,6 +36,7 @@ UNATT_STEP=""              # the step the run is in
 UNATT_UNIT_STATE="unchanged"   # unchanged, serving, serving_new_release, stopped or unknown
 UNATT_NEXT=""              # the operator's next step; empty takes the default of unattended_report
 UNATT_DEFERRED=0           # 1 when the run waited for a busy service and changed nothing (unattended_defer)
+UNATT_DEFERRED_SINCE=""    # when the deferrals in a row began, carried from the previous report so doctor can age them
 # The exit status of a deferred run, here and from the caller's `upgrade.sh --unattended`: EX_TEMPFAIL.
 UNATTENDED_DEFER_STATUS=75
 
@@ -209,7 +210,9 @@ unattended_in_transient_unit() {
         exec {MANAGED_UNIT_LOCK_FD}>&-
         MANAGED_UNIT_LOCK_FD=""
     fi
+    # A deferral is not a failure, so `systemctl --user --failed` must not list it.
     systemd-run --user --quiet --unit="$unit" --service-type=exec \
+        --property=SuccessExitStatus="$UNATTENDED_DEFER_STATUS" \
         --description="Unattended Evermatter upgrade of $SERVICE_ID" \
         --working-directory="$REPO_ROOT" "${setenv[@]}" \
         -- bash "$SCRIPT_DIR/upgrade.sh" "$@" \
@@ -266,7 +269,26 @@ unattended_report() {
         "journal_unit=$SERVICE_ID" "run_unit=$(unattended_unit_name)" "next_step=$next" \
         "refreshed=$([[ "$UNATT_REFRESHED" == 1 ]] && echo true || echo false)" "triggers=$UNATT_TRIGGERS" \
         "rollback_version=$UNATT_ROLLBACK_VERSION" "restored_version=$UNATT_RESTORED_VERSION" \
-        "warm_state=$UNATT_WARM" "started_at=$UNATT_STARTED" "finished_at=$finished"
+        "warm_state=$UNATT_WARM" "started_at=$UNATT_STARTED" "finished_at=$finished" \
+        "deferred_since=$([[ "$outcome" != deferred ]] || echo "$UNATT_DEFERRED_SINCE")"
+}
+
+# When the previous run's deferral chain began, or nothing when the previous run did not defer.
+unattended_previous_deferral() {
+    "$VENV_PYTHON" -I - "$RUNTIME_DIR/$EXOMEM_UNATTENDED_REPORT_NAME" <<'PY' 2>/dev/null || true
+import json
+import sys
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as handle:
+        report = json.load(handle)
+except (OSError, ValueError):
+    raise SystemExit(0)
+if isinstance(report, dict) and report.get("outcome") == "deferred":
+    since = report.get("deferred_since") or report.get("started_at")
+    if isinstance(since, str):
+        print(since)
+PY
 }
 
 # The run's one exit path keeps recovery authority and reports the state it can prove.
@@ -318,6 +340,7 @@ unattended_signalled() {
 # $1 is the reason, $2 the unit's state (default unchanged).
 unattended_defer() {
     UNATT_DEFERRED=1
+    UNATT_DEFERRED_SINCE="${UNATT_DEFERRED_SINCE:-$UNATT_STARTED}"
     UNATT_UNIT_STATE="${2:-unchanged}"
     UNATT_NEXT="nothing to do: the next unattended install retries; to retry now, run bash scripts/upgrade.sh --unattended"
     unattended_detail "$1"
@@ -1376,6 +1399,7 @@ unattended_run() {
         || die "could not resolve launcher recovery in the managed runtime"
     LEGACY_TRANSITION_RECEIPT="$(evermatter_transition_receipt_path "$SERVICE_ID" || true)"
     ROLLBACK_SET="$RUNTIME_DIR/unattended-rollback.txt"
+    UNATT_DEFERRED_SINCE="$(unattended_previous_deferral)"
     trap unattended_exit EXIT
     trap 'unattended_signalled TERM 143' TERM
     trap 'unattended_signalled INT 130' INT

@@ -400,7 +400,10 @@ Before a stop, the stopper holds new background work back and waits up to 60 s f
 running units to end. If the work still runs after the wait, the stopper lets it resume
 and changes nothing. An unattended run then ends with exit status 75, and its report
 says `deferred` with `unit_state` `unchanged` or `serving`. The run is not broken: the
-next scheduled run retries, and `evermatter doctor` reports `pass`. A failed handoff
+next scheduled run retries, systemd records the transient unit as succeeded, and
+`evermatter doctor` reports `pass`. The report's `deferred_since` keeps the start of a
+run of deferrals. After 24 hours of deferrals, doctor reports `warn`: run the install at
+a quiet time. A failed handoff
 names the work that held the stop, where the worker can name it, under
 `last_transition.handoff.background_work` in `--status`.
 

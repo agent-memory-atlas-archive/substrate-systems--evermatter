@@ -76,8 +76,8 @@ def _migrate_file_mode_at_first_start(vault_root: Path) -> None:
     try:
         plan = default_migration.migration_plan(vault_root)
         log.warning(
-            "migrating the vault to store mode before serving; estimated %.1f seconds for the migration "
-            "step alone, from a planning rate (the backup and the starts are not included)",
+            "migrating the vault to store mode before serving; estimated %.1f seconds of downtime, "
+            "an estimate that is not a measurement of this vault (a slow backup target adds to it)",
             plan["downtime"]["expected_seconds"],
         )
         default_migration.migrate_by_default(vault_root, why="first start after file mode retired")

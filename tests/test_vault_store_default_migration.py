@@ -192,6 +192,20 @@ def test_a_vault_without_its_activity_log_names_the_missing_log(vault_root, monk
     assert "Knowledge Base/log.md" in blocked["blocker"]["reason"]
 
 
+def test_a_small_vaults_downtime_estimate_includes_the_cost_that_every_upgrade_pays(vault_root):
+    """Defect that this guards: the estimate scaled the migration step by page count alone, so a small vault
+    was promised about a second, while the stop, the store's creation and the restart that every upgrade
+    pays took far longer. A small vault's estimate starts from that fixed cost, and its basis names it."""
+    init_vault(vault_root)
+    fixed = default_migration.expected_downtime_seconds(0)
+
+    downtime = default_migration.downtime_estimate(vault_root)["downtime"]
+
+    assert fixed > 1.0, "an empty vault's estimate holds no fixed cost"
+    assert downtime["expected_seconds"] > fixed
+    assert "restart" in downtime["basis"]
+
+
 def test_a_blocked_collection_waits_in_files_and_never_keeps_the_vault_in_file_mode(vault_root, monkeypatch):
     """Design D16: a vault with no collection store still switches when one collection's proof
     blocks; every file collection waits in files, and the result names them for the service's import."""

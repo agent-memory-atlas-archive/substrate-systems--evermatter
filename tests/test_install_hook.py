@@ -104,7 +104,7 @@ def test_command_is_machine_agnostic(tmp_path: Path) -> None:
         client="codex",
         script="evermatter_retrieve_nudge.py",
     )
-    assert codex == "python3 ~/.codex/hooks/evermatter_retrieve_nudge.py"
+    assert codex == "python3 -s -E ~/.codex/hooks/evermatter_retrieve_nudge.py"
 
 
 def test_install_hook_idempotent(tmp_path: Path) -> None:
@@ -355,7 +355,7 @@ def test_install_hook_codex_migrates_old_kb_entries_and_preserves_other_hooks(
     ):
         assert (hd / f).exists(), f
     data = json.loads(sp.read_text(encoding="utf-8"))
-    capture_command = 'python3 "' + (hd / "evermatter_capture_nudge.py").as_posix() + '"'
+    capture_command = 'python3 -s -E "' + (hd / "evermatter_capture_nudge.py").as_posix() + '"'
     assert _stop_cmds(data).count(capture_command) == 1
     ups = _ups_cmds(data)
     assert sum("evermatter_retrieve_nudge.py" in c for c in ups) == 1
@@ -369,7 +369,10 @@ def test_install_hook_codex_migrates_old_kb_entries_and_preserves_other_hooks(
         for h in _hook_entries(data, "UserPromptSubmit")
         if "evermatter_retrieve_nudge.py" in h["command"]
     ][0]
-    assert retrieve["commandWindows"].endswith('evermatter_retrieve_nudge.py"')
+    if os.name == "nt":
+        assert retrieve["commandWindows"].endswith('evermatter_retrieve_nudge.py"')
+    else:  # only a Windows host can name its own native path
+        assert "commandWindows" not in retrieve
 
 
 def test_install_hook_preserves_other_hooks_and_keys(tmp_path: Path) -> None:
@@ -442,7 +445,7 @@ def test_install_hook_via_cli_for_codex(tmp_path: Path) -> None:
     data = json.loads(sp.read_text(encoding="utf-8"))
     entries = _hook_entries(data, "UserPromptSubmit")
     assert any(
-        "evermatter_retrieve_nudge.py" in h["command"] and h.get("commandWindows") for h in entries
+        "evermatter_retrieve_nudge.py" in h["command"] and (h.get("commandWindows") or os.name != "nt") for h in entries
     )
 
 
@@ -475,6 +478,8 @@ def test_install_hook_check_requires_one_exact_continuation_registration(
     tmp_path: Path,
     drift: str,
 ) -> None:
+    if drift == "commandWindows" and os.name != "nt":
+        pytest.skip("only a Windows host writes a Windows command, so only there can it drift")
     hd, sp = tmp_path / "hooks", tmp_path / "hooks.json"
     hook_module.install_hook(hook_dir=hd, settings_path=sp, client="codex")
     data = json.loads(sp.read_text(encoding="utf-8"))
@@ -727,7 +732,7 @@ def test_install_hook_wires_pinned_continuation_matrix(
     installed = [row for row in result["installed"] if row.get("kind") == "continuation"]
     assert {row["event"] for row in installed} == set(events)
     assert all(f"--client {client}" in row["command"] for row in installed)
-    if client == "codex":
+    if client == "codex" and os.name == "nt":
         assert all(f"--client {client}" in row["commandWindows"] for row in installed)
     else:
         assert all(row["commandWindows"] is None for row in installed)
@@ -2827,3 +2832,41 @@ def test_capture_reminder_names_the_lifecycle_classes() -> None:
 
     assert "intent->planning" in reminder
     assert "outcome->records" in reminder
+
+
+@pytest.mark.skipif(os.name == "nt", reason="a Windows host writes its own native Windows command")
+def test_a_codex_reinstall_on_another_host_keeps_the_owners_windows_command(tmp_path: Path) -> None:
+    """A synced hooks file carries a Windows command set on Windows; a reinstall elsewhere must not replace it."""
+    hd, sp = tmp_path / "hooks", tmp_path / "hooks.json"
+    hook_module.install_hook(hook_dir=hd, settings_path=sp, client="codex", activation_mode="mcp")
+    data = json.loads(sp.read_text(encoding="utf-8"))
+    owned = r'python -s -E "$env:USERPROFILE\.codex\hooks\evermatter_retrieve_nudge.py" --client codex'
+    for entry in _hook_entries(data, "UserPromptSubmit"):
+        if "evermatter_retrieve_nudge.py" in entry["command"]:
+            entry["commandWindows"] = owned
+    sp.write_text(json.dumps(data), encoding="utf-8")
+
+    hook_module.install_hook(hook_dir=hd, settings_path=sp, client="codex", activation_mode="mcp")
+
+    entries = [h for h in _hook_entries(json.loads(sp.read_text(encoding="utf-8")), "UserPromptSubmit")
+               if "evermatter_retrieve_nudge.py" in h["command"]]
+    assert [h.get("commandWindows") for h in entries] == [owned]
+    report = hook_module.check_hooks(clients=("codex",), hook_dir=hd, settings_path=sp)
+    assert all(row["status"] != "fail" for row in report["clients"][0]["checks"] if row["id"].startswith("config."))
+
+
+def test_codex_hooks_run_without_the_users_python_path(tmp_path: Path) -> None:
+    """A PYTHONPATH module named like a standard one must not load inside a hook."""
+    if os.name == "nt":
+        pytest.skip("runs the registered POSIX command")
+    hd, sp = tmp_path / "hooks", tmp_path / "hooks.json"
+    hook_module.install_hook(hook_dir=hd, settings_path=sp, client="codex", activation_mode="mcp")
+    command = _checkpoint_groups(json.loads(sp.read_text(encoding="utf-8")), "SessionStart", "codex")[0]["hooks"][0]["command"]
+    shadow, marker = tmp_path / "shadow", tmp_path / "shadow-loaded"
+    shadow.mkdir()
+    (shadow / "secrets.py").write_text(f"open({str(marker)!r}, 'w').close()\n", encoding="utf-8")
+    env = {"PATH": os.environ.get("PATH", ""), "HOME": str(tmp_path / "home"), "PYTHONPATH": str(shadow)}
+
+    subprocess.run(["sh", "-c", command], input="{}", capture_output=True, text=True, env=env, timeout=60, check=False)
+
+    assert not marker.exists()

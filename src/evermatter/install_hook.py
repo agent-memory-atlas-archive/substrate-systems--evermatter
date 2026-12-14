@@ -182,8 +182,13 @@ def _default_home(client: str) -> Path:
     return Path(os.environ.get("CLAUDE_CONFIG_DIR") or (Path.home() / ".claude")).expanduser()
 
 
+# Codex runs its hooks with `-s -E`: the bundled scripts need only the standard library, and a user's site
+# packages or PYTHONPATH must not shadow it inside a hook.
+_CODEX_PYTHON_FLAGS = "-s -E"
+
+
 def _windows_python_command(script: Path) -> str:
-    return f'python "{script}"'
+    return f'python {_CODEX_PYTHON_FLAGS} "{script}"'
 
 
 def _quote_unix(value: str) -> str:
@@ -237,7 +242,7 @@ def _command_for(
     if activation_mode is not None:
         name = script or wrapper.removesuffix(".sh").replace("-", "_") + ".py"
         command = (
-            f"python3 {shlex.quote((hook_dir / name).absolute().as_posix())}"
+            f"python3 {_CODEX_PYTHON_FLAGS} {shlex.quote((hook_dir / name).absolute().as_posix())}"
             if client == "codex"
             else f"bash {shlex.quote((hook_dir / wrapper).absolute().as_posix())}"
         )
@@ -248,8 +253,8 @@ def _command_for(
     if client == "codex":
         py_name = script or wrapper.removesuffix(".sh").replace("-", "_") + ".py"
         if _is_conventional_hook_dir(hook_dir, "codex"):
-            return f"python3 ~/.codex/hooks/{py_name}"
-        return f'python3 {_quote_unix((hook_dir / py_name).as_posix())}'
+            return f"python3 {_CODEX_PYTHON_FLAGS} ~/.codex/hooks/{py_name}"
+        return f'python3 {_CODEX_PYTHON_FLAGS} {_quote_unix((hook_dir / py_name).as_posix())}'
     if _is_conventional_hook_dir(hook_dir, "claude"):
         return f"bash ~/.claude/hooks/{wrapper}"
     return f'bash {_quote_unix((hook_dir / wrapper).as_posix())}'
@@ -265,6 +270,10 @@ def _command_windows_for(
 ) -> str | None:
     if _normalize_client(client) != "codex":
         return None
+    # Only a Windows host knows its own native paths: from any other host this would be a POSIX path that cannot
+    # run on Windows. `_merged_config` keeps the owner's existing Windows command instead.
+    if os.name != "nt":
+        return None
     if activation_mode is not None:
         try:
             script_arg = _quote_windows(str((Path(hook_dir).expanduser() / script).absolute()))
@@ -273,7 +282,7 @@ def _command_windows_for(
             if os.name == "nt":
                 raise
             return None
-        command = f"python {script_arg} --client {client} --hook-home {home_arg}"
+        command = f"python {_CODEX_PYTHON_FLAGS} {script_arg} --client {client} --hook-home {home_arg}"
         if script != _CONTINUATION_SCRIPT:
             command += f" --activation-mode {activation_mode}"
         return command
@@ -592,7 +601,7 @@ def _continuation_command(
             script=_CONTINUATION_SCRIPT,
         )
         windows = _command_windows_for(_CONTINUATION_SCRIPT, hook_dir, client=client)
-        return f"{command} --client codex", f"{windows} --client codex"
+        return f"{command} --client codex", (f"{windows} --client codex" if windows is not None else None)
     command = _command_for(_CONTINUATION_WRAPPER, hook_dir, client=client)
     return f"{command} {CLAUDE_CONTINUATION_CLIENT_ARG}", None
 
@@ -752,9 +761,9 @@ def _configured_item(data: dict | None, item: dict) -> bool:
             if not isinstance(entry, dict) or not _is_matching_entry(entry, item):
                 continue
             owned += 1
-            command_windows_exact = entry.get("commandWindows") == item.get("commandWindows")
-            if item.get("commandWindows") is None:
-                command_windows_exact = command_windows_exact and "commandWindows" not in entry
+            # With no Windows command of its own (any client but Codex on Windows), the installer has no opinion on
+            # the entry's: an owner's Windows command written on that host stands.
+            command_windows_exact = item.get("commandWindows") is None or entry.get("commandWindows") == item["commandWindows"]
             if (
                 matcher_exact
                 and entry.get("type") == "command"
@@ -1455,7 +1464,10 @@ def check_hooks(
                 "activation_mode": activation_mode or "legacy",
                 "runtime_activation": "unverified",
                 "refresh": refresh,
-                "windows_command_supported": all(item.get("commandWindows") is not None for item in continuation_items) if client == "codex" else None,
+                "windows_command_supported": (
+                    all(item.get("commandWindows") is not None for item in continuation_items)
+                    if client == "codex" and os.name == "nt" else None
+                ),
                 "scripts": scripts,
                 "logs": logs,
                 "cache": cache,
@@ -1639,7 +1651,8 @@ def _merged_config(source: dict, installed: list[dict], timeout: int) -> dict:
             groups = existing
         kept: list = []
         inserted = False
-        replacement: dict = {"hooks": [_hook_entry(item, timeout)]}
+        entry = _hook_entry(item, timeout)
+        replacement: dict = {"hooks": [entry]}
         if item.get("matcher") is not None:
             replacement["matcher"] = item["matcher"]
         for group in groups:
@@ -1647,11 +1660,13 @@ def _merged_config(source: dict, installed: list[dict], timeout: int) -> dict:
                 kept.append(group)
                 continue
             original = group["hooks"]
-            remaining = [
-                hook
-                for hook in original
-                if not (isinstance(hook, dict) and _is_matching_entry(hook, item))
-            ]
+            remaining = []
+            for hook in original:
+                if not (isinstance(hook, dict) and _is_matching_entry(hook, item)):
+                    remaining.append(hook)
+                elif "commandWindows" not in entry and isinstance(hook.get("commandWindows"), str):
+                    # This host cannot write a Windows command; keep the one the owner set on a Windows host.
+                    entry["commandWindows"] = hook["commandWindows"]
             removed = len(remaining) != len(original)
             if remaining:
                 kept.append({**group, "hooks": remaining})

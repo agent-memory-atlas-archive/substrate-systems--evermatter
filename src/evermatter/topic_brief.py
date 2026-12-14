@@ -698,15 +698,12 @@ class _Names:
         self.resolver = find.borrow_query_resolver(root) if self.unrestricted else None
         #: The pages whose names the compile shows, which a kept compile may show again only while the caller sees them.
         self.named: set[str] = set()
-        #: A text lost its names only because no resolver was resident, so the compile is not kept.
-        self.provisional = False
 
     def __call__(self, text: str) -> str:
         unlinked = _unlinked(text)
         if unlinked == text or not self.unrestricted:
             return unlinked
         if self.resolver is None:
-            self.provisional = True
             return unlinked
         targets = working_set.released_link_targets(
             self.root, text, resolver=self.resolver, seen=self.seen, sees_all=self.sees_all,
@@ -881,6 +878,7 @@ def _compiled(
 ) -> _Compiled:
     """The compiled brief for these members: from the cache when its key still holds, else compiled and kept."""
     today = date.today()
+    names = _Names(root, caller, seen)
     members = [(node.id, node.content_hash, node.lifecycle, node.path, distance) for node, distance in walk.notes]
     sources = [(node.id, node.content_hash, node.lifecycle, node.path) for node in walk.sources]
     key = (
@@ -888,6 +886,9 @@ def _compiled(
         _digest([
             walk.seed.path, members, sources, list(closing), registries,
             [PROFILE, MAX_HOPS, SECOND_HOP_CAP, NOTE_CAP, SOURCE_CAP],
+            # A compile made while no resolver is resident serves no names; keyed apart, it is kept without hiding the
+            # named compile that the resolver's return makes possible (store mode loses it with every commit).
+            names.resolver is not None,
         ]),
     )
     with _LOCK:
@@ -907,9 +908,8 @@ def _compiled(
         egress.unrestricted_source_access(root, purpose=caller.purpose) and all(seen(path) for path in cached.named)
     )):
         return copy.deepcopy(cached)
-    names = _Names(root, caller, seen)
     compiled, expires = _compile(root, caller, walk, closing, today=today, names=names)
-    if not compiled.stale and not names.provisional:
+    if not compiled.stale:
         with _LOCK:
             _CACHE[key] = (expires, copy.deepcopy(compiled))
             _CACHE.move_to_end(key)

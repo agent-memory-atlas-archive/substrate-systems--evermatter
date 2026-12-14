@@ -2405,6 +2405,20 @@ def compare_relationships(before: dict[str, Any], after: dict[str, Any]) -> dict
     return found
 
 
+def find_key(answer: Any, key: str) -> Any:
+    """The first value under ``key`` in a door answer, searched breadth first."""
+    queue = [answer]
+    while queue:
+        item = queue.pop(0)
+        if isinstance(item, dict):
+            if item.get(key) is not None:
+                return item[key]
+            queue.extend(item.values())
+        elif isinstance(item, list):
+            queue.extend(item)
+    return None
+
+
 def hit_paths(answer: Any) -> list[str]:
     """The vault paths of a search answer's hits."""
     hits = answer.get("hits") if isinstance(answer, dict) else None
@@ -2514,6 +2528,26 @@ class Acceptance(Rehearsal):
             "copy_seconds": round(copied, 1),
             **recorded,
         }
+
+    async def door_adopt_local(self) -> dict[str, Any]:
+        """`maintenance.adopt_local` through the door: its preview, then its plan applied."""
+        operation = "maintenance.adopt_local"
+        async with Served(self.rig, "adopt-local") as served:
+            client = served.client
+            preview = await call(client, "inspect_memory", {"operation": operation, "arguments": {}})
+            plan_id = find_key(preview, "plan_id")
+            if refusal_code(preview) or plan_id is None:
+                raise RuntimeError(f"the adoption preview refused: {slim_answer(preview)}")
+            applied = await self.door(
+                client,
+                "adopt-local",
+                operation,
+                {"apply": True, "plan_id": plan_id, "why": "adopt a vault copy's store under a new coordinator"},
+            )
+            if refusal_code(applied):
+                raise RuntimeError(f"the adoption refused: {slim_answer(applied)}")
+            stop = await served.stop()
+        return {"status": find_key(applied, "status"), "stop": stop}
 
     # -- Relationships (task 5.7) ----------------------------------------------------------------
 
@@ -2880,9 +2914,10 @@ class Acceptance(Rehearsal):
             rig.start_coordinator()
         with self.step("install the backup's state stage", fatal=True) as entry:
             self.report["install"] = entry["detail"] = self.install_stage()
-        # The stage's store was enrolled under the owner's coordinator, which this run replaces.
+        # The stage's store was enrolled under the owner's coordinator, which this run replaces. In
+        # store mode the owner's command line refuses the adoption and names the door's operation.
         with self.step("adopt the collection store under the run's coordinator", fatal=True) as entry:
-            entry["detail"] = adopt_local(rig)
+            entry["detail"] = await self.door_adopt_local()
         with self.step("store-mode status after the install", fatal=True) as entry:
             status = rig.store_json("status")
             entry["detail"] = {k: status.get(k) for k in ("mode", "pages", "binaries", "revision", "held")}

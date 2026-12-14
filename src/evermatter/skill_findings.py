@@ -29,7 +29,6 @@ from . import (
     reserved_paths,
     skill_files,
     skill_serving,
-    vault,
     vault_skills,
 )
 from .audit import AuditFinding
@@ -376,8 +375,8 @@ _WITHHELD_TEXT = {
         "Make the file readable to the server, or move it out of the skill's folder.",
     ),
     skill_serving.FRONTMATTER_LIMIT: (
-        "The skill's front matter exceeds the size, nesting, or merge limit; the size limit charges each byte "
-        f"at its longest escaped form, so {vault.SKILL_FRONTMATTER_SAFE_BYTES:,} bytes of front matter always fit",
+        "The skill's front matter exceeds the size, nesting, or merge limit; the size limit counts each byte at its "
+        "longest escaped form and each alias at the full size of what it repeats",
         "Shorten the front matter and simplify its aliases and nested values.",
     ),
 }

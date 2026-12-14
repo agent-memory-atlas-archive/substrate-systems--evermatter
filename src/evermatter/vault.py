@@ -8955,8 +8955,6 @@ class FrontmatterWorkLimit(yaml.YAMLError):
 
 # One extension list sends up to 50 headers. Bound each header's input and expansion before constructing it.
 _SKILL_FRONTMATTER_BYTES = 64 * 1024
-#: Front matter that fits even if every byte needs a six-byte escape: the size the size check always accepts.
-SKILL_FRONTMATTER_SAFE_BYTES = _SKILL_FRONTMATTER_BYTES // 6
 _SKILL_FRONTMATTER_DEPTH = 64
 # PyYAML builds a list of pairs before it resolves overrides. Bound the total pairs copied by merges in one load.
 _YAML_MERGE_PAIRS = 64 * 1024
@@ -9276,7 +9274,7 @@ def parse_frontmatter(
         fm = {}
     except FRONTMATTER_PARSE_ERRORS as error:
         if strict or reject_invalid_values:
-            raise FrontmatterError("INVALID_FRONTMATTER", "frontmatter is not valid safe YAML") from error
+            raise FrontmatterError("INVALID_FRONTMATTER", f"frontmatter is not valid safe YAML: {error}") from error
         fm = {}
     fm = fm or {}
     if not isinstance(fm, dict):

@@ -1861,6 +1861,7 @@ def _mode_main(argv: list[str]) -> int:
         )
         policy = mode_mod.resolved()
         policy["idle_cpu_cache_release"] = mode_mod.idle_cpu_cache_release()
+        policy["preload_reranker"] = mode_mod.preload_reranker()
         policy["source"] = source
         policy["config_path"] = str(mode_mod.config_path())
         if args.json:
@@ -1868,6 +1869,7 @@ def _mode_main(argv: list[str]) -> int:
         else:
             print(f"mode: {policy['mode']}  (source: {source})")
             print(f"  preload_models:          {policy['preload_models']}")
+            print(f"  preload_reranker:        {policy['preload_reranker']}")
             print(f"  preload_cpu_caches:      {policy['preload_cpu_caches']}")
             print(f"  retain_cpu_caches:       {policy['retain_cpu_caches']}")
             print(f"  idle_cpu_cache_release:  {policy['idle_cpu_cache_release']}")
@@ -4213,6 +4215,8 @@ def _package_skills_main(argv: list[str]) -> int:
     print("Upload these in the client's settings:")
     print("  claude.ai  -> Settings > Capabilities > Skills > upload")
     print("  ChatGPT    -> Settings > Skills > upload")
+    if report["former_names"]:
+        print(f"If you uploaded a skill under an earlier name, remove it there: {', '.join(report['former_names'])}")
     print("Claude Code and Codex do not need these - run `evermatter install-skill`.")
     return 0
 

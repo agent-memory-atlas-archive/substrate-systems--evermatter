@@ -17,6 +17,7 @@ pages hold resolves to nothing, exactly like an unknown title.
 from __future__ import annotations
 
 import base64
+import difflib
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,6 +43,8 @@ from .kbdir import kb_page_target, managed_join, managed_root
 MAX_CANDIDATES = 5
 #: Newest-first ordering reads the frontmatter of the candidates, so the read is bounded.
 _MAX_CANDIDATES_READ = 100
+#: A refusal for a name that matches no page offers at most this many near titles.
+MAX_NEAR_TITLES = 3
 #: The retry names the id of the page the caller picks; the caller fills it in.
 ID_PLACEHOLDER = "<id>"
 #: Pages that share one id (a copied file) cannot be told apart by it, so the retry names a path.
@@ -393,6 +396,33 @@ def resolve_page(
     if len(paths) > 1:
         raise _ambiguous(root, paths, field, named=f"are titled \u201c{raw}\u201d")
     return resolve_reference(root, paths[0] if paths else raw)
+
+
+def near_titles(root: Path, resolver: Any, raw: str) -> list[tuple[str, str]]:
+    """The titles of visible, editable pages that `raw` nearly spells, each with its path, closest first.
+
+    A title that contains the value comes before a title that only resembles it. The pages are the ones
+    `resolve_page` could have named, so a withheld page never appears.
+    """
+    key = vault.title_key(raw)
+    held = sorted(resolver.titles)
+    # The value is ranked against titles that the vault holds, so a spelling the vault lacks never decides anything.
+    containing = [title for title in held if key and key in title]
+    resembling = difflib.get_close_matches(key, held, n=MAX_NEAR_TITLES, cutoff=0.6)
+    visible = egress.visible_page_filter(root)
+    near: list[tuple[str, str]] = []
+    with egress.decide_without_receipt(root):
+        for title in dict.fromkeys([*containing, *resembling]):
+            for candidate in vault.wikilink_candidates(
+                resolver.candidates_by_key, resolver.titles[title], title_key=title, visible=visible,
+            ):
+                if (
+                    candidate.display_title
+                    and prefer_editable(candidate.path)
+                    and not reserved_paths.classify_logical(candidate.path).blocked
+                ):
+                    near.append((candidate.display_title, candidate.path))
+    return near[:MAX_NEAR_TITLES]
 
 
 def resolve_ref(root: Path, value: str, *, field: str = "ref") -> str:

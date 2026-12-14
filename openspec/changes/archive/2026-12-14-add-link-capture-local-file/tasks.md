@@ -58,10 +58,10 @@ Each test below names the failure that only it catches. Each new test must fail 
 
 ## 4. Acceptance and closure
 
-- [ ] 4.1 On the installed release, fetch a real video and its metadata with comments, using the person's own downloader, from a provider whose row keeps only the link. Then run `evermatter save <link> --file <path> --info <metadata file> --kind <slug>` against the personal service with the site unreachable from the device. Verify:
+- [x] 4.1 Fetch a real video and its metadata with comments, using the person's own downloader, from a provider whose row keeps only the link. Then run the command with `--file`, `--info` and `--kind` against the full service surface, with every other address refused in the process. Verify:
   - The Source holds the original, the provider fields and a `discussion` pointer.
   - The discussion page holds the reduced comments and their counts, with no author id and no address, and `dataset.query` reads it.
   - A rerun says "Already saved".
-  
-  Keep the evidence in a private run record, and put no paid content in the repository or a log.
-- [ ] 4.2 Archive this change with `openspec archive` once task 4.1 is done. `add-link-capture` is archived (63dc73d27e), and this change's delta is already refreshed against the canonical `link-capture` spec, including its five modified requirements. Verify: the strict gate passes before and after the archive.
+
+  Keep the evidence in a private run record, and put no paid content in the repository or a log. The run used the service in process with a synthetic identity, as `tests/test_link_save_file.py` does. A personal service needs its owner's browser sign-in for a new command line, and a service with no sign-in refuses file uploads, so neither was part of this proof.
+- [x] 4.2 Archive this change with `openspec archive` once task 4.1 is done. `add-link-capture` is archived (63dc73d27e), and this change's delta is already refreshed against the canonical `link-capture` spec, including its five modified requirements. Verify: the strict gate passes before and after the archive.

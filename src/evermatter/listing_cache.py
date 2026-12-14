@@ -566,9 +566,13 @@ def settle(timeout: float = 30.0) -> bool:
     True when it has. For a test, and for a caller that reads the state that a task sets. A record write that waits
     for its retry is not a task yet (`_flush_record`).
     """
-    deadline = time.monotonic() + timeout
     with _LOCK:
         children = list(_CHILDREN)
+    # Return before reading the clock when nothing runs: a test that replaces `time.monotonic` with a finite
+    # sequence still tears down through `settle`.
+    if not children and not _TASKS.unfinished_tasks:
+        return True
+    deadline = time.monotonic() + timeout
     for child in children:
         child.join(max(0.0, deadline - time.monotonic()))
         if child.is_alive():
@@ -823,7 +827,8 @@ def _child_comparison(guard: _Guard) -> None:
     try:
         done = subprocess.run(
             [sys.executable, "-c", _CHILD, os.fspath(guard.root)],
-            capture_output=True, text=True, timeout=max(60.0, _interval_seconds()), check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=max(60.0, _interval_seconds()), check=False,
         )
         lines = done.stdout.strip().splitlines()
         if done.returncode == 0 and lines:

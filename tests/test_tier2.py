@@ -531,6 +531,24 @@ def test_a_capture_half_at_a_refused_path_is_not_told_to_become_a_file(vault: Pa
     assert original in refused.value.reason and "make it one" not in refused.value.reason
 
 
+def test_a_markdown_original_that_is_no_text_stops_the_move_naming_it(vault: Path) -> None:
+    """Defect: the move crashed with IDENTITY_CENSUS_PAGE_UNREADABLE, a code that names no step to take."""
+    captured = preserve_module.preserve(
+        vault, scope="garden", category="logs", filename="rain.md", content="# Rain\n", today=TODAY
+    )
+    (vault / captured.path).write_bytes(b"# Rain \xff\xfe\n")
+    with pytest.raises(move_module.MoveFileError) as refused:
+        move_module.move_file(
+            vault,
+            old_path=captured.sidecar_path,
+            new_path=captured.sidecar_path.replace("/logs/", "/orchard/"),
+            today=TODAY,
+        )
+    assert refused.value.code == "MOVE_FAILED"
+    assert captured.path in refused.value.reason and "UTF-8 text" in refused.value.reason
+    assert (vault / captured.path).read_bytes() == b"# Rain \xff\xfe\n" and (vault / captured.sidecar_path).is_file()
+
+
 def test_a_restricted_undo_of_a_capture_move_keeps_the_original_path_it_vacates(
     vault: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

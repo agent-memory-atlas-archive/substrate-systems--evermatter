@@ -6352,6 +6352,10 @@ def _read_corpus_source(root: Path, path: Path) -> str:
     return vault.read_guarded_text(root, path)[0]
 
 
+#: The codes of a refusal that names a Markdown page the census cannot read as UTF-8 text.
+UNREADABLE_PAGE_CODES = frozenset({"ACTIVATION_MANIFEST_PAGE_UNREADABLE", "IDENTITY_CENSUS_PAGE_UNREADABLE"})
+
+
 def _unreadable_identity_page(
     root: Path, rel: str, path: Path
 ) -> activation_manifest.ActivationManifestError:

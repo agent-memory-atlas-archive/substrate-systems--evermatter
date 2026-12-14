@@ -317,6 +317,30 @@ it with `evermatter logs verify`.
   unknown, never zero. Both fields carry no content, so a cloud cell keeps
   them. A version 1 row lacks both; readers treat them as unknown, and
   `evermatter logs verify` accepts a chain that runs from version 1 into version 2.
+- **`refusal_holder`** is on a call that the store queue, its intake wait or the
+  vault boundary turned away busy (`COLLECTION_STORE_BUSY` from those waits, and
+  `MUTATION_BUSY`), and on the matching `mutations.jsonl` row: what held the
+  store at that moment, as fixed labels and numbers. Other busy refusals carry
+  no such field yet: a create refused while reads still borrow the store, and a
+  read refused while that create waits. `source` is `store_thread` or `mutation_lock`.
+  A `store_thread` holder carries `wait`, the wait that ended. After `queue` or
+  `intake` the request was never taken, so the store thread's current turn is
+  the cause and the holder names it: `holder_kind` is its kind of turn,
+  `operation` its call site and `command` the command whose save sent the turn.
+  `holder_kind` `untracked` is the thread busy outside any tracked turn, and
+  null is the thread idle, which it marks explicitly while it waits for work.
+  After `record_pool` (the acquisition pool was full) or `own_deadline` (a read
+  passed its own deadline) the thread's turn is not the cause, so no turn is
+  named. `queued_requests` is how many requests waited behind it.
+  A `mutation_lock` holder is the vault boundary's current holder, with its
+  `holder_kind` and `operation`; `cause` names a refusal that the lock did not
+  cause, such as `request_budget`, so it never reads as an idle lock. `held_ms`
+  is how long the holder had held it, and null when its age was never measured
+  (another process's hold). The field holds no stack frame, path, page title or
+  argument text. A person sees none of this in the reply's first sentence: an
+  agent sees the same facts in a busy reply's `diagnostics`, and the operator
+  reads them in the call ledger and `mutations.jsonl`. Rows that no busy
+  refusal turned away have no such field.
 
 ### Where a write's time went (`spans`)
 
@@ -392,7 +416,7 @@ The names are stable and are the vocabulary a latency diagnosis uses:
 | `recall.due_state.promotions` | Proving and serving the open promotion notices inside the due-state block. Each open edge notice is re-proved on every serve, against the process-shared link index. |
 | `recall.due_state.emit` | Deciding whether that block is new to the session and recording its delivery. |
 | `recall.working_set.carry.phrase`, `recall.working_set.carry.title` | An activation's retrieval carry, one span per rung inside `recall.working_set.carry`: the phrase rung, which names pages by a phrase of distinctive words, and the title rung, which lists pages whose title the turn says. Fields: `admitted` (the request's admitted pages), `stem_rows` (admitted catalogue rows its per-word rarity counts examined, summed over the words), `candidates` (rows its corroboration test examined), `stats_rebuilt` (1 when the rung rebuilt ranking statistics over the admitted pages instead of reusing them; summed over calls) and `pages_tokenized` (pages that rebuild tokenized: a full rebuild tokenizes every admitted page, an incremental one only the pages that changed). An owner whose configuration can withhold no page (no governance policy, collection-store marker or lifecycle marker) ranks on the catalogue's own statistics, so its `stats_rebuilt` stays 0. A restricted reader, and the owner under a governance policy, ranks on its admitted pages and rebuilds once per catalogue revision, whether or not any page is withheld. |
-| `recall.working_set.skills_held`, `recall.working_set.skills_live` | The owner's skills listing, split by how each unit's release verdict was reached. `skills_held` counts the units whose kept, page-local verdict from an earlier listing was reused because the release identity, the membership inputs, the unit, the page's stat and the catalogue signature all match (field `units`). `skills_live` counts the units decided afresh in one pass (field `units`): every refusal, every unit that links another page, every Records collection, every unit whose page cannot be read, and any unit whose input changed. A caller that is restricted records neither span: a file-mode caller other than the owner, or any caller while a bound collection writer serves the request. With an empty policy, an authorization session, or a policy, caller or connector boundary that cannot be named, `skills_held` is 0 and every unit is live. |
+| `recall.working_set.skills_held`, `recall.working_set.skills_live` | The owner's skills listing, split by how each unit's release verdict was reached. `skills_held` counts the units whose kept, page-local verdict from an earlier listing was reused because the release identity, the membership inputs, the unit, the page's stat and the catalogue signature all match (field `units`). `skills_live` counts the units decided afresh in one pass (field `units`): every refusal, every unit that links another page, every Records collection, every unit whose page cannot be read, and any unit whose input changed. A caller that is restricted records neither span: a file-mode caller other than the owner, or any caller while a bound collection writer serves the request. With an empty policy, an authorization session, or a policy, caller or connector boundary that cannot be named, `skills_held` is 0 and every unit is live. With a blocked policy, or an unresolved caller under a governance policy, neither span is recorded and every unit is withheld. |
 | `activation.request_snapshot`, `activation.subject_records_reserve`, `activation.subject_records`, `activation.sensed_model`, `activation.cite_leads`, `activation.owner_page`, `activation.vocabulary_delta`, `activation.registry_notice` | The activation carriers that run after the map is compiled, one span each, so a slow one is named instead of hiding in the call's remainder. Each span counts against the per-call name bound. |
 | `recall.working_set.lanes.<position>` | One activation role lane, named by its position, never by its role. Fields: `rows_read` (rows the lane's maintained-catalogue reads returned), `pages_parsed` (unit-parent pages it read from Markdown and parsed), `catalogue_ms` and `hydration_ms` (whole milliseconds inside those two reads, rounded down). The rest of the lane's duration is its own selection work. |
 | `runtime.gc` | Garbage-collection pauses inside one `recall_context` call: the duration is the pause time and `collections` the number of collections. A collection stops every thread, so the pauses counted are those inside the call's interval, whichever thread triggered them. Absent when no collection ran. |

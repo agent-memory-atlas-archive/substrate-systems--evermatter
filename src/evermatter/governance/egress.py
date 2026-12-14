@@ -4575,9 +4575,7 @@ class _HeldRead:
         read.prime_page_metadata(self.root, [path for _, path in named])
         reused = set()
         for index, path in named:
-            # `withheld=True` is the readable-page proof a refusal uses: an unreadable page moves neither its stat nor
-            # its signature, and a held kept verdict would outlive the live refusal that `guard_block` then reaches.
-            if not _page_local_path(self.root, path, withheld=True):
+            if not _page_local_path(self.root, path, withheld=False):
                 continue
             try:
                 stat = find_corpus.page_stat(self.root / path, self.root)
@@ -4586,7 +4584,11 @@ class _HeldRead:
             unit_key = hashlib.sha256(json.dumps(self.units[index], sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
             inputs = (self.subject, unit_key, stat.st_mtime_ns, stat.st_size, self.held.versions[index])
             self.probes[index] = (path, (self.identity, path), inputs)
-            if self.held.verdicts.reuses(self.probes[index][1], inputs):
+            # `withheld=True` is the readable-page proof a refusal uses: an unreadable page moves neither its stat nor
+            # its signature, and a held kept verdict would outlive the live refusal that `guard_block` then reaches.
+            # It opens the page, so it runs only for a unit about to be reused; a cold listing opens nothing here.
+            # A wrong refusal of the proof costs one unit decided live: latency, never a different verdict.
+            if self.held.verdicts.reuses(self.probes[index][1], inputs) and _page_local_path(self.root, path, withheld=True):
                 reused.add(index)
         return reused
 
@@ -8184,6 +8186,7 @@ _SELECTOR_ADAPTERS: dict[tuple[str, str], dict[str, str]] = {
         "replicate": "mutation",
         "attach-speech": "mutation",
         "rename-speakers": "mutation",
+        "attach-readings": "mutation",
     },
     ("observe_memory", "operation"): {
         "add": "mutation",

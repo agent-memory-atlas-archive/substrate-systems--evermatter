@@ -68,6 +68,11 @@ _COMMIT_MOVED = object()
 #: checkout admitted, as `await_open` looks for the store's opening. Each look reads a few
 #: attributes under the queue's lock.
 _WRITER_LOOK_SECONDS = 0.05
+#: The store thread's `_occupant` while it waits for work, so that idle is a state it sets and not a gap.
+_IDLE = object()
+#: The refusal waits that a turn of the store thread explains: the request was never taken, so the thread was
+#: busy with other work (`StoreServer._busy_refusal`).
+_WAITS_ON_THE_THREAD = frozenset({"queue", "intake"})
 #: How often a read that waits for a save of its connection looks at the queue again. A write that
 #: the queue refuses leaves it without ending its wait (``_Call.done``), and each look walks the
 #: queue under its lock.
@@ -1140,19 +1145,14 @@ class CollectionStoreRuntime:
         def stopped():
             return time.monotonic() >= deadline or (cancelled is not None and cancelled())
 
-        writer, after, passes = CollectionWriter(self.root, handle), None, 0
+        from . import views
+
         try:
             with principal.library_scope():
-                # One pass installs each view; the next confirms it current. Each pass is one window.
-                while passes < 2 and not stopped():
-                    if handle.connection.execute(
-                            "SELECT 1 FROM projection_state WHERE state='pending' LIMIT 1").fetchone() is None:
-                        return
-                    after = writer.reconcile_views(
-                        limit=VIEW_BATCH_PATHS, after=after, pending_only=True, stop=stopped,
-                        missing_ready=(lambda cid: False)
-                        if capability.collection_views_enabled(self.root) else None)["next_path"]
-                    passes += after is None
+                views.drain_pending(
+                    CollectionWriter(self.root, handle), limit=VIEW_BATCH_PATHS, stop=stopped,
+                    missing_ready=(lambda cid: False) if capability.collection_views_enabled(self.root) else None,
+                )
         except Exception:  # noqa: BLE001 - the next holder's startup pass installs what is left
             logger.warning("pending collection views were not installed before the handoff", exc_info=True)
 
@@ -2026,15 +2026,20 @@ def _call_site(frame):
 
 
 @contextmanager
-def _store_thread_occupancy(execution, site, request_id=None):
+def _store_thread_occupancy(server, execution, site, request_id=None, command=None):
     from .. import metrics
     from ..log_events import log_event
 
     started = time.perf_counter()
     cpu_started = time.thread_time()
+    # The occupant is what a refusal names as the holder (`StoreServer._queue_refusal_state`). One tuple of
+    # fixed labels and a start, read once by any thread; a nested occupancy restores the outer one. The
+    # command is the closed registry name of the save that sent the turn, for the many saves that share one site.
+    outer, server._occupant = server._occupant, (execution, site, started, command)
     try:
         yield
     finally:
+        server._occupant = outer
         elapsed_ms = (time.perf_counter() - started) * 1000
         cpu_ms = (time.thread_time() - cpu_started) * 1000
         labels = {"execution": execution, "site": site}
@@ -2150,6 +2155,12 @@ class _Call:
         from ..writer_lease import active_store_attempt
 
         self.context = contextvars.copy_context()
+        if not read_only:
+            # A write never joins the caller's pinned snapshot on this thread: the pin refuses it once
+            # anything has committed past it, its own commit included. Cleared at the leak, not per command.
+            from ..vault_store import read as vault_store_read
+
+            self.context.run(vault_store_read.leave_request_scope)
         #: The caller's store attempt, which a caller that leaves on `MUTATION_ACKNOWLEDGEMENT_PENDING` marks
         #: abandoned, so a later refusal of this request keeps its input.
         self.attempt = active_store_attempt()
@@ -2272,6 +2283,8 @@ class StoreServer:
         self._requests = deque()
         self._record_requests = set()
         self._record_workers = set()
+        #: What the store thread is doing now, `(execution, site, started)`, or None between turns.
+        self._occupant = None
         self._closed = False
         self._condition = threading.Condition()
         self.thread = threading.Thread(target=self._run, name="exomem-collection-store", daemon=True)
@@ -2494,11 +2507,13 @@ class StoreServer:
             elif terminal_read and time.monotonic() >= take_before:
                 refusal = TerminalReadUnavailable("terminal_read_not_taken")
             elif take_before is not None and time.monotonic() >= take_before:
-                refusal = self._busy_refusal("the collection store did not take this request within the intake wait")
+                refusal = self._busy_refusal(
+                    "the collection store did not take this request within the intake wait", "intake")
             elif record_request and (len(self._record_requests) >= maximum
                     or any(active.client == request.client for active in self._record_requests)):
                 # One client cannot occupy every acquisition worker; plain reads and writes bypass this pool.
-                refusal = self._busy_refusal("original input acquisition is busy; retry this request shortly")
+                refusal = self._busy_refusal(
+                    "original input acquisition is busy; retry this request shortly", "record_pool")
             if not self._closed:
                 if refusal is None:
                     if record_request:
@@ -2550,8 +2565,8 @@ class StoreServer:
                         refusal = TerminalReadUnavailable(reason)
                     else:
                         refusal = self._busy_refusal(
-                            "the collection store did not take this request within the "
-                            f"{wait_name}"
+                            f"the collection store did not take this request within the {wait_name}",
+                            "intake" if intake_expired else "queue",
                         )
                     break
                 # The queue's own events wake a wait. A writer that another request
@@ -3628,7 +3643,8 @@ class StoreServer:
 
     def missed_read(self):
         """The retryable refusal of a read that did not finish within its completion deadline."""
-        return self._busy_refusal("the collection store did not finish this read within its completion deadline")
+        return self._busy_refusal(
+            "the collection store did not finish this read within its completion deadline", "own_deadline")
 
     def derives_soon(self):
         """Whether the thread derives owed rows before it starts work that outlasts a read's wait.
@@ -3710,23 +3726,43 @@ class StoreServer:
         return (records_snapshot_principal(principal)
                 and unrestricted_source_access(self.root, purpose=principal.purpose, principal=principal))
 
-    def _busy_refusal(self, message):
-        """The retryable refusal for a request this store thread did not serve in time."""
+    def _busy_refusal(self, message, wait):
+        """The retryable refusal for a request this store thread did not serve in time.
+
+        `wait` says which wait ended: `queue` (the request was never taken within the mutation timeout),
+        `intake` (never taken within the intake wait), `record_pool` (the acquisition pool was full) or
+        `own_deadline` (the read's own deadline passed, taken or not).
+        """
         error = connection.busy(message)
         try:
-            error.details["store_thread"] = self._queue_refusal_state()
+            error.details["store_thread"] = self._queue_refusal_state(wait)
         except Exception:  # noqa: BLE001 - optional diagnostics must not replace the original refusal
             pass
         return error
 
-    def _queue_refusal_state(self):
+    def _queue_refusal_state(self, wait):
         """Observe the worker at refusal, without paths, source text or frame locals."""
         from ..stack_sites import package_frames
 
-        state = {"alive": self.thread.is_alive(), "queued_requests": len(self._requests),
+        alive = self.thread.is_alive()
+        state = {"alive": alive, "queued_requests": len(self._requests), "wait": wait,
                  "stack_status": "unavailable", "frames": [], "frames_truncated": None}
+        # The occupant explains only a request that waited for the thread and was never taken. A taken read that
+        # ran past its own deadline would name itself, and a full acquisition pool has nothing to do with the turn.
+        if wait in _WAITS_ON_THE_THREAD:
+            occupant = self._occupant
+            if occupant is None and alive:
+                # Busy outside every tracked turn, such as opening the store: not idle, and no site to name.
+                state["occupant"] = {"execution": "untracked"}
+            elif occupant is None or occupant is _IDLE:
+                state["occupant"] = None
+            else:
+                # The holder, by its fixed labels: which kind of turn, which call site and command, and how long.
+                state["occupant"] = {
+                    "execution": occupant[0], "site": occupant[1], "command": occupant[3],
+                    "held_ms": round((time.perf_counter() - occupant[2]) * 1000, 1)}
         frame = sys._current_frames().get(self.thread.ident)
-        if frame is None or not self.thread.is_alive():
+        if frame is None or not alive:
             return state
         # Bound the diagnostic walk; only shipped package symbols leave this process.
         frames, truncated = package_frames(frame)
@@ -3739,7 +3775,7 @@ class StoreServer:
     def _run(self):
         from .. import thread_roles
         from ..command_surface import canonical_request_id, peek_request_id
-        from ..writer_lease import active_mutation_request_id
+        from ..writer_lease import active_mutation_request_id, active_mutation_trace
 
         thread_roles.mark_shared()
         try:
@@ -3762,12 +3798,20 @@ class StoreServer:
                     self._anchor_wake.clear()
                     self._ticks["anchors"] = min(self._ticks["anchors"], now)
                 name = self._next_tick(now)
-                request = self._take(self._idle_wait(name, now))
+                # The explicit idle marker: without it a refusal could not tell an idle thread from one busy
+                # outside every tracked turn (`_queue_refusal_state`).
+                self._occupant = _IDLE
+                try:
+                    request = self._take(self._idle_wait(name, now))
+                finally:
+                    self._occupant = None
                 if request is not None:
                     request_id = canonical_request_id(request.context.run(active_mutation_request_id))
                     if request_id is None:
                         request_id = canonical_request_id(request.context.run(peek_request_id))
-                    with _store_thread_occupancy(request.execution, request.site, request_id):
+                    trace = request.context.run(active_mutation_trace)
+                    command = trace[1] if trace is not None else None
+                    with _store_thread_occupancy(self, request.execution, request.site, request_id, command):
                         if request.execution == "record":
                             self._start_record_request(request)
                             continue
@@ -4039,7 +4083,7 @@ class StoreServer:
         self._deriving = deriving
         started = time.monotonic()
         try:
-            with _store_thread_occupancy("tick", site):
+            with _store_thread_occupancy(self, "tick", site):
                 yield
         finally:
             self._maintenance_running = self._deriving = False

@@ -178,4 +178,4 @@ So after each merge of `main` into the branch, the author takes these steps befo
 3. Fix what fails. A fix may change product code. The recheck covers the merge, the regenerated files and the fixes.
 4. Arm auto-merge for the approved head as soon as the approval lands.
 
-A required argument stays required: a default of `None` would let a later caller drop the lineage sentence without notice. Tasks 6.1 and 6.2 land after this pull request; 6.2 runs in the hosted store-load drill at the release candidate of `make-vault-store-canonical`.
+A required argument stays required: a default of `None` would let a later caller drop the lineage sentence without notice. Tasks 6.1 and 6.2 complete after this pull request; 6.2 runs in the hosted store-load drill at the release candidate of `make-vault-store-canonical`.

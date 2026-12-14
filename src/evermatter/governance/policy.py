@@ -40,7 +40,8 @@ from typing import Any, TypeVar
 
 import yaml
 
-from .. import context_refs, held_fs, memory_refs, reserved_paths
+from .. import context_refs, held_fs, kbdir, memory_refs, reserved_paths
+from ..cli_ops import OpError
 from ..kbdir import managed_join, managed_root, managed_split_parts
 from . import artifact_census
 from . import store as store_module
@@ -1005,7 +1006,23 @@ _WALKED: ContextVar[list[tuple[Policy, _Signature]] | None] = ContextVar("exomem
 
 
 def governance_root(vault_root: Path) -> Path:
-    return managed_root(Path(vault_root)) / GOVERNANCE_DIRNAME
+    vault_root = Path(vault_root)
+    root = managed_root(vault_root) / GOVERNANCE_DIRNAME
+    if kbdir.bound().layout is kbdir.Layout.ROOT:
+        try:
+            root.lstat()
+        except FileNotFoundError:
+            old = vault_root / managed_join(GOVERNANCE_DIRNAME, layout=kbdir.Layout.NESTED)
+            try:
+                old.lstat()
+            except FileNotFoundError:
+                return root
+            raise OpError(
+                "RELAYOUT_GOVERNANCE_UNMOVED",
+                "This root vault's governance files are still under its former managed folder.",
+                "With the service stopped, resume store-mode relayout --apply or undo with --revert.",
+            ) from None
+    return root
 
 
 def _finding(code: str, path: str, detail: str, *, severity: str = "error") -> dict[str, str]:

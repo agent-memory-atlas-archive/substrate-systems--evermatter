@@ -73,12 +73,16 @@ from .cli_ops import OpError
 from .find_types import ParsedPage
 from .graph_released import Released
 from .kbdir import (
+    Managed,
     managed_form,
     managed_join,
     managed_relative,
     managed_root,
     managed_split,
     managed_splitter,
+)
+from .kbdir import (
+    bound as bound_managed_root,
 )
 
 log = logging.getLogger(__name__)
@@ -2574,7 +2578,7 @@ def _source_signature(path: Path, source: str) -> GraphSourceSignature:
     )
 
 
-def _dependency_lookup_keys(raw_target: str) -> set[str]:
+def _dependency_lookup_keys(raw_target: str, *, managed: Managed | None = None) -> set[str]:
     """Conservative normalized lookup keys for one authored body wikilink."""
     target = raw_target.strip()
     if target.startswith("[[") and target.endswith("]]"):
@@ -2583,11 +2587,12 @@ def _dependency_lookup_keys(raw_target: str) -> set[str]:
     target = target.removesuffix(".md").strip().strip("/")
     if not target:
         return set()
+    selected = bound_managed_root() if managed is None else managed
     keys = {target.casefold(), vault_module.title_key(target)}
-    if managed_split(target) is not None:
-        keys.add(managed_relative(target).casefold())
+    if managed_split(target, layout=selected.layout, unmanaged=selected.unmanaged) is not None:
+        keys.add(managed_relative(target, layout=selected.layout).casefold())
     else:
-        keys.add(managed_join(target).casefold())
+        keys.add(managed_join(target, layout=selected.layout).casefold())
     if "/" not in target:
         keys.add(target.casefold())
     return keys
@@ -10614,7 +10619,7 @@ class EpistemicGraphIndex:
                 with conn:
                     changed = 0
                     for path in paths:
-                        file_key = f"file:{path}"
+                        file_key = file_node_key(path)
                         conn.execute("DELETE FROM graph_unit_links WHERE source_path = ?", (path,))
                         changed += conn.execute(
                             "DELETE FROM graph_edges WHERE source_path = ? "
@@ -16761,8 +16766,13 @@ def _target_kind(
     return "file" if exists(_page_rel(target)) else "unresolved"
 
 
+def file_node_key(path: str) -> str:
+    """The key of a file at its canonical vault-relative path, independent of the bound layout."""
+    return f"file:{path}"
+
+
 def _file_key(rel_path: str) -> str:
-    return f"file:{_page_rel(rel_path)}"
+    return file_node_key(_page_rel(rel_path))
 
 
 def page_file_key(rel_path: str) -> str:
@@ -16823,6 +16833,14 @@ def _hash(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()[:16]
 
 
+def _edge_key(
+    src_key: str, dst_key: str, raw_relation: str, origin: str, source_path: str,
+    source_anchor: str | None,
+) -> str:
+    material = "\n".join((src_key, dst_key, raw_relation, origin, source_path, source_anchor or ""))
+    return f"edge:{_hash(material)}"
+
+
 def _edge(
     src_key: str,
     dst_key: str,
@@ -16854,10 +16872,7 @@ def _edge(
         origin=resolver_origin,
     )
     canonical = resolution.canonical
-    key_material = "\n".join(
-        [src_key, dst_key, raw_relation, origin, source_path, source_anchor or ""]
-    )
-    edge_key = f"edge:{_hash(key_material)}"
+    edge_key = _edge_key(src_key, dst_key, raw_relation, origin, source_path, source_anchor)
     return GraphEdge(
         edge_key,
         src_key,

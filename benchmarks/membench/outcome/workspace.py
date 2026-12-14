@@ -32,24 +32,18 @@ ADMIT_SECONDS = 60
 def admit_disk(root: Path = RUN_ROOT, gib: float = RUN_DISK_GIB) -> None:
     """Refuse to start a run that would leave the run root's disk below the host's critical band.
 
-    The host's own admission, ``harness resources admit --disk ROOT=GIB``, holds the bands and the memory
-    checks; a refusal ends the command with its reason before the run writes anything. A host without that
-    command has no bands, so the run starts. An unknown or late verdict starts the run with a warning: the
-    bands guard a shared disk, and a missing reading is no evidence that it is full."""
+    The host's own admission, ``harness resources admit --disk ROOT=GIB``, holds the bands. It also checks
+    the memory that a default bounded run declares. A refusal ends the command with the host's reasons
+    before the run writes anything. A host without that command has no bands, so the run starts. An unknown
+    or late verdict starts the run with a warning: the bands guard a shared disk, and a missing reading is
+    no evidence that it is full."""
     harness = shutil.which("harness")
     if harness is None:
         return
+    argv = [harness, "resources", "admit", "--json", "--allowance", f"{RUN_MEMORY_GIB:g}"]
     try:
         done = subprocess.run(  # noqa: S603 - fixed argv
-            [
-                harness,
-                "resources",
-                "admit",
-                "--allowance",
-                f"{RUN_MEMORY_GIB:g}",
-                "--disk",
-                f"{root}={gib:g}",
-            ],
+            [*argv, "--disk", f"{root}={gib:g}"],
             capture_output=True,
             text=True,
             timeout=ADMIT_SECONDS,
@@ -57,14 +51,17 @@ def admit_disk(root: Path = RUN_ROOT, gib: float = RUN_DISK_GIB) -> None:
     except (OSError, subprocess.TimeoutExpired) as error:
         print(f"disk admission gave no verdict ({error}); the run starts", file=sys.stderr)
         return
-    lines = (done.stdout.strip() or done.stderr.strip()).splitlines()
-    verdict = lines[-1] if lines else f"exit {done.returncode}"
+    try:
+        reasons = "; ".join(json.loads(done.stdout).get("reasons") or [])
+    except (ValueError, AttributeError):
+        reasons = ""
+    reasons = reasons or done.stderr.strip() or f"exit {done.returncode}"
     if done.returncode == 1:
         raise SystemExit(
-            f"The host refused this run: {verdict}. Free disk under {root} or memory, then run the same command again."
+            f"The host refused this run: {reasons}. Free disk under {root} or memory, then run it again."
         )
     if done.returncode != 0:
-        print(f"disk admission is unknown ({verdict}); the run starts", file=sys.stderr)
+        print(f"disk admission is unknown ({reasons}); the run starts", file=sys.stderr)
 
 
 @dataclass(frozen=True)

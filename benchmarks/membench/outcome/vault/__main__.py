@@ -116,6 +116,7 @@ def cmd_seed(args: argparse.Namespace) -> int:
     the_suite = suite.load()
     if args.inputs not in the_suite.inputs:
         raise SystemExit(f"the configuration has no inputs {args.inputs!r}")
+    admit_disk()
     arm_env = {"EVERMATTER_DISABLE_EMBEDDINGS": ""}
     if args.threads:
         arm_env["EVERMATTER_CPU_THREADS"] = str(args.threads)

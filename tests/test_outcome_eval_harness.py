@@ -918,14 +918,20 @@ def test_a_run_never_starts_while_the_host_refuses_its_disk(tmp_path, monkeypatc
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
     harness = bin_dir / "harness"
-    harness.write_text("#!/bin/sh\necho '  disk_free_after_gb:/runs: 3.5 (disk_usage:/runs, age 0s)'\nexit 1\n")
+    # The host's --json shape: the verdict, its reasons, then every measure, the healthy ones included.
+    verdict = {
+        "verdict": "refuse",
+        "reasons": ["disk_free_after_gb:/runs 3.5 GiB is below the 30 GiB critical band"],
+        "measures": {"guest_available_gb": {"value": 18.0}, "disk_free_after_gb:/runs": {"value": 3.5}},
+    }
+    harness.write_text(f"#!/bin/sh\ncat <<'EOF'\n{json.dumps(verdict)}\nEOF\nexit 1\n")
     harness.chmod(harness.stat().st_mode | stat.S_IEXEC)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     started = []
     monkeypatch.setattr(command, "run_suite", lambda *args, **kwargs: started.append(args))
     monkeypatch.setattr(vault_cli.run, "run", lambda *args, **kwargs: started.append(args))
 
-    with pytest.raises(SystemExit, match="refused this run: disk_free_after_gb:/runs: 3.5"):
+    with pytest.raises(SystemExit, match="refused this run: disk_free_after_gb:/runs 3.5 GiB is below the 30 GiB critical"):
         (command._cmd_run if entry == "run" else vault_cli.cmd_run)(SimpleNamespace())
 
     assert started == []

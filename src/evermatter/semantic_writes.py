@@ -2035,23 +2035,58 @@ def _is_profile(vault_root: Path, *page_types: object, basis: note_types.Basis |
     return any(types.selects(semantic_contract.normalized_compiled_type(value), note_types.profile) for value in page_types)
 
 
+#: What the caller sends to preview and then commit a profile change. The rule is one; each tool shape spells its
+#: own arguments (the public tools preview with `preview=true` and commit with `review`, the grouped commands
+#: preview with `validate_only` or an observation's `operation="validate"` and commit with the proof they return).
+_PROFILE_PREVIEW_STEPS = {
+    ("public", "edit"): (
+        "preview this exact change first (preview=true), show the owner the resulting lines, then send the same "
+        "call with `review` set to the preview's `review_token`. To remove a line, preview an edit_note change "
+        "that deletes it."
+    ),
+    ("grouped", "edit"): (
+        "preview this exact change first (validate_only=true), show the owner the resulting lines, then send the "
+        "same call with `transition_token` set to the preview's `transition_token`. To remove a line, preview a "
+        "change that deletes it."
+    ),
+    ("grouped", "observe"): (
+        'preview this exact observation first (operation="validate"), show the owner the resulting lines, '
+        "then send the same call with `transition_token` set to the preview's `transition_token`."
+    ),
+    ("grouped", "create"): (
+        "preview this exact note first (validate_only=true), show the owner the resulting lines, then send the "
+        "same call with `draft_id`, `draft_hash` and `draft_token` set to the preview's."
+    ),
+}
+# A public creation and a public observation preview and commit as a public edit does, so they share its step.
+_PUBLIC_STEP = _PROFILE_PREVIEW_STEPS[("public", "edit")]
+
+
+def _profile_preview_step(operation: str) -> str:
+    shape = capabilities.current_tool_shape()
+    kind = operation if operation in {"observe", "create"} else "edit"
+    return _PROFILE_PREVIEW_STEPS.get((shape, kind), _PUBLIC_STEP)
+
+
 def require_profile_preview(
-    vault_root: Path, *page_types: object, previewed: bool, basis: note_types.Basis | None = None
+    vault_root: Path,
+    *page_types: object,
+    previewed: bool,
+    basis: note_types.Basis | None = None,
+    operation: str = "edit",
 ) -> None:
     """Refuse a commit that creates or changes a profile page without the proof of its preview.
 
     `previewed` is whether the write carries what its own preview returned: the transition token
     for an in-place change (bound to the exact before and after bytes), the draft hash for a
-    creation. Every governed write path calls this one check.
+    creation. Every governed write path calls this one check; `operation` is the one the caller
+    ran (`edit`, `observe` or `create`), so the refusal names the arguments that caller sends.
     """
     # A one-call profile rewrite the owner never saw is what this stops; a wrong firing costs the agent one preview call.
     if not previewed and _is_profile(vault_root, *page_types, basis=basis):
         raise SemanticWriteError(
             PROFILE_PREVIEW_REQUIRED,
-            "a profile page changes only from a reviewed preview: preview this exact change first "
-            "(preview=true), show the owner the resulting lines, then send the same call with `review` "
-            "set to the preview's `review_token`. To remove a line, preview an edit_note change that "
-            "deletes it.",
+            f"a profile page changes only from a reviewed preview: {_profile_preview_step(operation)}",
         )
 
 
@@ -2459,7 +2494,9 @@ def _preflight_existing(
             )
     with mutation_timing_span(timings, "preflight.contracts"):
         if not validate_only:
-            require_profile_preview(root, before.page_type, after.page_type, previewed=transition_token is not None)
+            require_profile_preview(
+                root, before.page_type, after.page_type, previewed=transition_token is not None, operation=operation,
+            )
         before_contracts = memory_schema.resolve_contracts(
             loaded_contracts,
             projects=before.projects,

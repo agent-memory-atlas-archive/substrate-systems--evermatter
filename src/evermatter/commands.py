@@ -17951,7 +17951,7 @@ def _unreviewed_profile_refusal(
     """A new profile note's commit refuses it without the hash of its preview (`note.note`)."""
     if not leaf["validate_only"]:
         semantic_writes_module.require_profile_preview(
-            vault_root, note_type, previewed=leaf["draft_hash"] is not None, basis=basis
+            vault_root, note_type, previewed=leaf["draft_hash"] is not None, basis=basis, operation="create",
         )
 
 
@@ -18313,7 +18313,7 @@ def _unreviewed_profile_observation_refusal(
         rel = page_names_module.resolve_reference(vault_root, path)
         source, _guard = vault.read_guarded_text(vault_root, vault_root / rel)
         page_type = vault.parse_frontmatter(source)[0].get("type")
-        semantic_writes_module.require_profile_preview(vault_root, page_type, previewed=False)
+        semantic_writes_module.require_profile_preview(vault_root, page_type, previewed=False, operation="observe")
     except semantic_writes_module.SemanticWriteError as error:
         return observe_memory_module.ObserveMemoryError(error.code, error.reason).leaf_error()
     except Exception:  # noqa: BLE001 - a page that cannot be named or read is the commit's to judge

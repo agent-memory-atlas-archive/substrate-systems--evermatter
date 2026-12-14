@@ -132,20 +132,20 @@ what it exercises.
 - [x] 9.2 Extend the hook pin test in `tests/test_agenda.py` (the lines that compare `hook._AGENDA_PARTS` and
   `hook._AGENDA_ENDED` with the agenda's) to the new part. Proof: renaming the part in the agenda alone fails the
   test.
-- [ ] 9.3 In the build pull request, run `evermatter package-skills --plugin-root plugins/claude-code` and
+- [x] 9.3 In the build pull request, run `evermatter package-skills --plugin-root plugins/claude-code` and
   `python scripts/cloud-plugin.py build`, and commit the changed plugin copies and zips. This covers the hook of
   9.1 and the scaffold edit of 10.1. Proof: `tests/test_plugin_sync.py` and `scripts/cloud-plugin.py check` pass.
 
 ## 10. Guidance and the user note
 
-- [ ] 10.1 Edit the scaffold `planning-records.md`: how to declare `vault_owner` and `vault_owner_default`; to set
+- [x] 10.1 Edit the scaffold `planning-records.md`: how to declare `vault_owner` and `vault_owner_default`; to set
   the owner value when an agent saves an agreed item in a plan that has an owner field; how to record done,
   dropped and deferred; where a dated later goes (`deferred_until`, else the plan's start field alone, which is
   `dated.starts` when declared, else `window_start`, with no end even for a single day, because the item would then
   sit in `ended_open` after that day, and nothing when the plan has no start field or the product refuses the
   write); "never invent a date"; "never raise follow-ups in a crisis turn or in an agent-only session"; and that follow-ups
   belong in plan items. Proof: the scaffold leak test passes, and step 9.3 regenerates the copies.
-- [ ] 10.2 Add one file under `user-notes/`, written as `user-notes/README.md` says. Proof: the user-note check
+- [x] 10.2 Add one file under `user-notes/`, written as `user-notes/README.md` says. Proof: the user-note check
   passes.
 
 ## 11. Real-model replay

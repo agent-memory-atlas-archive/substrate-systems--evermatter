@@ -162,6 +162,21 @@ def _inner(text: str, start: int, end: int) -> str:
     return text[start + len(_OPEN) : end - len(_CLOSE)]
 
 
+def quoted_text(style: str, text: str) -> str | None:
+    """What `text`, written inside a YAML scalar quoted with `style`, reads back as; None when it does not read.
+
+    A plain or block scalar reads as written. A link's text in a quoted value can hold an escape, such as
+    `''` for an apostrophe, so it is read before it is resolved.
+    """
+    if style not in ("'", '"'):
+        return text
+    try:
+        value = vault.yaml.safe_load(f"{style}{text}{style}")
+    except vault.yaml.YAMLError:
+        return None
+    return value if isinstance(value, str) else None
+
+
 class LinkRewriter:
     """Rewrites the links of pages, against a single resolver and a single post-relayout index.
 
@@ -313,6 +328,7 @@ class LinkRewriter:
             )
         before = counts.edits
         live = []
+        read: dict[int, str] = {}
         for region, region_text, offset in regions:
             links, carried = self._entries(region_text, body=region == "body")
             counts.carrier_links += carried
@@ -320,6 +336,8 @@ class LinkRewriter:
                 if in_carrier:
                     continue
                 live.append((region, inner, offset + start))
+                if region == "frontmatter" and (meant := quoted_text(region_text[:1], inner)) not in (None, inner):
+                    read[offset + start] = meant
         actions = {}
         if restore is not None:
             actions, unresolved = restore.edits(data, text, {start: inner for _, inner, start in live})
@@ -330,15 +348,20 @@ class LinkRewriter:
             if start in actions and actions[start] is None:
                 counts.unchanged += 1
             else:
-                self._plan_link(scan, page, region, inner, start, restore=actions.get(start), preserve_valid=preserve_valid)
+                self._plan_link(
+                    scan, page, region, read.get(start, inner), start,
+                    restore=actions.get(start), preserve_valid=preserve_valid, written=inner,
+                )
         if counts.edits > before:
             counts.edit_pages += 1
             counts.append_only_edit_pages += vault.in_append_only_tree(page, layout=self._source.layout) is not None
 
     def _plan_link(
         self, scan: LinkScan, page: str, region: str, inner: str, start: int, *,
-        restore: str | None = None, preserve_valid: bool = False,
+        restore: str | None = None, preserve_valid: bool = False, written: str | None = None,
     ) -> None:
+        """Plan one link. `inner` is what the link reads as; `written` is its text in the page, when that differs."""
+        written = inner if written is None else written
         counts = scan.counts
         target = self.target(inner)
         if restore is not None and target.path not in self._moved:
@@ -378,7 +401,7 @@ class LinkRewriter:
                 return
             new, full_path = planned if restore is None else (restore, "/" in vault.split_wikilink_target(restore)[0])
             self._self_check(scan, page, inner, target, new)
-            if new == inner:
+            if new == (inner if restore is None else written):
                 counts.unchanged += 1
                 return
             counts.edits += 1
@@ -386,7 +409,7 @@ class LinkRewriter:
             counts.full_path_forms += full_path
             counts.attachment_edits += target.attachment
             scan.edits.append(LinkEdit(
-                page, region, inner, new, start, full_path, target.attachment, target.path, recorded=restore is not None,
+                page, region, written, new, start, full_path, target.attachment, target.path, recorded=restore is not None,
             ))
 
     def _self_check(self, scan: LinkScan, page: str, inner: str, target: Target, new: str) -> None:

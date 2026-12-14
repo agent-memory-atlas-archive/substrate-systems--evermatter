@@ -434,12 +434,13 @@ def plan(vault_root: Path, target: layout.Layout | str = layout.Layout.ROOT) -> 
             fields = by_page.get(item.path, ())
             prior = recorded.get(item.path)
             restore = repoint.recorded_scalars(audit, prior) if item.owned else part_move.restored_scalars(audit, prior)
+            updated = None
             if fields or any(edit.region == "frontmatter" for edit in edits):
                 # The apply writes these bytes; the plan refuses a value that would not read back as planned.
                 try:
-                    repoint.prepare(item.path, data, links=edits, pointers=fields, restore=restore)
+                    updated, _ = repoint.prepare(item.path, data, links=edits, pointers=fields, restore=restore)
                 except OpError as error:
-                    pointers.failures.append(PointerNote(item.path, "frontmatter", "", error.reason))
+                    pointers.failures.append(PointerNote(item.path, "frontmatter", "", error.message))
                     continue
             if (edits or fields) and item.path in moved and vault.in_append_only_tree(item.path, layout=resolved.layout):
                 unsupported = next((
@@ -451,7 +452,8 @@ def plan(vault_root: Path, target: layout.Layout | str = layout.Layout.ROOT) -> 
                     field = unsupported.field if isinstance(unsupported, PointerEdit) else "wikilink"
                     pointers.failures.append(PointerNote(item.path, field, unsupported.old, "target needs a unique memory id"))
                 else:
-                    updated, _ = repoint.prepare(item.path, data, links=edits, pointers=fields, restore=restore)
+                    if updated is None:
+                        updated, _ = repoint.prepare(item.path, data, links=edits, pointers=fields, restore=restore)
                     if updated != data:
                         approval_rows.append((moved[item.path], hashlib.sha256(data).hexdigest(), hashlib.sha256(updated).hexdigest()))
             if not item.owned and item.path in moved:

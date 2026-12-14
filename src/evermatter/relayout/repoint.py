@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from .. import record_formats, vault
 from ..cli_ops import OpError
 from .facts import INGESTED_INTO
-from .links import _CLOSE, _OPEN, LinkEdit
+from .links import _CLOSE, _OPEN, LinkEdit, quoted_text
 from .pointers import PointerEdit
 
 Locator = tuple[str | int, ...]
@@ -39,19 +39,14 @@ def _escaped(style: str, text: str) -> str:
 
 def _read_as(path: str, locator: Locator, style: str, text: str) -> str:
     """The text that `text`, written inside a scalar of `style`, reads back as."""
-    if style not in "'\"" or not style:
-        return text
-    try:
-        value = vault.yaml.safe_load(f"{style}{text}{style}")
-    except vault.yaml.YAMLError:
-        value = None
-    if not isinstance(value, str):
+    value = quoted_text(style, text)
+    if value is None:
         raise _unsafe(path, locator)
     return value
 
 
 def _quoted(old: str, value: str) -> str:
-    """A whole scalar as one double-quoted value, keeping the line ending that its old span held."""
+    """A pointer's whole scalar as one double-quoted value, keeping the line ending that its old span held."""
     new = json.dumps(value, ensure_ascii=False)
     if old.endswith("\n"):
         new += "\r\n" if old.endswith("\r\n") else "\n"
@@ -144,13 +139,12 @@ def _pointers(
     return list(changes.values()), values
 
 
-def _frontmatter_links(
-    path: str, text: str, links: Sequence[LinkEdit], whole: set[Locator],
-) -> tuple[list[TextEdit], dict[Locator, str]]:
+def _frontmatter_links(path: str, text: str, links: Sequence[LinkEdit]) -> tuple[list[TextEdit], dict[Locator, str]]:
     """The edits for links inside frontmatter values, and the value each touched scalar must read as.
 
-    A link's new text is escaped for its scalar's quoting. A plain scalar in `whole` is rewritten as
-    one double-quoted value instead, because inserted text such as `: ` can change what a plain scalar means.
+    A link's new text is escaped for its scalar's quoting. A plain scalar cannot escape, so inserted text
+    such as `: ` that changes what it means is refused, and the owner quotes the value. Each edit stays at
+    its link, where the revert finds it.
     """
     header = vault._FM_PATTERN.match(text)
     if header is None:
@@ -190,8 +184,6 @@ def _frontmatter_links(
             edits.extend(
                 TextEdit(edit.start, edit.old, edit.new if edit.recorded else _escaped(style, edit.new)) for edit in group
             )
-        elif locator in whole:
-            edits.append(TextEdit(base + start, old, _quoted(old, values[locator])))
         else:
             edits.extend(TextEdit(edit.start, edit.old, edit.new) for edit in group)
     return edits, values
@@ -286,23 +278,27 @@ def prepare(
         return data, ()
     text = data.decode("utf-8")
     front = [edit for edit in links if edit.region == "frontmatter"]
+    if front or pointers or scalars:
+        try:
+            vault.parse_frontmatter(text, strict=True)
+        except vault.FrontmatterError as error:
+            raise OpError(
+                "RELAYOUT_FRONTMATTER",
+                f"{path}: its frontmatter does not read ({error}). Fix it, for example a repeated key, "
+                "then run relayout --plan again.",
+            ) from error
     edits = [TextEdit(edit.start, edit.old, edit.new) for edit in links if edit.region != "frontmatter"]
     values: dict[Locator, str] = {}
     if pointers or scalars:
         changed, values = _pointers(path, text, pointers, scalars, restore or {})
         edits.extend(changed)
-    whole: set[Locator] = set()
-    # Every rewritten frontmatter value must read back as planned; a plain one gets a second, quoted try.
-    while True:
-        linked, link_values = _frontmatter_links(path, text, front, whole) if front else ([], {})
-        rewritten, inverse = _splice(path, text, [*edits, *linked])
-        misread = _misread(rewritten, {**values, **link_values}) if values or link_values else set()
-        if not misread:
-            return rewritten.encode("utf-8"), inverse
-        retry = {locator for locator in misread if locator in link_values} - whole
-        if not retry:
-            raise _unsafe(path, min(misread, key=str))
-        whole |= retry
+    linked, link_values = _frontmatter_links(path, text, front) if front else ([], {})
+    rewritten, inverse = _splice(path, text, [*edits, *linked])
+    # Every rewritten frontmatter value must read back as planned.
+    misread = _misread(rewritten, {**values, **link_values}) if values or link_values else set()
+    if misread:
+        raise _unsafe(path, min(misread, key=str))
+    return rewritten.encode("utf-8"), inverse
 
 
 def apply_inverse_plan(path: str, original: bytes, inverse: Sequence[TextEdit]) -> bytes:

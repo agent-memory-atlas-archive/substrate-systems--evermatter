@@ -467,14 +467,51 @@ def test_a_rewritten_frontmatter_value_reads_back_as_planned_whatever_its_quotin
             assert fields["evidence_file"] == "Evidence/Pricing/a/\N{PAGE FACING UP} scan.pdf"
 
 
-def test_a_frontmatter_value_that_cannot_read_back_as_planned_stops_the_plan(vault):
-    raw = b"---\nblock: |\n  [[Knowledge Base/Scratch]]\n---\n\nBody.\n"
-    edit = repoint.LinkEdit(LINK_LAB, "frontmatter", f"{KB}/Scratch", "Scratch\nInjected: yes", raw.index(b"[[") + 2)
+def test_a_plain_frontmatter_value_that_a_new_name_would_change_asks_for_quotes(vault):
+    """A plain value cannot escape, and re-quoting it would leave the revert no anchor, so the owner quotes it."""
+    raw = f"---\nplain: see [[{KB}/Scratch]] today\n---\n\nBody.\n".encode()
+    edit = repoint.LinkEdit(LINK_LAB, "frontmatter", f"{KB}/Scratch", "Plan: Q3", raw.index(b"[[") + 2)
 
     with pytest.raises(OpError) as refused:
         repoint.page_bytes(LINK_LAB, raw, links=[edit], pointers=())
     assert refused.value.code == "RELAYOUT_FRONTMATTER"
-    assert "`block`" in str(refused.value)
+    assert "`plain`" in refused.value.message and "double quotes" in refused.value.message
+
+
+def test_a_page_whose_frontmatter_does_not_read_fails_the_plan_and_names_the_fix(vault, capsys):
+    (vault / f"{KB}/Notes/Insights/dont-panic.md").write_text(
+        "---\ntype: insight\ntitle: Don't panic\n---\n\nStay calm.\n", encoding="utf-8",
+    )
+    (vault / LINK_LAB).write_text(
+        f"---\ntitle: Link lab\ntitle: Again\nrelated: \"[[{KB}/Notes/Insights/dont-panic]]\"\n---\n\nBody.\n",
+        encoding="utf-8",
+    )
+
+    report = full_report(capsys, vault)
+
+    [failure] = [note for note in report["diagnostics"]["pointer_failures"] if note["page"] == LINK_LAB]
+    assert failure["field"] == "frontmatter"
+    assert "frontmatter does not read" in failure["reason"] and "repeated key" in failure["reason"]
+
+
+def test_a_quoted_link_is_resolved_by_what_it_reads_as(vault):
+    """`''` in a single-quoted value is one apostrophe, so the link names the page and moves with it."""
+    from evermatter import vault as vault_module
+
+    (vault / f"{KB}/Notes/Insights/Don't panic.md").write_text(
+        "---\ntype: insight\ntitle: Don't panic\n---\n\nStay calm.\n", encoding="utf-8",
+    )
+    raw = f"---\nrelated: '[[{KB}/Notes/Insights/Don''t panic]]'\n---\n\nBody.\n".encode()
+    (vault / LINK_LAB).write_bytes(raw)
+
+    draft = plan(vault)
+    [edit] = [edit for edit in draft.links.edits if edit.page == LINK_LAB]
+    rewritten = repoint.page_bytes(LINK_LAB, raw, links=[edit], pointers=())
+
+    assert edit.old == f"{KB}/Notes/Insights/Don''t panic"
+    fields, _, _ = vault_module.parse_frontmatter(rewritten.decode("utf-8"), strict=True)
+    assert fields["related"] == f"[[{edit.new}]]"
+    assert "Don't panic" in edit.new
 
 
 def test_links_to_a_markdown_original_and_to_its_md_md_page_each_keep_naming_their_own_file(

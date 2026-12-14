@@ -236,7 +236,7 @@ Block shape:
   today. It orders its lines so that its end-first cut follows the block's cut order (the order, not the sizes: the server
   measures serialized JSON, the hook rendered lines) (decision 9; the hook renders no
   `read` line): the heading; the part's header line with the part's count and the gap counts folded in (for example
-  "follow-ups for you: 5; not checked: 2 plans without an owner declaration"); the `move` line; the part's first row;
+  "follow-ups for you: 5; not checked: 3 agreed items in plans that do not say whose items they are"); the `move` line; the part's first row;
   the dated lines; then the part's second and third rows. The hook's cut keeps lines from the first and drops from
   the end (`_cut_whole_lines`), so it drops the third and second rows, then dated lines from the end, then the first
   row, and it drops `move` with that row. `move` shows whenever a follow-up row shows, and not without one. A hook

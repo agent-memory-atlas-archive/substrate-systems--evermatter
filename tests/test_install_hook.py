@@ -2851,7 +2851,7 @@ def test_a_codex_reinstall_on_another_host_keeps_the_owners_windows_command(tmp_
     entries = [h for h in _hook_entries(json.loads(sp.read_text(encoding="utf-8")), "UserPromptSubmit")
                if "evermatter_retrieve_nudge.py" in h["command"]]
     assert [h.get("commandWindows") for h in entries] == [owned]
-    report = hook_module.check_hooks(clients=("codex",), hook_dir=hd, settings_path=sp)
+    report = hook_module.check_hooks(clients=("codex",), hook_dir=hd, settings_path=sp, activation_mode="mcp")
     assert all(row["status"] != "fail" for row in report["clients"][0]["checks"] if row["id"].startswith("config."))
 
 

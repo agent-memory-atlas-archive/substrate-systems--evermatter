@@ -360,8 +360,8 @@ def retire_renamed_skill(skills_dir: Path, old: str) -> dict | None:
     upgrade the old copy loads as a stale duplicate. It moves only when the ``name`` in its
     SKILL.md frontmatter is that old name, so a user's own folder that merely shares the folder
     name stays. The move goes to ``RETIRED_SKILLS_DIR`` beside ``skills_dir``, never into a
-    deletion, so a user's edits to the old copy are kept. A ``--link`` symlink to the renamed
-    scaffold names the new skill, so it is left for the user to clear.
+    deletion, so a user's edits to the old copy are kept. A ``--link`` symlink to the packaged
+    skill names the new skill or dangles, so it is left for the user to clear.
 
     Returns ``{"skill", "from", "backup"}`` for the move, or ``None`` if there was nothing of
     ours to move.

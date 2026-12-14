@@ -118,7 +118,8 @@ After you update the package, an install made before the rename keeps working un
 hooks, permission rules and managed instruction block still match. Those two commands
 install the `evermatter` skills. They move each old `exomem` skill folder, with your
 edits, to `exomem-retired-skills` beside the client's `skills` folder, where the client
-does not load it.
+does not load it. When a later release renames a skill, `evermatter install-skill --force`
+moves the old copy the same way.
 
 To rename the server key and the instruction block too, run:
 

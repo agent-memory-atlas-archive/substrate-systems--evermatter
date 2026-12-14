@@ -5319,6 +5319,107 @@ def test_queued_mutation_timeout_never_executes(service, monkeypatch, tmp_path):
     assert titles(service.root, CID) == ["Canonical"]
 
 
+def test_a_busy_refusal_names_what_held_the_store_thread(service, monkeypatch, tmp_path):
+    """A refused write says which turn held the store thread and for how long, by labels and numbers only."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from evermatter import request_budget
+    from evermatter.collection_store.source_dependencies import store_unit
+
+    monkeypatch.setenv("EVERMATTER_LOG_DIR", str(tmp_path / "logs"))
+    server = runtime._SERVERS[service.root]
+    entered, release = threading.Event(), threading.Event()
+
+    def occupy():
+        entered.set()
+        assert release.wait(10)
+
+    def sent_by_a_save():
+        # The save's command rides the context that the store thread runs the turn in.
+        trace = writer_lease._ACTIVE_MUTATION_TRACE.set(("request-under-test", "edit_memory", "none"))
+        try:
+            return store_unit(server, occupy)
+        finally:
+            writer_lease._ACTIVE_MUTATION_TRACE.reset(trace)
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        # A unit sent from an evermatter module, so that its call site is a real label, not "unknown".
+        occupied = executor.submit(sent_by_a_save)
+        try:
+            assert entered.wait(5)
+            token = request_budget.set_current(request_budget.RequestBudget(
+                seconds=request_budget.DELIVERY_RESERVE_SECONDS + 0.5))
+            try:
+                with monkeypatch.context() as queue_timeout, pytest.raises(OpError) as busy:
+                    queue_timeout.setattr(service.manager, "_mutation_timeout_seconds", 0.1)
+                    call(service.root, "record_memory", action="append", collection=CID,
+                         item={"title": "Never accepted"}, item_key=LATER, why="queue timeout")
+            finally:
+                request_budget.reset_current(token)
+        finally:
+            release.set()
+            occupied.result(timeout=5)
+    assert busy.value.code == "COLLECTION_STORE_BUSY"
+    occupant = busy.value.details["store_thread"]["occupant"]
+    assert (occupant["execution"], occupant["command"], occupant["held_ms"] > 0) == ("unit", "edit_memory", True)
+    assert occupant["site"].startswith("collection_store.source_dependencies:store_unit:")
+    (refusal,) = journal_rows(tmp_path)
+    holder = refusal["refusal_holder"]
+    assert holder == {"source": "store_thread", "holder_kind": "unit", "operation": occupant["site"],
+                      "command": "edit_memory", "held_ms": holder["held_ms"], "queued_requests": 0,
+                      "wait": "queue"}
+    assert holder["held_ms"] >= occupant["held_ms"]
+    # The journal row keeps the labels, never the stack frames, a path or the refused item's text.
+    assert "Never accepted" not in str(holder) and str(service.root) not in str(holder)
+
+    # A read that ran past its own deadline names no occupant: the turn it would name is the read itself.
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        entered.clear()
+        release.clear()
+        occupied = executor.submit(sent_by_a_save)
+        try:
+            assert entered.wait(5)
+            missed = server.missed_read().details["store_thread"]
+        finally:
+            release.set()
+            occupied.result(timeout=5)
+    assert missed["wait"] == "own_deadline" and "occupant" not in missed
+
+
+def test_a_busy_refusal_tells_an_idle_store_thread_from_one_busy_outside_a_tracked_turn(service):
+    """No occupant must not read as idle when the thread is busy with work that no turn tracks."""
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    server = runtime._SERVERS[service.root]
+    entered, release = threading.Event(), threading.Event()
+    real_derive = server._derive_owed
+
+    def untracked_work():
+        # Between turns the thread derives owed rows: work that sets no occupant.
+        entered.set()
+        assert release.wait(10)
+        return real_derive()
+
+    server._derive_owed = untracked_work
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        # A request wakes the idle thread, and its loop then reaches the work above; the request waits behind it.
+        waiting = executor.submit(server.call, lambda: None)
+        try:
+            assert entered.wait(10)
+            assert server._queue_refusal_state("queue")["occupant"] == {"execution": "untracked"}
+        finally:
+            release.set()
+            server._derive_owed = real_derive
+        waiting.result(timeout=30)
+    deadline = time.monotonic() + 10
+    while server._queue_refusal_state("queue")["occupant"] is not None:
+        assert time.monotonic() < deadline, "the thread never reached its idle wait"
+        time.sleep(0.05)
+
+
 INCIDENT_LOG = "Incident Log"
 INCIDENT_TEXT = sqlite_text(manifest_text().replace("title: Work", f"title: {INCIDENT_LOG}").replace(
     "    count: {type: integer}\n", "    count: {type: integer}\n    status: {type: enum, enum: [open, closed]}\n"))

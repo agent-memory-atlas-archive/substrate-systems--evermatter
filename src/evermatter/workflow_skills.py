@@ -160,11 +160,13 @@ def list_skills() -> list[dict[str, Any]]:
 def earlier_skill_names(name: str) -> list[str]:
     """Every name that an installed copy of the core or workflow skill ``name`` may still carry.
 
-    These are its ``former_names`` in the index, and the ``exomem`` spelling of each name from
-    before the product was renamed.
+    These are its ``former_names`` in the index, oldest first, and the ``exomem`` spelling of its
+    oldest name. A later name never shipped under ``exomem``, so a folder that carries it is the
+    user's own.
     """
     former = [str(old) for skill in list_skills() if skill["name"] == name for old in skill.get("former_names", [])]
-    return former + [LEGACY_SKILL_NAME + known.removeprefix(CORE_SKILL_NAME) for known in (name, *former)]
+    oldest = former[0] if former else name
+    return [*former, LEGACY_SKILL_NAME + oldest.removeprefix(CORE_SKILL_NAME)]
 
 
 def source_dir(name: str) -> Path:

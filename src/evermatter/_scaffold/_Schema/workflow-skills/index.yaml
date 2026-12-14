@@ -42,11 +42,11 @@ skills:
       - clean this up
       - organize these notes
       - link this better
-  - name: evermatter-reconcile
+  - name: evermatter-merge
     # `install-skill` moves a copy installed under an earlier name to the backup folder.
     former_names: [evermatter-defrag]
     standalone_authoring: true
-    purpose: Reconcile duplicate, stale, or conflicting memory.
+    purpose: Merge duplicate, stale, or conflicting memory.
     triggers:
       - reconcile these notes
       - merge these duplicates

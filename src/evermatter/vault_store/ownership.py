@@ -22,6 +22,7 @@ from ..kbdir import (
     Managed,
     bound,
     is_managed_root_name,
+    managed_join,
     managed_root,
     managed_root_rel,
     managed_split,
@@ -92,16 +93,23 @@ def _split(rel: str, managed: Managed | None) -> str | None:
 
 def _claimed(rel: str, managed: Managed | None = None) -> Ownership | None:
     """Rules 4 and 5 of ``classify``: the owner that the layers and the reserved registry name, or None."""
+    # These registries read the process's binding. A relayout checks both layouts before it switches that binding.
+    registry_path = rel
+    if _of(managed).layout is not bound().layout:
+        below = _split(rel, managed)
+        if below is None:
+            return Ownership.NONE
+        registry_path = managed_join(below)
     if _is_root(managed):
         # imported here: `layout` imports modules that import this module
         from ..layout import in_collection_layer
 
         layered = in_collection_layer(rel, folder=True)
     else:
-        layered = collection_ownership.relevant(rel)
+        layered = collection_ownership.relevant(registry_path)
     if layered:
         return Ownership.NONE
-    reserved = reserved_paths.classify_logical(rel)
+    reserved = reserved_paths.classify_logical(registry_path)
     if reserved.blocked:
         return Ownership.PAGE if reserved.descriptor_id in _STORE_FAMILIES else Ownership.NONE
     return None

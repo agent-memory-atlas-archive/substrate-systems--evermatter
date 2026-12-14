@@ -411,24 +411,6 @@ def _session_metadata(
 _LOCAL_CLIENT_LABEL = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}", re.ASCII)
 
 
-def _local_owner_identity():
-    """The owner identity a local session is issued for.
-
-    The configured sign-in account, so the allowed-account recheck applies to
-    local sessions exactly as it does to remote ones.
-    """
-    from .auth_sessions import SessionIdentity
-
-    raw_id = os.environ.get("EVERMATTER_GITHUB_USER_ID", "").strip()
-    login = os.environ.get("EVERMATTER_GITHUB_USERNAME", "").strip()
-    if not raw_id.isascii() or not raw_id.isdigit() or not login:
-        raise ValueError(
-            "issue-local needs EVERMATTER_GITHUB_USER_ID and EVERMATTER_GITHUB_USERNAME "
-            "(the owner identity)"
-        )
-    return SessionIdentity(github_user_id=int(raw_id), github_login=login)
-
-
 def _write_private_token(path: Path, bearer: str) -> None:
     """Create `path` exclusively, owner-only, and write the bearer to it."""
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
@@ -464,8 +446,9 @@ def _issue_local_main(args: argparse.Namespace) -> int:
     env_compat.promote_legacy()
     try:
         from .server_auth import build_local_session_authority
+        from .session_settings import local_owner_identity
 
-        identity = _local_owner_identity()
+        identity = local_owner_identity()
         authority = build_local_session_authority()
     except (SessionStoreUnavailable, OSError):
         print(
@@ -1878,6 +1861,7 @@ def _mode_main(argv: list[str]) -> int:
         )
         policy = mode_mod.resolved()
         policy["idle_cpu_cache_release"] = mode_mod.idle_cpu_cache_release()
+        policy["preload_reranker"] = mode_mod.preload_reranker()
         policy["source"] = source
         policy["config_path"] = str(mode_mod.config_path())
         if args.json:
@@ -1885,6 +1869,7 @@ def _mode_main(argv: list[str]) -> int:
         else:
             print(f"mode: {policy['mode']}  (source: {source})")
             print(f"  preload_models:          {policy['preload_models']}")
+            print(f"  preload_reranker:        {policy['preload_reranker']}")
             print(f"  preload_cpu_caches:      {policy['preload_cpu_caches']}")
             print(f"  retain_cpu_caches:       {policy['retain_cpu_caches']}")
             print(f"  idle_cpu_cache_release:  {policy['idle_cpu_cache_release']}")
@@ -4230,6 +4215,8 @@ def _package_skills_main(argv: list[str]) -> int:
     print("Upload these in the client's settings:")
     print("  claude.ai  -> Settings > Capabilities > Skills > upload")
     print("  ChatGPT    -> Settings > Skills > upload")
+    if report["former_names"]:
+        print(f"If you uploaded a skill under an earlier name, remove it there: {', '.join(report['former_names'])}")
     print("Claude Code and Codex do not need these - run `evermatter install-skill`.")
     return 0
 

@@ -1,12 +1,12 @@
 ---
-name: evermatter-defrag
-description: 'Reconcile duplicate, stale or conflicting memory in Evermatter while keeping history: merge, supersede or leave alone. Use when the user asks to defrag, reconcile or deduplicate notes, or asks what is stale or contradictory on a topic.'
+name: evermatter-merge
+description: 'Merge duplicate, stale or conflicting notes in Evermatter while keeping history: fold together, supersede or leave alone. Use when the user asks to merge, reconcile, deduplicate or defrag notes, or asks what is stale or contradictory on a topic.'
 metadata:
-  skill_contract: e446543b9ca7116b7a8671d320c2f77a8d3dad50c7b09a14633d5aecde130068
+  skill_contract: c65366a874ed40b1b63eb23c333754e240dbc2d4b0a429063400b899d9f84062
   version: "0.2.0"
 ---
 
-# evermatter-defrag
+# evermatter-merge
 
 This workflow builds on the `evermatter` skill. Its rules apply here and are not
 repeated. If that skill is not loaded, load it; a client that cannot load it calls
@@ -16,10 +16,10 @@ the same file sits in the `evermatter` skill's folder, and `read_instructions(se
 Each call's fields are in the tool's description and in `read_instructions(topic=<tool or operation>)`.
 
 ## Purpose
-Reconcile duplicate, stale or conflicting memory without losing history.
+Merge duplicate, stale or conflicting memory without losing history.
 
 ## When to use
-The user asks to defrag or reconcile a topic, find what is stale, or resolve notes that disagree.
+The user asks to merge or reconcile notes on a topic, find what is stale, or resolve notes that disagree.
 
 ## Workflow
 1. Check the `skills` that `recall_context` returned for an owner skill that covers this task. If one does, read it with `read_page` and follow its method through the steps below: it decides what to keep and where it goes.

@@ -1334,12 +1334,6 @@ def _move_file_local(
                 if egress.caller_restricted(vault_root):
                     # A restricted caller hears nothing about a half that may be withheld from it.
                     raise MoveFileError("WRITE_REFUSED", "the other half of the capture is unavailable") from error
-                if error.code == "INVALID_PATH":
-                    # Making it one ordinary file would not mend a path that the vault refuses.
-                    raise MoveFileError(
-                        "INVALID_PATH",
-                        f"the other half of this capture, {sibling}, has a path the vault refuses: {error.reason}",
-                    ) from error
                 if error.code != "NOT_FOUND":
                     raise MoveFileError(
                         "MOVE_FAILED",
@@ -2057,7 +2051,8 @@ def _move_file_local(
                             "MOVE_FAILED",
                             f"the {_named_half('Markdown original', vault_root, binary_rel)} is not UTF-8 text, so the "
                             "vault cannot read it and refuses its writes. If it changed after its capture, put back the "
-                            "recorded bytes from a backup; otherwise converting it to UTF-8 changes the capture's bytes",
+                            "recorded bytes from a backup; otherwise leave it as is, since converting it to UTF-8 would "
+                            "change the capture's recorded bytes",
                             diagnostics=error.code,
                         ) from error
                     raise

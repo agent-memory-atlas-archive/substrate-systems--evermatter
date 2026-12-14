@@ -232,6 +232,14 @@ After its field checks, each write SHALL run target admission first: the predece
 - **THEN** `notes.set_status` refuses with `NOT_FOUND`, `notes.supersede` with `OLD_NOT_FOUND`, and `notes.create` with `WRITE_REFUSED`
 - **AND** the reply carries nothing from the first result
 
+#### Scenario: A supersede key replay whose successor is outside the view
+
+- **WHEN** a caller commits `notes.supersede` of an inside note, and its successor lies outside the view
+- **AND** the caller sends the same key and arguments under `owner_memory`
+- **THEN** view admission covers the successor that the draft token names, by the `read-views` rules for a resend
+- **AND** the service refuses with `WRITE_REFUSED`
+- **AND** the reply carries nothing from the first result
+
 #### Scenario: A stale hash and an equal status
 
 - **WHEN** a caller sends `notes.set_status` with a stale `expected_hash` and the note's current status

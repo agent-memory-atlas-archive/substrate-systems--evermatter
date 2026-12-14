@@ -15,7 +15,7 @@ The connector ceiling already gives every read path one content floor that appli
 - **Membership is policy data.** One governance scope declares `serves_view: owner_memory`. Its selectors decide which pages the view admits. A read under a view that no scope serves refuses with `READ_VIEW_UNDECLARED`.
 - **The kernel enforces the view before ranking.** The view joins the connector ceiling, so an operation that accepts it applies it before ranking, counting and release. The view also binds the owner and a vault with no connector configuration.
 - **Outside pages are absent.** A read under a view answers as the same read of the vault without the pages outside the view. An outside path refuses as a missing path.
-- **Writes stay inside the view.** A view only narrows writes. A write under a view must be one that the caller could make without the view, and its page must lie in the view scope.
+- **Writes stay inside the view.** A view only narrows writes. A write under a view must be one that the caller could make without the view, and its page must lie in the view scope. A note created under a view takes a name tag from its draft id instead of a number, so its name never depends on an outside page.
 - **Two operations accept a view.** The view is declared per door operation. This change declares it on the page search of `search_memory`, and on the guarded unit operations of issue #3970 when they ship. A write among them accepts it only when it applies both write checks and has its sample in the differential run. Every other operation refuses with `READ_VIEW_UNSUPPORTED`, the typed reads and note writes included.
 - **A view search can rank by cosine.** `search_memory` takes `temporal` in its options. Under a view, a vector-only search keeps each hit's cosine, `signals.vector_score`, which a filtering caller does not receive today.
 - **Echo and discovery.** Each successful reply under a view carries the view in the result `_meta`. A refusal carries no echo. The service contract lists the `read_views` feature and the kinds that the cell serves.
@@ -43,6 +43,8 @@ Not in this change:
 - `governance/policy.py`: one new closed scope field, `serves_view`.
 - `governance/connector_boundary.py`, `governance/egress.py` and `governance/admitted_view.py`: the ceiling carries the view scope, and every admission and cache identity includes it.
 - `commands.py`: `ask_memory` takes `temporal`; a view search keeps `vector_score`; `search_memory` refuses `more` and `deep` under a view.
+- `note.py`, `guarded_notes.py` and `relation_review.py`: the view name tag, the receipt proof for a resend, and the receipt read without the view.
+- `server.py` and `write_intake.py`: an MCP prompt or resource read refuses the view key, and a reply under a view carries no save notice or unsettled-writes block.
 - Other read leaves: no change. Their operations refuse under a view until the Stage 3 member-view change.
 - `cell_identity.py`: the feature and the served kinds in the service contract.
 - `cli_ops.py`: four refusal codes.

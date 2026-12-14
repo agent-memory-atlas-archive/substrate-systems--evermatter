@@ -48,7 +48,7 @@ This change declares the feature on the operations that the owner-memory caller 
 - The page search of `search_memory`. Its passage search refuses (D5). Under a view, it also refuses `more` and `deep` with `READ_VIEW_UNSUPPORTED`, because continuation binding and packed context belong to the full floor. The declaration sits on `ask_memory`, the one command behind `search_memory`, and that command refuses `more` and `deep` itself.
 - The guarded unit door operations of issue #3970, when they ship: the guarded read, create, supersede and status transition. Each write among them applies both D6 checks. Each operation has its D10 sample.
 
-Every other operation refuses under a view: each other typed read, `recall_context`, the `inspect_memory` operations, and the typed note writes. `govern_memory`, `maintain_memory` and `capture_source` change policy, maintain the vault or capture Sources, so no view check applies, and they never declare it. An operation joins the view in a later change only when its author declares the feature, applies the checks and adds the sample. The Stage 3 member-view change does that for the reads that the member view needs.
+Every other operation refuses under a view: each other typed read, `recall_context`, the `inspect_memory` operations, and the typed note writes. An MCP prompt or resource read declares no view either. One that sends the key refuses with `READ_VIEW_UNSUPPORTED`, because it would read past the view. `govern_memory`, `maintain_memory` and `capture_source` change policy, maintain the vault or capture Sources, so no view check applies, and they never declare it. An operation joins the view in a later change only when its author declares the feature, applies the checks and adds the sample. The Stage 3 member-view change does that for the reads that the member view needs.
 
 Today only `mcp_idempotency_key` reads request metadata, and it reads only its own key (`command_surface.py:1398-1404`). A release before this change therefore ignores the view key and answers a full owner read. D8 gives the caller the means to detect that.
 
@@ -123,7 +123,21 @@ A view never admits a write that the same caller could not make without the view
 
 The first check reads the ceiling without the view at every write admission, a side-effect write included. A vocabulary auxiliary that a status write binds lies outside the view scope's selectors, so its admission (`vocabulary_auxiliaries.primary_admission`) reads the ceiling with `view=False`. The second check, in the semantic preflight, decides the primary page.
 
-A write that passes the first check and fails the second refuses with `READ_VIEW_WRITE_OUTSIDE`. A write that fails the first check keeps its existing refusal. A target that exists outside the view receives the answer for a target that does not exist: `NOT_FOUND` for a status transition and `OLD_NOT_FOUND` for a supersede. A create resend whose committed note lies outside the view refuses with `WRITE_REFUSED`. A write therefore never reveals an outside page.
+A write that passes the first check and fails the second refuses with `READ_VIEW_WRITE_OUTSIDE`. That refusal names no path. A write that fails the first check keeps its existing refusal. A target that exists outside the view receives the answer for a target that does not exist: `NOT_FOUND` for a status transition and `OLD_NOT_FOUND` for a supersede.
+
+Under a view, the name of a note that a create or a supersede makes never depends on an outside page:
+
+- The file name ends with `-` and the last eight hex digits of the draft id (`read_view.name_tag`). The name never takes a number, so an outside page in the same folder cannot change it. A draft id under a view must be a UUID.
+- The second check decides the proposed page from its path and bytes. No numbering runs before it.
+
+A draft token is unsigned, so the destination that it names proves nothing. Under a view, a create or supersede commit counts as a resend only when the draft's relation-review receipt proves the commit (`relation_review.receipt_proves_commit`). The receipt must match the draft id, the token hash, the draft hash, which binds the content fingerprint, the destination and the operation.
+
+- The service reads that receipt under `_Schema/relation-reviews/` with the ceiling without the view, as the first check reads. No view scope selects the receipt.
+- A proven resend's note must pass both checks from its path and bytes, or the call refuses with `WRITE_REFUSED`. This runs before the dispatcher's key replay (`add-guarded-note-operations` D7). A replay therefore never answers for a created note or a supersede's successor outside the view.
+- An unproven token must name a destination that carries its draft's name tag, or the call refuses with `INVALID_DRAFT_TOKEN`. A forged destination therefore answers alike for an outside page and a missing page.
+- A preview made without the view carries no tag, so a commit of it under the view refuses with `INVALID_DRAFT_TOKEN`. The caller previews again under the view.
+
+A write therefore reveals an outside page only to a caller that already holds its exact name. That residual is accepted: a caller that knows an outside note's tagged file name or its note id can still learn that the note exists, through `DRAFT_DESTINATION_OCCUPIED` or `DRAFT_ID_IN_USE`.
 
 A reply under a view alone may name a page that no page holds, such as a create preview's own destination. The terminal filter releases that name, because a missing-alike refusal names it too. A denied scope keeps its refusal of such a name.
 
@@ -141,6 +155,8 @@ The four codes go through the one status map (`cli_ops.http_status_for`, `cli_op
 Each successful reply under a view carries `io.exomem/read_view` in the result `_meta`. Result `_meta` keeps every tool output schema unchanged. The page budget reserves its bytes, as it reserves the SDK's server stamp (`record_page.py:60-72`).
 
 A refusal carries no page, so it carries no echo. The caller reads a refusal by its code.
+
+A reply under a view carries no save notice and no unsettled-writes block. Both report the caller's other writes, which can name pages outside the view.
 
 The service contract builds its features from command declarations (`cell_identity.py:45-59`, key at `capabilities.py:16`). The operations that D1 names declare the feature `read_views`. The contract adds a `read_views` list of the kinds that the release serves.
 
@@ -185,7 +201,7 @@ An older release does not know `serves_view`. Its policy compile refuses the fie
 
 The order follows the vault-store activation (`state_migration.py:436-439`). A crash between the record and the commit leaves the ID without a scope. That keeps the floor only, and the next policy commit drops the ID. The commit runs in a serving process, so it passes a lock timeout, as the held-upload cancellation does (`state_migration.py:497-509`). A vault without complete state refuses the declaration, because `_record_optional` requires complete state (`:366-379`).
 
-An older release reads the ID as unknown. Its service start refuses the vault before any policy compile (`state_migration.py:292-312`, `service_manager.py:1793-1800`). So a withdrawal below this release fails readiness on a declaring cell. cellctl restores the cell from its restore point, and the rollout pauses (`docs/runbooks/cloud-platform-deploy.md:1085-1096`). Only a cell that declares a serving scope gets this floor. Every other cell withdraws as before, so the release needs no fleet barrier.
+An older release reads the ID as unknown. Its service start refuses the vault before any policy compile (`state_migration.py:292-312`, `service_manager.py:1793-1800`). So a withdrawal below this release fails readiness on a declaring cell. cellctl restores the cell from its restore point, and the rollout pauses (`docs/runbooks/cloud-platform-deploy.md:1085-1096`). Only a cell that declares a serving scope gets this floor. A legacy policy file that the owner writes by hand, with a `serves_view` scope, records no floor, because only the policy commit records it. Such a cell withdraws below this release to the blocked floor, as any hand-edited policy that an older release cannot compile does. Every other cell withdraws as before, so the release needs no fleet barrier.
 
 ### D12. A view search can rank by cosine
 

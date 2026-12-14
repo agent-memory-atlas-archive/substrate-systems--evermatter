@@ -126,7 +126,7 @@ A restore moves a retired or draft note back to a live status. It can need a rel
 A write runs its checks in this order:
 
 1. Fields and the text bound (D12).
-2. Target admission: for `notes.supersede`, the predecessor check of D1; under a view, view admission (D10). Under a view, an outside target answers as a missing one: `NOT_FOUND` for `notes.set_status`, and `OLD_NOT_FOUND` for `notes.supersede`. A `notes.create` resend whose committed note lies outside the view refuses with `WRITE_REFUSED`.
+2. Target admission: for `notes.supersede`, the predecessor check of D1; under a view, view admission (D10). Under a view, an outside target answers as a missing one: `NOT_FOUND` for `notes.set_status`, and `OLD_NOT_FOUND` for `notes.supersede`. A `notes.create` or `notes.supersede` resend whose committed note lies outside the view refuses with `WRITE_REFUSED`.
 3. Replay: the idempotency key, then the draft identity (D5).
 4. The stale-hash check (D3).
 5. For `notes.set_status`, the equal-status no-op: a status equal to the current one writes nothing and returns the current `content_hash`.
@@ -135,7 +135,7 @@ A write runs its checks in this order:
 Target admission comes before replay, so a replay never returns a result about a note that the caller may not write or see. A key replay runs in the dispatcher, before the leaf (`writer_lease.py:6224-6252`). A command can therefore declare `Command.admit_before_replay`, a hook that the dispatcher runs before its key replay. The hook admits the call's target and refuses by raising; it writes nothing. The three write commands declare it:
 
 - `notes.supersede` runs its predecessor check, and `notes.set_status` runs the edit's target admission.
-- `notes.create` acts only on a resend under a view. Its draft token names the committed note. The hook decides that note's view membership from its path and bytes, as every write check of a view does (`connector_boundary.require_in_view`). It also runs the caller's own write admission without the view. A note that fails either check refuses with `WRITE_REFUSED`. A fresh create has no note yet, so the leaf's view check decides its proposed page.
+- Under a view, `notes.create` and `notes.supersede` also admit the note that the draft token names, by the rules of `owner-memory-read-view` D6. The token is unsigned, so the hook treats the call as a resend only when the draft's receipt proves the commit (`relation_review.receipt_proves_commit`). It then decides the committed note's view membership from its path and bytes (`connector_boundary.require_in_view`), and runs the caller's own write admission without the view. A note that fails either check refuses with `WRITE_REFUSED`. Without that proof, the token's destination must carry its draft's view name tag, or the call refuses with `INVALID_DRAFT_TOKEN`; the leaf's view check then decides the proposed page.
 
 The dispatcher's own key replay then runs unchanged.
 
@@ -145,7 +145,7 @@ A commit reply and a draft replay reply of `notes.create` or `notes.supersede` c
 
 A resend of a committed draft proves the hash from the receipt instead. The relation review refuses the resend with `DRAFT_ALREADY_COMMITTED` or `DRAFT_ID_IN_USE`. When the draft's receipt carries this draft's token hash, operation, destination, predecessor and content fingerprint, the review adds the hash of the draft source to that refusal. The fingerprint covers the whole draft source, so that hash is the hash of the bytes the commit wrote, whatever the page holds now. `relation_review.committed_output` reads it through the writer's cause chain, and the service command returns it. A refusal that no receipt proves carries no hash, and the resend refuses as before.
 
-The writer can lose a commit's reply after the commit, and then keep only the commit's portable receipt, which holds no leaf content. A resend under the same key then rebuilds the reply through `Command.recover_reply`, which writes nothing:
+The writer can lose a commit's reply after the commit, and then keep only the commit's portable receipt, which holds no leaf content. A resend under the same key then rebuilds the reply through `Command.recover_reply`, which writes nothing. The draft replay of D5 cannot serve that resend: it runs in the leaf, and the dispatcher's key replay answers a same-key resend before the leaf runs. Without `recover_reply`, that resend would answer `MUTATION_COMMITTED_ACKNOWLEDGEMENT_UNCERTAIN`, although the refusal's own recovery step is a resend with the same key:
 
 - `notes.create` and `notes.supersede` preview the committed draft with its token. The relation review proves the hash as for a resend, so the reply is a resend's reply. Both rebuild it from `DRAFT_ALREADY_COMMITTED`, and from `DRAFT_ID_IN_USE` when another writer edited the note after the commit.
 - `notes.set_status` takes the hash from the one history entry that the semantic writer kept for the edit from `expected_hash`. It reads only the newest history page of D12. It rebuilds nothing when that page is truncated, or when the page holds no entry or more than one from `expected_hash`. What this prevents: a note can return to an earlier hash, so an entry past the page can also start from `expected_hash`, and the rebuilt reply would name another edit's hash. What it costs: on a note with more than 50 retained revisions, or whose read meets the history scan bound, a lost status reply always answers `MUTATION_COMMITTED_ACKNOWLEDGEMENT_UNCERTAIN`.
@@ -157,12 +157,12 @@ The writer can lose a commit's reply after the commit, and then keep only the co
 
 A replay also carries `current_content_hash` when the note's current hash differs. A caller that binds its next write to `content_hash` meets another writer's edit as `STALE_EDIT`, and never adopts that edit as its own.
 
-A supersede reply carries the successor's hash only. A superseded note refuses every later write with `ALREADY_SUPERSEDED`, so a caller never needs the predecessor's hash. `notes.set_status` returns the hash of the file that its edit wrote, read inside the same writer lease. Its key replay returns the first reply.
+A supersede reply carries the successor's hash only. A superseded note refuses every later write with `ALREADY_SUPERSEDED`, so a caller never needs the predecessor's hash. `notes.set_status` returns the hash of the bytes that its edit wrote, as the edit reports it, not a read after the edit. A later writer's change is therefore never reported as this edit's. Its key replay returns the first reply.
 
-A caller binds its next write to the hash in the reply, not to a read-back. Under `owner_memory` in store mode, a just-written note is absent from searches under the view until its derivation runs (`owner-memory-read-view` design D4). The four note operations name one note and admit it from its path and bytes, not from its derived rows. During that window, they therefore answer for an in-scope note at once, and a `notes.create` resend replays it. A refusal in the window means what it means outside it, so the caller acts on the code and does not wait for the derivation:
+A caller binds its next write to the hash in the reply, not to a read-back. Under `owner_memory` in store mode, a just-written note is absent from searches under the view until its derivation runs (`owner-memory-read-view` design D4). The four note operations name one note and admit it from its path and bytes, not from its derived rows. During that window, they therefore answer for an in-scope note at once, and a `notes.create` or `notes.supersede` resend replays it. A refusal in the window means what it means outside it, so the caller acts on the code and does not wait for the derivation:
 
 - `NOT_FOUND` from `notes.read` or `notes.set_status`, and `OLD_NOT_FOUND` from `notes.supersede`: the note is gone, or lies outside the view. The caller drops its record of the note.
-- `WRITE_REFUSED` from a `notes.create` resend: the committed note lies outside the view. The caller drops its record of the note.
+- `WRITE_REFUSED` from a `notes.create` or `notes.supersede` resend: the committed note lies outside the view. The caller drops its record of the note.
 
 A service caller learns of a concurrent write through the stale-hash refusal. Another writer's queued or kept write that lands later changes the hash, so the caller's next write refuses with `STALE_EDIT`. A target key for every queued agent write is the concern of `keep-every-write-attempt` (its requirement "Covered operations declare custody, effect and targets as data").
 

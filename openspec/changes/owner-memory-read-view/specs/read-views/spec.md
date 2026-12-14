@@ -96,6 +96,15 @@ Each door operation and typed tool SHALL declare `read_views` on its own, not th
 - **THEN** the service refuses with `READ_VIEW_UNSUPPORTED`
 - **AND** the leaf does not run
 
+### Requirement: Prompts and resources refuse a view
+
+An MCP prompt request or resource read that sends `io.exomem/read_view` SHALL refuse with `READ_VIEW_UNSUPPORTED`. Neither declares the view, and both would read past it.
+
+#### Scenario: A prompt or a resource read under a view
+
+- **WHEN** a caller requests an MCP prompt or reads an MCP resource with `io.exomem/read_view` set to `owner_memory`
+- **THEN** the service refuses with `READ_VIEW_UNSUPPORTED`
+
 ### Requirement: A view narrows every caller, the owner included
 
 A view SHALL narrow every caller, the owner included. In an operation that accepts the view, no owner fast path, unrestricted check, empty connector ceiling or missing connector configuration SHALL release, rank or count a page outside the view. Under a view, the admitted pages SHALL be the pages that both the view and the caller's other floors admit. Every reader that builds a connector ceiling SHALL build it through one accessor that carries the view.
@@ -181,13 +190,7 @@ Every verdict cache and result cache that keys on the caller's ceiling or admiss
 
 ### Requirement: Writes under a view stay inside the view scope
 
-A view SHALL only narrow writes: a write under it SHALL be one the caller could make without it, and its resulting page SHALL belong to the view scope. A write that only the view scope check refuses SHALL refuse with `READ_VIEW_WRITE_OUTSIDE`, decided from the proposed page alone. A write that the caller could not make without the view SHALL keep its existing refusal. A write to an existing page outside the view SHALL refuse as a missing target, and a create resend with `WRITE_REFUSED`.
-
-#### Scenario: A create resend whose note lies outside the view
-
-- **WHEN** a caller resends a committed create under `owner_memory`, and the note that it committed lies outside the view
-- **THEN** the service refuses with `WRITE_REFUSED`
-- **AND** the reply carries nothing from the first result
+A view SHALL only narrow writes: a write under it SHALL be one the caller could make without it, and its resulting page SHALL belong to the view scope. A write that only the view scope check refuses SHALL refuse with `READ_VIEW_WRITE_OUTSIDE`, decided from the proposed page alone, and the refusal SHALL name no path. A write that the caller could not make without the view SHALL keep its existing refusal. A write to an existing page outside the view SHALL refuse as a missing target.
 
 #### Scenario: A create inside the view scope
 
@@ -211,14 +214,55 @@ A view SHALL only narrow writes: a write under it SHALL be one the caller could 
 - **WHEN** a caller sends a guarded write to an outside page under `owner_memory`
 - **THEN** the refusal equals the refusal for a path that does not exist
 
+### Requirement: A created note's name never depends on an outside page
+
+Under a view, the file name of a note that a create or a supersede makes SHALL end with a tag derived from its draft id. It SHALL take no number, so no outside page changes it.
+
+#### Scenario: A slug that an outside page holds
+
+- **WHEN** a caller previews a create under `owner_memory` whose slug an outside page in the same folder holds
+- **THEN** the proposed file name equals the name that the preview proposes when no such page exists
+
+### Requirement: A resend under a view rests on its receipt
+
+Under a view, a create or supersede commit SHALL count as a resend only when the draft's relation-review receipt proves that this draft committed. The service SHALL read that receipt without the view. A proven resend whose note lies outside the view SHALL refuse with `WRITE_REFUSED`, before any replay. A draft token that no receipt proves SHALL name a destination that carries its draft's tag, or SHALL refuse with `INVALID_DRAFT_TOKEN`.
+
+#### Scenario: A create resend whose note lies outside the view
+
+- **WHEN** a caller resends a committed create under `owner_memory`, and the note that it committed lies outside the view
+- **THEN** the service refuses with `WRITE_REFUSED`
+- **AND** the reply carries nothing from the first result
+
+#### Scenario: A supersede replay whose successor lies outside the view
+
+- **WHEN** a caller resends a committed supersede under `owner_memory` with its first key, and its successor lies outside the view
+- **THEN** the service refuses with `WRITE_REFUSED`
+- **AND** the reply carries nothing from the first result
+
+#### Scenario: A resend committed under the view
+
+- **WHEN** a caller commits a create or a supersede under `owner_memory`, and resends it under the view with another key or none
+- **THEN** the reply carries `already_committed: true`
+
+#### Scenario: A forged draft token
+
+- **WHEN** a caller sends a create commit under `owner_memory` whose draft token names an outside page, and no receipt proves the draft
+- **THEN** the service refuses with `INVALID_DRAFT_TOKEN`
+- **AND** the refusal equals the refusal for a token that names a missing page
+
 ### Requirement: Each reply confirms its view and discovery lists the served kinds
 
-Each successful reply to a call under a view SHALL carry the view kind in the result `_meta` under `io.exomem/read_view`. A refusal SHALL carry no echo. The service contract SHALL list the feature `read_views` and a `read_views` list of the kinds that the release serves. A caller that requires a view SHALL treat a successful reply without the matching echo as unconfirmed and SHALL NOT use it.
+Each successful reply to a call under a view SHALL carry the view kind in the result `_meta` under `io.exomem/read_view`. A refusal SHALL carry no echo. The service contract SHALL list the feature `read_views` and a `read_views` list of the kinds that the release serves. A caller that requires a view SHALL treat a successful reply without the matching echo as unconfirmed and SHALL NOT use it. A reply under a view SHALL carry no save notice and no unsettled-writes block.
 
 #### Scenario: A reply under a view
 
 - **WHEN** a caller searches under `owner_memory`
 - **THEN** the result `_meta` carries `io.exomem/read_view` with `owner_memory`
+
+#### Scenario: A reply under a view after another save
+
+- **WHEN** a caller saves a note, and then calls an operation under `owner_memory`
+- **THEN** the reply carries no save notice and no unsettled-writes block
 
 #### Scenario: A refusal under a view
 

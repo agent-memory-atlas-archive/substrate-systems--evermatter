@@ -7,7 +7,7 @@
 [![CI](https://github.com/substrate-systems/evermatter/actions/workflows/ci.yml/badge.svg)](https://github.com/substrate-systems/evermatter/actions/workflows/ci.yml)
 [![License: FSL-1.1-ALv2](https://img.shields.io/badge/license-FSL--1.1--ALv2-blue.svg)](LICENSE)
 
-Durable memory with sources, proof, history, and review for MCP-capable agents.
+Durable memory and knowledge with sources, proof, history, and review for MCP-capable agents.
 
 Evermatter turns an owned Markdown/Obsidian vault into a local knowledge substrate
 for Codex, Claude Code, Cursor, chatbots, CLI agents, and any client that can

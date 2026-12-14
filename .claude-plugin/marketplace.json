@@ -5,7 +5,7 @@
     "url": "https://github.com/substrate-systems"
   },
   "metadata": {
-    "description": "Evermatter: governed long-term memory for AI agents, over a markdown vault you own.",
+    "description": "Evermatter: governed long-term memory and knowledge for AI agents, over a markdown vault you own.",
     "version": "1.0.0"
   },
   "renames": {

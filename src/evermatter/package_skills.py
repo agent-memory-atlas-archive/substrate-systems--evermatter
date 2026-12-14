@@ -357,7 +357,7 @@ def _plugin_manifest() -> dict:
     return {
         "name": PLUGIN_NAME,
         "description": (
-            "Evermatter: governed long-term memory over a markdown "
+            "Evermatter: governed long-term memory and knowledge over a markdown "
             "vault. Raw sources stay immutable, conclusions are compiled with "
             "provenance, and nothing is deleted - it is superseded. Requires "
             "EVERMATTER_VAULT_PATH to point at your vault; run `evermatter setup` if "

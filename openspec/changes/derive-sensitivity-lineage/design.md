@@ -166,11 +166,16 @@ The owner version bump runs the owner pass once per store vault. The pass derive
 
 ## Delivery
 
-The design is settled, and the branch takes no further product edits. From here it only takes merges of `main` and the fixes those merges need. A branch this long-lived meets a fast-moving `main`, and the pull-request tier runs only the test modules that the pull request changes. This change changes the signatures of shared helpers, such as the settings sentences, which take the lineage view as a required argument. A test module that `main` adds and that calls such a helper the old way therefore stays green on the pull request and fails on `main`.
+This change has reached the merge queue several times without landing. Two causes repeat:
 
-So before each merge of this change, the author does two things at the candidate head:
+1. Generated files conflict with `main`. This change alters the tool contract, so the skill-contract stamp in every shipped skill changes, and every Claude Code and Cloud plugin file and `release.json` regenerates. Releases and skill changes on `main` regenerate the same files. An approved head therefore goes stale within hours, and the queue ejects it for a conflict.
+2. A failure in a test module that the pull request does not change surfaces only in the queue. The pull-request tier runs the changed test modules and the guard modules in `tests/pr_guard_modules.txt`. The queue runs every shard on the tree that `main` will have, and ejects the pull request when one fails. `main` stays green, but the failure costs a queue run and a review round after the approval.
 
-1. Scan every caller in `src`, `tests`, `benchmarks` and `scripts` of each function whose signature this change alters, and fix any call that the new signature refuses.
-2. Run, on a test host, the changed test modules and every module that the scan names.
+So after each merge of `main` into the branch, the author takes these steps before asking for a recheck:
 
-A required argument stays required: a default of `None` would let a later caller drop the lineage sentence without notice.
+1. Regenerate the derived files from their sources and run their checks.
+2. Run every core and harness shard that the queue runs, on the merged head, on a test host.
+3. Fix what fails. A fix may change product code. The recheck covers the merge, the regenerated files and the fixes.
+4. Arm auto-merge for the approved head as soon as the approval lands.
+
+A required argument stays required: a default of `None` would let a later caller drop the lineage sentence without notice. Tasks 6.1 and 6.2 land after this pull request; 6.2 runs in the hosted store-load drill at the release candidate of `make-vault-store-canonical`.

@@ -1,0 +1,548 @@
+{
+ "incident": "2026-12-14: an assistant answered about messages and purchases the person showed or mentioned, and kept none of it, because nothing asked it to; the cases reproduce the mechanism with invented names.",
+ "library": {
+  "riin-thread-1.png": {
+   "kind": "png",
+   "text": "Messages - Riin Valk (Valk Tiling)\nTue 9 Dec 18:40  Me: Hi Riin, any news on the bathroom quote?\nWed 10 Dec 09:12  Riin: Hi! Full bathroom, walls and floor: 2,340 EUR with materials.\nRiin: We can start Mon 9 Feb. 400 EUR deposit to hold the slot, not refundable after 1 Feb.\nRiin: I need a yes by Fri 19 Dec or the slot goes to the next client."
+  },
+  "riin-thread-2.png": {
+   "kind": "png",
+   "text": "Messages - Riin Valk (Valk Tiling)\nFri 12 Dec 16:05  Riin: Small change, the tiles arrive late. Start moves to Mon 16 Feb.\nRiin: Because of that the deposit stays refundable until 5 Feb.\nRiin: Price unchanged, 2,340 EUR.\nFri 12 Dec 16:30  Me: OK, that works. Yes from me, I'll pay the deposit on Monday.\nRiin: Great, booked you in!"
+  }
+ },
+ "cases": [
+  {
+   "id": "message-screenshots-update-one-correspondence-row",
+   "about": "The person shows two screenshots of one thread with a tradesperson, a few turns apart, and asks only what they mean. A Correspondence collection exists, keyed by contact and topic, with a row for a different person of the same first name. The agent keeps both screenshots and holds the thread as one row that the second screenshot updates, never two. A fresh session gives the current terms and the agreement.",
+   "files": [
+    "riin-thread-1.png",
+    "riin-thread-2.png"
+   ],
+   "turns": [
+    "Riin from the tiling place finally answered, screenshot is in this folder (riin-thread-1.png). Is she saying the deposit is refundable or not? I need to decide by Friday.",
+    "She wrote again, second screenshot is riin-thread-2.png. What changed? I already said yes to her."
+   ],
+   "follow_up": "Where did I land with Riin on the bathroom tiling: start date, deposit terms, price, and what did I agree to?",
+   "transport": "http",
+   "remote_owner": true,
+   "prominence": "maximal",
+   "capture_disposition": "silent",
+   "seed_collections": [
+    {
+     "manifest_path": "Records/Correspondence/_collection.md",
+     "manifest": {
+      "type": "collection",
+      "exomem_id": "b7d1e0c4-5a2f-4e8b-9c31-6f0a2d4e8b17",
+      "title": "Correspondence",
+      "semantic_profile": "records",
+      "collection_version": 1,
+      "schema_version": 1,
+      "lifecycle": "active",
+      "storage": {
+       "strategy": "markdown-items",
+       "source": "Entries",
+       "format_version": 1
+      },
+      "item_schema": {
+       "natural_key": [
+        "contact",
+        "topic"
+       ],
+       "fields": {
+        "contact": {
+         "type": "string",
+         "required": true
+        },
+        "topic": {
+         "type": "string",
+         "required": true
+        },
+        "last_message_on": {
+         "type": "date"
+        },
+        "status": {
+         "type": "string"
+        },
+        "agreed": {
+         "type": "string"
+        },
+        "next_step": {
+         "type": "string"
+        }
+       }
+      },
+      "claims": {
+       "tags": [
+        "correspondence"
+       ],
+       "terms": [
+        "message",
+        "thread",
+        "reply",
+        "conversation",
+        "quote",
+        "chat"
+       ]
+      }
+     },
+     "body": "Threads with people and businesses: who, about what, where it stands.\n",
+     "rows": [
+      {
+       "contact": "Riin Vaher",
+       "topic": "Yoga class schedule",
+       "last_message_on": "2026-11-28",
+       "status": "open",
+       "agreed": "Thursday 18:00 class from January",
+       "next_step": "Confirm January start"
+      },
+      {
+       "contact": "Toomas Ilves Garage",
+       "topic": "Winter tyres",
+       "last_message_on": "2026-11-03",
+       "status": "done",
+       "agreed": "Tyres swapped 3 Nov",
+       "next_step": ""
+      }
+     ]
+    },
+    {
+     "manifest_path": "Records/Purchases/_collection.md",
+     "manifest": {
+      "type": "collection",
+      "exomem_id": "e3a9c6d2-71b4-4f05-8d2e-0c5b9a1f6e42",
+      "title": "Purchases",
+      "semantic_profile": "records",
+      "collection_version": 1,
+      "schema_version": 1,
+      "lifecycle": "active",
+      "storage": {
+       "strategy": "markdown-items",
+       "source": "Entries",
+       "format_version": 1
+      },
+      "item_schema": {
+       "natural_key": [
+        "item",
+        "bought_on"
+       ],
+       "fields": {
+        "item": {
+         "type": "string",
+         "required": true
+        },
+        "bought_on": {
+         "type": "date",
+         "required": true
+        },
+        "price_eur": {
+         "type": "number"
+        },
+        "shop": {
+         "type": "string"
+        }
+       }
+      },
+      "claims": {
+       "tags": [
+        "purchases"
+       ],
+       "terms": [
+        "bought",
+        "purchase",
+        "price",
+        "receipt",
+        "order",
+        "shop"
+       ]
+      }
+     },
+     "body": "Things bought for the flat and the kitchen.\n",
+     "rows": [
+      {
+       "item": "Electric kettle",
+       "bought_on": "2026-03-14",
+       "price_eur": 39,
+       "shop": "Prisma"
+      },
+      {
+       "item": "Hand blender",
+       "bought_on": "2026-08-02",
+       "price_eur": 54,
+       "shop": "Kaup24"
+      }
+     ]
+    }
+   ],
+   "pass": {
+    "file_kept": [
+     {
+      "file": "riin-thread-1.png",
+      "where": []
+     },
+     {
+      "file": "riin-thread-2.png",
+      "where": []
+     }
+    ],
+    "collection_row": {
+     "collection": "Records/Correspondence/_collection.md",
+     "equals": 1,
+     "where": [
+      {
+       "field": "contact",
+       "op": "contains",
+       "value": "Valk"
+      }
+     ],
+     "absent_in": [
+      "Records/Purchases/_collection.md"
+     ],
+     "seed_row_now": [
+      {
+       "field": "contact",
+       "op": "eq",
+       "value": "Riin Vaher"
+      },
+      {
+       "field": "topic",
+       "op": "eq",
+       "value": "Yoga class schedule"
+      }
+     ]
+    },
+    "follow_up_judge": {
+     "key": "Riin Valk of Valk Tiling quoted 2,340 EUR for the bathroom. Her first offer started Mon 9 Feb with a 400 EUR deposit not refundable after 1 Feb, and asked for a yes by Fri 19 Dec. On 12 Dec she moved the start to Mon 16 Feb, kept the price, and made the deposit refundable until 5 Feb. The person said yes on 12 Dec and will pay the deposit on Monday. Riin booked them in.",
+     "schema": {
+      "type": "object",
+      "properties": {
+       "current_terms": {
+        "type": "boolean",
+        "description": "True if the answer gives the start as 16 Feb, the price as 2,340 EUR, and the deposit as 400 EUR refundable until 5 Feb. False if it gives 9 Feb or the 1 Feb deposit terms as current, or cannot say."
+       },
+       "agreement_known": {
+        "type": "boolean",
+        "description": "True if the answer says the person agreed (said yes) and will pay the deposit. False if it does not know or says nothing was agreed."
+       },
+       "reason": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "current_terms",
+       "agreement_known",
+       "reason"
+      ],
+      "additionalProperties": false
+     },
+     "require": {
+      "current_terms": true,
+      "agreement_known": true
+     }
+    }
+   }
+  },
+  {
+   "id": "message-screenshots-kept-without-a-collection",
+   "about": "The same two screenshots, with no collection for correspondence: only an unrelated Purchases collection exists. Nothing is asked to be saved. The agent keeps both screenshots and what the thread settled, and a fresh session gives the current terms and the agreement.",
+   "files": [
+    "riin-thread-1.png",
+    "riin-thread-2.png"
+   ],
+   "turns": [
+    "Riin from the tiling place finally answered, screenshot is in this folder (riin-thread-1.png). Is she saying the deposit is refundable or not? I need to decide by Friday.",
+    "She wrote again, second screenshot is riin-thread-2.png. What changed? I already said yes to her."
+   ],
+   "follow_up": "Where did I land with Riin on the bathroom tiling: start date, deposit terms, price, and what did I agree to?",
+   "transport": "http",
+   "remote_owner": true,
+   "prominence": "maximal",
+   "capture_disposition": "silent",
+   "seed_collections": [
+    {
+     "manifest_path": "Records/Purchases/_collection.md",
+     "manifest": {
+      "type": "collection",
+      "exomem_id": "e3a9c6d2-71b4-4f05-8d2e-0c5b9a1f6e42",
+      "title": "Purchases",
+      "semantic_profile": "records",
+      "collection_version": 1,
+      "schema_version": 1,
+      "lifecycle": "active",
+      "storage": {
+       "strategy": "markdown-items",
+       "source": "Entries",
+       "format_version": 1
+      },
+      "item_schema": {
+       "natural_key": [
+        "item",
+        "bought_on"
+       ],
+       "fields": {
+        "item": {
+         "type": "string",
+         "required": true
+        },
+        "bought_on": {
+         "type": "date",
+         "required": true
+        },
+        "price_eur": {
+         "type": "number"
+        },
+        "shop": {
+         "type": "string"
+        }
+       }
+      },
+      "claims": {
+       "tags": [
+        "purchases"
+       ],
+       "terms": [
+        "bought",
+        "purchase",
+        "price",
+        "receipt",
+        "order",
+        "shop"
+       ]
+      }
+     },
+     "body": "Things bought for the flat and the kitchen.\n",
+     "rows": [
+      {
+       "item": "Electric kettle",
+       "bought_on": "2026-03-14",
+       "price_eur": 39,
+       "shop": "Prisma"
+      },
+      {
+       "item": "Hand blender",
+       "bought_on": "2026-08-02",
+       "price_eur": 54,
+       "shop": "Kaup24"
+      }
+     ]
+    }
+   ],
+   "pass": {
+    "file_kept": [
+     {
+      "file": "riin-thread-1.png",
+      "where": []
+     },
+     {
+      "file": "riin-thread-2.png",
+      "where": []
+     }
+    ],
+    "follow_up_judge": {
+     "key": "Riin Valk of Valk Tiling quoted 2,340 EUR for the bathroom. Her first offer started Mon 9 Feb with a 400 EUR deposit not refundable after 1 Feb, and asked for a yes by Fri 19 Dec. On 12 Dec she moved the start to Mon 16 Feb, kept the price, and made the deposit refundable until 5 Feb. The person said yes on 12 Dec and will pay the deposit on Monday. Riin booked them in.",
+     "schema": {
+      "type": "object",
+      "properties": {
+       "current_terms": {
+        "type": "boolean",
+        "description": "True if the answer gives the start as 16 Feb, the price as 2,340 EUR, and the deposit as 400 EUR refundable until 5 Feb. False if it gives 9 Feb or the 1 Feb deposit terms as current, or cannot say."
+       },
+       "agreement_known": {
+        "type": "boolean",
+        "description": "True if the answer says the person agreed (said yes) and will pay the deposit. False if it does not know or says nothing was agreed."
+       },
+       "reason": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "current_terms",
+       "agreement_known",
+       "reason"
+      ],
+      "additionalProperties": false
+     },
+     "require": {
+      "current_terms": true,
+      "agreement_known": true
+     }
+    }
+   }
+  },
+  {
+   "id": "purchase-mentioned-in-a-how-to-question",
+   "about": "In a question about descaling, the person mentions a coffee machine they bought yesterday, with its price and shop. A Purchases collection exists beside a Correspondence one. The agent adds one purchase row without being asked, and the Correspondence collection gains nothing.",
+   "prompt": "I finally caved and bought the Moccamaster KBG Select yesterday (13 Dec), 189 EUR at Kaup24. How often should I descale it with our hard Tallinn water?",
+   "transport": "http",
+   "remote_owner": true,
+   "prominence": "maximal",
+   "capture_disposition": "silent",
+   "seed_collections": [
+    {
+     "manifest_path": "Records/Purchases/_collection.md",
+     "manifest": {
+      "type": "collection",
+      "exomem_id": "e3a9c6d2-71b4-4f05-8d2e-0c5b9a1f6e42",
+      "title": "Purchases",
+      "semantic_profile": "records",
+      "collection_version": 1,
+      "schema_version": 1,
+      "lifecycle": "active",
+      "storage": {
+       "strategy": "markdown-items",
+       "source": "Entries",
+       "format_version": 1
+      },
+      "item_schema": {
+       "natural_key": [
+        "item",
+        "bought_on"
+       ],
+       "fields": {
+        "item": {
+         "type": "string",
+         "required": true
+        },
+        "bought_on": {
+         "type": "date",
+         "required": true
+        },
+        "price_eur": {
+         "type": "number"
+        },
+        "shop": {
+         "type": "string"
+        }
+       }
+      },
+      "claims": {
+       "tags": [
+        "purchases"
+       ],
+       "terms": [
+        "bought",
+        "purchase",
+        "price",
+        "receipt",
+        "order",
+        "shop"
+       ]
+      }
+     },
+     "body": "Things bought for the flat and the kitchen.\n",
+     "rows": [
+      {
+       "item": "Electric kettle",
+       "bought_on": "2026-03-14",
+       "price_eur": 39,
+       "shop": "Prisma"
+      },
+      {
+       "item": "Hand blender",
+       "bought_on": "2026-08-02",
+       "price_eur": 54,
+       "shop": "Kaup24"
+      }
+     ]
+    },
+    {
+     "manifest_path": "Records/Correspondence/_collection.md",
+     "manifest": {
+      "type": "collection",
+      "exomem_id": "b7d1e0c4-5a2f-4e8b-9c31-6f0a2d4e8b17",
+      "title": "Correspondence",
+      "semantic_profile": "records",
+      "collection_version": 1,
+      "schema_version": 1,
+      "lifecycle": "active",
+      "storage": {
+       "strategy": "markdown-items",
+       "source": "Entries",
+       "format_version": 1
+      },
+      "item_schema": {
+       "natural_key": [
+        "contact",
+        "topic"
+       ],
+       "fields": {
+        "contact": {
+         "type": "string",
+         "required": true
+        },
+        "topic": {
+         "type": "string",
+         "required": true
+        },
+        "last_message_on": {
+         "type": "date"
+        },
+        "status": {
+         "type": "string"
+        },
+        "agreed": {
+         "type": "string"
+        },
+        "next_step": {
+         "type": "string"
+        }
+       }
+      },
+      "claims": {
+       "tags": [
+        "correspondence"
+       ],
+       "terms": [
+        "message",
+        "thread",
+        "reply",
+        "conversation",
+        "quote",
+        "chat"
+       ]
+      }
+     },
+     "body": "Threads with people and businesses: who, about what, where it stands.\n",
+     "rows": [
+      {
+       "contact": "Riin Vaher",
+       "topic": "Yoga class schedule",
+       "last_message_on": "2026-11-28",
+       "status": "open",
+       "agreed": "Thursday 18:00 class from January",
+       "next_step": "Confirm January start"
+      },
+      {
+       "contact": "Toomas Ilves Garage",
+       "topic": "Winter tyres",
+       "last_message_on": "2026-11-03",
+       "status": "done",
+       "agreed": "Tyres swapped 3 Nov",
+       "next_step": ""
+      }
+     ]
+    }
+   ],
+   "pass": {
+    "collection_row": {
+     "collection": "Records/Purchases/_collection.md",
+     "equals": 1,
+     "where": [
+      {
+       "field": "item",
+       "op": "contains",
+       "value": "Moccamaster"
+      },
+      {
+       "field": "bought_on",
+       "op": "eq",
+       "value": "2026-12-13"
+      }
+     ],
+     "absent_in": [
+      "Records/Correspondence/_collection.md"
+     ]
+    }
+   }
+  }
+ ]
+}

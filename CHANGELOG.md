@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.243.0](https://github.com/substrate-systems/evermatter/compare/v0.242.0...v0.243.0) (2026-12-14)
+
+
+### Features
+
+* **packs:** install and upgrade reusable domain packs ([#3977](https://github.com/substrate-systems/evermatter/issues/3977)) ([52b9291](https://github.com/substrate-systems/evermatter/commit/52b9291a72a5f7b75e436220ab7eef6786e5002e))
+
+
+### Bug Fixes
+
+* **governance:** close a dropped receipt connection only after its last user releases it ([#4118](https://github.com/substrate-systems/evermatter/issues/4118)) ([f6bad49](https://github.com/substrate-systems/evermatter/commit/f6bad499744c0d5472c47012d577fe3eb1913027))
+* **governance:** never keep the governance store in rollback mode after a refused WAL switch ([#4108](https://github.com/substrate-systems/evermatter/issues/4108)) ([e5b7cb6](https://github.com/substrate-systems/evermatter/commit/e5b7cb6f999422ac55d5666d9e4ecc58664473ed))
+* **plugins:** keep the former name out of the directory packages and refuse it at build ([#4112](https://github.com/substrate-systems/evermatter/issues/4112)) ([871ded2](https://github.com/substrate-systems/evermatter/commit/871ded28ff792abdf59e014d182f10a8de38a53e))
+* **recall:** keep dated agenda rows by counting name lists first ([#4065](https://github.com/substrate-systems/evermatter/issues/4065)) ([8a43fb8](https://github.com/substrate-systems/evermatter/commit/8a43fb891b4812701ee8e70e1f4b6afba2fcd84d))
+* **saves:** leave a failure a week old out of the unsettled list too ([#4102](https://github.com/substrate-systems/evermatter/issues/4102)) ([10a4233](https://github.com/substrate-systems/evermatter/commit/10a4233ac236da1783e408332a5fe6fa185c94c2))
+* **server:** ask for a recall before writing anything in the user's name ([#4100](https://github.com/substrate-systems/evermatter/issues/4100)) ([275605b](https://github.com/substrate-systems/evermatter/commit/275605bb5bbf5c4e9e7e4a4b8404404224332c2c))
+* **speech:** keep a recording's pinned language when it is relabelled ([#4119](https://github.com/substrate-systems/evermatter/issues/4119)) ([c635ccf](https://github.com/substrate-systems/evermatter/commit/c635ccf072f2cffff8397b803501ddd4a575d774))
+* **store:** keep a failed create's retry interval under requests, and measure creates for release ([#4101](https://github.com/substrate-systems/evermatter/issues/4101)) ([7d1c52f](https://github.com/substrate-systems/evermatter/commit/7d1c52fca63ed6295c979a2a81b18c444f243f66))
+* **store:** move a saved Markdown file with its note ([#4057](https://github.com/substrate-systems/evermatter/issues/4057)) ([9714f06](https://github.com/substrate-systems/evermatter/commit/9714f068e85d4f2d42a05b52cc1ef6bcc0acd794))
+* **upload:** finish the Cloud upload review follow-ups ([#4103](https://github.com/substrate-systems/evermatter/issues/4103)) ([c36478b](https://github.com/substrate-systems/evermatter/commit/c36478bf3eb5fb78449b6264c90920deb44e239d))
+* **vault:** publish a moved Markdown original under exact governance ([#4111](https://github.com/substrate-systems/evermatter/issues/4111)) ([154dc6f](https://github.com/substrate-systems/evermatter/commit/154dc6f813747fb6ad029abf46178d9fe7209d14))
+* **writes:** save profile-page notes after a reviewed preview ([#4091](https://github.com/substrate-systems/evermatter/issues/4091)) ([c03f3c5](https://github.com/substrate-systems/evermatter/commit/c03f3c52cb8d0fc46abcf6023e65bdf30139cea2))
+
 ## [0.242.0](https://github.com/substrate-systems/evermatter/compare/v0.241.0...v0.242.0) (2026-12-13)
 
 

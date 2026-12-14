@@ -15,8 +15,8 @@ take no inputs and answer in one reply.
 
 ### Requirement: The census reply states its time, day and coverage
 A `read_agenda` success SHALL carry `as_of` as an ISO UTC instant, `day` with its date and time zone, `complete`,
-`unchecked`, `coverage`, exact `counts` per part, `row_schema` and `rows`. `rows`, `counts` and `coverage` SHALL
-be null when the read stopped before its counts were done or the store could not be read. `row_schema` SHALL list the
+`unchecked`, `coverage`, exact `counts` per part, `row_schema` and `rows`. `rows` and `coverage` SHALL be null, and
+`counts` SHALL hold null for every part, when the read stopped before its counts were done or the store could not be read. `row_schema` SHALL list the
 parts in order, the row kinds, the state classes and the meaning of `last_change_age_s`.
 
 #### Scenario: A full read of a small agenda
@@ -172,7 +172,7 @@ the counts are done SHALL serve null rows.
 #### Scenario: The read session times out before the counts are done
 - **WHEN** the read passes its session's time bound before it has counted every collection
 - **THEN** the reply is a success with `complete: false`, `unchecked` naming `session_timeout` for the whole
-  store, null rows, null counts and null coverage
+  store, null rows, a null count for every part and null coverage
 
 ### Requirement: Follow-up roles that are missing or invalid are coverage
 A collection with no `follow_up` declaration SHALL serve `owner_key: null` and `deferral: null` on its rows, and

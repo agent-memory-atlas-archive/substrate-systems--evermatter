@@ -461,6 +461,54 @@ def test_a_save_does_not_wait_for_a_reader_that_holds_the_resolver_lock(served, 
     assert page.removesuffix(".md") in resolver.full_paths
 
 
+
+def test_a_save_beside_a_readers_short_hold_moves_the_resolver_instead_of_leaving_a_rebuild(
+    served, writer, monkeypatch  # noqa: F811
+):
+    """Defect that this guards: the store thread's hook skipped the resolver whenever any reader held its lock,
+    even for a moment. The next reader then rebuilt the whole resolver on its own thread. A short hold ends
+    within the hook's wait, so the hook moves the resolver and no reader rebuilds it."""
+    from evermatter.vault import WikilinkResolver
+
+    with read.request_snapshot(served):
+        find.recall_resolver_snapshot(served)  # a resident resolver for the save to move
+    builds = []
+    from_entries = WikilinkResolver.from_entries.__func__
+
+    def counted(cls, *arguments, **keywords):
+        builds.append(arguments)
+        return from_entries(cls, *arguments, **keywords)
+
+    monkeypatch.setattr(WikilinkResolver, "from_entries", classmethod(counted))
+    readers = []
+
+    def short_hold(holding):  # a reader that forks the cached resolver: a hold well within the hook's wait
+        with find._RESOLVER_LOCK:
+            holding.set()
+            time.sleep(find._STORE_HOOK_RESOLVER_WAIT_SECONDS / 5)
+
+    advance = find._advance_recall_resolver
+
+    def advance_beside_a_short_hold(*arguments, **keywords):  # the hold starts just as the hook runs
+        holding = threading.Event()
+        reader = threading.Thread(target=short_hold, args=(holding,), daemon=True)
+        reader.start()
+        readers.append(reader)
+        assert holding.wait(10)
+        return advance(*arguments, **keywords)
+
+    monkeypatch.setattr(find, "_advance_recall_resolver", advance_beside_a_short_hold)
+    page = f"{KB}/Notes/Saved beside a short hold.md"
+    write.commit(writer, read_write.put(page, b"---\ntitle: Saved beside a short hold\n---\n# Saved beside a short hold\n"))
+    for reader in readers:
+        reader.join(10)
+    assert readers, "the store thread's hook never ran, so this proved nothing"
+
+    with read.request_snapshot(served):
+        resolver = find.recall_resolver_snapshot(served)
+    assert page.removesuffix(".md") in resolver.full_paths
+    assert builds == [], "a reader rebuilt the whole resolver after a save that met a short hold"
+
 def test_a_batch_that_waits_on_a_readers_corpus_build_keeps_its_cost_per_page(
     served, writer, corpus_cache_on, monkeypatch  # noqa: F811
 ):

@@ -9461,6 +9461,9 @@ _RECALL_RESOLVER_CHECKPOINTS: dict[Path, freshness.RecallFreshnessCheckpoint] = 
 #: old builder's captured generation current again.
 _RECALL_RESOLVER_GENERATIONS: dict[Path, int] = {}
 _RESOLVER_LOCK = threading.Lock()
+#: The longest the store thread waits for `_RESOLVER_LOCK` in its commit hook: longer than a reader's
+#: short hold, far shorter than a whole-vault build.
+_STORE_HOOK_RESOLVER_WAIT_SECONDS = 0.05
 
 #: Vaults with a projected-resolver build already running.
 #:
@@ -10655,10 +10658,11 @@ def _advance_recall_resolver(
     indexed = [(rel, title) for rel, title in entries if indexable is None or indexable(rel)]
     withheld = [rel for rel, _title in entries if indexable is not None and not indexable(rel)]
     touched = [*(rel for rel, _title in entries), *deleted]
-    # Never wait: a whole-vault resolver build holds this lock for the length of the build, and the store
-    # thread runs this hook, so the save and every save queued behind it would wait too. A resolver left
-    # at `before` fails its checkpoint at its next reader, which rebuilds or patches it.
-    if not _RESOLVER_LOCK.acquire(blocking=False):
+    # Wait only briefly: a whole-vault resolver build holds this lock for the length of the build, and the
+    # store thread runs this hook, so the save and every save queued behind it would wait too. A reader's
+    # short hold (a fork of the cached resolver) ends within the wait; skipping then would leave the next
+    # reader a whole-vault rebuild. A resolver left at `before` fails its checkpoint at its next reader.
+    if not _RESOLVER_LOCK.acquire(timeout=_STORE_HOOK_RESOLVER_WAIT_SECONDS):
         log.debug("recall resolver left for its next reader: another thread holds the resolver lock")
         return
     try:

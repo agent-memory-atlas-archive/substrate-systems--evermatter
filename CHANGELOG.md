@@ -5,6 +5,31 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.245.0](https://github.com/substrate-systems/evermatter/compare/v0.244.0...v0.245.0) (2026-12-14)
+
+
+### Features
+
+* **agenda:** let the agenda command open its own expiring session when no token file is set ([#4141](https://github.com/substrate-systems/evermatter/issues/4141)) ([6dd9351](https://github.com/substrate-systems/evermatter/commit/6dd9351835c3d4be44dfcebc13c3e783e2561919))
+* **plugins:** describe Evermatter as memory and knowledge, and rename the defrag skill to evermatter-merge ([#4148](https://github.com/substrate-systems/evermatter/issues/4148)) ([c7ff9be](https://github.com/substrate-systems/evermatter/commit/c7ff9be74190e59b8a5e8ec465186447f2af34eb))
+* **prominence:** publish where each assistant keeps its instructions as data ([#4150](https://github.com/substrate-systems/evermatter/issues/4150)) ([e581dc8](https://github.com/substrate-systems/evermatter/commit/e581dc8fc56679767afc96981f2a375b8292452c))
+* **service:** owner-memory read view and guarded note operations ([#4117](https://github.com/substrate-systems/evermatter/issues/4117)) ([8cf2aa1](https://github.com/substrate-systems/evermatter/commit/8cf2aa1468af92dc2225b1e24529e0cee928f032))
+
+
+### Bug Fixes
+
+* **bench:** ask the host's disk admission before an outcome run writes ([#4163](https://github.com/substrate-systems/evermatter/issues/4163)) ([dcd5304](https://github.com/substrate-systems/evermatter/commit/dcd5304cdf5d5c7eabf08c636fb62904076ed8ba))
+* **graph:** finish the index once after a large import ([#4145](https://github.com/substrate-systems/evermatter/issues/4145)) ([6cc6679](https://github.com/substrate-systems/evermatter/commit/6cc667924eff073ee54b45600e2895c0cee4c1ef))
+* **link-capture:** say why a file saved with a link was refused ([#4155](https://github.com/substrate-systems/evermatter/issues/4155)) ([96086d0](https://github.com/substrate-systems/evermatter/commit/96086d0ced6259a9a9a896cc9d8ecc9cb1aba7df))
+* **names:** reach notes whose file names NFKC makes unsafe, and rename one by moving it onto itself ([#4136](https://github.com/substrate-systems/evermatter/issues/4136)) ([ca96cb6](https://github.com/substrate-systems/evermatter/commit/ca96cb62de82eb35bb682cd9c94a7a757797f366))
+* **review:** let the ownership keep call decide pages that list their projects ([#4143](https://github.com/substrate-systems/evermatter/issues/4143)) ([c5c3f45](https://github.com/substrate-systems/evermatter/commit/c5c3f4587a3bb90c605c718b103839db7d4b89f1))
+* **service:** explain a skipped hashed lock and keep refreshing releases without locks ([#4152](https://github.com/substrate-systems/evermatter/issues/4152)) ([2651b41](https://github.com/substrate-systems/evermatter/commit/2651b41f632e89b761ee80e52427da12258e9395))
+* **service:** let a managed stop drain background work instead of refusing ([#4162](https://github.com/substrate-systems/evermatter/issues/4162)) ([dffc988](https://github.com/substrate-systems/evermatter/commit/dffc988250ec95017417b349bd6fe49ca0e27275))
+* **speech:** keep the pinned language and speaker names when recordings are read again ([#4160](https://github.com/substrate-systems/evermatter/issues/4160)) ([235e6bf](https://github.com/substrate-systems/evermatter/commit/235e6bf81f7e16912e0c3d633b14e07870dbe88e))
+* **store:** keep kept view decisions across bookkeeping writes and derive withheld builds by the delta ([#4159](https://github.com/substrate-systems/evermatter/issues/4159)) ([ea17142](https://github.com/substrate-systems/evermatter/commit/ea17142e3d666db841344923233ce549b2f67dea))
+* **store:** one unparseable page no longer blocks every governed write ([#4151](https://github.com/substrate-systems/evermatter/issues/4151)) ([f5ed66c](https://github.com/substrate-systems/evermatter/commit/f5ed66c7d0e18b4d29e0f13043304618700c8890))
+* **vault:** keep a moved capture's claims and name what to change when its move refuses ([#4153](https://github.com/substrate-systems/evermatter/issues/4153)) ([d455baa](https://github.com/substrate-systems/evermatter/commit/d455baaa06c86020632a82027d1ac8b1ce6ef24c))
+
 ## [0.244.0](https://github.com/substrate-systems/evermatter/compare/v0.243.0...v0.244.0) (2026-12-14)
 
 

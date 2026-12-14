@@ -503,6 +503,7 @@ def test_a_save_beside_a_readers_short_hold_moves_the_resolver_instead_of_leavin
     for reader in readers:
         reader.join(10)
     assert readers, "the store thread's hook never ran, so this proved nothing"
+    builds.clear()  # the save's own work may build resolvers of its own; only the read's build counts
 
     with read.request_snapshot(served):
         resolver = find.recall_resolver_snapshot(served)

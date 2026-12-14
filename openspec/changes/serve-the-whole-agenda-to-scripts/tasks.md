@@ -64,7 +64,7 @@ what it exercises.
 - [x] 2.9 Give the family the session's expiry, write an expiring-session ledger entry before either record, and
   sweep up to three ended `agenda-read` sessions per call (`sweep_expiring`). Proof:
   `test_a_later_call_removes_what_a_killed_run_left`.
-- [x] 2.10 Keep the whole call within its deadline: run the setup on a daemon thread by the deadline less the
+- [x] 2.10 Keep the whole call within its deadline, while the session store answers (design, Debt): run the setup on a daemon thread by the deadline less the
   cleanup reserve, and bound the cleanup by the deadline. Answer any other request error with
   `AGENDA_READ_FAILED` after the cleanup. Proof: `test_a_stuck_setup_answers_by_the_deadline` and
   `test_an_unexpected_read_error_answers_one_envelope_after_the_cleanup`.

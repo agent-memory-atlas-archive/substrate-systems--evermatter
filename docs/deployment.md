@@ -2189,7 +2189,9 @@ A client then points at `http://127.0.0.1:8764/mcp` with
     up to three ended sessions that killed runs left. So repeated calls
     leave no records behind.
   - The whole call, the session's setup and cleanup included, ends by the
-    deadline. Any unexpected failure prints one JSON error envelope with
+    deadline while the session store answers. A session store that stops
+    answering, such as one on a hung mount, holds the command, and nothing
+    prints until it answers. Any unexpected failure prints one JSON error envelope with
     `AGENDA_READ_FAILED`, never a traceback.
 - `evermatter attach <file> --scope <scope> --category <category>` sends a file's
   bytes to the local `/upload` and prints the handle the service returns. It

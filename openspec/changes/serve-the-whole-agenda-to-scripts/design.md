@@ -75,7 +75,7 @@ Decisions:
 - Checked on a loopback listener that sent its answer one byte at a time: with one fixed timeout, `urlopen` read
   the whole answer long after the deadline, because that timeout bounds each socket operation, not the
   exchange. With the request on a thread joined with the time left, the call ended at the deadline whether the
-  headers or the body came slowly, or no answer came. So the deadline bounds the whole call.
+  headers or the body came slowly, or no answer came. So the deadline bounds the exchange.
 - Rejected: setting the socket's timeout to the time left before each read. `http.client` reads through a file
   object over the socket, so that needs a socket wrapper that relies on private socket internals.
 - The interpreter's own start-up runs before that clock. The default leaves two seconds of a 20-second scheduler
@@ -517,9 +517,11 @@ through. C4: absent.
 
 ## Debt (reported, not changed here)
 
-- A session store that stops answering during the own session's cleanup holds the process past the deadline:
-  `asyncio.run` gives up on the cleanup, then joins the executor worker still blocked on the store, and the
-  interpreter joins it again at exit. Bounding it needs an exit that skips both joins after the answer prints.
+- A session store that stops answering during the own session's mint or cleanup holds the process past the
+  deadline, and nothing prints meanwhile: `wait_for` gives up, then `asyncio.run` joins the executor worker still
+  blocked on the store before the command can print, and the interpreter joins it again at exit. Bounding it
+  needs the session work off the main thread, the read's answer kept once it arrives, and an exit that skips both
+  joins after the answer prints.
 - The command's own session is the short-term answer. The long-term one is a same-user Unix socket that checks
   its peer's credentials, so a local caller needs no token at all.
 - `local_transfer_client.local_listener` is a second listener lookup, without the `service.env` port fallback.

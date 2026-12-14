@@ -22,13 +22,13 @@ use. When the helper finds no usable token or port, it SHALL report the cause.
 `evermatter agenda` SHALL run under one deadline, counted from the entry module's first statement. The deadline
 SHALL be 18 seconds by default. `--deadline` SHALL lower it and SHALL refuse a higher value as a usage error. The
 CLI SHALL end the listener lookup, the request, and its own session's setup and cleanup, by the deadline,
-however slowly the service answers. A session store that stops answering during the cleanup is outside this bound.
+however slowly the service answers. A session store that stops answering is outside this bound: then nothing prints until it answers.
 
 #### Scenario: The own session's steps share the deadline
 - **WHEN** the command opens its own session
 - **THEN** the setup, the mint and the request end by the deadline less a cleanup reserve of one second, or a
-  quarter of a shorter deadline, and the cleanup ends by the deadline: at most 18 seconds in all, inside a
-  20-second scheduler budget
+  quarter of a shorter deadline, and the cleanup ends by the deadline: while the session store answers, at most
+  18 seconds in all, inside a 20-second scheduler budget
 
 #### Scenario: A stuck setup answers by the deadline
 - **WHEN** the command opens its own session and reading its settings or its port hangs

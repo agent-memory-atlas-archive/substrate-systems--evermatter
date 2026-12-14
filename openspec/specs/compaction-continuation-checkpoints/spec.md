@@ -309,13 +309,19 @@ Where the deployed config is itself an alternate link, the regular-file requirem
 
 ### Requirement: Codex hook commands run isolated and keep an owner's Windows command
 
-`exomem install-hook --client codex` SHALL start each hook with `python3 -s -E`, so a person's site packages and `PYTHONPATH` cannot shadow the standard library. Only a run on Windows SHALL write a Windows command. A run elsewhere SHALL keep an existing entry's Windows command unchanged.
+`exomem install-hook --client codex` SHALL start each hook with `python3 -s -E`, so a person's site packages and `PYTHONPATH` cannot shadow the standard library. Only a run on Windows SHALL write a Windows command. A run elsewhere SHALL keep an existing entry's Windows command unchanged. An existing entry that runs the same command, differing only by leaving out a `--hook-home` that names the home the hook finds by itself, SHALL be left as written.
 
 #### Scenario: A reinstall off Windows keeps the owner's Windows command
 
 - **WHEN** a synced Codex hooks file holds an Evermatter entry whose Windows command was set on Windows, and `install-hook --client codex` runs on Linux
 - **THEN** the rewritten entry keeps that Windows command unchanged
 - **AND** the health check reports the entry as current
+
+#### Scenario: A reinstall leaves an entry that relies on the default home
+
+- **WHEN** a Codex hooks file holds the Evermatter entries without `--hook-home`, and `install-hook --client codex --activation-mode mcp` runs for the default Codex home
+- **THEN** the hooks file is not rewritten
+- **AND** the health check reports the entries as current
 
 #### Scenario: A hook ignores the person's PYTHONPATH
 

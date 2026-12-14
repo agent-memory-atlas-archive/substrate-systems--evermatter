@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -2852,6 +2853,28 @@ def test_a_codex_reinstall_on_another_host_keeps_the_owners_windows_command(tmp_
                if "evermatter_retrieve_nudge.py" in h["command"]]
     assert [h.get("commandWindows") for h in entries] == [owned]
     report = hook_module.check_hooks(clients=("codex",), hook_dir=hd, settings_path=sp, activation_mode="mcp")
+    assert all(row["status"] != "fail" for row in report["clients"][0]["checks"] if row["id"].startswith("config."))
+
+
+def test_a_codex_reinstall_leaves_an_owners_entry_that_omits_the_default_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tracked hooks file that lets the hook find its default home must not be rewritten by a reinstall."""
+    home = tmp_path / ".codex"
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    monkeypatch.delenv("EVERMATTER_HOOK_HOME", raising=False)
+    hook_module.install_hook(client="codex", activation_mode="mcp")
+    sp = home / "hooks.json"
+    flag = f" --hook-home {shlex.quote(str(home.absolute()))}"
+    assert flag in sp.read_text(encoding="utf-8")
+    sp.write_text(sp.read_text(encoding="utf-8").replace(flag, ""), encoding="utf-8")
+    owned = sp.read_bytes()
+
+    result = hook_module.install_hook(client="codex", activation_mode="mcp")
+
+    assert result["config_changed"] is False
+    assert sp.read_bytes() == owned
+    report = hook_module.check_hooks(clients=("codex",), activation_mode="mcp")
     assert all(row["status"] != "fail" for row in report["clients"][0]["checks"] if row["id"].startswith("config."))
 
 

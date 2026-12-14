@@ -209,6 +209,13 @@ def _activation_mode(value: str | None) -> str | None:
     return value
 
 
+def _is_implicit_home(client: str, hook_home: Path | None) -> bool:
+    """True when the hook would resolve *hook_home* by itself, with no `--hook-home` argument."""
+    if hook_home is None:
+        return False
+    return Path(hook_home).expanduser().absolute() == _default_home(client).absolute()
+
+
 def _profile_home(client: str, settings_path: Path | None) -> Path:
     if settings_path is not None:
         return Path(settings_path).expanduser().absolute().parent
@@ -624,6 +631,7 @@ def _continuation_items(
             "command": command,
             "commandWindows": command_windows,
             "timeout": 5,
+            "implicit_home": _is_implicit_home(client, hook_home),
         }
         for event, matcher in _CONTINUATION_EVENTS[client]
     ]
@@ -653,6 +661,7 @@ def _nudge_item(
             hook_home=hook_home, activation_mode=activation_mode,
         ),
         "timeout": timeout,
+        "implicit_home": _is_implicit_home(client, hook_home),
     }
 
 
@@ -746,6 +755,29 @@ def _configured_item(data: dict | None, item: dict) -> bool:
             )
             for group in groups
         )
+    return _holds_one_exact_entry(groups, item)
+
+
+def _same_command(command: object, item: dict) -> bool:
+    """True when *command* runs what the item's command runs.
+
+    An owner's entry may leave out `--hook-home` when the home is the one the hook resolves by itself;
+    rewriting it would dirty a tracked config for no change in behaviour.
+    """
+    expected = item.get("command")
+    if command == expected:
+        return True
+    if not (item.get("implicit_home") and isinstance(command, str) and isinstance(expected, str)):
+        return False
+    try:
+        tokens = shlex.split(expected)
+        at = tokens.index("--hook-home")
+        return shlex.split(command) == tokens[:at] + tokens[at + 2 :]
+    except ValueError:
+        return False
+
+
+def _holds_one_exact_entry(groups: list, item: dict) -> bool:
     owned = 0
     exact = 0
     for group in groups:
@@ -767,7 +799,7 @@ def _configured_item(data: dict | None, item: dict) -> bool:
             if (
                 matcher_exact
                 and entry.get("type") == "command"
-                and entry.get("command") == item.get("command")
+                and _same_command(entry.get("command"), item)
                 and command_windows_exact
                 and entry.get("timeout") == item.get("timeout")
             ):
@@ -1649,6 +1681,8 @@ def _merged_config(source: dict, installed: list[dict], timeout: int) -> dict:
             raise ValueError(f"invalid hook config: hooks.{event} is not a list")
         else:
             groups = existing
+        if item.get("command") is not None and _holds_one_exact_entry(groups, item):
+            continue  # Already wired as this install would wire it: leave the owner's entry as written.
         kept: list = []
         inserted = False
         entry = _hook_entry(item, timeout)

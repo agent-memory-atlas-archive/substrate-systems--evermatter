@@ -831,3 +831,20 @@ def test_a_records_collection_is_decided_live_on_every_listing_and_the_skills_st
 
     assert _names(block) == ["alpha", "mid", "zeta", "Depot stock"]
     assert units == {"held": 3, "live": 1}
+
+
+def test_a_skill_page_made_unreadable_after_a_held_verdict_is_dropped_on_that_listing_like_without_the_holder(governed_skills_vault):
+    """The size and the mtime of an unreadable page do not move, so only a live read proves the held verdict still holds."""
+    root = governed_skills_vault
+    first, _ = _listing(root)
+    _listing(root)
+    page = root / MID
+    page.chmod(0)
+    try:
+        block, units = _listing(root)
+    finally:
+        page.chmod(0o644)
+
+    assert block["state"] == "ready" and _names(block) == ["alpha", "zeta"]
+    assert block["generation"] != first["generation"]  # a caller holding the old generation is told, not answered "unchanged"
+    assert units == {"held": 2, "live": 1}

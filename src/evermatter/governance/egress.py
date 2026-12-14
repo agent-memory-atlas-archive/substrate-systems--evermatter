@@ -4458,8 +4458,8 @@ class HeldVerdicts:
     decided, and receipted, live. An entry is reused only while every input of the verdict is the one
     it was decided under: the release identity (`_release_admission_identity` and the caller's
     restriction), the membership inputs, the exact unit, the page's stat and the version that the
-    caller vouches for. A changed input leaves its entry unmatched, so that unit is decided live and
-    the entry is replaced. `span` names the two spans that report the units reused and the units
+    caller vouches for, and the page is still readable. A changed input leaves its entry unmatched, so
+    that unit is decided live and the entry is replaced. `span` names the two spans that report the units reused and the units
     decided, and the owner of the stage chooses it.
     """
 
@@ -4498,6 +4498,12 @@ class HeldUnits(NamedTuple):
     versions: Sequence[str]
 
 
+def _unit_page_path(unit: Mapping[str, Any]) -> str:
+    """The page path a served unit's provenance names, or an empty string."""
+    provenance = unit.get("provenance")
+    return str(provenance.get("path") or "") if isinstance(provenance, Mapping) else ""
+
+
 class _HeldRead:
     """One `classify_units` call's use of its holder: the inputs every unit shares and each unit's own probe."""
 
@@ -4529,17 +4535,23 @@ class _HeldRead:
     def reusable(self) -> set[int]:
         """The units whose held verdict is current. Each unit's probe is taken here, before its decision, so a page
         that changes meanwhile is held under the older stat and found changed by the next request."""
+        from ..vault_store import read
+
+        named = [(index, _unit_page_path(unit)) for index, unit in enumerate(self.units) if self.held.versions[index]]
+        named = [(index, path) for index, path in named if path]
+        # One batched read of the store's page metadata, so no unit's stat below asks the store a query of its own.
+        read.prime_page_metadata(self.root, [path for _, path in named])
         reused = set()
-        for index, unit in enumerate(self.units):
-            provenance = unit.get("provenance")
-            path = str(provenance.get("path") or "") if isinstance(provenance, Mapping) else ""
-            if not path or not self.held.versions[index] or not _page_local_path(self.root, path, withheld=False):
+        for index, path in named:
+            # `withheld=True` is the readable-page proof a refusal uses: an unreadable page moves neither its stat nor
+            # its signature, and a held kept verdict would outlive the live refusal that `guard_block` then reaches.
+            if not _page_local_path(self.root, path, withheld=True):
                 continue
             try:
                 stat = find_corpus.page_stat(self.root / path, self.root)
             except OSError:
                 continue
-            unit_key = hashlib.sha256(json.dumps(unit, sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+            unit_key = hashlib.sha256(json.dumps(self.units[index], sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
             inputs = (self.subject, unit_key, stat.st_mtime_ns, stat.st_size, self.held.versions[index])
             self.probes[index] = (path, (self.identity, path), inputs)
             if self.held.verdicts.reuses(self.probes[index][1], inputs):

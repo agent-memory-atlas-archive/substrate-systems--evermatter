@@ -12,13 +12,15 @@ One worker process serves MCP requests for a vault and runs its background work.
 
 The store keeps one writer. The writer lease and the vault boundary enforce it, and `docs/agent-guidance/live-cell.md` treats an out-of-process writer as a hazard.
 
-Background threads already give way between units while a request runs. These hooks are `foreground_priority.yielding_in_bulk`, the store thread's `yield_to_foreground`, and its `_tick_may_start` gate. Three costs remain that the hooks cannot reach.
+Some background threads give way between units while a request runs. These hooks are `foreground_priority.yielding_in_bulk`, the store thread's `yield_to_foreground`, and its `_tick_may_start` gate. Other background work does not give way: the matrix load, the working-set and query-resolver warm-ups, and media eviction keep running while a request runs. Four costs remain.
 
 1. **A read's own work.** The call ledger records each span's CPU on its own thread. Lexical scoring, the semantic masks and session-start context each spend more than a sub-second answer allows.
 2. **Lock waits inside store-thread units.** Derivation already slices each turn by time and sizes its batches from the measured cost per page. But a commit hook, `find.on_store_commit`, takes `_RESOLVER_LOCK` on the store thread. While another thread holds that lock, a one-page unit waits. Every save queued behind it waits too, and the wait is counted into the cost per page, which shrinks later batches.
 3. **Whole-vault work.**
    - The query resolver's warm-up rebuilds the whole `WikilinkResolver` while it holds `_RESOLVER_LOCK`. The store thread's commit hook, the derived drain and `read_beside` all wait on that lock.
    - In store mode, `_kb_delta_bridges` returns False, so every catalogue advance becomes `_fold_all`, which diffs the whole vault against the stored rows.
+
+4. **Background CPU beside a request.** The background work that does not give way competes with a request for the interpreter lock and the cores. A read then spends most of its wall time off its own CPU.
 
 The ledger's `thread_waits` field separates the two kinds of blocking. Reads show waits typical of the interpreter lock: many short waits. Saves show a few long waits, typical of a queue or a lock.
 
@@ -29,6 +31,8 @@ The ledger's `thread_waits` field separates the two kinds of blocking. Reads sho
 - A save waits at most one bounded store-thread unit.
 - Background passes stop redoing work that nothing changed.
 
+This change reaches these goals in slices. The first slice ships the sweep (D4, D5), the contract data (D1's budgets), the store thread off the resolver lock (D2) and the catalogue fold (D3). It does not by itself reach the read bar or the save bound. The read spans (tasks 2.2 to 2.6), the corpus lock on the store thread (task 3.3), background work that does not give way (task 3.4), the other hot activation spans (task 2.7) and the process split (D6) remain open in this change.
+
 **Non-Goals:**
 - A second writer, or serving requests from a second process.
 - Changing what a derivation, sweep or fold decides. This change only alters how much it does at once and how it gets there.
@@ -37,7 +41,7 @@ The ledger's `thread_waits` field separates the two kinds of blocking. Reads sho
 
 ### D1. The read tools' hot spans come within a per-span CPU budget
 
-The read bar already exists. `watch-ordinary` in `request_latency_contract.json` holds the ordinary read tools to their p90 on the `observed-service` reference, and `watch-deep` holds the deep reads. This change sets the threshold of `activation-observed`, which is still pending. It also adds per-span CPU budgets as contract data beside the bars, one for each hot span below.
+The read bar already exists. `watch-ordinary` in `request_latency_contract.json` holds the ordinary read tools to their p90 on the `observed-service` reference, and `watch-deep` holds the deep reads. This change sets the threshold of `activation-observed`, which is still pending. It also adds per-span CPU budgets as contract data beside the bars, one for each hot span below. A budget holds the total CPU of all spans of that name within one call, because the ledger sums same-named spans per call.
 
 The spans come within budget in this order. A profile of the released build sets the order, and each fix is measured against its own span in the ledger.
 1. **Lexical scoring.** Score candidates with array operations over integer ids, not per-candidate `split()` and Python BM25. Keep the admitted statistics across writes that do not touch them.
@@ -52,9 +56,9 @@ Rust is not the first lever. Native code can release the interpreter lock. But t
 
 The store thread's commit hooks try `_RESOLVER_LOCK` without blocking. These are `find.on_store_commit`, which is called from `_advance` and from `_derive` after their transactions. When another thread holds the lock, the hook leaves the recall resolver to its next reader, as the docstring of `on_store_commit` already allows. That reader rebuilds or patches it.
 
-The derivation's cost-per-page estimate leaves out time spent waiting on a lock, so a wait no longer shrinks later batches.
+The derivation's cost-per-page estimate leaves out the time that the hook spends acquiring a lock, so a wait no longer shrinks later batches. Other time off the thread's CPU, such as a wait for the interpreter lock or a busy core, stays in the cost: it is real cost of the store thread's work.
 
-The corpus-advance half of the cache advance gets its own span. Whether it needs a bound is decided from that span.
+The corpus-advance half of the cache advance gets its own span. It still waits on the corpus lock while a reader builds the corpus. Task 3.3 makes it try that lock without blocking and leave the corpus to its next reader, as the resolver hook does.
 
 ### D3. The catalogue folds only what changed
 
@@ -96,7 +100,7 @@ The ledger and repeated thread dumps attribute interpreter-lock time per thread.
 
 Such a process starts as the media child starts. It takes `--parent-pid` and lowers its own priority with `os.nice`. A unit's CPU weight would not separate it, because a child shares its parent's cgroup. It returns results that carry their input version and producer, and it never opens the store. The serving process commits a result only while its input version still matches. When the child is unavailable, the parent queues the job and does not run it in the serving process.
 
-This change builds no such process. The gate is in tasks 4.1 and 4.2.
+The first slice builds no such process, because the attribution that names the job does not exist yet. Tasks 4.1 and 4.2 measure and then build the split for each job that the measurement names. This is a deferral, not a rejection of the split.
 
 ## Risks / Trade-offs
 

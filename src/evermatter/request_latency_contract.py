@@ -58,7 +58,7 @@ class LatencyBar(BaseModel):
 
 
 class SpanCpuBudget(BaseModel):
-    """The most CPU that one ledger span may spend on its own thread, judged at its bar's percentile."""
+    """The most CPU that all ledger spans of this name may spend on their own thread within one call, judged at its bar's percentile."""
 
     model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
     span: str

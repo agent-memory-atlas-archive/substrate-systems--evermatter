@@ -2,23 +2,23 @@
 
 ### Requirement: Read tools report against their observed bars
 
-The request latency contract SHALL hold per-span CPU budgets for the hot read spans and a threshold for `activation-observed`. A release that changes a read path SHALL report each read tool's observed percentiles against `watch-ordinary`, `watch-deep` or `activation-observed`, and each hot span's own CPU against its budget.
+The request latency contract SHALL hold per-span CPU budgets for the hot read spans and a threshold for `activation-observed`. A span's budget SHALL hold the total CPU of all spans of that name within one call. The latency watch SHALL report each read tool's observed percentiles against `watch-ordinary`, `watch-deep` or `activation-observed`, and each hot span's per-call CPU against its budget, for every door that serves the read tools.
 
 #### Scenario: A read runs while background work runs
 
 - **WHEN** a read tool answers on a service whose background work is running
 - **THEN** the call ledger records the call's wall time, its own CPU and its waits
-- **AND** the release report compares the tool's percentiles with its bar and each hot span's CPU with its budget, and names a miss
+- **AND** the latency watch compares the tool's percentiles with its bar and each hot span's per-call CPU with its budget, and names a miss
 
 ### Requirement: The store thread never waits on the resolver lock
 
-The store thread's commit hooks SHALL NOT block on the resolver lock. When another thread holds it, a hook SHALL leave the recall resolver for its next reader. Time spent waiting on a lock SHALL NOT count toward the derivation's cost per page.
+The store thread's commit hooks SHALL NOT block on the resolver lock. When another thread holds it, a hook SHALL leave the recall resolver for its next reader. Time spent acquiring a lock SHALL NOT count toward the derivation's cost per page. Other time off the store thread's CPU SHALL count.
 
 #### Scenario: A resolver rebuild holds the lock when a save commits
 
 - **WHEN** a save commits while another thread holds the resolver lock
 - **THEN** the store thread's commit hook returns without waiting
-- **AND** the next save on the store thread does not wait for the rebuild
+- **AND** the next save on the store thread does not wait for the resolver rebuild
 
 ### Requirement: The sweep re-reads only what moved
 
@@ -53,7 +53,7 @@ A busy vault boundary in the sweep's media recovery SHALL leave that step's work
 
 ### Requirement: The catalogue advance folds only the changed pages
 
-In store mode, the context catalogue's advance SHALL fold the pages that the store's change log names since its last fold, including deleted and moved pages. It SHALL fall back to a whole-vault fold, and log the trigger, when the log cannot name the changed pages, when more pages changed than its limit, or when the registry, the overlay, the policy or the store lineage changed.
+In store mode, the context catalogue's advance SHALL fold the pages that the store's change log names since its last fold, including deleted and moved pages. It SHALL fall back to a whole-vault fold, and log the trigger, when the log cannot name the changed pages, when more pages changed than its limit, when the registry, the overlay, the policy or the store lineage changed, or when the catalogue's tags are not yet filled.
 
 #### Scenario: A page is deleted
 

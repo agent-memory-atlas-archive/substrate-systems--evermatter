@@ -15,6 +15,9 @@ On a large vault, a read tool call can miss its latency bar, and a save can wait
 - Make a busy boundary in the sweep's final media step non-fatal, so the pass keeps its follow-up work.
 - Measure, per thread, how much time holds the interpreter lock. Move bulk computation to a separate process only for a Python-bound job that the measurement names. File hashing and embedding inference already release the lock, so moving them alone would not free it. The measurement names the holders, and any work that writes stays with the single writer.
 - Measure the read tools against the existing `watch-ordinary` and `watch-deep` bars, set the pending `activation-observed` threshold, and add per-span CPU budgets as contract data.
+- Make the background work that does not give way to a request (the matrix load, the working-set and query-resolver warm-ups, media eviction) give way between units.
+
+The change ships in slices. The first slice is the sweep, the contract data, the store thread off the resolver lock and the catalogue fold; it does not by itself reach the read bar. The other items stay open as tasks of this change.
 
 ## Capabilities
 

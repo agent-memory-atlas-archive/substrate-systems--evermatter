@@ -11,17 +11,22 @@
       Verify: `test_each_hot_read_span_has_a_cpu_budget_that_its_read_bar_can_judge` passes.
 - [ ] 2.2 Profile lexical scoring, the semantic masks and session-start context on the released build. Record each span's own CPU.
 - [ ] 2.3 Bring lexical scoring within budget with array scoring over integer ids and statistics that survive writes (D1).
-- [ ] 2.4 Build the semantic masks with array operations, and keep the memo across an append-only catch-up (D1).
+- [ ] 2.4 Bring the hybrid find (`recall.semantic.search`) within budget: build the semantic masks with array operations, keep the memo across an append-only catch-up, and move its keyword lanes onto the scoring of 2.3 (D1).
 - [ ] 2.5 Bring session-start context within budget (D1).
+- [ ] 2.6 The latency watch scores each hot span's per-call CPU against its budget, and the REST door records each call's CPU, so that every door is judged (D1).
+- [ ] 2.7 Profile and budget the other hot activation spans: skills, the vocabulary delta, carry, projection, resolve and dataset values. Make their caches survive writes that do not touch their inputs (D1).
 
 ## 3. Store thread and shared locks
 
 - [x] 3.1 The store thread's commit hooks try the resolver lock without blocking, lock waits leave the cost-per-page estimate, and the corpus advance gets its own span (D2).
-      Verify: `test_a_save_does_not_wait_for_a_reader_that_holds_the_resolver_lock` and `test_a_batch_that_waits_on_a_readers_corpus_build_keeps_its_cost_per_page` pass.
+      Verify: `test_a_save_does_not_wait_for_a_reader_that_holds_the_resolver_lock`, `test_a_batch_that_waits_on_a_readers_corpus_build_keeps_its_cost_per_page` and `test_a_hook_that_is_slow_without_a_lock_keeps_its_time_in_the_cost_per_page` pass.
 - [x] 3.2 In store mode, fold the catalogue from `pages_changed_since`. Fall back to the whole-vault fold, logging the trigger, on the named triggers (D3).
       Verify: `test_a_deleted_and_a_moved_page_leave_the_catalogue_without_a_whole_vault_fold` and `test_a_policy_change_folds_the_whole_vault_and_logs_that_the_policy_changed` pass.
+
+- [ ] 3.3 The store thread's corpus advance tries the corpus lock without blocking, and leaves the corpus to its next reader when another thread holds it (D2).
+- [ ] 3.4 The matrix load, the working-set and query-resolver warm-ups and media eviction give way between units while a request runs (Context, cost 4).
 
 ## 4. Measure and decide
 
 - [ ] 4.1 After each release, measure on the owner's service: each read tool's latency percentiles, the share of a read's wall time off its own CPU, each save's store-queue wait, each thread's CPU and lock-holding time, and readers' waits on the resolver warm-up. Keep the numbers in private evidence.
-- [ ] 4.2 Decide D6 from 4.1. If a read's own CPU stays under half its wall time after sections 1 to 3, attribute the lock time per thread. Move only a Python-bound job that can compute without the store to a separate process. Otherwise close D6 with the measurement.
+- [ ] 4.2 Build D6 from 4.1. If a read's own CPU stays under half its wall time after sections 1 to 3, attribute the lock time per thread, and move each Python-bound job that it names and that can compute without the store to a separate process. Otherwise close D6 with the measurement.

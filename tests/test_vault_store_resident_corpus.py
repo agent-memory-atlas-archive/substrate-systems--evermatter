@@ -1259,3 +1259,27 @@ def test_the_link_snapshot_follows_an_outside_change_to_a_file_the_store_does_no
     lent, declined = semantic_contract.borrow_link_snapshot(served)
     assert declined is None and lent is not None
     assert (stem in lent.resolver.full_paths) is (outside == "created")
+
+
+def test_a_hook_that_is_slow_without_a_lock_keeps_its_time_in_the_cost_per_page(
+    served, writer, corpus_cache_on, monkeypatch  # noqa: F811
+):
+    """Defect that this guards: the drain counted all of the hook's time off this thread's CPU as a lock wait,
+    so time spent waiting for the interpreter lock or a busy core left the cost per page. The batches then grew
+    and the store thread held each unit longer. Only a lock acquire counts as a wait."""
+    slow = 1.0
+    derivation.drain(served.resolve(), writer)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(derivation, "drain", lambda *_arguments, **_keywords: derivation.Drained())
+        write.commit(writer, read_write.put(f"{KB}/Notes/Derived beside a busy core.md", b"# Derived beside a busy core\n"))
+    on_store_commit = find.on_store_commit
+
+    def slow_off_cpu(*arguments, **keywords):  # stands in for a wait on a busy core: off CPU, no lock held
+        time.sleep(slow)
+        return on_store_commit(*arguments, **keywords)
+
+    monkeypatch.setattr(find, "on_store_commit", slow_off_cpu)
+    derivation.drain(served.resolve(), writer, deadline=time.monotonic() + 60)
+
+    assert writer.handle.derivation_page_seconds is not None
+    assert writer.handle.derivation_page_seconds >= slow / 2

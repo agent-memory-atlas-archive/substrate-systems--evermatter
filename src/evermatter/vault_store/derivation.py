@@ -35,7 +35,7 @@ from pathlib import Path
 from sqlite3 import Connection, OperationalError
 from typing import TYPE_CHECKING, TypeVar
 
-from .. import find, foreground_priority, media_capacity, writer_lease
+from .. import find, foreground_priority, media_capacity, request_budget, writer_lease
 from ..cli_ops import OpError
 from ..collection_store import connection
 from ..governance import trusted_views
@@ -417,16 +417,16 @@ def _advance_caches(
 ) -> None:
     """Move the resolver and corpus contexts across a commit (``find.on_store_commit``).
 
-    The hook's time off this thread's CPU stands for its wait on a lock that another thread holds,
-    such as the corpus lock during a reader's whole-vault build: the locks are taken deep in the hook's
-    callees. ``result.lock_waits`` keeps that wait out of the cost per page, so that one reader's build
-    does not shrink the batches after it.
+    The hook can wait on a lock that another thread holds, such as the corpus lock during a reader's
+    whole-vault build. ``result.lock_waits`` keeps only that acquire time out of the cost per page, so
+    that one reader's build does not shrink the batches after it. Other time off this thread's CPU (the
+    interpreter lock, a busy core) stays in the cost: it is real cost of this thread's work.
     """
-    began, cpu = time.monotonic(), time.thread_time()
+    began, waited = time.monotonic(), request_budget.lock_wait_seconds()
     find.on_store_commit(root, before, after, entries, deleted, paths)
     seconds = time.monotonic() - began
     if result is not None:
-        result.lock_waits += max(0.0, seconds - (time.thread_time() - cpu))
+        result.lock_waits += request_budget.lock_wait_seconds() - waited
     _note_long("cache advance", len(paths) + len(entries) + len(deleted), "pages", seconds)
 
 

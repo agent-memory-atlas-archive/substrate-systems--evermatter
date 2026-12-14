@@ -10,6 +10,7 @@ patched: `_page_local_path` also reads it, and patching it would change which ve
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import sys
 import warnings
@@ -316,8 +317,12 @@ def test_a_failed_restriction_check_keeps_every_row_and_is_asked_once(store_vaul
 
 
 def test_the_restriction_check_runs_once_per_principal(store_vault, recording, monkeypatch):
-    """A restriction check, with its session read, repeated for every candidate path."""
+    """A restriction check, with its session read, repeated for every candidate path; or a check or a memo keyed by
+    the audience, which would treat an owner-audience principal that holds a session as the plain owner."""
     owner = effective_principal()
+    # The same audience as the owner, restricted: a session id with no verified context holds no RAW authority.
+    session_owner = dataclasses.replace(owner, authorization_session_id="s")
+    assert session_owner.audience_id == owner.audience_id and session_owner != owner
     asked = []
     restricted = egress.caller_restricted
 
@@ -327,19 +332,20 @@ def test_the_restriction_check_runs_once_per_principal(store_vault, recording, m
         return restricted(vault_root, principal=principal, purpose=purpose)
 
     monkeypatch.setattr(egress, "caller_restricted", counted)
+    labels = {"owner": owner, "external": EXTERNAL, "session-owner": session_owner}
     with egress.disclosure_boundary(store_vault, "receipt_rule_probe") as collector:
-        for who in (owner, EXTERNAL):
+        for label, who in labels.items():
             for number in range(10):
                 # Distinct paths per principal: the dedup key holds no audience.
                 egress._outcome_for_decision(
-                    store_vault, f"Knowledge Base/Notes/{who.audience_id}-{number}.md",
+                    store_vault, f"Knowledge Base/Notes/{label}-{number}.md",
                     decision=Decision(DISCLOSURE_MAX), policy=policy_module.load(store_vault),
                     audience=who.audience_id, outcome="released", principal=who, content_hash="0" * 64, size=0,
                 )
-    assert sorted(asked, key=lambda who: who.audience_id) == sorted([owner, EXTERNAL], key=lambda who: who.audience_id)
-    assert collector.restricted_by_principal == {owner: False, EXTERNAL: True}
-    recorded = {call.audience for call in recording.run.calls if call.recorded}
-    assert recorded == {EXTERNAL.audience_id}
+    assert len(asked) == len(labels) and all(who in asked for who in labels.values())
+    assert collector.restricted_by_principal == {owner: False, EXTERNAL: True, session_owner: True}
+    recorded = {call.path.rsplit("/", 1)[1].rsplit("-", 1)[0] for call in recording.run.calls if call.recorded}
+    assert recorded == {"external", "session-owner"}
 
 
 def test_a_request_that_only_skipped_rows_appends_no_receipt_and_survives_a_receipt_store_failure(
@@ -437,6 +443,10 @@ def test_an_api_placement_keeps_a_row_for_every_page_sent_to_the_provider(store_
     rule_answer, rule, pages = activation()
 
     assert pages and pages == baseline_pages
+    # An ordinary page reached the model, and the baseline recorded its owner full release: the skip has a row to lose.
+    sent_ordinary = set(pages) & set(ORDINARY)
+    assert sent_ordinary, pages
+    assert {call.path for call in baseline.calls if call.owner_full_release and call.recorded} & sent_ordinary
     assert rule_answer == baseline_answer
     recorded = {call.path for call in rule.calls if call.recorded}
     assert [page for page in pages if page not in recorded] == []

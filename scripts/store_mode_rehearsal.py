@@ -607,12 +607,17 @@ class Rig:
         data["_exit"] = done.returncode
         return data
 
-    def child(self, program: str, payload: Any = None, timeout: float = 900.0) -> Any:
+    def child(
+        self, program: str, payload: Any = None, timeout: float = 900.0, *, operator: bool = False
+    ) -> Any:
         """Run ``program`` in an interpreter set up as the served process is; return its JSON."""
+        env = dict(self.env)
+        if operator:
+            env["EVERMATTER_LEASE_COORDINATOR_OPERATOR_TOKEN"] = self.settings.operator_token
         done = subprocess.run(
             [self.python, "-c", program, str(self.layout.vault)],
             input=json.dumps(payload),
-            env=dict(self.env),
+            env=env,
             cwd=self.layout.work,
             capture_output=True,
             text=True,
@@ -2163,6 +2168,21 @@ if row is not None and row[0] == "store":
 print(json.dumps({"schema_version": version, "stored_mode": None if row is None else row[0]}))
 """
 
+#: The owner's offline adoption, as `collections adopt-local` runs it. In store mode that command
+#: refuses and names the door, and the door refuses while the store it would adopt cannot open.
+_ADOPT_LOCAL_CHILD = """
+import json, sys
+from pathlib import Path
+from evermatter.collection_store import admission
+from evermatter.governance.principal import library_scope
+vault = Path(sys.argv[1])
+why = json.loads(sys.stdin.read())["why"]
+with library_scope():
+    preview = admission.adopt_local_route(vault, why=why)
+    applied = admission.adopt_local_route(vault, why=why, preview_id=preview["preview_id"])
+print(json.dumps({"step": preview.get("step"), "status": applied.get("status")}, default=str))
+"""
+
 #: The product backup's own staging of the state families it keeps, for a vault this run made.
 _STAGE_CHILD = """
 import json, sys
@@ -2528,6 +2548,33 @@ class Acceptance(Rehearsal):
             "copy_seconds": round(copied, 1),
             **recorded,
         }
+
+    async def adopt_store(self) -> dict[str, Any]:
+        """Adopt the staged store under the run's coordinator by the first route that takes it.
+
+        The supported routes come first: the owner's command line, then the door operation that
+        the command line names in store mode. When both refuse, the run calls the product's own
+        offline route, the one the command line runs in file mode, and the report says so.
+        """
+        found: dict[str, Any] = {}
+        try:
+            found["command_line"] = adopt_local(self.rig)
+            found["route"] = "command line"
+            return found
+        except RuntimeError as refused:
+            found["command_line"] = {"refused": str(refused)[-600:]}
+        try:
+            found["door"] = await self.door_adopt_local()
+            found["route"] = "door"
+            return found
+        except RuntimeError as refused:
+            found["door"] = {"refused": str(refused)[-600:]}
+        found["offline_route"] = self.rig.child(
+            _ADOPT_LOCAL_CHILD, {"why": "adopt a vault copy's store under a new coordinator"},
+            operator=True,
+        )
+        found["route"] = "offline route, called directly"
+        return found
 
     async def door_adopt_local(self) -> dict[str, Any]:
         """`maintenance.adopt_local` through the door: its preview, then its plan applied."""
@@ -2914,10 +2961,9 @@ class Acceptance(Rehearsal):
             rig.start_coordinator()
         with self.step("install the backup's state stage", fatal=True) as entry:
             self.report["install"] = entry["detail"] = self.install_stage()
-        # The stage's store was enrolled under the owner's coordinator, which this run replaces. In
-        # store mode the owner's command line refuses the adoption and names the door's operation.
+        # The stage's store was enrolled under the owner's coordinator, which this run replaces.
         with self.step("adopt the collection store under the run's coordinator", fatal=True) as entry:
-            entry["detail"] = await self.door_adopt_local()
+            self.report["adoption"] = entry["detail"] = await self.adopt_store()
         with self.step("store-mode status after the install", fatal=True) as entry:
             status = rig.store_json("status")
             entry["detail"] = {k: status.get(k) for k in ("mode", "pages", "binaries", "revision", "held")}

@@ -448,3 +448,28 @@ def test_patch_keeps_the_index_published_when_the_vault_is_reached_through_a_sym
 
     borrowed = vault_module.cached_inbound_wikilinks(root, target_rel)
     assert borrowed is not None and [link.path for link in borrowed] == [source_rel]
+
+
+def test_a_log_rotation_leaves_the_inbound_index_resident(vault: Path, monkeypatch) -> None:
+    """Catches a patch that counts a page the registry does not: the write that rotated the log left
+    the index unproven, and the next delete read every page of the vault inside its boundary hold."""
+    monkeypatch.setenv("EVERMATTER_LOG_ROTATE_BYTES", "4096")
+    page = vault / "Knowledge Base" / "Notes" / "bystander.md"
+    page.parent.mkdir(parents=True, exist_ok=True)
+    page.write_text("# Bystander\n\n[[Notes/target]]\n", encoding="utf-8")
+    freshness.seed(vault, "vault", [(str(p), freshness.stat_signature(p)) for p in vault_module.walk_vault_md(vault)])
+    vault_module.find_inbound_wikilinks(vault, "Knowledge Base/Notes/target.md")
+    archive = vault / "Knowledge Base" / "_archive" / "logs"
+    for n in range(80):
+        vault_module.write_log_entry(vault, date_iso="2026-12-14", op="edit", rel_path_no_ext="Notes/bystander", body=f"entry {n} " + "x" * 120)
+        if archive.is_dir():
+            break
+    assert archive.is_dir()
+    reads: list[Path] = []
+    real = vault_module.read_guarded_text
+    monkeypatch.setattr(vault_module, "read_guarded_text", lambda root, path: (reads.append(Path(path)), real(root, path))[1])
+
+    links = vault_module.find_inbound_wikilinks(vault, "Knowledge Base/Notes/target.md")
+
+    assert [link.path for link in links] == ["Knowledge Base/Notes/bystander.md"]
+    assert page not in reads

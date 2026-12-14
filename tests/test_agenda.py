@@ -76,6 +76,50 @@ def titles(block, part):
     return [row["title"] for row in block.get(part, [])]
 
 
+#: A plan item agreed and under way. Planning requires an active item to be committed and out of the inbox, and an
+#: outcome needs no parent item.
+AGREED = {"kind": "outcome", "status": "active", "commitment": "committed", "horizon": "week"}
+WHO = "    who: {type: enum, enum: [me, programme]}\n"
+SNOOZE = "    snooze_until: {type: date}\n    snooze_note: {type: string}\n"
+GARAGE = key(90)
+HOUSEHOLD = key(91)
+
+
+def followed(text: str, follow_up: str, fields: str = WHO) -> str:
+    """A plan manifest with more fields and the `follow_up` that names them."""
+    return text.replace("    area: {type: string}\n", "    area: {type: string}\n" + fields).replace(
+        "lifecycle: active\n", f"lifecycle: active\nfollow_up: {follow_up}\n", 1)
+
+
+def other_plan(writer, collection_id: str, title: str, follow_up: str, fields: str = WHO) -> None:
+    text = plan_text("planning").replace(CID, collection_id).replace("title: Work\n", f"title: {title}\n")
+    writer.create_collection(plan_path("planning").replace("/Work/", f"/{title}/"),
+                             followed(text, follow_up, fields), why="plan", scaffold=False)
+
+
+def item(writer, collection_id: str, number: int, title: str, **values) -> int:
+    """Add a plan item and return its row id, which the day's draw hashes."""
+    writer.append_record(collection_id, item={"title": title, **values}, item_key=key(number), why="plan")
+    (row_id,) = writer.handle.connection.execute(
+        "SELECT row_id FROM items WHERE collection_id=? AND item_key=?", (collection_id, key(number))).fetchone()
+    return row_id
+
+
+def follow_work(writer, follow_up: str = "{owner: who, deferred_until: snooze_until, deferral_note: snooze_note, "
+                                         "vault_owner: [me]}") -> None:
+    """Declare who follows up the fixture's plan, with its owner choice, deferral day and words."""
+    writer.revise_collection(CID, manifest_text=followed(dated_plan(), follow_up, WHO + SNOOZE), why="declare",
+                             **writer.inspect_collection(CID)["lifecycle_guards"])
+
+
+def drawn(day: str, row_ids: dict[str, int]) -> list[str]:
+    """The titles in the day's draw: the hash of the owner-local day and the row id."""
+    import hashlib
+
+    return sorted(row_ids, key=lambda title: (
+        hashlib.blake2b(f"{day}:{row_ids[title]}".encode(), digest_size=8).digest(), row_ids[title]))
+
+
 def test_each_row_lands_in_the_first_part_whose_rule_it_meets(vault):
     """A row listed twice, or a window that ended counted as overdue, would make the day's counts add up wrong."""
     root, writer = vault
@@ -96,7 +140,8 @@ def test_each_row_lands_in_the_first_part_whose_rule_it_meets(vault):
 
     assert block["available"] is True, block
     assert block["day"] == "2026-12-11 in Europe/Athens"
-    assert block["counts"] == {"today": 2, "waiting": 1, "overdue": 1, "next_days": 3, "ended_open": 1}
+    assert block["counts"] == {"today": 2, "waiting": 1, "overdue": 1, "next_days": 3, "ended_open": 1,
+                               "agreed_undated": 0}
     assert titles(block, "today") == ["Paint the fence", "Dentist"]
     assert titles(block, "waiting") == ["Await the quote"]
     assert titles(block, "overdue") == ["Renew the permit"]
@@ -294,7 +339,7 @@ def test_a_tiny_budget_keeps_all_counts_and_coverage_before_plan_names():
     block = agenda.block_for(reading, 125)
 
     assert agenda.size(block) <= 125
-    assert block["counts"] == reading.counts
+    assert block["counts"] == {part: count for part, count in reading.counts.items() if count}
     assert block["cut"]["rows"] == 400
     assert "File collections, if present, were unchecked" in agenda.counts_line(block)
 
@@ -399,6 +444,52 @@ def test_an_owner_whose_connector_has_a_ceiling_is_told_the_agenda_is_unavailabl
     packet = recall(root, turn="What do I have on today?", max_chars=6000)
     assert packet["agenda"]["available"] is False and "ceiling" in packet["agenda"]["reason"]
     assert "today" not in packet["agenda"] and "Paint the fence" not in str(packet)
+
+
+def test_recall_brings_up_the_owners_agreed_follow_ups_that_hold_no_date(vault, monkeypatch):
+    """An agreed item with no date reached only a census script: recall never raised it, so it was forgotten."""
+    from test_agenda_census import census
+
+    from evermatter import agenda_census
+
+    monkeypatch.setattr(agenda_census, "_now", lambda: NOW)
+    root, writer = vault
+    follow_work(writer)
+    other_plan(writer, GARAGE, "Garage", "{owner: who}")
+    other_plan(writer, HOUSEHOLD, "Household", "{vault_owner_default: true}", fields="")
+    mine = {title: item(writer, CID, number, title, who="me", **AGREED, **values) for number, title, values in (
+        (1, "Send the signed lease", {}), (2, "Return the drill", {}), (3, "Fix the gate", {}),
+        (4, "Renew the passport", {"snooze_until": "2026-12-04", "snooze_note": "after the school run ends"}))}
+    item(writer, CID, 5, "Book the venue", who="programme", **AGREED)
+    item(writer, CID, 6, "Weigh the offer", who="me", kind="outcome", status="planned", commitment="considering",
+         horizon="week")
+    item(writer, CID, 7, "Await the quote", who="me", **{**AGREED, "status": "waiting"})
+    item(writer, CID, 8, "Pay the deposit", who="me", window_start="2026-12-11", **AGREED)
+    item(writer, CID, 9, "Call the bank", who="me", snooze_until="2026-12-12", **AGREED)
+    for number, title in enumerate(("Sort the tools", "Oil the hinges", "Sweep the floor"), start=10):
+        item(writer, GARAGE, number, title, who="me", **AGREED)
+    mine["Clear the gutters"] = item(writer, HOUSEHOLD, 13, "Clear the gutters", **AGREED)
+
+    packet = recall(root, turn="What do I have on today?", max_chars=6000)
+
+    block = packet["agenda"]
+    part = block["agreed_undated"]
+    served = [row["title"] for row in part["rows"]]
+    assert block["counts"]["agreed_undated"] == 5 and part["more"] == 2, part
+    assert served == drawn("2026-12-11", mine)[:3]
+    assert titles(block, "today") == ["Pay the deposit"] and titles(block, "waiting") == ["Await the quote"]
+    assert part["put_off"] == 1
+    assert part["gaps"] == {"owner_not_declared": {"Garage": 3}}
+    assert part["move"] == agenda.MOVE
+    passport = next(row for row in part["rows"] if row["title"] == "Renew the passport")
+    assert (passport["deferred_until"], passport["deferral_note"]) == ("2026-12-04", "after the school run ends")
+    assert all("deferred_until" not in row for row in part["rows"] if row is not passport)
+    assert "5 agreed follow-ups for you with no date" in packet["user_summary"]
+    # The gaps ride in the part: the person's sentence stays a plain count.
+    assert "owner not declared" not in packet["user_summary"] and "owner_not_declared" not in block.get("unchecked", {})
+    reply = census(root)
+    assert reply["counts"]["agreed_undated"] == block["counts"]["agreed_undated"]
+    assert {name: reply["counts"][name] for name in block["counts"]} == block["counts"]
 
 
 def test_the_hook_renders_the_served_agenda_inside_its_own_ceiling(vault):

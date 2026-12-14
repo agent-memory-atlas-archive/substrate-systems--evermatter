@@ -18,7 +18,7 @@ what it exercises.
 
 ## 1. Acceptance
 
-- [ ] 1.1 Add one scenario to `tests/test_agenda.py` through the existing `recall()` helper, against the real
+- [x] 1.1 Add one scenario to `tests/test_agenda.py` through the existing `recall()` helper, against the real
   index. Seed these rows:
   1. A plan that declares `follow_up` with `owner`, `deferred_until`, `deferral_note` and `vault_owner: [me]`.
   2. An agreed item owned by `me`, an item owned by the programme, an item that is only considered, and a waiting item.
@@ -68,7 +68,7 @@ what it exercises.
   make `FollowUpDeclaration.owner` `str | None`. Refuse it together with `vault_owner: []`. Update the `owner is
   required` message to name the default. Proof: unit cases accept a plan with no owner field and the default, accept
   `follow_up: {vault_owner: []}`, refuse a `follow_up` with none of these, and refuse the contradiction.
-- [ ] 4.3 Audit each reader of `FollowUpDeclaration.owner` for `None`, including the two in `agenda_census.py`.
+- [x] 4.3 Audit each reader of `FollowUpDeclaration.owner` for `None`, including the two in `agenda_census.py`.
   Proof: a census test on a plan with the default and no owner field serves rows with null owner values.
 - [x] 4.4 Refuse both keys on a Records manifest at create and at revise, and say to keep the follow-up in a plan
   item. Proof: the refusal test leaves the stored manifest unchanged.
@@ -84,21 +84,21 @@ what it exercises.
 
 ## 6. The agenda part
 
-- [ ] 6.1 Add `agreed_undated` as part 6 and move `open` to part 7. Update every literal part number in
+- [x] 6.1 Add `agreed_undated` as part 6 and move `open` to part 7. Update every literal part number in
   `agenda.py`, `Reading.counts` and `agenda_census.py`. Proof: the existing agenda and census tests pass with the
   new numbers.
-- [ ] 6.2 Add the `follow` classification and the new branch of `_PLAN_PART`. Write "no date from today on" as
+- [x] 6.2 Add the `follow` classification and the new branch of `_PLAN_PART`. Write "no date from today on" as
   `NOT COALESCE(...)` and "deferral in force" as `COALESCE(...)`. Bind the agreed list, the known list and the
   four owner lists. Proof: the 1.1 scenario passes, a unit case gives the yields that the design's two tables
   state (undated, past start, future due, no deferral, deferral tomorrow and today), and a probe finds the query
   plan `SEARCH item_dates USING INDEX item_dates_by_status`.
-- [ ] 6.3 Add the recall rows statement on the same status index. Order its rows in Python by the hash of the
+- [x] 6.3 Add the recall rows statement on the same status index. Order its rows in Python by the hash of the
   owner-local ISO day and the row id, and keep three. Proof: a test reads the same rows twice on one day, other
   rows on the next day, and finds no write.
-- [ ] 6.4 Add `put_off`, `owner_not_declared`, `unknown_commitment` and `follow_ups_in_records`, and read the
+- [x] 6.4 Add `put_off`, `owner_not_declared`, `unknown_commitment` and `follow_ups_in_records`, and read the
   commitment values inside the existing `Unavailable` handler. Proof: one test per gap, and an unreadable registry
   names the plans as unchecked and counts nothing.
-- [ ] 6.5 Extend the cached manifest check behind `date_index.unseeded` (`_NEEDS_INDEX`, `_needs_index`) so that
+- [x] 6.5 Extend the cached manifest check behind `date_index.unseeded` (`_NEEDS_INDEX`, `_needs_index`) so that
   it also answers "declares `follow_up` and no `dated`, is not derived and has no `semantic_profile: planning`".
   Add the sibling function that returns those collections, and name each in the agenda read through the same
   admission lookup. Proof: a Records
@@ -107,15 +107,15 @@ what it exercises.
 
 ## 7. The block
 
-- [ ] 7.1 Build the block: rows with no `last_changed`, `more`, `put_off`, `gaps`, `read` and `move`, and the passed
+- [x] 7.1 Build the block: rows with no `last_changed`, `more`, `put_off`, `gaps`, `read` and `move`, and the passed
   deferral's fields. Keep the gaps out of `unchecked`, `counts_line` and `user_summary`. Proof: tests read a
   one-plan block and a two-plan block, and the counts line holds no gap.
-- [ ] 7.2 Add the part to the counts line, the budget reserve and its cut order, and the `limits` text. Proof:
+- [x] 7.2 Add the part to the counts line, the budget reserve and its cut order, and the `limits` text. Proof:
   a test with twelve dated rows and three follow-ups finds the cut order of the spec and an exact `more`.
 
 ## 8. The census
 
-- [ ] 8.1 Add the part meaning to `_PART_MEANINGS` and `ROW_SCHEMA`. Proof: a census test serves an agreed item in
+- [x] 8.1 Add the part meaning to `_PART_MEANINGS` and `ROW_SCHEMA`. Proof: a census test serves an agreed item in
   `agreed_undated`, a deferred one in `open` with its `deferral`, and equal counts to recall.
 
 ## 9. The hook and the packaged copies

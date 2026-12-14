@@ -1,7 +1,7 @@
 """The agenda census: every open item on the owner's agenda, in one reply, for a script.
 
 `read_agenda` serves it on REST only, and `evermatter agenda` (`agenda_client`) prints it. It reads the parts
-that recall's agenda block reads (`agenda.read`), with part `open` for the open plan items that no dated part
+that recall's agenda block reads (`agenda.read`), with part `open` for the open plan items that no other part
 holds. It counts every part of every collection before it titles any row, then titles slices up to `CAP` rows,
 so a cut or a stopped read keeps exact counts.
 
@@ -53,8 +53,10 @@ _PART_MEANINGS = {
     3: "A plan item whose due date or deadline has passed.",
     4: f"Dated in the next {agenda.HORIZON_DAYS} days.",
     5: "A plan item whose window ended while it is still open.",
-    6: f"Every other open plan item: undated, dated later than the next {agenda.HORIZON_DAYS} days, "
-       "or started with no end.",
+    6: "A plan item agreed for the owner that holds no date from today on and is not put off: its commitment is "
+       "agreed in the registry and its plan's follow_up counts its owner as the vault owner.",
+    7: f"Every other open plan item: undated, dated later than the next {agenda.HORIZON_DAYS} days, "
+       "or started with no end. A put-off follow-up is here, with its deferral.",
 }
 
 ROW_SCHEMA = {

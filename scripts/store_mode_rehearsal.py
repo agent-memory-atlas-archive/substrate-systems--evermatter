@@ -2783,16 +2783,24 @@ class Acceptance(Rehearsal):
             time.sleep(30.0)
 
     async def catch_up_vectors(self, label: str) -> dict[str, Any]:
-        """Serve store mode until its vector drain has embedded every page; measure what it cost."""
+        """Serve store mode until its vector drain has embedded every page; measure what it cost.
+
+        The cost runs from the served start: the drain embeds while the warm-up waits on its
+        vector lane, so the poll after the warm-up sees only the last stamps land.
+        """
+        before = await asyncio.to_thread(self.vectors_now)
         async with Served(self.rig, label) as served:
+            started = time.monotonic()
             warm = await self.warm(served.client)
             caught = await asyncio.to_thread(self.wait_vectors, self.args.embed_bound)
+            caught["served_seconds"] = round(time.monotonic() - started, 1)
             caught["peak_rss_mb"] = served.peak_rss_mb()
             caught["warm_seconds"] = warm
             caught["stop"] = await served.stop()
-        embedded = caught["stamps"] - caught["stamps_at_start"]
+        caught["stamps_before_serving"] = before["stamps"]
+        embedded = caught["stamps"] - (before["stamps"] or 0)
         caught["pages_per_second"] = (
-            round(embedded / caught["seconds"], 2) if caught["seconds"] else None
+            round(embedded / caught["served_seconds"], 2) if caught["served_seconds"] else None
         )
         return caught
 
@@ -3291,7 +3299,7 @@ def accept_summary_markdown(report: dict[str, Any], totals: dict[str, Any]) -> s
         caught = report.get(name)
         if caught:
             lines.append(
-                f"- {name}: caught up {caught['caught_up']} in {caught['seconds']} s over "
+                f"- {name}: caught up {caught['caught_up']} in {caught['served_seconds']} s served over "
                 f"{caught['embeddable_pages']} pages ({caught['pages_per_second']} pages/s, peak "
                 f"{caught['peak_rss_mb']} MB)"
             )

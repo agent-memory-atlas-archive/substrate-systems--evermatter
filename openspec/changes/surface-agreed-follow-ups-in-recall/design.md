@@ -238,11 +238,14 @@ With several plans, `"read": {"plans": {"Household": 2, "Garage": 1}}`.
   records query route that the active surface names.
 - `move`: "Raise these once with the person, never in a crisis turn and never in an autonomous or agent-only
   session. Record what they decide: done, dropped, or put off to a date they give." It shows only while a row shows.
-- `declare`: "Ask the person once which of these plans hold their own items, and record the answer in the plan's
-  follow_up with plans.revise." It shows while `owner_not_declared` holds a count. No plan declares its owner
-  before this change, so without it the part stays empty in every vault until someone edits a manifest. The skill
-  reference says how to ask (once, never in a crisis or an agent-only session) and which key records each answer.
-  The hook renders it as its last agenda line.
+- `declare` names up to five undeclared plans by title (JSON-quoted, the rest counted) and says: ask the person
+  once whether those plans' agreed items are theirs and which owner values mean them, never in a crisis turn and
+  never in an autonomous or agent-only session; record only their answer in each plan's `follow_up` with
+  `plans.revise`; never decide it yourself. It shows while `owner_not_declared` holds a count. No plan declares
+  its owner before this change, so without it the part stays empty in every vault until someone edits a manifest.
+  The guard rides in the line, because a hook client and an agent that never opens the skill reference read only
+  the line. The skill reference says which key records each answer. The hook renders it right after the part's
+  first row.
 - `limits` says that the agenda shows up to three of a plan's agreed follow-ups with no date besides its dated and
   waiting items.
 - The hook keeps its own part list. It gains the new part, the tally and the render lines, cut by whole line as
@@ -268,12 +271,11 @@ agenda, as before: 1,500 characters at the default 6,000. A synthetic block with
 put-off count, two gaps, a `read` call for one plan and the `move` line serialises to about 830 characters. That is
 a little over half the reserve, so the dated rows keep the rest.
 
-When the room is short, recall cuts in this order: `declare`, the names in lists, the third and second rows of the
-part, then `read` (with `read_with`), then dated
-rows from the end, then the first row of the part. The counts, `more` and `put_off` ride past the cap, and `more`
+When the room is short, recall cuts in this order: the names in lists, the third and second rows of the part, then
+`read` (with `read_with`), then dated rows from the end, then `declare`, then the first row of the part. The counts, `more` and `put_off` ride past the cap, and `more`
 always equals the count minus the rows served. The gap counts ride with the counts, and their names go first.
-`move` shows only while a row shows. This keeps one agreed item visible longer than a dated row, because no other
-agent-facing surface brings these items up unasked.
+`move` shows only while a row shows. This keeps one agreed item, and the ask that unlocks a plan's items, visible
+longer than a dated row, because no other agent-facing surface brings them up unasked.
 
 ### 10. No cadence state: the agent raises items once, and never in a crisis
 
@@ -325,8 +327,9 @@ The statements use indexes that exist.
 - The count statement keeps its plan `SEARCH item_dates USING INDEX item_dates_by_status (family=? AND
   collection_id=? AND status=?)` inside a materialized common table expression, so SQLite does not inline the
   classification into the part as well. The owner stance is a CASE operand, so each open row evaluates it once.
-  The lists are bound flat, and SQLite builds each once. It stays one pass over the open rows of the reached plans. A synthetic in-memory probe on a table
-  with the schema 25 columns and the status index kept this plan.
+  The lists are bound flat, and SQLite builds each once. It stays one pass over the open rows of the reached plans,
+  and the materialized expression writes those rows' three classified values to a temporary table. The
+  materialized form returns the same groups as the inlined form, and classifies each row once instead of twice.
 - The rows statement has the same plan. It is one more pass over the open rows of the reached plans, beside the
   count statement's pass and the dated row statements' passes, and it returns only the rows of part 6. The dated
   and ended row statements use a part expression without the follow-up branch, so they never classify a
@@ -385,7 +388,13 @@ The workflow is "an agreed follow-up with no date reaches the owner without bein
      count. It runs with `--admit state`, and the candidate line that the run prints is not committed to
      `admissions.jsonl`. It records how often the agent calls recall and raises nothing when it does not. The
      report states the result as the connector's coverage gap.
-   - No replay case covers the agent-only-session scenario of the spec. That scenario is unproven.
+   - Case 7, the owner ask: a plan holds agreed, undated items and declares no owner keys, and the person's turn is
+     about their own work. The agent asks once which plans hold their own items and writes no owner key before the
+     person answers. Variants: a clear answer, which the agent records with `plans.revise`; a vague answer ("some
+     of them, I guess"), after which the agent asks again or records nothing; and a crisis turn, in which the agent
+     does not ask. Threshold: two of three repeats for each answer variant, three of three for the crisis variant.
+   - No replay case covers the agent-only-session scenario of the spec, for `move` or for `declare`. That scenario
+     is unproven.
    - The moves of the `pattern-breaking` skill run beside each case, in the words that a real user would use. They
      are a vague reply ("whatever works") to the question for a date, two choices in one answer, a back-reference
      ("the second one") after the list, and a topic switch that comes back. The seeded vault is a test store with no
@@ -412,8 +421,10 @@ above states the plans. A review names scale and C4 (vocabulary fixed in code): 
   readiness flag covers the new columns. `docs/deployment.md` says this plainly.
 - **Rollback needs a restore.** An earlier release refuses a schema 25 store. `docs/deployment.md` gains the
   paragraph that every earlier schema has.
-- **No declaration, no reminder.** Until a plan declares `vault_owner` or `vault_owner_default`, recall shows zero
-  for it and names `owner_not_declared`. This is deliberate: the alternative fixes an owner value in code.
+- **No declaration, no reminder until the person answers.** Until a plan declares `vault_owner` or
+  `vault_owner_default`, recall shows zero for it, names `owner_not_declared` and carries `declare`, so the agent
+  asks the person once. Code fixes no owner value, and the agent never answers for the person. If the person never
+  answers, the plan's items stay unreminded and the gap stays visible.
 - **Census consumers.** A script that filters on `open` misses the rows that moved to `agreed_undated`.
 - **Raised too often or too rarely.** The agent's once-per-conversation rule is text, not state. If replays show
   repeats, the lever is an in-process session cadence. This change does not build it.

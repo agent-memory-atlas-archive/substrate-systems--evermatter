@@ -3235,7 +3235,8 @@ def _agenda_lines(block: dict) -> tuple[list[str], list[str], int]:
     """The agenda's lines, what each line is, and the number of dated items the server did not include.
 
     The lines follow the block's cut order, so the hook's end-first cut drops what the server drops first: the
-    heading, the follow-ups' header and `move`, the first follow-up, the dated lines, then the other follow-ups.
+    heading, the follow-ups' header and `move`, the first follow-up, the owner ask, the dated lines, then the other
+    follow-ups.
     """
     lines, kinds = [_agenda_heading(block)], [_AGENDA_HEAD]
     if block.get("available") is False:
@@ -3252,6 +3253,10 @@ def _agenda_lines(block: dict) -> tuple[list[str], list[str], int]:
         kinds.append(_AGENDA_MOVE)
     lines += follow_ups[:1]
     kinds += [_AGENDA_FOLLOW] * len(follow_ups[:1])
+    # Beside the first follow-up, as the server cuts it: the end-first cut drops every dated line before the ask.
+    if part.get("declare"):
+        lines.append(_packet_line("agenda follow-up owners", str(part["declare"]), ""))
+        kinds.append(_AGENDA_HEAD)
     for name in _AGENDA_PARTS:
         for row in block.get(name) or ():
             if isinstance(row, dict):
@@ -3263,10 +3268,6 @@ def _agenda_lines(block: dict) -> tuple[list[str], list[str], int]:
         kinds.append(_AGENDA_DATED)
     lines += follow_ups[1:]
     kinds += [_AGENDA_FOLLOW] * len(follow_ups[1:])
-    # Last, so the cut drops it first: the header's gap count already says that something went unchecked.
-    if part.get("declare"):
-        lines.append(_packet_line("agenda follow-up owners", str(part["declare"]), ""))
-        kinds.append(_AGENDA_HEAD)
     cut = block["cut"] if isinstance(block.get("cut"), dict) else {}
     return lines, kinds, cut["rows"] if type(cut.get("rows")) is int else 0
 

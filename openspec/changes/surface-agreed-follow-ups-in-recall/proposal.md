@@ -67,8 +67,9 @@ So the owner must remember to ask for these items. A conversation that never ask
 - **Rollback needs a restore.** An earlier release refuses a schema 25 store. Back up the store with the release in
   use, as `docs/deployment.md` says for each schema step.
 - **Vault data.** Each vault adds `vault_owner` or `vault_owner_default` to the plans that hold the owner's
-  follow-ups with `plans.revise`. Until it does, recall shows zero and names `owner_not_declared`. That step is
-  vault data, not repository work.
+  follow-ups with `plans.revise`. Until it does, recall shows zero, names `owner_not_declared` and carries a
+  `declare` line that names the plans and tells the agent to ask the person once and record only their answer.
+  That step is vault data, not repository work.
 - **Files.** `src/evermatter/agenda.py`, `agenda_census.py`, `recall_summary.py`, `planning_values.py`,
   `structured_collections.py`, `collection_store/date_index.py`, `collection_store/schema.py`, a new migration
   revision, the hook copy of the part list, the scaffold planning guidance, `docs/deployment.md` and one user note.

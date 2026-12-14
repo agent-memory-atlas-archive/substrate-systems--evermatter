@@ -470,7 +470,12 @@ def test_recall_brings_up_the_owners_agreed_follow_ups_that_hold_no_date(vault, 
         item(writer, GARAGE, number, title, who="me", **AGREED)
     mine["Clear the gutters"] = item(writer, HOUSEHOLD, 13, "Clear the gutters", **AGREED)
 
-    packet = recall(root, turn="What do I have on today?", max_chars=6000)
+    # At the default budget the owner ask for the undeclared plan outranks the second and third rows.
+    tight = recall(root, turn="What do I have on today?", max_chars=6000)["agenda"]["agreed_undated"]
+    assert tight["declare"] == agenda.declare_line(["Garage"]) and tight["rows"], tight
+    assert tight["more"] == 5 - len(tight["rows"])
+
+    packet = recall(root, turn="What do I have on today?", max_chars=12000)
 
     block = packet["agenda"]
     part = block["agreed_undated"]
@@ -480,8 +485,8 @@ def test_recall_brings_up_the_owners_agreed_follow_ups_that_hold_no_date(vault, 
     assert titles(block, "today") == ["Pay the deposit"] and titles(block, "waiting") == ["Await the quote"]
     assert part["put_off"] == 1
     assert part["gaps"] == {"owner_not_declared": {"Garage": 3}}
-    # A full day has no room for the owner ask, which goes first; the gap's count above still rides.
-    assert part["move"] == agenda.MOVE and "declare" not in part
+    # The owner ask outlasts the dated rows, as the part's first row does.
+    assert part["move"] == agenda.MOVE and part["declare"] == agenda.declare_line(["Garage"])
     passport = next(row for row in part["rows"] if row["title"] == "Renew the passport")
     assert (passport["deferred_until"], passport["deferral_note"]) == ("2026-12-04", "after the school run ends")
     assert all("deferred_until" not in row for row in part["rows"] if row is not passport)
@@ -541,8 +546,9 @@ def test_the_hook_cuts_follow_ups_and_dated_lines_in_the_blocks_order_at_every_c
     # The gap rides in the header only: a separate gap line would be one more line for the cut to drop first.
     assert [line for line in lines if "whose items" in line] == header
     assert lines.index(header[0]) == 1 and lines[2].endswith(agenda.MOVE)
-    # The plan with no owner declaration gets the ask, last, so a short ceiling drops it before any row.
-    assert lines[-1].endswith(agenda.DECLARE)
+    # The plan with no owner declaration gets the ask, named, right after the first follow-up: the cut keeps it
+    # until every dated line is gone.
+    assert lines[4].endswith(agenda.declare_line(["Garage"])) and '"Garage"' in lines[4]
     keep_order = [follow_ups[0], *dated, *follow_ups[1:]]
     assert [ref for line in lines for ref in re.findall(r"\[([^\]]+)\]$", line)] == keep_order
 

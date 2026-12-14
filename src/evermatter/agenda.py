@@ -64,10 +64,23 @@ OPEN = "open"
 #: What the part tells the agent to do with its rows; it rides only while a row shows.
 MOVE = ("Raise these once with the person, never in a crisis turn and never in an autonomous or agent-only "
         "session. Record what they decide: done, dropped, or put off to a date they give.")
-#: What the part tells the agent when a plan does not say whose items are the owner's: without an answer the plan's
-#: agreed items never come up, and only the person can say which owner values mean them.
-DECLARE = ("Ask the person once which of these plans hold their own items, and record the answer in the plan's "
-           "follow_up with plans.revise.")
+#: At most this many plan titles name themselves in `declare`; the rest are counted.
+DECLARE_TITLES = 5
+
+
+def declare_line(titles: list[str]) -> str:
+    """What the part tells the agent when plans do not say whose agreed items are the owner's.
+
+    Without an answer those plans' items never come up, and only the person can say which owner values mean them.
+    The guard rides in the line itself: a hook client or a session that never opens the skill reference still
+    reads it. Titles are the owner's own text, so each is JSON-quoted and cannot read as part of the rule.
+    """
+    named = ", ".join(json.dumps(title, ensure_ascii=False) for title in titles[:DECLARE_TITLES])
+    more = len(titles) - DECLARE_TITLES
+    plans = named + (f" and {more} more plan{'s' if more > 1 else ''}" if more > 0 else "")
+    return (f"Ask the person once whether the agreed items in {plans} are theirs and which owner values mean them, "
+            "never in a crisis turn and never in an autonomous or agent-only session. Record only their answer, in "
+            "each plan's follow_up with plans.revise; never decide it yourself.")
 #: Why the reading did not read a collection's rows. These are this module's own closed output keys.
 WARMING = "warming"
 BUSY = "busy"
@@ -883,9 +896,9 @@ def block_for(reading: Reading, cap: int) -> dict[str, Any] | None:
                     "record_memory", {"action": "query"})
         if gaps:
             part["gaps"] = gaps
-        # A rule, not a count: a short cap drops it first, while the gap's count stays.
+        # Cut beside the part's first row: without the answer the plan's items never come up at all.
         if reading.undeclared and shown["declare"]:
-            part["declare"] = DECLARE
+            part["declare"] = declare_line(sorted(reading.undeclared))
         if agreed:
             part["move"] = MOVE
         return part
@@ -932,10 +945,6 @@ def block_for(reading: Reading, cap: int) -> dict[str, Any] | None:
 
     block = build()
     if size(block) > cap:
-        # The ask goes first: the gap's count still says that a plan went unchecked.
-        shown["declare"] = False
-        block = build()
-    if size(block) > cap:
         # Counts first: every list of names collapses to its count before a dated row goes.
         shown["names"] = False
         block = build()
@@ -948,7 +957,11 @@ def block_for(reading: Reading, cap: int) -> dict[str, Any] | None:
     while size(block) > cap and rows:
         rows.pop()
         block = build()
-    # The part's first row goes last: no other surface brings an agreed item up unasked.
+    # The ask and the part's first row go last: no other surface brings an agreed item, or the question that
+    # unlocks a plan's items, up unasked. The gap's count still rides when the ask goes.
+    if size(block) > cap and reading.undeclared:
+        shown["declare"] = False
+        block = build()
     if size(block) > cap and agreed:
         agreed.pop()
         block = build()

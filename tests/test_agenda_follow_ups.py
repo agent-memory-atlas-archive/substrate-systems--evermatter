@@ -142,7 +142,9 @@ def test_a_plan_that_does_not_say_whose_items_it_holds_is_named_and_a_plan_that_
     assert [row["title"] for row in found["rows"]] == ["Clear the loft"]
     assert agenda.prepare(root, 40000)["counts"]["agreed_undated"] == 1
     # Until the person answers, an undeclared plan's items never come up: the part asks the agent to ask once.
-    assert found["declare"] == agenda.DECLARE
+    assert found["declare"] == agenda.declare_line(["Garage", "Work"])
+    # The guard rides in the line: a hook client never opens the skill reference.
+    assert "never in a crisis turn" in found["declare"] and "never decide it yourself" in found["declare"]
 
 
 def test_a_vault_commitment_value_counts_by_its_agreed_attribute_and_an_unknown_one_is_named(vault):

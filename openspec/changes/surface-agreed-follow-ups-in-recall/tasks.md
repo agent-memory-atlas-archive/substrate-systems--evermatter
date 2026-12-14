@@ -104,9 +104,10 @@ what it exercises.
   admission lookup. Proof: a Records
   collection with `follow_up` and no `dated` appears under `follow_ups_in_records`, has no state row, and costs one
   manifest parse for each manifest hash.
-- [x] 6.6 Add `declare` to the part while `owner_not_declared` holds a count, cut first under a short reserve. Add
-  the asking rule to the scaffold's planning reference. Proof: a plan with no owner keys gets `declare` with room
-  and loses it on a full day while its gap count stays; a store with no such plan gets none.
+- [x] 6.6 Add `declare` to the part while `owner_not_declared` holds a count: it names the plans and carries the
+  crisis and agent-only guard, and it is cut after the dated rows, before the part's first row. Add the asking rule
+  to the scaffold's planning reference. Proof: a plan with no owner keys gets `declare` naming it, also at the
+  default budget on a busy day; a store with no such plan gets none.
 - [x] 6.7 Build the part of the dated and ended statements and of the count from one shared string of the dated
   branches. Evaluate the owner stance once per row, and materialize the count's classification. Proof: the
   follow-up test finds two classifying statements, each on the status index.
@@ -142,7 +143,7 @@ what it exercises.
   `python scripts/cloud-plugin.py build`, and commit the changed plugin copies and zips. This covers the hook of
   9.1 and the scaffold edit of 10.1. Proof: `tests/test_plugin_sync.py` and `scripts/cloud-plugin.py check` pass.
 - [x] 9.4 Count the follow-ups and their gaps in the hook's heading tally, so that a narrow ceiling keeps them, and
-  render `declare` as the last agenda line. Proof: at every ceiling, a block with only a gap or with five
+  render `declare` right after the part's first row. Proof: at every ceiling, a block with only a gap or with five
   follow-ups keeps its count, down to the last "check incomplete" fallback.
 
 ## 10. Guidance and the user note
@@ -162,8 +163,8 @@ what it exercises.
 - [ ] 11.1 Add plan seeding to the incidents harness. Today `seed_collections` creates Records only. Proof: a seeded
   case reads its plan item through the real tools.
 - [ ] 11.2 Write the cases of the design's proof plan: the stdio case, the cross-session case with its
-  `follow_up` turn, the crisis case, "stop reminding me", the injected failure, and the case with no recall as a
-  probe. Give each admitted case its `incident` line. Run the probe with `--admit state` and do not commit its
+  `follow_up` turn, the crisis case, "stop reminding me", the injected failure, the owner ask (case 7, with its
+  answer, vague-answer and crisis variants), and the case with no recall as a probe. Give each admitted case its `incident` line. Run the probe with `--admit state` and do not commit its
   admission line. No case covers the agent-only-session scenario, which stays unproven. Proof: each case has a
   stated pass threshold, and the probe's line is not in `admissions.jsonl`.
 - [ ] 11.3 Run the cases and the pattern-breaking moves on the real models, with a stdio client and with a hook

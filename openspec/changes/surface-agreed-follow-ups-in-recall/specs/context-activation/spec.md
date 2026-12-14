@@ -198,13 +198,14 @@ line and `user_summary` SHALL NOT carry any of them.
 - **THEN** the block keeps the counts of the gaps and drops their names
 
 ### Requirement: The part asks once whose items a plan holds
-When `owner_not_declared` holds a count and the room allows, the part SHALL carry `declare`: one line that tells the
-agent to ask the person once which plans hold their own items and to record the answer in the plan's `follow_up`.
-Under a short reserve, `declare` SHALL go before any other content of the block, and the gap's count SHALL stay.
+When `owner_not_declared` holds a count, the part SHALL carry `declare`: one line that names the plans and tells
+the agent to ask the person once, never in a crisis turn or an agent-only session, and to record only their answer
+in each plan's `follow_up`. Under a short reserve, `declare` SHALL go after the dated rows and before the part's
+first row, and the gap's count SHALL stay.
 
 #### Scenario: A plan that does not say whose items it holds
 - **WHEN** a plan holds agreed, open, undated items, declares no owner keys, and the reserve has room
-- **THEN** the part carries `declare`, and the hook renders it as its last agenda line
+- **THEN** the part carries `declare` naming the plan, and the hook renders it right after the part's first row
 
 #### Scenario: Every plan declares its owner
 - **WHEN** no gap `owner_not_declared` exists

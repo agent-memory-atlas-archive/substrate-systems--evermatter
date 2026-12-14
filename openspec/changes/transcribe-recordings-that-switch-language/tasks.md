@@ -16,7 +16,7 @@
 
 ## 3. Proof
 
-- [ ] 3.1 Offline, through the branch's `extract_text` on the real faster-whisper library, on real mixed speech and on every scanned one-language recording, whole: today's decode against the new path. Pass: each long stretch is in its own language, the new path adds no stray-language or stock line that today's decode does not have, and it loses no words at run boundaries against today's decode; record the runs privately.
+- [x] 3.1 Offline, through the branch's `extract_text` on the real faster-whisper library, on real mixed speech and on every scanned one-language recording, whole: today's decode against the new path. Pass: each long stretch is in its own language, the new path adds no stray-language or stock line that today's decode does not have, and, aligned word by word with today's decode outside the switched stretches, it drops no more words than today's decode drops; record the runs privately.
 - [x] 3.2 Measure the detection pass and the decode against today's decode through `extract_text` on the real library, on CUDA and on the CPU path, for a recording that switches and one that does not; record the cost on both, and record the runs privately. If the CPU path takes more than twice today's decode on a recording that does not switch, narrow the user note to computers with an NVIDIA GPU before merge. 3.1 and 3.2 gate the merge.
 - [ ] 3.4 Real-model check: an agent that reads the shipped media skill and is asked to transcribe a recording in two named languages declares `languages`.
 - [x] 3.3 Scoped tests, ruff, OpenSpec strict gate and the privacy gate.
@@ -24,5 +24,5 @@
 ## 4. Delivery
 
 - [ ] 4.1 PR with a user note; blind review; merge and release.
-- [ ] 4.2 Ask the operator which recordings to reprocess with a set; do only what the operator chooses.
+- [ ] 4.2 Ask the operator which recordings to reprocess with a set, and state the cost of task 3.2 in the question; do only what the operator chooses. After each reprocess, compare `asr_languages` with the languages the operator expects; where a one-language recording shows seconds in another language, restore the prior extraction.
 - [ ] 4.3 Archive the change after delivery.

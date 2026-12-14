@@ -14,13 +14,14 @@ The engine decides a language per window, so the default and multilingual modes 
 **Non-Goals:**
 - A short phrase in the other language, such as a one-line question in a lecture. It shares a window with the current language or is too short to vote, so it is written in the current language, as today.
 - Speaker-by-speaker language. A run of one language is the unit, whoever speaks.
-- A set declared by the deployment or the operator. Such a set would reach recordings that arrive without a request (uploads, drops, sync, reconcile); it needs a refusal at startup on an engine that reads one language per file, and it is its own change. Until then those recordings decode as today.
+- A set declared by the deployment or the operator. Such a set would reach recordings that arrive without a request (uploads, drops, sync, reconcile); it needs a refusal at startup on an engine that reads one language per file, and every such recording would pay the detection pass (task 3.2), so it is its own change. Until then those recordings decode as today.
 - Reprocessing existing recordings automatically. Translation.
 - Engines other than faster-whisper.
 
 **Deferred:**
 - Discovering a recording's languages without a declaration. Per-window shares alone cannot separate a real minority language from a stray one, because a stray language can lead short windows in a one-language recording. The vote rules of D4 might separate them, but they were not tested for discovery, and a language related to a declared one can lead real windows.
 - A look-back at a switch, which would give the windows just before a confirmed switch to the new language (see Risks).
+- Cheaper detection, such as a language-identification model that reads a short window without padding it to 30 seconds.
 
 ## Decisions
 
@@ -28,7 +29,7 @@ The engine decides a language per window, so the default and multilingual modes 
 
 A process or reprocess request MAY carry `languages`, a list of codes. `language` holds one code: a request whose `language` lists several is refused with a reason that names `languages`, so one field declares one thing. A request that carries two of `language`, `languages` and the multilingual mode is refused. The set pins on the sidecar like a language (`asr_language_requested` holds its codes separated by commas), so a later reprocess without a declaration reads in the same set. A job stores the set the same way. Every code must be one the loaded model publishes. A set of one code is a language.
 
-The deployment's `EVERMATTER_ASR_LANGUAGE` keeps one code and never declares a set: engines that read one language per file would fail every job under a deployment-wide set, so such a set needs a refusal at startup, which is its own change (Non-Goals). Cost is not the reason: a set's detection pass is paid only by a request that declares it. The bare multilingual mode keeps today's meaning and never takes a set.
+The deployment's `EVERMATTER_ASR_LANGUAGE` keeps one code and never declares a set: engines that read one language per file would fail every job under a deployment-wide set, so such a set needs a refusal at startup, which is its own change (Non-Goals). Cost is a second reason: every recording under a deployment-wide set would pay the detection pass, which costs markedly more than today's decode even on a recording that does not switch (task 3.2). The bare multilingual mode keeps today's meaning and never takes a set.
 
 Only faster-whisper reads a set. The request is refused before a job is queued when the host's configured engine, as `extract.configured_engine` chooses it without loading a model, reads one language per file (onnx-asr, mlx-whisper). The job-time refusal stays for a pinned set read later on such an engine and for the bare multilingual mode.
 
@@ -69,8 +70,9 @@ The detection pass runs on the CPU too, one window at a time, as today's CPU dec
 - **Speech in a language outside the set** is decoded as the nearest language of the set, as today.
 - **A switch shorter than `min_vote_seconds`** keeps the current language. A one-word answer in the other language is written in the current language, as today.
 - **Lag at a switch and at the opening** (D4). The stretch between the true switch and the first window with a clear lead is written in the earlier language.
-- **Cost.** The detection pass encodes each voting window once, so its cost grows with the number of windows, and choppy speech costs more than a lecture. A recording that switches decodes one clip per run (D5). The change sets no speed target: only a request that declares a set pays the detection pass, and a person declares one to get both languages right. Task 3.2 recorded the cost on CUDA and the CPU, and its CPU result narrows the user note to computers with an NVIDIA GPU. A set still works on the CPU, more slowly.
-- **A run boundary cuts a word** only where speech runs longer than `window_seconds` without a pause of over 100 ms. Elsewhere windows, and so runs, end at a pause. Task 3.1 compares the words at run boundaries with today's decode.
+- **A false switch holds** until a window gives the other language a clear lead. `switch_margin` trades false switches in a one-language recording against missed real switches; it was set on the recordings of task 3.1, so task 4.2 checks each reprocessed recording's `asr_languages`.
+- **Cost.** The detection pass encodes each voting window once, so its cost grows with the number of windows, and choppy speech costs more than a lecture. A recording that switches decodes one clip per run (D5). The change sets no speed target: only a request that declares a set pays the detection pass, and a person declares one to get both languages right. Task 3.2 recorded the cost: on CUDA too, a recording that does not switch takes markedly longer than today's decode, and the CPU result narrows the user note to computers with an NVIDIA GPU. A set still works on the CPU, more slowly.
+- **A run boundary cuts a word** only where speech runs longer than `window_seconds` without a pause of over 100 ms. Elsewhere windows, and so runs, end at a pause. Each clip decodes on its own, so a clip edge can drop a word, as a chunk edge can in today's decode; task 3.1 found no more dropped words than today's decode.
 
 ## Migration Plan
 

@@ -4185,12 +4185,22 @@ class StoreServer:
         then sends a store request waits for this thread, while this thread waits for the command's
         boundary, and only the boundary timeout would end either wait. In this scope, a tick that
         has not starved stops waiting when any request is queued. A starved tick, whose turn is due
-        even beside requests, stops only for a request from the boundary's holder. The tick then
-        ends with its due time unchanged, so it runs again after the request.
+        even beside requests, stops only for a request from the boundary's holder. A tick that waits
+        while it checks out the store, starved or not, also stops once something drains the store's
+        borrowers: a publication step, a handoff, or a retire, such as the boundary holder's. The tick
+        then ends with its due time unchanged, so it runs again after the request or the drain.
         """
         starved = self._starved(name, time.monotonic())
+        manager, thread = self.manager, threading.get_ident()
 
         def waited_on(holder):
+            # Without this, the drain waits for this checkout and the checkout waits for the boundary: only the
+            # boundary timeout ends both. Read without the manager's lock, as `_aside` does: this runs inside a
+            # boundary wait, and a thread under the manager's lock asks for boundary state.
+            if thread in manager._store_borrowers and (
+                    manager._store_publishing or manager._store_handoff
+                    or (self.runtime is not None and self.runtime._retire_drain_until is not None)):
+                return True
             with self._condition:
                 return any(not starved or request.thread == holder for request in self._requests)
 

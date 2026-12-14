@@ -102,7 +102,7 @@ When at least one fetched item is not stored yet, a refresh SHALL keep the fetch
 
 #### Scenario: The answer is kept
 - **WHEN** a refresh imports new listens
-- **THEN** the Evidence file holds the provider's page answers as received, and each imported row lists that file as its source
+- **THEN** the Evidence file holds the fetched listens, each once and oldest first, re-serialised from the provider's answers, and each imported row lists that file as its source
 
 ### Requirement: A refresh writes nothing when nothing is new
 
@@ -118,11 +118,15 @@ When every fetched item is already stored, the refresh SHALL preserve nothing, i
 
 ### Requirement: A refresh sent again repeats its steps
 
-Each write of a refresh SHALL be keyed by the provider, the account and the kept document, so a refresh that fetches the same items repeats the same writes. When the import that such a refresh finds has stopped, the refresh SHALL start it again under a key of its own.
+Each write of a refresh SHALL be keyed by the provider, the account and the kept document, so a refresh that fetches the same items repeats the same writes. A refresh SHALL read the current state of the import it finds. A failed import SHALL start again under a key of its own, and a paused import that can resume SHALL be reported as still saving.
 
 #### Scenario: The import was lost
 - **WHEN** a refresh kept its file but its import start failed, and the agent refreshes again before any new listen
 - **THEN** the second refresh keeps no second file and imports the items
+
+#### Scenario: The import failed after it started
+- **WHEN** a refresh's import failed in a batch, and the agent refreshes again before any new listen
+- **THEN** the second refresh starts the import again and saves the items
 
 ### Requirement: A stopped import loses no item
 

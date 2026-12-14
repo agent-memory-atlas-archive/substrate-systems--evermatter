@@ -481,11 +481,20 @@ def _start(vault_root: Path, connected: _Connected, row: connected_sources.Provi
            key: str) -> Mapping[str, Any]:
     job = _start_once(vault_root, connected, row, source_ref, f"{key}:import")
     for _ in range(2):
-        if job.get("state") in (None, "running", "complete"):
+        # A resend replays the start's first reply, and a job runs between requests, so its state is read now.
+        job = _current(vault_root, connected, job)
+        if job.get("state") != "failed":
             return job
-        # A resend replays an earlier job under the same key; one that stopped is started again under a key of its own.
+        # The importer starts a new job for a file whose last job failed; a key of its own keeps the resend apart.
         job = _start_once(vault_root, connected, row, source_ref, f"{key}:import:after:{job.get('continuation')}")
-    return job
+    return _current(vault_root, connected, job)
+
+
+def _current(vault_root: Path, connected: _Connected, job: Mapping[str, Any]) -> Mapping[str, Any]:
+    if not job.get("continuation"):
+        return job
+    return _read(vault_root, action="import", collection=connected.collection_id,
+                 import_request={"mode": "status", "continuation": job["continuation"]})
 
 
 def _start_once(vault_root: Path, connected: _Connected, row: connected_sources.Provider, source_ref: str,
@@ -611,11 +620,15 @@ def _refresh(vault_root: Path, row: connected_sources.Provider, connection: Mapp
         sentence = (f"Saved {added} new {row.label} items." if isinstance(added, int)
                     else f"Saved the new {row.label} items.")
         return _reply(REFRESHED, sentence, connected, fetched, diagnostics)
-    if state == "running":
+    if state == "running" or status.get("resumable"):
         return _reply(IMPORTING, f"Still saving the new {row.label} items; refresh again in a minute to finish.",
                       connected, fetched, diagnostics, continuation=job.get("continuation"))
+    # A failed import starts again on the next refresh. Any other stopped import keeps its file's job, so the rest
+    # is saved by a refresh whose fetch differs: one after a newer item arrives.
+    retry = ("refreshing again retries the rest" if state == "failed"
+             else f"the rest is saved by a refresh after {row.label} has a newer item")
     return _reply(IMPORT_FAILED, f"Saving the new {row.label} items stopped ({status.get('reason') or state}); "
-                  "what was saved stays, and refreshing again retries the rest.", connected, fetched, diagnostics,
+                  f"what was saved stays, and {retry}.", connected, fetched, diagnostics,
                   continuation=job.get("continuation"), more=True)
 
 

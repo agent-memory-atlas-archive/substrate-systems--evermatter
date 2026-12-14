@@ -267,6 +267,29 @@ def test_a_collection_that_lacks_a_mapped_field_is_not_adopted(service, origin, 
     assert evidence(service.root) == []
 
 
+def test_a_refresh_sent_again_after_its_import_failed_starts_it_again(service, origin, silent, monkeypatch):
+    from evermatter.collection_store import importer
+
+    origin.listens = [listen(T0, "seed")]
+    created = refresh(service.root, provider="listenbrainz", account=ACCOUNT)
+    origin.listens.append(listen(T0 + 10, "new"))
+    step, faults = importer._step, []
+
+    def one_batch_fault(*args, **kwargs):
+        if not faults:
+            faults.append(1)
+            raise RuntimeError("one batch fault")
+        return step(*args, **kwargs)
+
+    monkeypatch.setattr(importer, "_step", one_batch_fault)
+    first = refresh(service.root, provider="listenbrainz")
+    again = refresh(service.root, provider="listenbrainz")  # no new listen: the same fetch and the same file
+
+    assert first["outcome"] in {"import_failed", "importing"}, first
+    assert again["outcome"] == "refreshed", again
+    assert len(plays(service.root, created["collection"])) == 2 and len(evidence(service.root)) == 2
+
+
 def test_a_collection_keyed_otherwise_is_not_adopted(service, origin, silent):
     from evermatter import automatic_collection
 

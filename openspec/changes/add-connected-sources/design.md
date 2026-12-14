@@ -18,7 +18,7 @@ A write command's leaf runs on the store writer's thread. A Cloud cell has no ou
 - the manifest create or revise;
 - the import start.
 
-Each step's idempotency key derives from the provider, the account and the SHA-256 of the kept document. Every argument of a step comes from that content, so a resend of the same fetch replays its steps. The create key adds the capture setting, which decides the create. The connect key adds the manifest hash, which its guards carry. An import that a resend finds stopped starts again under a key named after the stopped job.
+Each step's idempotency key derives from the provider, the account and the SHA-256 of the kept document. Every argument of a step comes from that content, so a resend of the same fetch replays its steps. The create key adds the capture setting, which decides the create. The connect key adds the manifest hash, which its guards carry. A refresh reads the current state of the import it finds, because a resend replays the start's first reply. A failed import starts again under a key named after the failed job. The importer returns the same job for a file whose job is paused or stopped otherwise: a resumable pause reads as still saving, and the rest of any other stop is saved by a refresh whose fetch differs.
 
 `deliver_list` writes nothing to the vault, so `commands.invocation_writes_outside_writer` lists it.
 

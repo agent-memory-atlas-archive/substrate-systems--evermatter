@@ -28,10 +28,11 @@
 # released package's tag.
 #
 # `drills: engines` runs only the read-engine contention drill (openspec/changes/serve-search-reads-from-a-rust-core,
-# D13): the owner and restricted activations, a find and a save acknowledgement, read while two upload threads, the
-# derived drain, a warm-up pass and one busy thread contend for the interpreter. Each repeat runs the two engines
-# named by `engine_a` and `engine_b` on one runner, A/B then B/A in turn, and judges the 0.7 bound. It prints a
-# verdict line and uploads the report, and it never fails another job. `all` leaves it out.
+# D13): the owner and restricted activations through the MCP door, a find and a save acknowledgement, read on a vault of
+# `engine_pages` pages while two upload threads, the derived drain, a warm-up pass and one busy thread contend for the
+# interpreter. Each repeat runs the two engines named by `engine_a` and `engine_b` on one runner, A/B then B/A in
+# turn, and judges the 0.7 bound. It prints a verdict line and uploads the report, and it never fails another job.
+# `all` leaves it out.
 name: Store load drill
 
 on:
@@ -80,6 +81,12 @@ on:
         description: The measured window of one arm of the `engines` drill, in seconds.
         type: number
         default: 90
+      engine_pages:
+        description: >-
+          Generated pages of the `engines` drill's vault, half of them linking to the hub. The default is spike 1's
+          smaller corpus size, so that a contended arm completes enough requests for a p95.
+        type: number
+        default: 4000
 
 permissions:
   contents: read
@@ -352,8 +359,7 @@ jobs:
           EVERMATTER_DISABLE_EMBEDDINGS: "1"
           EVERMATTER_DISABLE_MEDIA_EXTRACTION: "1"
           PYTHONDONTWRITEBYTECODE: "1"
-          EVERMATTER_READERS_DRILL_PAGES: ${{ inputs.pages }}
-          EVERMATTER_ADMISSION_DRILL_LINKS: ${{ inputs.hub_links }}
+          EVERMATTER_READERS_DRILL_PAGES: ${{ inputs.engine_pages }}
           EVERMATTER_READ_ENGINE_DRILL_ENGINES: ${{ inputs.engine_a }},${{ inputs.engine_b }}
           EVERMATTER_READ_ENGINE_DRILL_REPEATS: ${{ inputs.engine_repeats }}
           EVERMATTER_READ_ENGINE_DRILL_SECONDS: ${{ inputs.engine_seconds }}

@@ -17,7 +17,9 @@ activation or find, or when an oracle arm answered under 90% of those operations
 run the same code. A stage serves a request when its reply is neither refused nor degraded (D13), read from the
 reply's own fields; the report names each unserved reason and each arm's tape counts by stage.
 The embedding and CLIP lanes stay off on hosted runners (no model), so the index stages measured here are the
-lexical ones that activation, find and the carry run: the vector and CLIP seams are covered by the seam tests.
+lexical ones that activation and the carry run: the vector and CLIP seams are covered by the seam tests. The
+activations enter through the MCP door, under the live MCP path's request budget, and the report's `conditions`
+names that choice, the vault's size and the background load, each with its reason.
 """
 
 from __future__ import annotations
@@ -375,8 +377,12 @@ def activation_outcome(packet):
     if not isinstance(packet, dict):
         return "no_packet"
     if packet.get("abstained") is not False:
-        abstention = packet.get("abstention")
-        return "abstained:" + str(abstention.get("reason") if isinstance(abstention, dict) else None)
+        abstention = packet.get("abstention") if isinstance(packet.get("abstention"), dict) else {}
+        reason = "abstained:" + str(abstention.get("reason"))
+        # A warming answer names what it waits on, so the report says which warm state the load re-armed.
+        diagnostics = abstention.get("diagnostics")
+        waiting_on = diagnostics.get("waiting_on") if isinstance(diagnostics, dict) else None
+        return reason if waiting_on is None else f"{reason}:{waiting_on}"
     for lane in ("map", "turn_slice"):
         state = (packet.get(lane) or {}).get("state")
         if state != "ready":
@@ -395,15 +401,27 @@ def find_outcome(hits, degraded, failed, partial):
 
 
 def activation(root, restricted):
-    """One activation turn through the dispatcher, as the owner or as the restricted external caller."""
-    import contextlib
+    """One activation turn through the MCP door, as the owner or as the restricted external caller.
 
-    from evermatter import commands, writer_lease
+    The MCP request context binds the request budget that the live MCP path runs under, as the save stage's does.
+    Without it the dispatcher binds the REST and CLI doors' short activation budget
+    (`request_budget.ACTIVATION_DOOR_BUDGET_SECONDS`), which under this load ends the turn before the slice's
+    compile reaches the index stages: the drill would then time the map alone.
+    """
+    import contextlib
+    import uuid
+
+    from evermatter import command_surface, commands, writer_lease
     from evermatter.governance.principal import library_scope, request_scope
 
     command = next(command for command in commands.COMMANDS if command.name == "activate_context")
-    with library_scope(), request_scope(EXTERNAL) if restricted else contextlib.nullcontext():
-        packet = writer_lease.invoke_command(command, root, turn=RECALL_TURN, max_chars=8000)
+    arguments = {"turn": RECALL_TURN, "max_chars": 8000}
+    with (
+        library_scope(),
+        request_scope(EXTERNAL) if restricted else contextlib.nullcontext(),
+        command_surface.mcp_request_context(str(uuid.uuid4()), tool=command.name, arguments=arguments),
+    ):
+        packet = writer_lease.invoke_command(command, root, **arguments)
     # A lane that did not run is a stage that did not serve: the drill never counts an abstention as an answer.
     return activation_outcome(packet), packet
 
@@ -690,6 +708,7 @@ def run_arm(root, output, kind, seconds, pages):
         "second_decision_note": "the count lands with the engine's second decision (task 3.3); the seam reports what a caller was shown",
         "leaked_withheld_paths": leaked[0],
         "background": background,
+        "switch_interval_s": sys.getswitchinterval(),
         "embeddings": "off" if os.environ.get("EVERMATTER_DISABLE_EMBEDDINGS") else "on",
     }
     Path(output).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
@@ -698,6 +717,33 @@ def run_arm(root, output, kind, seconds, pages):
 # --------------------------------------------------------------------------------------------------------------- #
 # The drill
 # --------------------------------------------------------------------------------------------------------------- #
+
+
+def conditions(pages, links):
+    """What every arm measures under, each choice with its reason, so a reader can tell what the figures bound."""
+    from evermatter import request_budget
+
+    return {
+        "door": {
+            "surface": "mcp", "request_budget_seconds": request_budget.budget_seconds(),
+            "why": "the live MCP path's request budget, which the save stage already runs under; the REST and CLI "
+                   "doors' activation budget ends a contended turn before its slice reaches the index stages",
+        },
+        "vault": {
+            "pages": pages, "hub_links": links, "corpus": "generated linked notes, each matching the turn's words",
+            "why": "the engines job defaults to spike 1's smaller corpus size, so that a contended arm completes "
+                   "enough requests in its window for a p95; the load target stays selectable",
+        },
+        "background": {
+            "upload_threads": UPLOAD_THREADS, "derived_drain": True, "warm_up_passes": 1, "busy_threads": 1,
+            "why": "D13's background load, at the service's switch interval (each arm reports it)",
+        },
+        "find": {
+            "caller": "owner",
+            "note": "an owner's keyword find ranks on the catalogue, which stays in Python (D4), so it reaches no "
+                    "engine operation and its ratio bounds no core",
+        },
+    }
 
 
 def run_subprocess_arm(root, state, arm_dir, vault_id, kind, env, seconds, pages):
@@ -737,10 +783,12 @@ def test_read_engine_contention_drill(stored, tmp_path, monkeypatch, coordinator
     assert len(ENGINES) == 2 and set(ENGINES) <= {"python", "oracle"}, ENGINES
     first, second = ENGINES
     pages = GENERATED
-    links = min(pages, int(os.environ.get("EVERMATTER_ADMISSION_DRILL_LINKS", str(pages))))
+    # Half the pages link to the hub, as at the store-mode drill's load target, whatever size the run sets.
+    links = min(pages, int(os.environ.get("EVERMATTER_ADMISSION_DRILL_LINKS", str(pages // 2))))
     report = {
         "schema_version": 1, "pages": pages, "hub_links": links, "host": host_identity(), "engines": list(ENGINES),
         "repeats": REPEATS, "seconds_per_arm": SECONDS, "state": "partial", "arms": {},
+        "conditions": conditions(pages, links),
     }
     if os.environ.get("GITHUB_ACTIONS") == "true":
         report["runner"] = {key.lower(): os.environ.get(key) for key in (
@@ -781,8 +829,10 @@ def test_read_engine_contention_drill(stored, tmp_path, monkeypatch, coordinator
 
     try:
         if "oracle" in ENGINES:
-            # The recording is a warm run of the python engine, on a copy of its own and never measured.
-            recording = arm("record", "record", {"EVERMATTER_READ_ENGINE": "python", "EVERMATTER_READ_ORACLE_RECORD": str(tape)}, min(SECONDS, 60))
+            # The recording is a warm run of the python engine, on a copy of its own and never measured. Its window
+            # is as long as a measured arm's, so the saves and uploads walk the vault through the same sizes and a
+            # query whose row limit grows with the corpus asks nothing the tape lacks.
+            recording = arm("record", "record", {"EVERMATTER_READ_ENGINE": "python", "EVERMATTER_READ_ORACLE_RECORD": str(tape)}, SECONDS)
         # A recording that captured nothing leaves the oracle nothing to replay: the measured arms would compare
         # python with python, so they do not run, and the verdict reports the run INVALID with its reasons.
         for repeat in range(REPEATS if "oracle" not in ENGINES or tape_totals(recording)["recorded"] else 0):

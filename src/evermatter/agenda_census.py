@@ -261,7 +261,7 @@ def _served(reading: agenda.Reading, row, now: dt.datetime) -> dict[str, Any]:
     family = date_index.family(manifest)
     is_plan = family == date_index.PLANNING
     follow_up = manifest.follow_up
-    owner = row.facts.get(follow_up.owner) if follow_up is not None else None
+    owner = row.facts.get(follow_up.owner) if follow_up is not None and follow_up.owner else None
     until = row.facts.get(follow_up.deferred_until) if follow_up is not None and follow_up.deferred_until else None
     words = row.facts.get(follow_up.deferral_note) if follow_up is not None and follow_up.deferral_note else None
     if is_plan:

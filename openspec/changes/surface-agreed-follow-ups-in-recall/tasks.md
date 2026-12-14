@@ -58,21 +58,21 @@ what it exercises.
 
 ## 4. The manifest keys
 
-- [ ] 4.1 Parse `follow_up.vault_owner` in `parse_follow_up` with the shape of `closed_states`: at most 32 distinct
+- [x] 4.1 Parse `follow_up.vault_owner` in `parse_follow_up` with the shape of `closed_states`: at most 32 distinct
   non-empty strings, each a choice of an enum owner field, and requiring `owner`, except that `[]` is valid with
   no `owner`. Pass the
   collection's profile to the parser. Proof: unit cases accept the valid list and refuse each rule with a message
   that names the fix.
-- [ ] 4.2 Parse `follow_up.vault_owner_default` as a boolean. Make `owner` optional only when it is true or
+- [x] 4.2 Parse `follow_up.vault_owner_default` as a boolean. Make `owner` optional only when it is true or
   `vault_owner` is `[]`, and
   make `FollowUpDeclaration.owner` `str | None`. Refuse it together with `vault_owner: []`. Update the `owner is
   required` message to name the default. Proof: unit cases accept a plan with no owner field and the default, accept
   `follow_up: {vault_owner: []}`, refuse a `follow_up` with none of these, and refuse the contradiction.
 - [ ] 4.3 Audit each reader of `FollowUpDeclaration.owner` for `None`, including the two in `agenda_census.py`.
   Proof: a census test on a plan with the default and no owner field serves rows with null owner values.
-- [ ] 4.4 Refuse both keys on a Records manifest at create and at revise, and say to keep the follow-up in a plan
+- [x] 4.4 Refuse both keys on a Records manifest at create and at revise, and say to keep the follow-up in a plan
   item. Proof: the refusal test leaves the stored manifest unchanged.
-- [ ] 4.5 Add both keys to `_follow_up_json_schema` and to the manifest hint, and replace `required: ["owner"]`
+- [x] 4.5 Add both keys to `_follow_up_json_schema` and to the manifest hint, and replace `required: ["owner"]`
   with "`owner`, or `vault_owner_default: true`, or `vault_owner: []`". Proof: the published schema accepts the
   valid manifests of 4.1 and 4.2.
 

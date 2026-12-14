@@ -2621,12 +2621,19 @@ def _set_asr_language_pin(content: str, language: str | None, multilingual: bool
     return content
 
 
+def set_asr_language_pin(content: str, language: str | None, multilingual: bool) -> str:
+    """`content` pinned to `language`, else to the multilingual mode, in place of any earlier pin."""
+    content = _remove_frontmatter_fields(content, lambda key: key in (_ASR_PIN_FIELD, _ASR_MODE_FIELD))
+    return _set_asr_language_pin(content, language, multilingual)
+
+
 def keep_speech_pins(content: str, page: str) -> str:
     """`content` with the choices that `page` records for how its recording is read: the speaker-label choice,
     the declared tracks and the pinned language.
 
-    They are requests, not facts of an extraction, so new bytes and a correction of the Source keep them
-    (`is_extraction_field` lists none of them). The tracks stay as written (`keep_speech_tracks_pin`).
+    They are requests, not facts of an extraction, so new bytes and a correction of the Source keep them,
+    although `is_extraction_field` names the label choice and the language among the fields a new extraction
+    replaces. The tracks stay as written (`keep_speech_tracks_pin`).
     """
     content = set_diarize_pin(content, diarize_pin(page))
     content = keep_speech_tracks_pin(content, page)

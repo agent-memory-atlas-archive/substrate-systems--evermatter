@@ -173,6 +173,14 @@ def _needs_rediarize(sidecar: Path, media_type: str | None) -> bool:
     return not (_tracks_are_the_labels(page) and ("+tracks" in v or parse_frontmatter(page)[0].get("speakers")))
 
 
+def _person_named_speakers(sidecar: Path) -> bool:
+    """True when a person named a speaker on the page: a re-reading would label that speaker `Speaker A` again."""
+    return any(
+        entry["basis"] == speaker_names.BASIS_PERSON
+        for entry in prior_extraction.names_of(sidecar.read_text("utf-8"))
+    )
+
+
 def _needs_retime(sidecar: Path, media_type: str | None, *, diarize: bool | None = None) -> bool:
     """True for an audio/video sidecar transcribed BEFORE timed transcripts: a
     completed ASR engine (not pending/failed/no-audio) without the `+timed`
@@ -186,10 +194,7 @@ def _needs_retime(sidecar: Path, media_type: str | None, *, diarize: bool | None
         return False
     if "+timed" in v:
         return False  # already timed — the done-marker
-    if any(
-        entry["basis"] == speaker_names.BASIS_PERSON
-        for entry in prior_extraction.names_of(sidecar.read_text("utf-8"))
-    ):
+    if _person_named_speakers(sidecar):
         return False
     # A diarized transcript can only be re-timed with diarization ACTIVE: a plain
     # re-extraction would DROP the speaker labels the sidecar already holds.
@@ -491,6 +496,11 @@ def backfill_media(
         need_retime = (
             retime and extract_here and not need_ocr and _needs_retime(sidecar, media_type, diarize=diarize)
         )
+        if (
+            retime and extract_here and not need_ocr and not need_retime
+            and media_type in ("audio", "video") and sidecar.is_file() and _person_named_speakers(sidecar)
+        ):
+            log_fn(f"  [{i}/{len(files)}] {rel}: not re-timed, because a person named its speakers")
         if not (need_sidecar or need_ocr or need_clip or need_scenes or need_rediarize
                 or need_retime):
             stats.skipped += 1

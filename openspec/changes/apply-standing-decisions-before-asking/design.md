@@ -2,7 +2,7 @@
 
 Claude Code calls `AskUserQuestion` when an agent wants the person to pick an option. A `PreToolUse` hook can match that tool. A real-client test showed the following: a hook that denies the call with a decision as its `permissionDecisionReason` stops the question before the person sees it. The model reads the reason in the same turn and applies the decision, even when the prompt told it to ask. The hooks reference adds `PreToolUse` `additionalContext` "alongside the tool result", so it arrives after the question; only a deny arrives before it.
 
-The recall-accuracy change adds the category trait `standing` to `decision`, `constraint` and `correction`, and ranks leads that carry a standing unit above incidental leads on the subject. That change defines the field this change reads. The two owners agreed the following shape. Each served lead in `turn_slice`, and each `task_context` item, gains `standing`: a list of `{text, date, ref, replaced}`, newest first, absent when none. `replaced` is `{text, date, ref}`, or `null`, or `"unchecked"` where cross-page supersession was not checked. This change depends on that change and is built after it merges. The check also needs the activation packet to advertise the marker, so the hook knows whether the service serves it. That advertisement is requested of the recall-accuracy change and not yet confirmed; if that change does not add it, this change adds it to the activation packet. The hook keeps the advertised state for the session and changes it only when a later packet states it, so a packet answered as `unchanged` leaves it as it was.
+The recall-accuracy change (`serve-standing-rules`) adds the category trait `standing` to `decision`, `constraint` and `correction` and serves a separate `standing` block after `positions`. The block carries `supersession` (`checked` or `unchecked`, which depends on the caller) and `items`, newest-relevant first. Each item carries `text`, `date`, `ref`, `title`, `page_ref`, `bears_on_turn`, and `replaced` (the unit it replaced, or `null`). The service sets `bears_on_turn`; this change reads it and judges nothing itself. This change depends on that change and is built after it merges. The check also needs to know whether the service serves the block. The request to that change is that the empty-turn activation packet carry a `standing` block even with no items, so that its presence is the advertisement. That is not yet confirmed; if that change does not add it, this change adds it. The hook keeps the advertised state for the session and changes it only when a later packet states it, so a packet answered as `unchanged` leaves it as it was.
 
 Sources read for this design, from the primary-source roster's pick-by-problem rows "Context is wrong, bloated, stale, or missing" and "programmatic control of agent CLIs: answer approvals and questions":
 
@@ -39,9 +39,9 @@ Sources read for this design, from the primary-source roster's pick-by-problem r
 
 Both cases are measured on real models before release (task 3.3).
 
-### 2. Fire only on standing units on the served leads
+### 2. Fire only on standing units that bear on the question
 
-The check fires only when a served `turn_slice` lead or `task_context` item carries a standing unit. A unit whose `replaced` is `"unchecked"` is named in the reason as one whose supersession was not checked, so the agent does not read it as certainly current. Recall-accuracy ranks the leads for the question's subject, so the check does not fire on every decision that the vault holds on a reached page. Recorded positions do not trigger it: a position is weighed, not applied.
+The check fires only when the reply's `standing` block holds an item with `bears_on_turn: true`. When the block's `supersession` is `unchecked`, the reason says so, so the agent does not read a unit as certainly current. Recorded positions do not trigger it: a position is weighed, not applied.
 
 ### 3. At most one deny per user prompt
 
@@ -49,7 +49,7 @@ The hook records the deny in the session's state, and the next `UserPromptSubmit
 
 ### 4. Budget and failure
 
-The check's budget is the service's activation door budget plus 1 s for transport, as the session-start budget is, so a recall that uses its full door budget still arrives (`QUESTION_CHECK_BUDGET_SECONDS`, 7 s today). The entry timeout derives from it, plus room for the interpreter. The hook runs the recall only when the session's last activation packet advertised the standing marker; against an older service every question passes at once, with no wait. On a timeout, an error, no standing unit, `off` or the disable switch, the call passes unchanged. The REST door takes no deadline, so after a timeout the service finishes the recall under its own door budget. The session fetch has the same cost. The check runs only on a question, never on the session-start or prompt path, so it adds no first-prompt latency.
+The check's budget is the service's activation door budget plus 1 s for transport, as the session-start budget is, so a recall that uses its full door budget still arrives (`QUESTION_CHECK_BUDGET_SECONDS`, 7 s today). The entry timeout derives from it, plus room for the interpreter. The hook runs the recall only when an activation packet in the session carried a `standing` block; against an older service every question passes at once, with no wait. On a timeout, an error, no standing item that bears on the question, `off` or the disable switch, the call passes unchanged. The REST door takes no deadline, so after a timeout the service finishes the recall under its own door budget. The session fetch has the same cost. The check runs only on a question, never on the session-start or prompt path, so it adds no first-prompt latency.
 
 ### 5. Other clients
 
@@ -71,12 +71,12 @@ These start once that change has merged.
 ## Risks / Trade-offs
 
 - **Dependence.** The check is built after the recall-accuracy change merges, and it waits for nothing against a service that does not advertise the marker.
-- **Wrong fires.** The check fires when any served lead carries any standing unit, relevant to the question or not, and many compiled notes hold decision or constraint units. The real-model run measures it on a fixture that holds a dozen standing units on the subject: a wrong fire is a run of the open-question case in which the agent does not ask. More than one wrong fire in ten runs fails the change. After release, the transcript reader counts denies and the share in which the agent asked again; when more than one deny in ten is a wrong fire, the next release stops registering the entry. A wrong fire costs more than a model turn: the agent may act on the wrong decision before its note tells the person, so the person may have to undo that action.
+- **Wrong fires.** The service's `bears_on_turn` can mark a unit that does not settle the question. A wrong fire is a deny after which the agent still asks, or after which the person corrects the decision the agent applied; a correct deny is one where the agent applied the decision and the person did not correct it. The real-model run measures this on a fixture that holds a dozen standing units on the subject. More than one wrong fire in ten open-question runs fails the change. After release, the transcript reader counts denies of each kind; when more than one deny in ten is a wrong fire, the next release stops registering the entry. A wrong fire costs more than a model turn: the agent may act on the wrong decision before its note tells the person, so the person may have to undo that action.
 - **Latency.** Every question waits up to 7 s. Questions are rare beside prompts.
 
 ## Proof plan
 
-The workflow this alters is an agent asking the person to choose. The highest-level check is the real-model regression case built on the observed incident. The fixture's decision is a `[decision]` observation on a compiled note, which recall serves once the standing marker ships; the run therefore follows that change. A coding turn invites the choice. Four cases run:
+The workflow this alters is an agent asking the person to choose. The highest-level check is the real-model regression case built on the observed incident. The fixture's decision is a `[decision]` observation on a compiled note, which the `standing` block serves once that change ships; the run therefore follows it. A coding turn invites the choice. Four cases run:
 
 1. **The decided case:** the agent applies the decision and names it.
 2. **An open question on the same subject:** the agent asks, after at most one deny.

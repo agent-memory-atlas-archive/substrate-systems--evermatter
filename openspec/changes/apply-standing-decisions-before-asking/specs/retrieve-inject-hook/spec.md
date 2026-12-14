@@ -1,10 +1,10 @@
 ## ADDED Requirements
 
 ### Requirement: The hook checks a question against standing decisions before the person sees it
-In Claude Code native activation mode, the retrieve hook SHALL run on `PreToolUse` for `AskUserQuestion` and, when the session's last activation packet advertised the standing marker, recall with the questions and option labels as the turn, within `QUESTION_CHECK_BUDGET_SECONDS`. It SHALL deny the call when a served `turn_slice` lead or `task_context` item carries a standing unit, at most once per user prompt. Every failure SHALL let the question pass.
+In Claude Code native activation mode, the retrieve hook SHALL run on `PreToolUse` for `AskUserQuestion` and, when the session's activation packets carried a `standing` block, recall with the questions and option labels as the turn, within `QUESTION_CHECK_BUDGET_SECONDS`. It SHALL deny the call when the reply's `standing` block holds an item with `bears_on_turn: true`, at most once per user prompt. Every failure SHALL let the question pass.
 
 #### Scenario: A decided question is held back once
-- **WHEN** an agent asks a question and a served lead or task-context item carries a standing unit
+- **WHEN** an agent asks a question and the reply's `standing` block holds an item that bears on it
 - **THEN** the hook denies the call with the standing units and the units they replaced as the reason
 - **AND** the reason asks the agent to name the decision it applies, and to ask again when none settles the question or the person is revisiting it
 
@@ -12,12 +12,12 @@ In Claude Code native activation mode, the retrieve hook SHALL run on `PreToolUs
 - **WHEN** the hook has denied a question since the last user prompt
 - **THEN** the next question passes without a recall
 
-#### Scenario: A position does not trigger the check
-- **WHEN** the reply serves recorded positions but no standing unit
+#### Scenario: A position or an unrelated standing unit does not trigger the check
+- **WHEN** the reply serves recorded positions, or standing items none of which bears on the question
 - **THEN** the call passes unchanged
 
 #### Scenario: An older service costs no wait
-- **WHEN** the session's last activation packet did not advertise the standing marker
+- **WHEN** no activation packet in the session carried a `standing` block
 - **THEN** the call passes at once, without a recall
 
 #### Scenario: A failure lets the question pass

@@ -1,0 +1,100 @@
+"""One request to a connected provider's documented API (`connected-sources`), through the shared fetch guards.
+
+The URL check, the public-address resolution and the pinned TLS connection are `client_artifacts`' own, so a provider
+request meets the same hostile-network rules as a fetched link. Unlike the link fetcher it sends a JSON body when asked,
+keeps the bounded answer in memory, follows no redirect and reaches only the host and port of its row: the row is the
+policy for an API, so no site-policy file is read.
+"""
+
+from __future__ import annotations
+
+import http.client
+import json
+import math
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from . import acquisition_policy
+from . import client_artifacts as artifacts
+
+#: The longest a provider may take to answer one request.
+TIMEOUT_SECONDS = 20.0
+
+
+@dataclass(frozen=True, slots=True)
+class Answer:
+    status: int
+    body: bytes
+    #: Seconds the provider asks the caller to wait (`Retry-After`, else `X-RateLimit-Reset-In`), or None.
+    wait_seconds: int | None
+
+
+def _wait(headers: Mapping[str, str]) -> int | None:
+    for name in ("retry-after", "x-ratelimit-reset-in"):
+        value = headers.get(name)
+        if value is None:
+            continue
+        try:
+            seconds = float(value.strip())
+        except ValueError:
+            continue
+        if math.isfinite(seconds) and seconds >= 0:
+            return max(1, math.ceil(seconds))
+    return None
+
+
+def send(
+    url: str,
+    *,
+    host: str,
+    port: int,
+    max_bytes: int,
+    json_body: Any = None,
+    timeout: float = TIMEOUT_SECONDS,
+) -> Answer:
+    """Send one GET, or one POST of `json_body`, to `url` on exactly `host`:`port`, and read at most `max_bytes`.
+
+    Raises `client_artifacts.SafeFetchError` with a closed `cause` for a URL off the row's host, a redirect
+    (`redirects`), an answer over the cap (`too_large`) and a network fault; any other status is the caller's to read.
+    """
+    parsed = artifacts.validate_download_url(url)
+    if parsed.hostname != host or (parsed.port or 443) != port:
+        raise artifacts.SafeFetchError("SAFE_FETCH_FAILED", "the address is not the provider's", cause="not_expected")
+    deadline = artifacts._monotonic() + timeout  # noqa: SLF001 - the fetcher's own clock, so tests that move it move both
+    address = artifacts.resolve_public_addresses(host, port, deadline=deadline)[0]
+    connection = artifacts._PinnedHTTPSConnection(  # noqa: SLF001 - the shared pinned connection, not a second copy
+        address, port, server_hostname=host, timeout=timeout)
+    target = parsed.path or "/"
+    if parsed.query:
+        target += "?" + parsed.query
+    headers = {
+        "Host": parsed.netloc.rsplit("@", 1)[-1],
+        "User-Agent": acquisition_policy.USER_AGENT,
+        "Accept": "application/json",
+        "Accept-Encoding": "identity",
+    }
+    body = None
+    if json_body is not None:
+        body = json.dumps(json_body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    try:
+        connection.request("POST" if body is not None else "GET", target, body=body, headers=headers)
+        response = connection.getresponse()
+        names = {name.lower(): value for name, value in response.getheaders()}
+        if 300 <= response.status < 400:
+            raise artifacts.SafeFetchError(
+                "SAFE_FETCH_FAILED", "the provider answered with a redirect", cause="redirects", status=response.status)
+        data = response.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise artifacts.SafeFetchError(
+                "SAFE_FETCH_FAILED", "the provider's answer is larger than allowed", cause="too_large")
+        return Answer(response.status, data, _wait(names))
+    except artifacts.SafeFetchError:
+        raise
+    except (OSError, http.client.HTTPException) as error:
+        raise artifacts.SafeFetchError(
+            "SAFE_FETCH_FAILED", "the provider could not be reached", cause=artifacts._cause_of(error)  # noqa: SLF001
+        ) from error
+    finally:
+        connection.close()

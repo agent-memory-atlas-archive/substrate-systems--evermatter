@@ -1,0 +1,575 @@
+"""`record_memory(action="refresh_source")`: fetch a connected source's new items into its Records collection.
+
+One call reads the collection's newest cursor value, steps back the row's overlap, fetches newer pages in ascending
+cursor order, keeps the raw answers as one Evidence file and starts one import of that file through the collection's
+saved import. The natural key absorbs the overlap, so a call that stops early loses nothing: the next one starts from
+the stored cursor again, and no window is kept between calls (OpenSpec `connected-sources`, design D2).
+
+The outer call holds no writer boundary, because it waits on the network (`commands.invocation_dispatches_write`).
+Every write is its own keyed `invoke_command`, under the caller's own principal: the manifest create or revise that
+connects the collection, the Evidence preserve and the import start (design D1).
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import re
+import time
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from . import (
+    acquisition_policy,
+    automatic_collection,
+    connected_sources,
+    provider_request,
+    request_budget,
+    vault,
+)
+from . import client_artifacts as artifacts
+from .cli_ops import OpError
+
+REFRESHED, IMPORTING, UP_TO_DATE = "refreshed", "importing", "up_to_date"
+#: Where the kept answers live: Evidence/<scope>/<provider>/.
+EVIDENCE_SCOPE = "connected-sources"
+#: The longest a refresh spends on the network, whatever the call's own budget allows.
+FETCH_SECONDS = 30.0
+#: The longest a refresh waits for its own import before it answers `importing` with the job's ref.
+IMPORT_WAIT_SECONDS = 10.0
+#: The longest a refresh retries its import start while a collection it created is still publishing.
+SERVED_WAIT_SECONDS = 15.0
+#: The time a call keeps for its writes after the fetch.
+WRITE_RESERVE_SECONDS = 15.0
+_SLUG = re.compile(r"[^a-z0-9]+")
+
+
+@dataclass(frozen=True, slots=True)
+class _Connected:
+    collection_id: str
+    manifest_path: str
+    account: str
+
+
+def _refuse(code: str, message: str, remediation: str, **details: Any) -> OpError:
+    return OpError(code, message, remediation, details={"committed": False, **details})
+
+
+def _row(connection: Any) -> connected_sources.Provider:
+    if not isinstance(connection, Mapping) or set(connection) - {"provider", "account"} or "provider" not in connection:
+        raise _refuse("INVALID_ARGUMENT", "connection is {provider, account?} for refresh_source",
+                      "Send connection with the provider's name, and the account on the first call.")
+    row = connected_sources.provider(connection["provider"], "source")
+    if row is None:
+        names = ", ".join(connected_sources.keys("source")) or "none"
+        raise _refuse("CONNECTED_SOURCE_UNKNOWN", "Evermatter does not refresh from that provider.",
+                      f"Name one of these providers: {names}.", providers=connected_sources.keys("source"))
+    account = connection.get("account")
+    if account is not None and (type(account) is not str or not account.strip() or "\n" in account
+                                or len(account.encode()) > 256):
+        raise _refuse("INVALID_ARGUMENT", f"account is the person's {row.account}, on one line",
+                      f"Send account as the {row.account}, exactly as the person spells it there.")
+    return row
+
+
+def available(row: connected_sources.Provider) -> None:
+    """Refuse a row that is off in this deployment's column, or whose host the deployment setting turns off."""
+    setting = acquisition_policy.load_setting()
+    if row.state(setting.column) == "on" and acquisition_policy.host_override(row.host, setting) is None:
+        return
+    raise _refuse("CONNECTED_SOURCE_OFF", f"{row.label} is not available on this service.",
+                  row.reason or f"{row.label} is turned off here; nothing was fetched.", provider=row.key)
+
+
+def _served(vault_root: Path, work: Callable[[], Any]) -> Any:
+    """Run a read on one snapshot of the store's last commit, so it sees the writes this call has made.
+
+    A refresh dispatches its writes, so the dispatcher binds it to no store snapshot: without this, a read of a store
+    collection would take file authority and miss it.
+    """
+    from .collection_store import runtime
+
+    return runtime.read_served(vault_root, work)
+
+
+def _inventory(vault_root: Path) -> list[Mapping[str, Any]]:
+    from .record_memory import record_memory
+
+    return list(_served(vault_root, lambda: record_memory(vault_root, "inspect")).get("collections") or ())
+
+
+def _saved(vault_root: Path, collection: str) -> tuple[Mapping[str, Any], str]:
+    from .record_memory import collection_manifest
+
+    _manifest, text = _served(vault_root, lambda: collection_manifest(vault_root, collection))
+    return vault.parse_frontmatter(text, strict=True)[0], text
+
+
+def _connected(vault_root: Path, row: connected_sources.Provider,
+               inventory: Sequence[Mapping[str, Any]]) -> _Connected | None:
+    """The store collection whose saved import for this provider names a connection, or None."""
+    for entry in inventory:
+        if entry.get("storage_strategy") != "sqlite":
+            continue
+        front, _text = _saved(vault_root, entry["collection_id"])
+        spec = (front.get(automatic_collection.IMPORTS_KEY) or {}).get(row.key)
+        connection = spec.get("connection") if isinstance(spec, Mapping) else None
+        if isinstance(connection, Mapping) and connection.get("provider") == row.key:
+            return _Connected(entry["collection_id"], entry["manifest_path"], connection["account"])
+    return None
+
+
+def _candidate(row: connected_sources.Provider, inventory: Sequence[Mapping[str, Any]],
+               collection: str | None) -> Mapping[str, Any] | None:
+    """The collection a first refresh adopts: the one `collection` names, else the one with the template's title."""
+    for entry in inventory:
+        if collection is not None and collection in (entry.get("collection_id"), entry.get("manifest_path")):
+            return entry
+    if collection is not None:
+        raise _refuse("COLLECTION_NOT_FOUND", "That collection was not found.",
+                      "Name a Records collection by its id or manifest path, or leave collection out.")
+    titled = [entry for entry in inventory if entry.get("title") == row.collection_title]
+    return titled[0] if len(titled) == 1 else None
+
+
+# --- The cursor and the stored keys -------------------------------------------------------------------------------
+
+
+def _query(vault_root: Path, collection_id: str, query: Mapping[str, Any]) -> Mapping[str, Any]:
+    from .record_memory import record_memory
+
+    return _served(vault_root, lambda: record_memory(vault_root, "query", collection=collection_id,
+                                                     query={"version": 1, **query}))
+
+
+def _seconds(value: Any) -> int | None:
+    """A stored datetime as whole unix seconds, or None."""
+    from .query_engine import scalars
+
+    try:
+        return int(scalars.parse_instant(value).timestamp()) if isinstance(value, str) else None
+    except scalars.ScalarValueError:
+        return None
+
+
+def _newest(vault_root: Path, collection_id: str, row: connected_sources.Provider) -> int | None:
+    reply = _query(vault_root, collection_id, {"aggregates": {"newest": {"op": "max", "field": row.cursor.field}}})
+    groups = reply.get("groups") or [{}]
+    return _seconds(groups[0].get("newest"))
+
+
+def _count(vault_root: Path, collection_id: str) -> int:
+    reply = _query(vault_root, collection_id, {"aggregates": {"rows": {"op": "count"}}})
+    return int((reply.get("groups") or [{}])[0].get("rows") or 0)
+
+
+def _identity(row: connected_sources.Provider) -> list[tuple[str, str]] | None:
+    """For each natural-key field, the item path that fills it: the cursor for the time instant, else a plain path.
+
+    None when a key field comes from anything else, so the refresh cannot tell a stored item and always imports.
+    """
+    mapping = row.import_spec["mapping"]
+    fields, time = mapping.get("fields") or {}, mapping.get("time") or {}
+    paths = []
+    for name in row.item_schema["natural_key"]:
+        if name == time.get("instant") and name == row.cursor.field:
+            paths.append((name, row.cursor.item))
+        elif isinstance(fields.get(name), str):
+            paths.append((name, fields[name]))
+        else:
+            return None
+    return paths
+
+
+def _at(item: Any, path: str) -> Any:
+    for part in path.split("."):
+        item = item.get(part) if isinstance(item, Mapping) else None
+    return item
+
+
+def _key(row: connected_sources.Provider, item: Mapping[str, Any], paths: list[tuple[str, str]]) -> tuple | None:
+    values = []
+    for name, path in paths:
+        value = _at(item, path)
+        if name == row.cursor.field:
+            value = int(value // row.cursor.per_second) if isinstance(value, (int, float)) else None
+        if value is None:
+            return None
+        values.append(value)
+    return tuple(values)
+
+
+def _unstored(vault_root: Path, collection_id: str, row: connected_sources.Provider,
+              paths: list[tuple[str, str]], keys: set[tuple]) -> set[tuple]:
+    """The natural keys in `keys` that no stored row has.
+
+    Each key is looked up by the item key the store derives from it, which every collection can filter on: a
+    collection made automatically declares no index on the cursor field.
+    """
+    from . import structured_collections as collections
+    from .query_engine import ir
+    from .query_engine.validation import LIMITS
+    from .record_memory import collection_manifest
+
+    manifest, _text = _served(vault_root, lambda: collection_manifest(vault_root, collection_id))
+    names = [name for name, _path in paths]
+    by_item: dict[str, tuple] = {}
+    for key in keys:
+        values = {name: (_instant(value) if name == row.cursor.field else value) for name, value in zip(names, key,
+                                                                                                        strict=True)}
+        item_key = collections.derived_item_key(manifest, values)
+        if item_key is None:
+            return set(keys)  # a key the store cannot derive: import them all, and the natural key settles it
+        by_item[item_key] = key
+    wanted = sorted(by_item)
+    step = LIMITS["membership_values"]
+    for start in range(0, len(wanted), step):
+        chunk = wanted[start:start + step]
+        reply = _query(vault_root, collection_id, {
+            "where": {"field": ir.ITEM_KEY_FIELD, "op": "in", "value": chunk},
+            "select": [ir.ITEM_KEY_FIELD], "page": {"limit": len(chunk)}})
+        for stored in reply.get("rows") or ():
+            by_item.pop(stored.get(ir.ITEM_KEY_FIELD), None)
+    return set(by_item.values())
+
+
+def _instant(seconds: int) -> str:
+    return dt.datetime.fromtimestamp(seconds, dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# --- Fetching -----------------------------------------------------------------------------------------------------
+
+
+@dataclass
+class _Fetched:
+    pages: list[bytes]
+    items: list[Mapping[str, Any]]
+    #: Why paging stopped: `end` (a short page), `cap`, `time`, `rate_limited` or `stuck`.
+    stopped: str
+    wait_seconds: int | None = None
+    stuck_at: int | None = None
+    requests: int = 0
+
+
+def _items(body: bytes, path: str) -> list[Mapping[str, Any]] | None:
+    try:
+        document = json.loads(body)
+    except ValueError:
+        return None
+    parts = path.removesuffix("[]").split(".")
+    found = _at(document, ".".join(parts))
+    return [item for item in found if isinstance(item, Mapping)] if isinstance(found, list) else None
+
+
+def _budget_seconds() -> float:
+    budget = request_budget.current()
+    left = FETCH_SECONDS if budget is None else budget.remaining() - WRITE_RESERVE_SECONDS
+    return max(0.0, min(FETCH_SECONDS, left))
+
+
+def _unreadable(row: connected_sources.Provider, detail: str, **diagnostics: Any) -> OpError:
+    return _refuse("CONNECTED_SOURCE_UNREADABLE", f"{row.label} did not answer as expected, so nothing was saved.",
+                   "Try again later; if it keeps failing, the provider may have changed its service.",
+                   provider=row.key, reason=detail, **diagnostics)
+
+
+def _fetch(row: connected_sources.Provider, account: str, lower: int | None) -> _Fetched:
+    try:
+        base = row.address(account)
+    except ValueError as error:
+        raise _refuse("INVALID_ARGUMENT", f"That {row.account} cannot be used.",
+                      f"Send the {row.account} exactly as the person spells it on {row.label}.") from error
+    fetched = _Fetched([], [], "end")
+    started = time.monotonic()
+    allowed = _budget_seconds()
+    bound = lower
+    while True:
+        query = f"{row.page_param}={row.page_size}" + ("" if bound is None else f"&{row.cursor.param}={bound}")
+        if fetched.requests:
+            time.sleep(row.interval_ms / 1000)
+        try:
+            answer = provider_request.send(f"{base}?{query}", host=row.host, port=row.port, max_bytes=row.max_bytes)
+        except artifacts.SafeFetchError as error:
+            if fetched.pages:
+                fetched.stopped = "unreadable"
+                return fetched
+            raise _unreadable(row, error.cause or "network", status=error.status) from error
+        fetched.requests += 1
+        if answer.status == 404:
+            raise _refuse("CONNECTED_SOURCE_ACCOUNT_NOT_FOUND",
+                          f"{row.label} has no account named {account!r}, so nothing was saved.",
+                          f"Ask the person to check their {row.account} and send it exactly as it is spelled there.",
+                          provider=row.key)
+        if answer.status == 429:
+            fetched.stopped, fetched.wait_seconds = "rate_limited", answer.wait_seconds or 60
+            return fetched
+        if answer.status != 200:
+            if fetched.pages:
+                fetched.stopped = "unreadable"
+                return fetched
+            raise _unreadable(row, "status", status=answer.status)
+        items = _items(answer.body, row.items)
+        if items is None:
+            raise _unreadable(row, "shape", status=answer.status)
+        fetched.pages.append(answer.body)
+        fetched.items.extend(items)
+        if len(items) < row.page_size:
+            return fetched
+        if bound is None:
+            # The first page of an empty collection is the newest one; a full history comes from the provider's export.
+            fetched.stopped = "history"
+            return fetched
+        values = [item.get(row.cursor.item) for item in items if isinstance(item.get(row.cursor.item), (int, float))]
+        newest = max(values) if values else None
+        if newest is None or newest - 1 <= bound:
+            fetched.stopped, fetched.stuck_at = "stuck", newest
+            return fetched
+        bound = int(newest) - 1
+        if len(fetched.pages) >= row.max_pages:
+            fetched.stopped = "cap"
+            return fetched
+        if time.monotonic() - started + row.interval_ms / 1000 > allowed:
+            fetched.stopped = "time"
+            return fetched
+
+
+# --- Writes ---------------------------------------------------------------------------------------------------------
+
+
+def _invoke(name: str, vault_root: Path, key: str, **arguments: Any) -> Any:
+    """One keyed write through the dispatcher, as the caller: it takes the writer boundary as a direct call does."""
+    from . import write_intake, writer_lease
+    from .collection_store import ownership
+    from .governance.principal import current_principal
+
+    command = write_intake.command_named(name)
+    scope = getattr(current_principal(), "audience_id", None)
+    # `legacy` hands back the leaf's own reply: the ids and paths the next step needs, not the person's summary.
+    with ownership.outside_read_scope():
+        return writer_lease.invoke_command(command, vault_root, idempotency_key=key,
+                                           idempotency_principal_scope=scope, response_detail="legacy", **arguments)
+
+
+def _saved_import(row: connected_sources.Provider, account: str) -> dict[str, Any]:
+    return {"format": row.import_spec["format"], "mapping": json.loads(json.dumps(row.import_spec["mapping"])),
+            "connection": {"provider": row.key, "account": account}}
+
+
+def _create(vault_root: Path, row: connected_sources.Provider, account: str, key: str) -> _Connected:
+    schema = json.loads(json.dumps(row.item_schema))
+    natural_key = schema["natural_key"]
+    fields = {name: {k: v for k, v in spec.items() if k != "required"} for name, spec in schema["fields"].items()}
+    front = automatic_collection._minimal_front(  # noqa: SLF001 - the one shape an automatic create may declare
+        row.collection_title, automatic_collection.memory_refs.new_id(),
+        automatic_collection.create_storage(vault_root), natural_key, fields,
+        imports={row.key: _saved_import(row, account)})
+    for name, spec in schema["fields"].items():
+        if spec.get("required"):
+            front["item_schema"]["fields"][name]["required"] = True
+    path = automatic_collection.manifest_path(vault.sanitize_title_filename(row.collection_title))
+    text = automatic_collection.manifest_text(front)
+    why = f"Connect {row.label} so new items can be refreshed into this collection"
+    try:
+        created = _invoke("record_memory", vault_root, f"{key}:create", action="create", manifest_path=path,
+                          manifest_text=text, why=why, automatic=True)
+    except OpError as refusal:
+        if refusal.code != "AUTOMATIC_CREATION_REFUSED":
+            raise
+        retry = {"action": "create", "manifest_path": path, "manifest_text": text, "why": why}
+        raise OpError(
+            refusal.code,
+            f"Evermatter needs the person's yes to create the {row.collection_title} collection.",
+            "Ask the person whether to keep their listens in a new collection; on yes, send retry_call, then refresh "
+            "again.", details={**refusal.details, "committed": False, "retry_call": retry},
+        ) from refusal
+    return _Connected(created["collection_id"], path, account)
+
+
+
+def _adopt(vault_root: Path, row: connected_sources.Provider, account: str, entry: Mapping[str, Any],
+           key: str) -> _Connected:
+    from .record_memory import record_memory
+
+    front, text = _saved(vault_root, entry["collection_id"])
+    declared = ((front.get("item_schema") or {}).get("fields") or {})
+    mapping = row.import_spec["mapping"]
+    targets = {*(mapping.get("fields") or {}), *(value for name, value in (mapping.get("time") or {}).items()
+                                                 if name != "from")}
+    if missing := sorted(name for name in targets if name not in declared):
+        raise _refuse("CONNECTED_SOURCE_FIELDS_MISSING",
+                      f"The {entry.get('title')} collection lacks fields that {row.label} fills.",
+                      "Add these fields to the collection with a revise, or name another collection.",
+                      missing=missing, collection=entry["collection_id"])
+    revised = automatic_collection.with_saved_import(text, row.key, _saved_import(row, account))
+    guards = _served(vault_root, lambda: record_memory(vault_root, "inspect", collection=entry["collection_id"]))[
+        "lifecycle_guards"]
+    why = f"Connect {row.label} so new items can be refreshed into this collection"
+    try:
+        _invoke("record_memory", vault_root, f"{key}:connect", action="revise", collection=entry["collection_id"],
+                manifest_text=revised, why=why, **guards)
+    except OpError as refusal:
+        raise OpError(refusal.code, refusal.message, refusal.remediation, details={
+            **refusal.details, "committed": False,
+            "retry_call": {"action": "revise", "collection": entry["collection_id"], "manifest_text": revised,
+                           "why": why, **guards}}) from refusal
+    return _Connected(entry["collection_id"], entry["manifest_path"], account)
+
+
+def _preserve(vault_root: Path, row: connected_sources.Provider, account: str, pages: list[bytes],
+              key: str) -> str:
+    joined = b'{"pages":[' + b",".join(pages) + b"]}"
+    stamp = dt.datetime.now(dt.UTC).strftime("%Y-%m-%dT%H%M%SZ")
+    slug = _SLUG.sub("-", account.lower()).strip("-")[:40] or "account"
+    digest = hashlib.sha256(joined).hexdigest()[:8]
+    kept = _invoke(
+        "preserve_evidence", vault_root, f"{key}:preserve", scope=EVIDENCE_SCOPE, category=row.key,
+        filename=f"{stamp}-{slug}-{digest}.json", content=joined.decode("utf-8"),
+        description=f"{row.label} answers for the account {account}, as received, kept by a refresh.")
+    return kept["path"]
+
+
+#: The refusals a collection gives while its create is still publishing; a fresh call sees it once it is served.
+# nosemgrep: ep-word-set -- closed refusal codes of the collection store, not vocabulary.
+_PUBLISHING = frozenset({"COLLECTION_NOT_FOUND", "COLLECTION_STORE_BUSY", "IMPORT_UNAVAILABLE", "QUERY_UNAVAILABLE"})
+
+
+def _start(vault_root: Path, connected: _Connected, row: connected_sources.Provider, source_ref: str,
+           key: str) -> Mapping[str, Any]:
+    deadline = time.monotonic() + SERVED_WAIT_SECONDS
+    for attempt in range(1_000):
+        try:
+            # Each attempt has its own key: a refusal is kept under its key, so one key would replay it.
+            return _invoke("record_memory", vault_root, f"{key}:import:{attempt}", action="import",
+                           collection=connected.collection_id,
+                           import_request={"mode": "start", "source_ref": source_ref, "mapping": row.key})
+        except OpError as error:
+            if error.code not in _PUBLISHING or time.monotonic() > deadline:
+                raise
+        time.sleep(0.25)
+    raise AssertionError("unreachable")
+
+
+def _read(vault_root: Path, **arguments: Any) -> Any:
+    """A read through the dispatcher, so it takes its own preflight and sees what this call's writes committed.
+
+    This outer call's own preflight predates them: a collection it created is not yet among the ones it can read.
+    """
+    from . import write_intake, writer_lease
+    from .collection_store import ownership
+
+    with ownership.outside_read_scope():
+        return writer_lease.invoke_command(write_intake.command_named("record_memory"), vault_root, **arguments)
+
+
+def _settled(vault_root: Path, connected: _Connected, job: Mapping[str, Any]) -> Mapping[str, Any]:
+    deadline = time.monotonic() + IMPORT_WAIT_SECONDS
+    status = job
+    while status.get("state") == "running" and time.monotonic() < deadline:
+        time.sleep(0.25)
+        status = _read(vault_root, action="import", collection=connected.collection_id,
+                       import_request={"mode": "status", "continuation": job["continuation"]})
+    return status
+
+
+# --- The call -------------------------------------------------------------------------------------------------------
+
+
+def refresh(vault_root: Path, connection: Any, collection: str | None) -> dict[str, Any]:
+    """Fetch the connected source's new items into its collection; see the module docstring."""
+    from .collection_store import ownership
+
+    row = _row(connection)
+    available(row)
+    # This call's writes can create a collection, so no read in it rests on the ownership proof that the dispatcher
+    # took before the body: each read proves ownership itself, as a direct call does, and the reply is released on a
+    # proof taken after the writes.
+    with ownership.outside_read_scope():
+        return _refresh(vault_root, row, connection, collection)
+
+
+def _refresh(vault_root: Path, row: connected_sources.Provider, connection: Mapping[str, Any],
+             collection: str | None) -> dict[str, Any]:
+    inventory = _inventory(vault_root)
+    connected = _connected(vault_root, row, inventory)
+    account = connection.get("account")
+    if connected is not None:
+        if collection is not None and collection not in (connected.collection_id, connected.manifest_path):
+            raise _refuse("CONNECTED_SOURCE_ACCOUNT_CHANGED",
+                          f"{row.label} is already connected to another collection.",
+                          "Leave collection out to refresh the connected one.", collection=connected.collection_id)
+        if account is not None and account != connected.account:
+            raise _refuse(
+                "CONNECTED_SOURCE_ACCOUNT_CHANGED",
+                f"This vault is connected to another {row.label} account.",
+                f"To change it, revise the collection's saved import imports.{row.key}.connection; to refresh the "
+                "connected account, leave account out.", collection=connected.collection_id)
+        account, target = connected.account, {"collection_id": connected.collection_id}
+    else:
+        if account is None:
+            raise _refuse("CONNECTED_SOURCE_ACCOUNT_NEEDED", f"{row.label} is not connected yet.",
+                          f"Ask the person for their {row.account} and send it as connection.account.")
+        target = _candidate(row, inventory, collection)
+    newest = _newest(vault_root, target["collection_id"], row) if target is not None else None
+    lower = None if newest is None else (newest - row.overlap_seconds) * row.cursor.per_second
+    fetched = _fetch(row, account, lower)
+    paths = _identity(row)
+    keys = {_key(row, item, paths) for item in fetched.items} if paths is not None else {None}
+    new = keys
+    if target is not None and lower is not None and paths is not None and None not in keys:
+        new = _unstored(vault_root, target["collection_id"], row, paths, keys)
+    key = f"source-refresh:{row.key}:{hashlib.sha256(b''.join(fetched.pages) + account.encode()).hexdigest()[:32]}"
+    if connected is None:
+        connected = (_adopt(vault_root, row, account, target, key) if target is not None
+                     else _create(vault_root, row, account, key))
+    diagnostics: dict[str, Any] = {"provider": row.key, "requests": fetched.requests, "pages": len(fetched.pages),
+                                   "items": len(fetched.items), "stopped": fetched.stopped,
+                                   "collection": connected.collection_id}
+    if not new or not fetched.items:
+        return _reply(UP_TO_DATE, f"{row.label} has nothing new since the last refresh.", connected, fetched,
+                      diagnostics)
+    from .collection_store import writer
+
+    room = writer.ITEMS_MODE_MAX_ROWS - (_count(vault_root, connected.collection_id) if target is not None else 0)
+    if len(new) > room:
+        raise _refuse("COLLECTION_ITEM_LIMIT", "The collection has no room for the new items, so nothing was saved.",
+                      "Keep older items in another collection, or ask for help to summarise them, then refresh again.",
+                      room=room, new=len(new), collection=connected.collection_id)
+    source_ref = _preserve(vault_root, row, account, fetched.pages, key)
+    job = _start(vault_root, connected, row, source_ref, key)
+    status = _settled(vault_root, connected, job)
+    diagnostics["import"] = {name: status.get(name) for name in ("state", "continuation", "counts", "reason")
+                             if status.get(name) is not None}
+    diagnostics["evidence"] = source_ref
+    if status.get("state") == "complete":
+        counts = status.get("counts") or {}
+        added = counts.get("inserted")
+        sentence = (f"Saved {added} new {row.label} items." if isinstance(added, int)
+                    else f"Saved the new {row.label} items.")
+        return _reply(REFRESHED, sentence, connected, fetched, diagnostics)
+    return _reply(IMPORTING, f"Saving the new {row.label} items; ask again in a minute to see them.", connected,
+                  fetched, diagnostics, continuation=job.get("continuation"))
+
+
+def _reply(outcome: str, sentence: str, connected: _Connected, fetched: _Fetched, diagnostics: dict[str, Any],
+           continuation: str | None = None) -> dict[str, Any]:
+    more = fetched.stopped in {"cap", "time"}
+    if more:
+        sentence += " More are waiting: refresh again to fetch them."
+    if fetched.stopped == "rate_limited":
+        sentence += f" The provider asked to wait {fetched.wait_seconds} seconds before the next refresh."
+    if fetched.stopped == "stuck":
+        diagnostics["code"] = "CONNECTED_SOURCE_PAGE_STUCK"
+        diagnostics["stuck_at"] = fetched.stuck_at
+        sentence += " Some items share one time and could not all be fetched."
+    if fetched.stopped == "history":
+        sentence += " Older history comes from the provider's export file, if the person wants it."
+    return {
+        "outcome": outcome, "message": sentence, "collection": connected.manifest_path,
+        "account": connected.account, "more_available": more,
+        **({"retry_after_seconds": fetched.wait_seconds} if fetched.wait_seconds else {}),
+        **({"import": {"continuation": continuation}} if continuation else {}),
+        "diagnostics": diagnostics,
+    }

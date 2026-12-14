@@ -16921,6 +16921,8 @@ def op_record_memory(
         "discard",
         "import",
         "history",
+        "refresh_source",
+        "deliver_list",
     ],
     collection: str | None = None,
     title: str | None = None,
@@ -16969,6 +16971,7 @@ def op_record_memory(
     effective_at: str | None = None,
     corrects: str | None = None,
     timeline: dict[str, Any] | None = None,
+    connection: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Read or update observed state; Planning uses plan_memory; originals use Sources/Evidence.
 
@@ -17004,6 +17007,7 @@ def op_record_memory(
         effective_at: Append, update or bulk_upsert on a store collection: when the values took effect, a date or an RFC 3339 instant with offset, no later than the write; omitted, the write time (basis `written`). A row's own effective_at wins on bulk_upsert.
         corrects: Update only: the transition_id of the write whose point this update replaces.
         timeline: Query only, store collections: one field's spans of values over effective time, {field, value?, at? or from?/to?, changes?}.
+        connection: refresh_source {provider, account?}: fetch new items into the connected collection; account once. deliver_list {provider, destination?, description?} with title and rows.
     """
     result = record_memory_module.record_memory(
         vault_root,
@@ -17055,6 +17059,7 @@ def op_record_memory(
         effective_at=effective_at,
         corrects=corrects,
         timeline=timeline,
+        connection=connection,
     )
     # An item write answers `outcome: committed`; a bulk upsert answers `committed: true`. An import starts a job whose
     # batches commit later, outside this call, so the write log does not attribute them (method-use-evidence spec).
@@ -17409,7 +17414,17 @@ def invocation_writes_outside_writer(command: Command, kwargs: dict[str, Any]) -
         return True
     if invocation_dispatches_write(command, kwargs):
         return True
+    if invocation_writes_outward(command, kwargs):
+        return True
     return command.name == "transfer_artifact" and kwargs.get("operation") == "cancel"
+
+
+def invocation_writes_outward(command: Command, kwargs: dict[str, Any]) -> bool:
+    """Whether a write changes only a provider outside the vault, so it never waits for the store thread.
+
+    It stays a write for the tool's effect and the read-only cell: a delivery hands a list to another service.
+    """
+    return command.name == "record_memory" and kwargs.get("action") == "deliver_list"
 
 
 def invocation_issues_ticket(command: Command, kwargs: dict[str, Any]) -> bool:
@@ -17430,6 +17445,10 @@ def invocation_dispatches_write(command: Command, kwargs: dict[str, Any]) -> boo
     """
     from . import write_intake_redeem
 
+    if command.name == "record_memory" and kwargs.get("action") == "refresh_source":
+        # The fetch runs outside the writer; its preserve, manifest revision and import start are each their own keyed
+        # call (`source_refresh`), which takes the boundary as a direct call does.
+        return True
     return command.name == "triage_memory" and kwargs.get("action") == write_intake_redeem.ACTION
 
 
@@ -19252,7 +19271,7 @@ def validate_operation_entries(commands: Iterable[Command] | None = None) -> Non
 def _reads_in_coverage(command: Command, kwargs: dict[str, Any]) -> bool:
     """The lease's own classification; a call that writes through its dispatch is a write."""
     reads = invocation_is_read_only(command, kwargs)
-    return reads and not invocation_dispatches_write(command, kwargs)
+    return reads and not invocation_dispatches_write(command, kwargs) and not invocation_writes_outward(command, kwargs)
 
 
 def _build_product_commands() -> tuple[Command, ...]:

@@ -770,6 +770,17 @@ RECORDS = CommandOperations(
             effect="write", outcome_verb="discarded", queues_when_busy=False,
             constraints=(LiteralConstraint(("import_request", "mode"), "cancel"),),  # nosemgrep: ep-word-set -- closed tool-schema field names of this operation; only its outcome verb changed.
         ),
+        # A refresh fetches from a connected source, then preserves and imports through its own keyed writes, so it
+        # holds no writer boundary and never queues (`commands.invocation_dispatches_write`).
+        _entry(
+            "refresh_source", CHANGE_RECORDS, ("collection", "connection"), ("connection",),
+            effect="write", destructive=True, outcome_verb="saved", queues_when_busy=False,
+        ),
+        # A delivery hands a list to a destination and writes nothing in the vault.
+        _entry(
+            "deliver_list", CHANGE_RECORDS, ("connection", "title", "rows"), ("connection", "title", "rows"),
+            effect="write", queues_when_busy=False,
+        ),
     ),
 )
 

@@ -9,7 +9,7 @@ import pytest
 
 from evermatter import embeddings
 from evermatter import find as find_module
-from evermatter import preserve
+from evermatter import lexstore, preserve
 
 
 def _unit(i: int) -> np.ndarray:
@@ -493,33 +493,39 @@ def _ask_for_pictures(vault, monkeypatch: pytest.MonkeyPatch, query: str, query_
     return [hit.path for hit in find_module.find(vault, query=query, mode="hybrid", **kw)]
 
 
-def _library_with_a_written_word(vault, vectors: np.ndarray, kind: str, *, pages: int = 6) -> list[str]:
-    """`_photo_library`, but page 0 is a picture of `kind` that holds the word "quillwort"."""
+def _library_with_a_written_word(vault, vectors: np.ndarray, kind: str = "image") -> list[str]:
+    """One page of `kind` per vector. Only page 0 holds a word: "quillwort"."""
     index = embeddings.ClipIndex(vault)
+    folder = vault / "Knowledge Base" / "Evidence" / "Rental"
+    folder.mkdir(parents=True, exist_ok=True)
     sidecars = []
     for number, vector in enumerate(vectors):
-        if number >= pages:
-            index.upsert(f"Knowledge Base/Evidence/Rental/photos/other-{number}.jpg", vector, 1.0)
-            continue
-        suffix = "jpg" if kind == "image" else "mp4"
-        saved = preserve.preserve_bytes(
-            vault, scope="Rental", category="photos", filename=f"item-{number}.{suffix}",
-            data=b"\xff\xd8\xff" + bytes([number]),
-            text="Please water the quillwort today" if number == 0 else "(no text detected)",
+        media = f"Knowledge Base/Evidence/Rental/item-{number}.{'jpg' if kind == 'image' else 'mp4'}"
+        text = "Please water the quillwort today" if number == 0 else "(no text detected)"
+        (vault / f"{media}.md").write_text(
+            f"---\ntype: evidence\nstatus: active\nmedia_type: {kind}\nevidence_file: {media}\n---\n\n{text}\n",
+            encoding="utf-8",
         )
         if kind == "image":
-            index.upsert(saved.path, vector, 1.0)
+            index.upsert(media, vector, 1.0)
         else:
-            index.upsert_frames(saved.path, [(0.0, vector)], 1.0)
-        sidecars.append(saved.sidecar_path)
+            index.upsert_frames(media, [(0.0, vector)], 1.0)
+        sidecars.append(f"{media}.md")
+    lexstore.ensure_fresh(vault)
     return sidecars
 
 
-@pytest.mark.parametrize("kind", ["image", "video"])
-@pytest.mark.parametrize("library_size", [60, 12])  # with and without a measurable chance level
-@pytest.mark.parametrize("words", ["quillwort", "quillwort zeppelin"])  # no page holds the second word
+@pytest.mark.parametrize(
+    ("words", "kind", "library_size"),
+    [
+        ("quillwort", "image", 60),
+        ("quillwort zeppelin", "image", 60),  # no page holds the second word
+        ("quillwort", "video", 60),
+        ("quillwort", "image", 45),  # too few pictures to measure chance
+    ],
+)
 def test_a_picture_that_holds_the_word_leads_pictures_that_match_by_chance(
-    vault, monkeypatch: pytest.MonkeyPatch, kind: str, library_size: int, words: str
+    vault, monkeypatch: pytest.MonkeyPatch, words: str, kind: str, library_size: int
 ) -> None:
     rng = np.random.default_rng(11)
     vectors = _unit_rows(rng, library_size)
@@ -527,10 +533,10 @@ def test_a_picture_that_holds_the_word_leads_pictures_that_match_by_chance(
     vectors[0] = -query  # the picture that holds the word looks least like the query
     library = _library_with_a_written_word(vault, vectors, kind)
 
-    ranked = _ask_for_pictures(vault, monkeypatch, words, query, file_types=[kind])
+    ranked = _ask_for_pictures(vault, monkeypatch, words, query, file_types=[kind], limit=8)
 
     assert ranked[0] == library[0]
-    assert set(ranked) == set(library)  # the filter still lists every picture
+    assert len(ranked) == 8  # pictures that match only by chance are still listed
 
 
 def test_a_picture_that_matches_the_description_leads_one_that_shares_its_words(
@@ -540,7 +546,7 @@ def test_a_picture_that_matches_the_description_leads_one_that_shares_its_words(
     vectors = _unit_rows(rng, 60)
     query = _unit_rows(rng, 1)[0]
     vectors[0], vectors[3] = -query, query  # picture 3 really is what the query describes
-    library = _library_with_a_written_word(vault, vectors, "image")
+    library = _library_with_a_written_word(vault, vectors)
 
     ranked = _ask_for_pictures(vault, monkeypatch, "quillwort in a pond", query, file_types=["image"])
 

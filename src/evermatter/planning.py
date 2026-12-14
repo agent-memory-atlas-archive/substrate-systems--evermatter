@@ -270,13 +270,40 @@ def normalize_item(
         )
     # The registry names the governed fields. A deliverable must declare each
     # governed field an area may not carry; any other governed field is optional.
+    # Every refused value is named in one refusal, so the agent corrects them in one retry.
+    refused: list[str] = []
     for name in planning_values.fields():
         if name != "kind" and (name in values or (not area and name in _AREA_FORBIDDEN)):
-            _governed(planning_values, values, stored, name)
+            try:
+                _governed(planning_values, values, stored, name)
+            except CollectionError as error:
+                if error.code != "INVALID_PLAN":
+                    raise
+                refused.append(error.reason)
+    if refused:
+        if not area and stored is None and values.get("parent") is None:
+            refused.append(_new_item_parent_hint(planning_values, values))
+        _invalid("; ".join(item for item in refused if item))
     if not area:
         _validate_lifecycle(values, planning_values, stored)
     _validate_optional(values, validate_motivation=validate_motivation)
     return values
+
+
+def _new_item_parent_hint(planning_values: PlanningValues, values: Mapping[str, Any]) -> str:
+    """The parent rule a new item without a parent meets once its values pass, or "" when none.
+
+    A value refusal stops before the hierarchy check, so without this the agent would learn
+    the parent rule only from a second refusal.
+    """
+    try:
+        definition = planning_values.find("kind", values.get("kind"))
+    except Unavailable:
+        return ""
+    parents = () if definition is None else tuple(definition.attributes.get("parents") or ())
+    if not parents:
+        return ""
+    return "once committed, " + _parent_rule(values["kind"], parents, True, planning_values)
 
 
 def _governed(
@@ -2086,18 +2113,28 @@ def _tightens(stored: Mapping[str, Any] | None, values: Mapping[str, Any]) -> bo
     )
 
 
-def _kind_definition(write: HierarchyWrite | None, key: str, values: Mapping[str, Any]) -> Any:
-    """The kind definition whose `parents` judge one item's hierarchy.
+def _kind_values(write: HierarchyWrite | None, key: str, values: Mapping[str, Any]) -> PlanningValues:
+    """The registry whose kind definitions judge one item's hierarchy.
 
     Only the item a write changes, and only when the write can tighten its
-    rule, reads the vault registry; a withheld definition then refuses the
-    write. Every other item keeps the shipped kind rules, which no registry
-    save or restore can move, so a stored hierarchy stays readable.
+    rule, reads the vault registry. Every other item keeps the shipped kind
+    rules, which no registry save or restore can move, so a stored hierarchy
+    stays readable.
+    """
+    if write is None or write.plan_id != key or not _tightens(write.stored, values):
+        return PlanningValues(None)
+    return PlanningValues(write.vault_root)
+
+
+def _kind_definition(write: HierarchyWrite | None, key: str, values: Mapping[str, Any]) -> Any:
+    """The kind definition whose `parents` judge one item's hierarchy, from `_kind_values`.
+
+    A withheld vault definition refuses the write.
     """
     kind = values["kind"]
     if write is None or write.plan_id != key or not _tightens(write.stored, values):
         return PlanningValues(None).find("kind", kind)
-    definition = _registered(PlanningValues(write.vault_root), "kind", kind)
+    definition = _registered(_kind_values(write, key, values), "kind", kind)
     if definition is None:
         _invalid("kind is not registered, so its parent rule is unknown")
     return definition
@@ -2173,10 +2210,10 @@ def validate_hierarchy(
         required_parent = active and _committed(values) and bool(allowed)
         if allowed == ():
             if parent is not None:
-                _rule_error(own, _parent_rule(kind, allowed, active))
+                _rule_error(own, _item_parent_rule(write, key, values, allowed, own))
         elif parent is None:
             if required_parent:
-                _rule_error(own, _parent_rule(kind, allowed, active))
+                _rule_error(own, _item_parent_rule(write, key, values, allowed, own))
         else:
             target = plans.get(parent)
             if (
@@ -2186,7 +2223,7 @@ def validate_hierarchy(
             ):
                 if allowed is None:
                     _relation_error()
-                _rule_error(own, _parent_rule(kind, allowed, active))
+                _rule_error(own, _item_parent_rule(write, key, values, allowed, own))
             if (
                 area is not None
                 and target.get("area") is not None
@@ -2340,11 +2377,44 @@ def _relation_error() -> Never:
     raise CollectionError("INVALID_PLAN_RELATION", _RELATION_REFUSAL)
 
 
-def _parent_rule(kind: str, parents: Sequence[str], active: bool) -> str:
-    """The item's own parent rule, from the registry's `parents` for its kind."""
+def _item_parent_rule(
+    write: HierarchyWrite | None, key: str, values: Mapping[str, Any], allowed: Sequence[str], own: bool
+) -> str:
+    """One item's parent rule; the item a write changes also gets the rules above it."""
+    kinds = _kind_values(write, key, values) if own else None
+    return _parent_rule(values["kind"], allowed, values["lifecycle"] == "active", kinds)
+
+
+def _parent_rule(
+    kind: str, parents: Sequence[str], active: bool, kinds: PlanningValues | None = None
+) -> str:
+    """The item's own parent rule, from the registry's `parents` for its kind.
+
+    With `kinds`, the rule goes on up the chain: each parent kind's own rule, until a kind that
+    takes no parent. An agent that creates the missing parent then meets no second refusal.
+    """
     if not parents:
         return f"kind {kind} takes no parent"
-    return f"kind {kind} takes {'an active' if active else 'a'} parent of kind: {', '.join(parents)}"
+    rules = [f"kind {kind} takes {'an active' if active else 'a'} parent of kind: {', '.join(parents)}"]
+    seen, level = {kind}, [name for name in parents if name != kind]
+    while kinds is not None and level:
+        upper: list[str] = []
+        for name in level:
+            seen.add(name)
+            try:
+                definition = kinds.find("kind", name)
+            except Unavailable:
+                definition = None
+            if definition is None:
+                continue
+            above = tuple(definition.attributes.get("parents") or ())
+            if not above:
+                rules.append(f"{name} takes no parent")
+                continue
+            rules.append(f"{name} takes {'an active' if active else 'a'} parent of kind: {', '.join(above)}")
+            upper.extend(item for item in above if item not in seen and item not in upper)
+        level = upper
+    return "; ".join(rules)
 
 
 def _rule_error(own: bool, rule: str) -> Never:

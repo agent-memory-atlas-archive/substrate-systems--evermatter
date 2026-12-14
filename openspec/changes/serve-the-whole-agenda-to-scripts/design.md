@@ -55,7 +55,9 @@ Decisions:
 - `evermatter agenda` is a subcommand of the entry module, outside the command registry. `_main` dispatches it
   first, ahead of the lean commands, because `_run_command` imports vault code.
 - Its code lives in a new module, `evermatter/agenda_client.py`. That module imports the standard library and the
-  hook module only. Its one job: find the listener, post `{}` to `/api/read_agenda`, print one JSON object.
+  hook module only. Its one job: find the listener, post `{}` to `/api/read_agenda`, print one JSON object. With
+  no token file, it also loads `agenda_session`, which imports the session settings and store only (see "The
+  command's own session").
 - The listener comes from the hook module's one lookup, so the CLI and the hooks share the `service.env` port
   fallback. The subcommand takes no token or port flags.
 - That lookup gains the cause of a miss: no token file set, an unreadable token file, an empty token, or no port.
@@ -96,6 +98,49 @@ Rejected:
 
 The nearest published guidance is "Writing effective tools for agents", for its rule that a tool is one obvious
 operation. No roster row fits a deterministic service read for a script more closely.
+
+### The command's own session
+
+A script may run `evermatter agenda` unattended and repeatedly. A standing token would leave a long-lived
+secret on disk, and a local session never expires. So when `EVERMATTER_LOCAL_TOKEN_FILE` is not set, the command
+opens its own session for its one request.
+
+Checked facts:
+- Read from the code: a durable session (schema 1, what `evermatter auth issue-local` writes) cannot carry an
+  expiry. `SessionRecord.structurally_valid` refuses one with `expires_at` set, so a stored one would read as
+  corrupt, and `evermatter auth sessions` of the previous release would fail on it.
+- Read from the code: an access session (schema 2) carries `expires_at` and a refresh family. The session
+  authority refuses it once the clock reaches `expires_at`, in `_validate_record_authoritatively` and in the
+  stale-cache check. The local door's verifier calls that same `validate`, so every release that reads access
+  sessions refuses an expired one at the local listener. No change to the check was needed.
+- Checked: importing `server_auth` loads the vault, layout and governance modules. The settings that the local
+  authority needs, and the local issuer, audience and scopes, read nothing of them.
+
+Decisions:
+- The command mints the session in process, through the local session authority that `evermatter auth
+  issue-local` uses, with no subprocess. The session settings and the local door's constants move into a lean
+  module, `session_settings`. `server_auth`, `local_ingress` and `issue-local` read them from there, so each
+  stays in one place.
+- The session is an access session with a refresh family of its own (`SessionAuthority.issue_expiring`). Its
+  client label is `agenda-read`. It expires 15 seconds after the call's deadline. No refresh token is handed out.
+- The command sends the session's token with its one request, then revokes the session (`tombstone`, which ends
+  the family too) whatever the request's outcome, under a bound of two seconds. A failed revoke leaves the outcome
+  as it is and adds `diagnostics.local_session` with the session id, its expiry and the command that ends it.
+- The token stays in the process. It is never written to disk or printed. A run killed mid-call leaves a session
+  that expires within about half a minute.
+- The command reads the session settings as the service does: each setting from its environment, else from the
+  service's `service.env`, as it already finds the port.
+- It imports the session settings and the session store, and no vault, layout, governance, registry or query
+  code. The session store holds sessions, not notes, so the command still opens nothing under the vault.
+- A mint that fails answers `LOCAL_SESSION_UNAVAILABLE` with cause `session_settings` or `session_store`, and a
+  message that names the setting or the store to fix, or the token file to set instead.
+- A set token file keeps the earlier behaviour: the command sends that token and mints nothing.
+- The mint shares the call's deadline. The revoke runs after the answer, under its own bound.
+
+Rejected:
+- A scoped standing token: it never expires, and it needs a scope system that the local door does not have.
+- A mint by the caller for each pass: a process per pass is slow, and a killed pass leaks a session that never
+  expires.
 
 ### The command
 
@@ -414,6 +459,10 @@ through. C4: absent.
 
 ## Debt (reported, not changed here)
 
+- The command's own session is the short-term answer. The long-term one is a same-user Unix socket that checks
+  its peer's credentials, so a local caller needs no token at all.
+- Revoked sessions and their refresh families stay in the session store; nothing removes them. The command adds
+  one of each per call, so `evermatter auth sessions` and `revoke --all`, which read every record, grow with use.
 - `local_transfer_client.local_listener` is a second listener lookup, without the `service.env` port fallback.
   It should move onto the hook module's helper.
 - `__main__._core_op_main` picks the transport for `transfer_artifact` by its name and its `--operation` value.

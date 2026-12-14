@@ -1,10 +1,10 @@
 ## ADDED Requirements
 
 ### Requirement: The agenda subcommand reads the census without a vault
-The CLI SHALL provide `evermatter agenda`. It SHALL post to `/api/read_agenda` with the local token and print
+The CLI SHALL provide `evermatter agenda`. It SHALL post to `/api/read_agenda` with a local credential and print
 one JSON object. The CLI SHALL dispatch it before any vault binding and before runtime bootstrap. Its code SHALL
 import neither the command registry nor vault code, and it SHALL NOT open, list or create any path under the
-configured vault.
+configured vault. Reading and writing the session store to open its own session is not vault access.
 
 #### Scenario: A vault path in the environment stays untouched
 - **WHEN** a script runs `evermatter agenda` with `EVERMATTER_VAULT_PATH` set to a path that does not exist
@@ -39,7 +39,8 @@ whole call.
 ### Requirement: The agenda subcommand exits 1 only when it gets no census
 `evermatter agenda` SHALL exit 0 and print the service's success envelope whenever the service answers with
 success, `complete: false` included. It SHALL exit 1 with one JSON error envelope only when the service is
-unreachable, refuses the caller, or the deadline passes. It SHALL exit 2 on a usage error.
+unreachable, refuses the caller, the deadline passes, or it cannot mint its own session. It SHALL exit 2 on a
+usage error.
 
 #### Scenario: A partial census
 - **WHEN** the service answers with `complete: false` because a collection is warming
@@ -50,8 +51,8 @@ unreachable, refuses the caller, or the deadline passes. It SHALL exit 2 on a us
 - **THEN** the CLI prints the error envelope with `LOCAL_SERVICE_UNREACHABLE` and exits 1
 
 #### Scenario: No usable listener settings
-- **WHEN** no token file is set, the token file cannot be read, the token is empty, or no port is set in the
-  environment or in `service.env`
+- **WHEN** the token file that is set cannot be read, the token is empty, or no port is set in the environment or
+  in `service.env`
 - **THEN** the CLI prints the error envelope with `LOCAL_SERVICE_UNREACHABLE` and the cause that the shared
   helper reports, and exits 1
 
@@ -62,3 +63,38 @@ unreachable, refuses the caller, or the deadline passes. It SHALL exit 2 on a us
 #### Scenario: The service refuses the caller
 - **WHEN** the service answers with `AGENDA_BOUNDARY_UNREADABLE`
 - **THEN** the CLI prints that envelope unchanged and exits 1
+
+### Requirement: The agenda subcommand opens its own expiring session when no token file is set
+When `EVERMATTER_LOCAL_TOKEN_FILE` is not set, `evermatter agenda` SHALL mint in process an expiring local owner
+session labelled `agenda-read`, through the authority of `evermatter auth issue-local`. It SHALL use it for its
+one request, revoke it afterwards, and never write or print its token.
+
+#### Scenario: The command mints, uses and revokes its own expiring session when no token file is set
+- **WHEN** a script runs `evermatter agenda` with no token file set, and the service's settings are in
+  `service.env`
+- **THEN** the request carries a new local session labelled `agenda-read` that expires after the deadline, the
+  CLI prints the census and exits 0, the session is revoked afterwards, and the token appears in no output
+
+#### Scenario: The session is revoked when the request fails
+- **WHEN** the request with the command's own session raises an error
+- **THEN** the CLI revokes the session before the error ends the command
+
+#### Scenario: A failed revoke keeps the census
+- **WHEN** the service answers with a census and the session store refuses the revoke
+- **THEN** the CLI prints the census with `diagnostics.local_session` naming the session id, its expiry and
+  `evermatter auth revoke`, and exits 0
+
+#### Scenario: An expired session is refused
+- **WHEN** a request presents a session that the command minted and the session's expiry has passed
+- **THEN** the local listener refuses it, whether or not it was revoked
+
+#### Scenario: A mint failure answers an error naming what to fix
+- **WHEN** the CLI cannot mint its own session, because a setting such as `EVERMATTER_JWT_SIGNING_KEY` is
+  missing or the session store is unavailable
+- **THEN** the CLI prints the error envelope with `LOCAL_SESSION_UNAVAILABLE`, cause `session_settings` or
+  `session_store`, and a message that names the setting or the store to fix, or `EVERMATTER_LOCAL_TOKEN_FILE`
+  to set instead; it sends no request and exits 1
+
+#### Scenario: A token file, when set, is used
+- **WHEN** a script runs `evermatter agenda` with `EVERMATTER_LOCAL_TOKEN_FILE` set
+- **THEN** the request carries the token from that file, and the CLI mints no session

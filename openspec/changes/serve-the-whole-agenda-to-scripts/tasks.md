@@ -26,7 +26,7 @@ what it exercises.
 ## 2. The lean CLI subcommand
 
 - [x] 2.1 Add `evermatter/agenda_client.py`, importing only the standard library and the hook module
-  `evermatter._hooks.evermatter_local_credentials`. Dispatch `agenda` at the top of `__main__._main`, before the
+  `evermatter._hooks.evermatter_local_credentials` (task 2.5 adds the lean session modules for its own session). Dispatch `agenda` at the top of `__main__._main`, before the
   lean commands. Proof: a subprocess test runs the subcommand under `-X importtime` and finds no module of the
   command registry, the vault, the store or the query engine.
 - [x] 2.2 Find the listener with the hook module's one lookup, and extend that lookup to return the cause of a
@@ -43,6 +43,18 @@ what it exercises.
 - [x] 2.4 Map the outcomes to exit codes: 0 for a success envelope; 1 for `LOCAL_SERVICE_UNREACHABLE`,
   `LOCAL_SERVICE_REFUSED`, the service's refusal envelope or `AGENDA_DEADLINE_PASSED`; 2 for a usage error.
   Proof: one test per outcome, through a listener that answers as the case needs.
+
+- [x] 2.5 When no token file is set, mint the command's own local owner session in process, labelled
+  `agenda-read` and expiring 15 seconds after the deadline; send it with the one request; revoke it in a
+  `finally`, and report a failed revoke in `diagnostics.local_session`. Add `SessionAuthority.issue_expiring`, an
+  access session with its own refresh family. Move the session settings, the owner identity and the local door's
+  constants into the lean `session_settings`, and read them from the environment, else `service.env`. Proof: the
+  `tests/test_agenda_client.py` tests show the minted session at the local door, its expiry, its revoke after
+  the answer and after a raised request, a failed revoke kept as diagnostics, and both mint failures named; the
+  import trace of the mint path loads no vault, registry, store or query module.
+- [x] 2.6 Confirm the local door refuses an expired session. Proof: a test shows `LocalCredentialVerifier`
+  accepts the command's session before its expiry and refuses it at the expiry.
+- [x] 2.7 Document the own session in `docs/deployment.md` and the subcommand's `--help`, and add a user note.
 
 ## 3. The command and its gate
 
@@ -133,12 +145,14 @@ what it exercises.
   3. A row's kind is `row_kind`, not `kind`.
   4. `commitment` and `horizon` are objects, `{value, attributes}`, not strings.
   5. `coverage` holds what was served and how; only `unchecked` makes `complete` false.
-  6. A cut at the cap falls in the part where the cap is reached: every earlier part is served whole, and later
+  6. With no token file set, the command mints and revokes its own expiring session; a mint failure answers
+     `LOCAL_SESSION_UNAVAILABLE`.
+  7. A cut at the cap falls in the part where the cap is reached: every earlier part is served whole, and later
      parts are only counted. Within that part, slices go by collection id, not by date.
-  7. When the store cannot be read, every count is null and `rows` is null. When the read session times out
+  8. When the store cannot be read, every count is null and `rows` is null. When the read session times out
      or reaches its cost limit, the rows it titled are served, each untitled part of a collection is named
      `session_timeout` or `session_cost_limit`, and the counts stay exact.
-  8. Past-dated open Records rows are not served, and each Records collection's window is named.
+  9. Past-dated open Records rows are not served, and each Records collection's window is named.
 - [ ] 7.3 Complete the blind review, the integrated CI and the ordinary release.
 - [ ] 7.4 Synchronize the deltas into the canonical specs and archive the change with `openspec archive`. Proof:
   the strict OpenSpec gate passes before and after the archive.

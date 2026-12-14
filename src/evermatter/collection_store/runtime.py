@@ -1975,8 +1975,8 @@ def request_corpus_warm(vault_root) -> bool:
 def drains(vault_root) -> bool:
     """Whether a store thread in this process derives ``vault_root``'s rows soon: it runs, its
     store is open, its lease is not idle-released, and it is deriving, between turns that derive
-    first, or running a request, after which its next turn derives. While it runs a unit or a tick,
-    or serves the queue ahead of a cut slice's next one, the rows cannot arrive within a read's wait
+    first, or running a request, after which its next turn derives. While it runs a unit, a publication
+    step or a tick, or serves the queue ahead of a cut slice's next one, the rows cannot arrive within a read's wait
     (``StoreServer.derives_soon``). A read waits for them only when the thread derives soon
     (``vault_store.read.request_snapshot``); otherwise it answers at once from its snapshot and says
     what lags. It takes no lock but the queue's."""
@@ -3649,14 +3649,14 @@ class StoreServer:
 
         True while it derives (`_derive_owed`), between turns, and while it runs a request: a turn
         derives first and takes the queue after, and the next turn starts when the request ends.
-        False while it runs a unit or a tick, which can outlast the read's wait, and between two
-        turns that serve the queue first (`_serves_queue_first`): the derivation then comes after
-        the queued requests, which a read cannot outwait.
+        False while it runs a unit, a publication step or a tick, which can outlast the read's wait,
+        and between two turns that serve the queue first (`_serves_queue_first`): the derivation then
+        comes after the queued requests, which a read cannot outwait.
         """
         with self._condition:
             if self._deriving:
                 return True
-            unit = self._running is not None and self._running.execution == "unit"
+            unit = self._running is not None and self._running.execution in ("unit", "publication")
             return not (unit or self._maintenance_running or self._serves_queue_first())
 
     def _serves_queue_first(self):

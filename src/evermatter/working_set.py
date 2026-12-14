@@ -1978,20 +1978,32 @@ def _connection_context(
 
 def _links_released(vault_root: Path, text: str, *, resolver: Any, seen: Callable[[str], bool]) -> bool:
     """Whether every wikilink in `text` resolves to a page the caller sees, so its display names may be shown."""
+    return released_link_targets(vault_root, text, resolver=resolver, seen=seen) is not None
+
+
+def released_link_targets(
+    vault_root: Path, text: str, *, resolver: Any, seen: Callable[[str], bool],
+) -> frozenset[str] | None:
+    """The pages the wikilinks in `text` resolve to when the caller sees every one, else None.
+
+    `resolver` must be borrowed, never None (see `_connection_context`); with none, nothing is released.
+    """
     if resolver is None:
-        return False
+        return None
     from . import vault as vault_module
 
+    targets: set[str] = set()
     for match in vault_module.iter_body_wikilinks(text):
         _norm, _warning, candidate = vault_module._normalize_wikilink(
             match.group(1), vault_root, resolver=resolver, strict=False
         )
         if candidate is None or not seen(candidate.path):
-            return False
-    return True
+            return None
+        targets.add(candidate.path)
+    return frozenset(targets)
 
 
-def _link_display_prose(vault_root: Path, text: str, *, resolver: Any) -> str:
+def link_display_prose(vault_root: Path, text: str, *, resolver: Any) -> str:
     """`text` with each wikilink shown as the name a reader sees: the alias, else the resolved
     title, else the target's last path segment. Callers quote a line only once every link on
     it resolves to a page the caller may see, so each rendered name is visible.
@@ -2050,7 +2062,7 @@ def _connection_why(
                 stripped = " ".join(egress.without_wikilinks(line[marker:]).split())
                 if stripped and stripped.casefold().rstrip(":") != relation.casefold():
                     prose = " ".join(
-                        _link_display_prose(vault_root, line[marker:], resolver=resolver).split()
+                        link_display_prose(vault_root, line[marker:], resolver=resolver).split()
                     )
                     for mark in ".,;:!?":
                         prose = prose.replace(f" {mark}", mark)
@@ -2067,7 +2079,7 @@ def _connection_why(
         # body grammar reads, so a code-span link, or one the lede's cut left open, still holds it.
         if "[[" in context:
             context = (
-                " ".join(_link_display_prose(vault_root, context, resolver=resolver).split())
+                " ".join(link_display_prose(vault_root, context, resolver=resolver).split())
                 if _links_released(vault_root, context, resolver=resolver, seen=seen)
                 else ""
             )

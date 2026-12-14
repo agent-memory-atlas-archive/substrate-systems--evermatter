@@ -6373,17 +6373,27 @@ def _unreadable_identity_page(
 
 
 def _strict_page_identity(rel: str, source: str) -> str | None:
-    """The stable identity that the identity census reads from a page's text, by its strict parse:
-    frontmatter that the parse refuses refuses the census."""
+    """The stable identity that the identity census reads from a page's text, by its strict parse.
+
+    Frontmatter that the strict parse refuses holds no identity when the lenient parse, which every
+    read uses, finds no identity key either: reads resolve no reference to such a page, so it cannot
+    take part in uniqueness, and one broken page never blocks writes to the others. The audit names
+    it (`frontmatter_compliance`). A refused page whose lenient parse still finds an identity key,
+    such as a duplicated key that the lenient parse resolves to its last value, refuses the census:
+    leaving it out would let a second page take its identity unseen.
+    """
     # Newlines as `_parse_page_state` and the reference scan read them:
     # on raw bytes a CR-only page shows no frontmatter, so no identity.
     logical_source = source.replace("\r\n", "\n").replace("\r", "\n")
     try:
         frontmatter, _, _ = vault.parse_frontmatter(logical_source, strict=True)
     except vault.FrontmatterError as error:
+        lenient, _, _ = vault.parse_frontmatter(logical_source)
+        if not read_identity(lenient).present:
+            return None
         raise activation_manifest.ActivationManifestError(
             error.code,
-            f"could not safely inspect stable identity at {rel}",
+            f"could not safely inspect stable identity at {rel}: {error.reason}",
         ) from error
     return read_identity(frontmatter).id
 

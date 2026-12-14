@@ -411,6 +411,20 @@ def test_a_call_in_flight_keeps_its_spans_however_long_one_stage_is_quiet(
     assert {span["name"] for span in spans} == {"before.wait", "after.wait"}
 
 
+def test_a_call_in_flight_keeps_its_ledger_facts_past_the_ttl(token, monkeypatch) -> None:
+    """Defect this guards: the ledger's per-call facts (committed paths, access) were swept from the
+    call's first fact, so a call that ran past the TTL wrote a row without them."""
+    from evermatter import call_ledger
+
+    monkeypatch.setattr(call_ledger, "_FACTS_TTL_SECONDS", 0.0)
+    with call_spans.in_flight(token):
+        call_ledger.note_call_access(read_only=True)
+        time.sleep(0.01)
+        facts = call_ledger.pop_call_facts(token)
+
+    assert facts["access"] == "read"
+
+
 def test_a_call_that_closed_without_a_pop_is_still_swept(monkeypatch) -> None:
     """Defect this guards: a call that `in_flight` never released kept its spans until eviction,
     so every path that misses its pop would hold memory for the process's life."""

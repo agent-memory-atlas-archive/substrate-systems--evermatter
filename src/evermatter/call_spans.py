@@ -207,6 +207,12 @@ def in_flight(token: str):
             _IN_FLIGHT.discard(token)
 
 
+def is_in_flight(token: str) -> bool:
+    """Whether call `token` is still running, so a sweep of its other per-call state keeps it."""
+    with _LOCK:
+        return token in _IN_FLIGHT
+
+
 def record_span(
     name: str, elapsed_ms: float, fields: Mapping[str, Any] | None = None
 ) -> None:

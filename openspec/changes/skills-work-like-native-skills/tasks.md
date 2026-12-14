@@ -1,17 +1,17 @@
 ## 1. A skill write reaches the next recall in store mode
 
-- [ ] 1.1 Write the test from the proof plan (managed runtime, store-mode vault, warmed owner map): create, move, delete, watcher import and a fold that fails once, matched by exact name and path. Confirm it fails on main.
-- [ ] 1.2 Add `context_catalogue.fold_paths` (named paths only, keeps other pending rows, unrestricted scope, fails rather than waits on a running fold, no whole fold) and call it inside the batch's transaction in `vault_store/derivation._derive`, before the queue rows go; a failed fold fails the batch's intents through `_record_failure` (design, D1).
-- [ ] 1.3 Measure the fold's cost per skill commit at 2,000 pages and at the 20,000-page load target against the 0.5 s budget, timed apart from the per-page cost; state the result in the design, and apply D1's fallback if the budget is exceeded.
+- [x] 1.1 Write the test from the proof plan (managed runtime, store-mode vault, warmed owner map): create, move, delete, watcher import and a fold that fails once, matched by exact name and path. Confirm it fails on main.
+- [x] 1.2 Add `context_catalogue.fold_paths` (named paths only, keeps other pending rows, unrestricted scope, runs beside a whole fold under the sidecar's token check, no whole fold) and call it inside the batch's transaction in `vault_store/derivation._derive`, before the queue rows go; a failed fold (an exception or an `unavailable` result) fails the batch's intents through `_record_failure` (design, D1).
+- [x] 1.3 Measure the fold's cost per skill commit at 2,000 pages and at the 20,000-page load target against the 0.5 s budget, timed apart from the per-page cost; state the result in the design, and apply D1's fallback if the budget is exceeded.
 
 ## 2. The catalogue lists an ordinary vault's skills
 
-- [ ] 2.1 Raise the shipped `skills_max_chars` to 8,000 in the scaffold's activation conventions and their comment, and add the 25-skill scenario test.
+- [x] 2.1 Raise the shipped `skills_max_chars` to 8,000 in the scaffold's activation conventions and their comment, and add the 25-skill scenario test.
 
 ## 3. One word for an agent method
 
-- [ ] 3.1 Change the `procedure` note type's `description` and `guidance` so that a method agents follow is kept as a skill; teach the ask rule for writing, changing, moving and deleting a skill in the skill scaffold; say "skill" for such methods in the scaffold and the docs, leaving approval text as it is; regenerate the plugin copies.
-- [ ] 3.2 Add one note under `user-notes/`.
+- [x] 3.1 Change the `procedure` note type's `description` and `guidance` so that a method agents follow is kept as a skill; teach the ask rule for writing, changing, moving and deleting a skill in the skill scaffold; say "skill" for such methods in the scaffold and the docs, leaving approval text as it is; regenerate the plugin copies.
+- [x] 3.2 Add one note under `user-notes/`.
 
 ## 4. Proof and closure
 

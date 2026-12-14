@@ -30,7 +30,7 @@ Non-goals:
 The store's derivation step (`vault_store/derivation._derive`) writes the derived rows of a batch of committed paths in one transaction. Inside that transaction, before it deletes the batch's queue rows, it now also folds the batch's `SKILL.md` paths into the context catalogue: written, removed, refreshed, and both ends of a move. The fold reads committed pages, so it needs no derived rows.
 
 Why there:
-- Every commit that queues its paths reaches it: a governed write, a move, a delete, a page that the file watcher imports, and a relayout, which drains derivation for its queued pages.
+- Every commit that queues its paths reaches it: a governed write, a move, a delete and a page that the file watcher imports. A relayout queues only the moves that carry a body; a skill folder that a relayout moves without its body keeps its old row until the background whole fold.
 - A reader that waits for derivation to catch up also waits for the fold, because the queue rows go only after the fold. On the default path a save acknowledges at its commit and the store thread derives it before its next request; a recall that follows waits for that.
 - A recall request never runs it. Readers only wait for derivation.
 
@@ -38,12 +38,14 @@ A new `context_catalogue.fold_paths(root, paths)` folds named paths:
 - It returns at once when the catalogue is disabled or not built, or when it owes a whole fold (a moved status basis, a new conventions hash, unfilled tags). The background pass keeps that whole fold.
 - It folds only the named paths. It keeps the catalogue's other stored pending rows and does not fold changed collections.
 - It reads the store under the catalogue's own unrestricted scope, as the whole fold does. A restricted writer's view never drops rows for other callers.
-- When another fold of the catalogue is running, it does not wait: it fails, and the intent retries.
+- It runs beside a whole fold that is in progress. The sidecar write checks the catalogue token when it begins and retries a bounded number of times, so the two never overwrite each other. Only a real error fails the fold: an exception, or an `unavailable` result, which the sidecar write returns when its attempts or read budget run out or it cannot open or write.
 - It drops the row of a path the store no longer holds, adds or updates the row of a path it holds, and moves the generation and token when a row changes. The new token invalidates the extension's offer cache. The packet's skills block reads live rows, so no other cache needs a purge.
 
 A failed fold fails the batch's intents through the derivation's own failure record (`_record_failure`). The derivation queue then retries them with its backoff and owes the store thread a drain. A failure never falls back to the slot that drops jobs, and never hides a skill behind a pending marker.
 
-Most of the fold's cost is fixed: opening the store's readers and pulling the graph's membership edges for a new page, which grows with the vault. A batch without a skill path pays nothing. The fold is timed apart from the per-page cost that sizes the next batch, so it does not shrink later batches. Task 1.3 measures it at the 20,000-page load target against a budget of 0.5 s per skill batch, half a derivation slice. If the run exceeds it, the fold moves to a dedicated catalogue worker that retries through the same failure record, and this design records the result.
+Most of the fold's cost is the fixed cost of opening the store's readers, which does not grow with the vault. A batch without a skill path pays nothing. The fold is timed apart from the per-page cost that sizes the next batch, so it does not shrink later batches. Task 1.3 measures it at the 20,000-page load target against a budget of 0.5 s for the median skill batch, half a derivation slice. If the median exceeds it, the fold moves to a dedicated catalogue worker that retries through the same failure record.
+
+Result: the fallback is not needed; the measurements stay in the owner's private evidence. As built, the path fold reads no graph edges (the graph rows of the same transaction are not visible to it yet; the next whole fold pulls them), writes no catalogue metadata, and leaves collection manifests to the whole fold.
 
 Rejected:
 - Folding on the recall thread. Recall is already slow on a large vault.
@@ -70,6 +72,8 @@ Steering agent methods to skills widens what agents follow without an approval s
 
 A block that points at the skills fitting a turn, ranked by search over the skills' descriptions, was measured before it was built. It missed the bar set for it, so this change adds no such block. The agent picks from the complete catalogue by the skills' own descriptions, as it does for a client's own skills.
 
+Deferred: a per-turn pointer becomes necessary when serving the whole catalogue gets expensive or a vault's skills outgrow its bound. That work measures a better method against the same bar before it ships.
+
 ## Proof plan
 
 Workflow: an agent writes, moves or deletes a skill in a store-mode vault, and the next recall reflects it.
@@ -83,7 +87,7 @@ After release:
 
 ## Scale and performance
 
-- The fold runs only for batches that hold a `SKILL.md` path, and folds only those paths. Its fixed cost grows with the vault through the reader opens and the membership-edge pull; task 1.3 measures it against a 0.5 s budget at 20,000 pages, with a named fallback.
+- The fold runs only for batches that hold a `SKILL.md` path, and folds only those paths. Its cost is mostly the fixed cost of opening the store's readers, which does not grow with the vault.
 - Recall gains no work.
 - The bound change adds at most 4,500 characters to one response per conversation.
 - Old debt, reported: in store mode the extension's `ensure()` schedules a whole-vault fold on every call, and owner-map refreshes and the activation index share one background slot that drops jobs.

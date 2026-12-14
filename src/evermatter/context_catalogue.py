@@ -21,6 +21,7 @@ behind instead of serving a stale row as current.
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import logging
@@ -853,6 +854,7 @@ class ContextCatalogue:
         freshness_stamp: str | None = None,
         fill_tags: bool = False,
         prove: bool | str = True,
+        named: list[str] | None = None,
     ) -> dict[str, Any]:
         foreground_priority.check_cancelled()
         if disabled():
@@ -863,18 +865,21 @@ class ContextCatalogue:
         for _attempt in range(WRITE_ATTEMPTS):
             token = sidecar_store.read_meta_token(conn)
             try:
-                plan = _Fold(self.vault_root, conn, prove=prove)
+                plan = _Fold(self.vault_root, conn, prove=prove, only=named)
             except working_set_index.ManifestReadBudgetExhausted:
                 # The budget cut the collection set off, so nothing is folded or committed; a caller serves the stored rows as behind.
                 return {"entries": 0, "generation": 0, "unavailable": True}
-            plan.decide(
-                full=full or not self.built(),
-                changed=changed,
-                deleted=list(deleted),
-                expected=expected,
-                limit=limit,
-                fill_tags=fill_tags,
-            )
+            if named is None:
+                plan.decide(
+                    full=full or not self.built(),
+                    changed=changed,
+                    deleted=list(deleted),
+                    expected=expected,
+                    limit=limit,
+                    fill_tags=fill_tags,
+                )
+            elif not plan.decide_named():
+                return {"generation": token[1], "changed": False, "folded": 0, "owed": True}
             foreground_priority.check_cancelled()
             try:
                 conn.execute("BEGIN IMMEDIATE")
@@ -891,6 +896,9 @@ class ContextCatalogue:
                 conn.rollback()
                 log.warning("context catalogue write failed", exc_info=True)
                 return {"entries": 0, "generation": 0, "unavailable": True}
+            if named is not None:
+                # A named fold counts the rows it judged, not the catalogue's.
+                return {"generation": generation, "changed": moved, "folded": plan.folded, "pending": len(plan.pending)}
             return {
                 "entries": plan.entry_count,
                 "generation": generation,
@@ -986,10 +994,17 @@ class _Fold:
     rows as they are at that moment so a concurrent writer is never overwritten.
     """
 
-    def __init__(self, vault_root: Path, conn: sqlite3.Connection, *, prove: bool | str = True) -> None:
-        from . import activation_conventions
+    def __init__(
+        self, vault_root: Path, conn: sqlite3.Connection, *, prove: bool | str = True, only: Iterable[str] | None = None
+    ) -> None:
+        from . import activation_conventions, structured_collections
 
         self.root = vault_root
+        #: The paths a named fold judges, each alone; None for a fold of the vault. A collection's manifest,
+        #: known by its fixed file name, is left to the whole fold, as only that fold reads the collection set.
+        self.only = None if only is None else sorted({
+            rel for rel in map(self._relative, only) if rel.rpartition("/")[2] != structured_collections.MANIFEST_FILENAME
+        })
         # The frontmatter keys of the identity role, read once: a fold judges every page by them.
         self.identity_fields = page_fields.identity_fields(vault_root)
         self.prove = prove
@@ -1011,10 +1026,11 @@ class _Fold:
         # Records manifests are anchors too, but they enter as collections below.
         self.page_anchors = {row.path: row for row in anchors if row.anchor_id == row.path and row.kind != "collection"}
         self.other_anchors = [row for row in anchors if row.anchor_id != row.path and row.kind != "collection"]
-        self.collections = _collections(vault_root, self.activation_token)
+        # The collection set's discovery can read beside the store thread, which a named fold may run on, in its own transaction.
+        self.collections = _collections(vault_root, self.activation_token) if self.only is None else {}
         self.thread_folders = recap_folder.recap_folders(vault_root)
-        self.stored = {row.entry_id: row for row in _stored(conn)}
-        self.stored_pending = {str(path) for (path,) in conn.execute("SELECT path FROM pending")}
+        self.stored = {row.entry_id: row for row in _stored(conn, self.only)}
+        self.stored_pending = {str(path) for (path,) in _selected(conn, "SELECT path FROM pending", "path", self.only)}
         self.meta = {str(key): str(value) for key, value in conn.execute("SELECT key, value FROM catalogue_meta")}
         self.new: dict[str, Entry] = {}
         self.removed: set[str] = set()
@@ -1044,14 +1060,7 @@ class _Fold:
     ) -> None:
         basis = self._basis_state()
         self.expected = {self._relative(path): signature for path, signature in (expected or {}).items()}
-        # A moved status registry or conventions file can change any row's class or kind.
-        self.full = (
-            full
-            or basis == "moved"
-            or self.meta.get("conventions_hash") != self.registry.conventions_hash
-            # Rows from before `entry_tags` hold no tags: one full fold stores them, with no wipe.
-            or (fill_tags and self.meta.get("entry_tags_filled") != "1")
-        )
+        self.full = full or self._owes_full(basis, fill_tags=fill_tags)
         walked: dict[str, Path] | None = None
         if self.full or changed is None:
             # The activation index's listing: the store's pages in store mode, as that index lists them.
@@ -1098,6 +1107,30 @@ class _Fold:
         self.removed.difference_update(self.new)
         self._read_edges()
         self.entry_count = len((set(self.stored) - self.removed) | set(self.new))
+
+    def decide_named(self) -> bool:
+        """Fold the named paths alone; False, deciding nothing, while the catalogue owes a full fold.
+
+        A named fold judges no other row or pending path and mirrors no anchor. It reads no graph
+        either: it runs inside the store transaction that derives the graph rows of its pages, which
+        a reader cannot see yet. It leaves the stored graph token behind, so the next fold pulls.
+        """
+        if self.meta.get("built") != "1" or self._owes_full(self._basis_state(), fill_tags=True):
+            return False
+        for rel in sorted(self._eligible(set(self.only or ()), None)):
+            self._fold_path(rel)
+        self.removed.difference_update(self.new)
+        return True
+
+    def _owes_full(self, basis: str, *, fill_tags: bool) -> bool:
+        """Whether only a fold of every page brings the rows to the vault."""
+        return (
+            # A moved status registry or conventions file can change any row's class or kind.
+            basis == "moved"
+            or self.meta.get("conventions_hash") != self.registry.conventions_hash
+            # Rows from before `entry_tags` hold no tags: one full fold stores them, with no wipe.
+            or (fill_tags and self.meta.get("entry_tags_filled") != "1")
+        )
 
     def _read_edges(self) -> None:
         """Pull the membership edges from the graph, unless it has not moved since the last pull.
@@ -1379,7 +1412,10 @@ class _Fold:
     def commit(self, conn: sqlite3.Connection, *, freshness_stamp: str | None) -> bool:
         """Apply the fold inside the caller's write transaction. True when any row changed."""
         moved = False
-        digests = {str(entry_id): str(digest) for entry_id, digest in conn.execute("SELECT entry_id, entry_digest FROM entries")}
+        digests = {
+            str(entry_id): str(digest)
+            for entry_id, digest in _selected(conn, "SELECT entry_id, entry_digest FROM entries", "entry_id", self.only)
+        }
         for entry_id in sorted(self.removed & set(digests)):
             _delete_entry(conn, entry_id)
             moved = True
@@ -1393,16 +1429,25 @@ class _Fold:
             moved = True
         moved |= self._commit_pending(conn)
         moved |= self._commit_edges(conn)
+        if self.only is not None:
+            # The state the meta records is the last full or delta fold's: a named fold judged a few rows of it.
+            return moved
         for key, value in self._meta_updates(freshness_stamp).items():
             conn.execute("INSERT OR REPLACE INTO catalogue_meta (key, value) VALUES (?, ?)", (key, value))
         return moved
 
     def _commit_pending(self, conn: sqlite3.Connection) -> bool:
-        """Every pending path is re-examined by each update, so the new set replaces the old."""
-        stored = {str(path): str(reason) for path, reason in conn.execute("SELECT path, reason FROM pending")}
+        """An update re-examines every pending path, and a named fold its own, so the new set replaces those."""
+        stored = {
+            str(path): str(reason)
+            for path, reason in _selected(conn, "SELECT path, reason FROM pending", "path", self.only)
+        }
         if self.pending == stored:
             return False
-        conn.execute("DELETE FROM pending")
+        if self.only is None:
+            conn.execute("DELETE FROM pending")
+        else:
+            conn.executemany("DELETE FROM pending WHERE path = ?", [(path,) for path in self.only])
         conn.executemany("INSERT INTO pending (path, reason) VALUES (?, ?)", sorted(self.pending.items()))
         return True
 
@@ -1574,12 +1619,21 @@ def _membership_edges(vault_root: Path, prove: bool | str = True) -> tuple[str, 
     return result.status, list(result.edges)
 
 
-def _stored(conn: sqlite3.Connection) -> list[_Stored]:
+def _stored(conn: sqlite3.Connection, ids: list[str] | None = None) -> list[_Stored]:
+    sql = "SELECT entry_id, kind, anchor_kind, path, status, lifecycle_class, source_signature, collection_profile FROM entries"
+    return [_Stored(*row) for row in _selected(conn, sql, "entry_id", ids)]
+
+
+def _selected(conn: sqlite3.Connection, sql: str, column: str, keys: list[str] | None) -> Iterable[tuple[Any, ...]]:
+    """The rows of `sql`, a query with no WHERE clause; only those whose `column` is in `keys` when given."""
+    if keys is None:
+        return conn.execute(sql)
     return [
-        _Stored(*row)
+        row
+        for start in range(0, len(keys), SQL_VARIABLE_CHUNK)
         for row in conn.execute(
-            "SELECT entry_id, kind, anchor_kind, path, status, lifecycle_class, source_signature, collection_profile "
-            "FROM entries"
+            f"{sql} WHERE {column} IN ({', '.join('?' * len(keys[start : start + SQL_VARIABLE_CHUNK]))})",
+            keys[start : start + SQL_VARIABLE_CHUNK],
         )
     ]
 
@@ -1869,3 +1923,37 @@ def _fold_all(root: Path, freshness_stamp: str) -> dict[str, Any]:
     if checkpoint is not None and not result.get("unavailable"):
         _CHECKPOINTS[key] = checkpoint
     return result
+
+
+class FoldFailed(RuntimeError):
+    """A named fold that the sidecar could not commit. Its pages stay owed to the caller's retry."""
+
+
+def fold_paths(vault_root: Path, paths: Iterable[str]) -> dict[str, Any]:
+    """Fold the named pages into a built catalogue. Every other stored row and pending path stays as it is.
+
+    The store's derivation calls this for the skill pages that each batch writes, moves or removes.
+    A recall only schedules the whole fold, so without this call it lists a skill one recall late.
+    The call folds nothing when the catalogue is off, unbuilt, or owes a full fold, which covers these
+    pages. It runs beside a whole fold, as the sidecar's token check orders their commits. It raises
+    `FoldFailed` when the sidecar write gives up, and lets any other failure propagate.
+    """
+    named = sorted(set(paths))
+    if not named or disabled():
+        return {"generation": 0, "changed": False, "folded": 0}
+    # The catalogue's own scope, the one its background fold runs in. The caller's scope can hold a
+    # bound writer, whose open transaction a read would join, or a restricted view that hides pages.
+    result = contextvars.Context().run(_fold_named, Path(vault_root), named)
+    if result.get("unavailable"):
+        raise FoldFailed(f"the context catalogue could not fold {len(named)} page(s)")
+    return result
+
+
+def _fold_named(root: Path, named: list[str]) -> dict[str, Any]:
+    if not sidecar_path(root).is_file():
+        return {"generation": 0, "changed": False, "folded": 0, "owed": True}  # a cold catalogue: its first fold covers these pages
+    catalogue = ContextCatalogue(root)
+    try:
+        return catalogue._write(full=False, named=named)  # noqa: SLF001 - the one sidecar write, in its named mode
+    finally:
+        catalogue.close()

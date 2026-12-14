@@ -24,6 +24,6 @@ No model call, ranker or threshold is added. A per-turn block that points at ski
 
 ## Impact
 
-Code: `vault_store/derivation.py` (the fold after a derived batch), `context_catalogue.py` (a bounded path fold), `_scaffold/_Schema/activation-conventions.yaml` (the default), `vocabulary/packs/core/note-types.yaml` (the `procedure` guidance, data only), the skill scaffold text and its regenerated plugin copies.
+Code: `vault_store/derivation.py` (the fold inside a derived batch), `context_catalogue.py` (a bounded path fold), `_scaffold/_Schema/activation-conventions.yaml` (the default), `vocabulary/packs/core/note-types.yaml` (the `procedure` guidance, data only), the skill scaffold text and its regenerated plugin copies.
 
 Undo: revert the change. It migrates no stored data. The rows that the fold writes are the rows that the whole-vault fold writes.

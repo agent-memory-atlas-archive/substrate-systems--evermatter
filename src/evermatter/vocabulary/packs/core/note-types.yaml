@@ -117,17 +117,19 @@ entries:
       outline: *claim_outline
   procedure:
     label: Procedure
-    description: A reusable way of working, with when to use it and when not to.
+    description: A reusable way of working that the owner endorses version by version through approval.
     attributes:
       role: compiled
       folder: Procedures
       sources: optional
       outline: *claim_outline
     guidance: >-
-      Write a `summary` that says when to use the procedure. Add a "Not for"
-      section that says when it does not apply, and one `## Procedure` block
-      for each distinct way of working. Keep each step in the procedure block
-      so that the block reads on its own.
+      Keep a method that agents follow as a skill (a `SKILL.md` page), not as
+      a procedure; a procedure is for a way of working that the owner approves
+      version by version. Write a `summary` that says when to use the procedure.
+      Add a "Not for" section that says when it does not apply, and one
+      `## Procedure` block for each distinct way of working. Keep each step in
+      the procedure block so that the block reads on its own.
   profile:
     label: Profile
     description: The owner's standing preferences, for one domain or for all of them.

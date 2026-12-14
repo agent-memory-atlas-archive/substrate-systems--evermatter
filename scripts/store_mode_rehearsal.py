@@ -1476,6 +1476,33 @@ def enrol_store(rig: Rig) -> Any:
     return done.get("status")
 
 
+def adopt_local(rig: Rig) -> dict[str, Any]:
+    """Adopt the vault's collection store under the run's coordinator, the owner's offline step."""
+    why = ("--why", "adopt the vault copy's collection store replica for a rehearsal")
+    vault = ("--vault", str(rig.layout.vault))
+    preview = rig.cli_json(
+        "collections adopt-local --dry-run",
+        "collections",
+        "adopt-local",
+        "--dry-run",
+        *why,
+        *vault,
+        operator=True,
+    )
+    done = rig.cli_json(
+        "collections adopt-local",
+        "collections",
+        "adopt-local",
+        "--preview-id",
+        preview["preview_id"],
+        *why,
+        *vault,
+        operator=True,
+        wait_for_lease=True,
+    )
+    return {"preview": preview.get("step"), "status": done.get("status")}
+
+
 class Rehearsal:
     def __init__(self, args: argparse.Namespace, rig: Rig, isolation: dict[str, Any]) -> None:
         from evermatter import recall_canary
@@ -1848,7 +1875,6 @@ class Rehearsal:
 
     async def run(self) -> None:
         args, rig, layout = self.args, self.rig, self.layout
-        vault = ("--vault", str(layout.vault))
         with self.step("the run's lease coordinator starts", fatal=True):
             rig.start_coordinator()
         if args.adopt_replica:
@@ -1881,28 +1907,7 @@ class Rehearsal:
                         entry["detail"] = {"claim": claim, "status": released.get("status")}
             # A copy of an enrolled vault carries its store's replica; a new host adopts it.
             with self.step("adopt the collection store replica", fatal=True) as entry:
-                why = ("--why", "adopt the vault copy's collection store replica for a rehearsal")
-                preview = rig.cli_json(
-                    "collections adopt-local --dry-run",
-                    "collections",
-                    "adopt-local",
-                    "--dry-run",
-                    *why,
-                    *vault,
-                    operator=True,
-                )
-                done = rig.cli_json(
-                    "collections adopt-local",
-                    "collections",
-                    "adopt-local",
-                    "--preview-id",
-                    preview["preview_id"],
-                    *why,
-                    *vault,
-                    operator=True,
-                    wait_for_lease=True,
-                )
-                entry["detail"] = {"preview": preview.get("step"), "status": done.get("status")}
+                entry["detail"] = adopt_local(rig)
         elif not args.skip_enrol:
             with self.step("enrol the collection store", fatal=True) as entry:
                 entry["detail"] = enrol_store(rig)
@@ -2875,6 +2880,9 @@ class Acceptance(Rehearsal):
             rig.start_coordinator()
         with self.step("install the backup's state stage", fatal=True) as entry:
             self.report["install"] = entry["detail"] = self.install_stage()
+        # The stage's store was enrolled under the owner's coordinator, which this run replaces.
+        with self.step("adopt the collection store under the run's coordinator", fatal=True) as entry:
+            entry["detail"] = adopt_local(rig)
         with self.step("store-mode status after the install", fatal=True) as entry:
             status = rig.store_json("status")
             entry["detail"] = {k: status.get(k) for k in ("mode", "pages", "binaries", "revision", "held")}

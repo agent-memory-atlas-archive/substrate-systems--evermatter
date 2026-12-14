@@ -233,6 +233,7 @@ from ..isolation import (
 )
 from ..judging import DEFAULT_MODELS, Judge, JudgeSpec, grade_item
 from ..record import checkout_state
+from ..workspace import admit_disk
 from . import admission, connectors, openai_actor, save_fault, warmup
 from .fixtures import KINDS, build_files
 from .server import cut_the_network, lay_exomem_command, loopback_mcp
@@ -3194,6 +3195,7 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit(str(error)) from error
     if run_root.exists() and any(run_root.iterdir()):
         raise SystemExit(f"{run_root} already holds a run; use a new --run-root")
+    admit_disk(run_root)
     (run_root / "judge").mkdir(parents=True)
     envelope = discover_agent_envelope()
     judge = Judge(

@@ -82,11 +82,9 @@ SECTION_BYTE_CEILINGS = {
     "adoption": 7_200,
     "envelope": 2_200,
     "epistemics": 5_800,
-    # Raised from 2,200 to 2,300 for the mode block's `preload_reranker` flag: an operator reads
-    # it to tell a deferred reranker load from a failed one. Raised again to 2,550 for the `store`
-    # block's `vault_id` and read-only fields (name-the-serving-vault): a store id adds 38 bytes and a
-    # read-only vault about 50.
-    "diagnostics_reading": 2_550,
+    # Raised from 2,200 to 2,450 for the `store` block's `vault_id` and read-only fields
+    # (name-the-serving-vault): a store id adds 38 bytes and a read-only vault about 50.
+    "diagnostics_reading": 2_450,
 }
 
 #: `cloud` is the reduced surface an Evermatter Cloud cell serves: the product surface

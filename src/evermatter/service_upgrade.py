@@ -497,6 +497,8 @@ def _release_lock(python: Path, profile: str, uv: str) -> Path | None:
         # The probe's last line names what to change; keep it for the operator.
         lines = result.stderr.strip().splitlines()
         raise RuntimeError(f"could not read the release's dependency lock: {lines[-1] if lines else 'no detail'}")
+    if result.stderr:
+        sys.stderr.write(result.stderr)  # the probe's notice of which lock it chose and why
     path = result.stdout.rstrip("\n")
     return Path(path) if path else None
 
@@ -584,17 +586,19 @@ def _transition_budget() -> float:
 
     The supervisor warms the candidate beside the serving worker before it
     pauses anything, retries a held drain within a patience window equal to
-    the warm budget, and once it has stopped the old worker it waits out the
-    cold-start window for the replacement to report ready. Reporting failure
+    the warm budget, waits for background work to end its running units, and
+    once it has stopped the old worker it waits out the cold-start window for
+    the replacement to report ready. Reporting failure
     while the supervisor is still legitimately waiting is what sends an
     operator to `--resume` in the middle of a handoff that was going to
     succeed, so this covers every one of those budgets, with room for a busy
     host.
     """
+    from .managed_stop import STOP_DRAIN_SECONDS
     from .service_manager import cold_start_window, standby_warm_budget
 
     warm = standby_warm_budget()
-    return warm + warm + cold_start_window() + 120.0
+    return warm + warm + STOP_DRAIN_SECONDS + cold_start_window() + 120.0
 
 
 def _serves_target(status: dict[str, Any], target: dict[str, Any]) -> bool:

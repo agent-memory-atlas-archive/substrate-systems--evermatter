@@ -31,7 +31,7 @@ The served `SKILL.md` SHALL be the page, its frontmatter written from the listed
 
 ### Requirement: A skills list sent while the catalogue warms is empty and uncached
 
-Until the context catalogue finishes a fold under its current fold basis, the server SHALL answer an unrestricted caller's `skills/list` with an empty list that the client does not cache (`ttlMs` 0), so the client's next list after the fold holds the skills.
+While the context catalogue is not ready, such as before it finishes a fold under its current fold basis, the server SHALL answer an unrestricted caller's `skills/list` with an empty list that the client does not cache (`ttlMs` 0), so the client's next list after the fold holds the skills.
 
 #### Scenario: A client that lists during warm-up sees the skills on its next list
 - **WHEN** an unrestricted caller sends `skills/list` before the context catalogue has finished its first fold

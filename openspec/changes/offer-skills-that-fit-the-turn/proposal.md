@@ -32,7 +32,7 @@ No per-turn model judgment is added. The judgment's recorded results are in the 
 
 The change also reaches governance and store reads, which reviewers treat as fragile surfaces:
 
-- `page_admission.scope_reading` refuses a page whose front matter the bounded reader cannot read, on every caller's path.
+- `page_admission.scope_reading` names no scope parents for a page with invalid front matter, so admission decides that page on its full path instead of the single-page proof, for every caller.
 - `egress` takes the tombstone snapshot once per decision pass instead of once per page.
 - The trusted `store_pages_meta` view exposes each page's row id, and inspection reads a bounded prefix of a stored body by that row id through a read-only blob handle on the same pinned connection.
 

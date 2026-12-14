@@ -42,7 +42,7 @@ The change first carried three more decisions: whole descriptions in the catalog
 
 ### D3. Each skill is served through the MCP skills extension
 
-The Model Context Protocol has a final extension for skills, SEP-2640 (`io.modelcontextprotocol/skills`). A server that declares it answers `skills/list` and `skills/get`, and the client reads each skill's `SKILL.md` and files with `resources/read`. Claude Code (beta, from v2.1.331, on for Pro, Max and Ultra plans) treats such skills like its own, including those of the claude.ai connectors it fetches: the agent can use one when it fits, and the person can call it as `<server>:<name>`. The extension needs protocol revision 2026-07-28 or later.
+The Model Context Protocol has a final extension for skills, SEP-2640 (`io.modelcontextprotocol/skills`). A server that declares it answers `skills/list` and `skills/get`, and the client reads each skill's `SKILL.md` and files with `resources/read`. Claude Code (beta, from v2.1.331, on for Pro, Max and Ultra plans) treats such skills like its own, including those of the claude.ai connectors it fetches: the agent can use one when it fits, and the person can call it as `<server>:<name>`. The extension needs protocol revision 2026-07-28; the server binds that revision exactly.
 
 This is the route to parity on those clients, so the server implements the extension instead of a custom mechanism:
 

@@ -202,6 +202,8 @@ class DisclosureCollector:
     sink: bool = False
     #: Whether each decided principal is restricted (`caller_restricted`), asked once per boundary; a failed ask is True.
     restricted_by_principal: dict[RequestPrincipal, bool] = field(default_factory=dict)
+    #: Whether the deployment sends candidate pages to an API model (`_api_placement`), read once per boundary.
+    api_placement: bool | None = None
 
     def discard_release_outcomes(self) -> None:
         """Keep withheld outcomes and credential redactions for a rejected whole reply."""
@@ -549,11 +551,30 @@ def _receipt_ordinary_path(vault_root: Path, rel_path: str) -> bool:
                 or ownership.relevant(rel_path) or bound_writer(vault_root) is not None)
 
 
+def _api_placement(vault_root: Path) -> bool:
+    """Whether a context-fit or method-fit configuration places its judgment on an API model.
+
+    It reads each configuration through `context_fit.configured`, the loader the judgment itself uses. A
+    configuration that cannot be read counts as an API placement.
+    """
+    from .. import context_fit
+
+    try:
+        return any(
+            config is not None and config.placement == "api"
+            for config in (context_fit.configured(vault_root, env)
+                           for env in (context_fit.CONTEXT_FIT_ENV, context_fit.METHOD_FIT_ENV))
+        )
+    except (Exception, request_budget.ReadBudgetExhausted):  # noqa: BLE001 - recording a receipt never raises
+        return True
+
+
 def _unrestricted_full_release(
     vault_root: Path, rel_path: str, *, decision: Decision | None, policy: Policy, outcome: str,
     principal: RequestPrincipal | None,
 ) -> bool:
-    """Whether this is a full release of an ordinary path, under an empty policy, to a principal nothing restricts.
+    """Whether this is a full release of an ordinary path, under an empty policy and no API placement, to a principal
+    nothing restricts.
 
     No rule could need its receipt row. The principal is the one decided for, which is not always the request's
     caller (a context provider inside an owner's request); `None` is restricted, never `current_principal()`.
@@ -563,6 +584,16 @@ def _unrestricted_full_release(
             or not _receipt_ordinary_path(vault_root, rel_path) or principal is None):
         return False
     collector = _collector()
+    if collector is None:
+        api = _api_placement(vault_root)
+    else:
+        if collector.api_placement is None:
+            collector.api_placement = _api_placement(vault_root)
+        api = collector.api_placement
+    # Under an API placement the provider's ordinary candidates pass `content_ok` and record nothing under an empty
+    # policy, so the owner's row may be the only record of a page sent to the external model.
+    if api:
+        return False
     memo = collector.restricted_by_principal if collector is not None else {}
     try:
         restricted = memo.get(principal)

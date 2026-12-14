@@ -2,7 +2,7 @@
 
 ### Requirement: An unrestricted full release of an ordinary path writes no receipt row under an empty policy
 
-In a vault whose collection store routes at least one path, under an empty policy, a receipt-ordinary path that a request releases in full to an unrestricted principal SHALL NOT append a decision outcome row or have its bytes read for one. The principal is the one the decision is made for. A receipt-ordinary path is not RAW-marked, not in a payload tree, not in a collection layer and not read under a bound writer. No other row is dropped.
+In a vault whose collection store routes at least one path, under an empty policy, in a deployment with no API placement, a receipt-ordinary path that a request releases in full to an unrestricted principal SHALL NOT append a decision outcome row or have its bytes read for one. The principal is the one the decision is made for. A receipt-ordinary path is not RAW-marked, not in a payload tree, not in a collection layer and not read under a bound writer. No other row is dropped.
 
 #### Scenario: A cold and a warm request write no row for an ordinary path
 
@@ -35,12 +35,11 @@ In a vault whose collection store routes at least one path, under an empty polic
 - **WHEN** a principal other than the owner, in a vault whose collection store routes at least one path, receives an ordinary path in full under an empty policy
 - **THEN** its full-release outcome row is recorded as before
 
-#### Scenario: A provider decided for inside an owner's request keeps its rows
+#### Scenario: Under an API placement every row records
 
-- **WHEN** an owner's request, in a vault whose collection store routes at least one path, under an empty policy, decides an ordinary path for a context provider's audience and releases it in full
-- **THEN** the provider's full-release outcome row is recorded, and the request's boundary receipt is appended with it
-- **AND** the page's bytes are read for that row, which may add a read where the dedup spared one before
-- **AND** a provider row that the dedup hid before, because the owner's row claimed the key first, may now record
+- **WHEN** the deployment's context-fit or method-fit configuration selects the `api` placement, and an owner's request in a vault whose collection store routes at least one path, under an empty policy, sends candidate pages to the provider
+- **THEN** each candidate page sent has a recorded outcome row
+- **AND** the request records the same rows and reads the same bytes for them as before
 
 #### Scenario: A failed restriction check keeps the row
 

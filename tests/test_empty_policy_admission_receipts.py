@@ -2,9 +2,10 @@
 
 OpenSpec skip-admission-receipts-under-an-empty-policy. Every case runs on a store-mode vault whose collection
 store routes paths, so the older whole-vault skip never applies and the rule is the only thing that drops a row.
-The old behaviour is the same request with `_receipt_row_skipped` and `_unrestricted_full_release` patched to
-False. `_receipt_ordinary_path` is never patched: `_page_local_path` also reads it, and patching it would change
-which verdicts the catalogue publishes.
+The owner requests also run on a variant with one tombstoned page, which sends every owner candidate through the
+release walk's per-path decision and its batched admission (Route 3). The old behaviour is the same request with
+`_receipt_row_skipped` and `_unrestricted_full_release` patched to False. `_receipt_ordinary_path` is never
+patched: `_page_local_path` also reads it, and patching it would change which verdicts the catalogue publishes.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ from __future__ import annotations
 import json
 import sys
 import warnings
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -25,18 +27,9 @@ from test_vault_store_migration import ALPHA, BETA, DIAGRAM, migrate_apply, vaul
 from test_vault_store_read_surface import READ_INVOCATIONS, answer, clear_reader_caches, comparable
 from test_vault_store_readers import EXTERNAL, restrict_external
 
-from evermatter import (
-    context_fit,
-    context_task,
-    context_views,
-    lexstore,
-    relation_census,
-    request_budget,
-    schema,
-    working_set_conversation,
-)
+from evermatter import context_fit, lexstore, relation_census, request_budget, schema
 from evermatter.collection_store import ownership, preview
-from evermatter.governance import egress, raw_protection
+from evermatter.governance import egress, lifecycle, page_admission, raw_protection
 from evermatter.governance import policy as policy_module
 from evermatter.governance.decisions import Decision
 from evermatter.governance.policy import DISCLOSURE_MAX, DISCLOSURE_MIN
@@ -55,6 +48,8 @@ REQUESTS = {
     "schema_memory:census": {"operation": "census", "subject": "relations"},
 }
 PROVIDER = "fixture-provider"
+#: A deleted page whose tombstone outlives the policy that governed its deletion.
+RETIRED = "Knowledge Base/Notes/Retired.md"
 
 
 @dataclass(frozen=True)
@@ -79,6 +74,8 @@ class Run:
     calls: list[Call] = field(default_factory=list)
     #: `(path, bytes read)` for each read that `_receipt_bytes` made to hash a page for a receipt row.
     reads: list[tuple[str, int | None]] = field(default_factory=list)
+    #: Each path whose receipt hash Route 3 looked up (`page_admission.evidence`) before it recorded a row.
+    evidence: list[str] = field(default_factory=list)
 
     def ordinary(self) -> list[Call]:
         return [call for call in self.calls if call.path in ORDINARY]
@@ -86,8 +83,15 @@ class Run:
     def ordinary_reads(self) -> list[tuple[str, int | None]]:
         return [read for read in self.reads if read[0] in ORDINARY]
 
-    def decisions(self) -> set[tuple[str, str, str, str, int | None]]:
-        return {(call.recorder, call.path, call.audience, call.outcome, call.level) for call in self.ordinary()}
+    def ordinary_evidence(self) -> list[str]:
+        return [path for path in self.evidence if path in ORDINARY]
+
+    def decided(self) -> dict[tuple[str, str, str], set[tuple[str, int | None]]]:
+        """The decisions that each recorder passed for each ordinary path and audience."""
+        found: dict[tuple[str, str, str], set[tuple[str, int | None]]] = {}
+        for call in self.ordinary():
+            found.setdefault((call.recorder, call.path, call.audience), set()).add((call.outcome, call.level))
+        return found
 
 
 class Recording:
@@ -105,6 +109,7 @@ def recording(monkeypatch) -> Recording:
     record = Recording()
     decide = egress._outcome_for_decision
     receipt_bytes = egress._receipt_bytes
+    evidence = page_admission.evidence
 
     def observed(vault_root, rel_path, **kwargs):
         collector = egress._collector()
@@ -123,15 +128,21 @@ def recording(monkeypatch) -> Recording:
         record.run.reads.append((rel_path, None if raw is None else len(raw)))
         return raw
 
+    def looked_up(root, path):
+        record.run.evidence.append(path)
+        return evidence(root, path)
+
     monkeypatch.setattr(egress, "_outcome_for_decision", observed)
     monkeypatch.setattr(egress, "_receipt_bytes", read)
+    monkeypatch.setattr(page_admission, "evidence", looked_up)
     return record
 
 
 @pytest.fixture
 def store_vault(vault, monkeypatch):  # noqa: F811
-    """The migration fixture's vault in store mode, with an empty policy and no context-fit placement."""
+    """The migration fixture's vault in store mode, with an empty policy and no context-fit or method-fit placement."""
     monkeypatch.delenv(context_fit.CONTEXT_FIT_ENV, raising=False)
+    monkeypatch.delenv(context_fit.METHOD_FIT_ENV, raising=False)
     # The census dates its cohort; one date keeps two runs of it comparable.
     monkeypatch.setattr(relation_census, "_cohort_now", lambda: datetime(2026, 1, 1, tzinfo=UTC))
     assert lexstore.await_repairs_idle(vault)
@@ -141,6 +152,26 @@ def store_vault(vault, monkeypatch):  # noqa: F811
     assert not ownership.routes_no_path(vault)
     assert not egress.caller_restricted(vault, principal=effective_principal())
     return vault
+
+
+@pytest.fixture(params=[False, True], ids=["plain", "tombstoned"])
+def owner_vault(request, store_vault, monkeypatch):
+    """The store vault, and the same vault with one tombstoned page.
+
+    A tombstone makes `release_walk_filter` decide every owner candidate itself (`owned` is None), so the owner's
+    rows come from `_verdict` and Route 3 (`_stored_admission_many`) instead of the unowned-path shortcut.
+    """
+    tombstoned = request.param
+    if tombstoned:
+        # An ungoverned delete writes no tombstone, so the marker is added where every reader computes the set.
+        compute = lifecycle._compute_tombstoned_paths
+        monkeypatch.setattr(lifecycle, "_compute_tombstoned_paths",
+                            lambda root, **kwargs: compute(root, **kwargs) | {RETIRED})
+        lifecycle._cached_tombstone_snapshot.cache_clear()
+        assert RETIRED in lifecycle.tombstoned_paths(store_vault)
+        assert not (store_vault / RETIRED).exists()
+    yield store_vault, tombstoned
+    lifecycle._cached_tombstone_snapshot.cache_clear()
 
 
 @contextmanager
@@ -168,27 +199,37 @@ def sizes(root) -> dict[str, int]:
 
 
 @pytest.mark.parametrize("sample", list(REQUESTS))
-def test_an_owner_request_neither_reads_nor_records_an_ordinary_full_release(store_vault, recording, monkeypatch, sample):
+def test_an_owner_request_neither_reads_nor_records_an_ordinary_full_release(owner_vault, recording, monkeypatch, sample):
     """A cold and a warm owner request that rehash every ordinary page, or that change an answer or a verdict."""
-    cold(store_vault)
+    root, tombstoned = owner_vault
+    cold(root)
     with without_the_rule(monkeypatch):
-        baseline_answer, baseline = request(store_vault, recording, sample)
-    cold(store_vault)
-    rule_answer, rule = request(store_vault, recording, sample)
-    warm_answer, warm = request(store_vault, recording, sample)
+        baseline_answer, baseline = request(root, recording, sample)
+    cold(root)
+    rule_answer, rule = request(root, recording, sample)
+    warm_answer, warm = request(root, recording, sample)
 
+    # The answers carry the admitted set.
     assert rule_answer == baseline_answer
     assert warm_answer == baseline_answer
-    assert rule.decisions() == baseline.decisions()
+    # Route 3's early skip removes its calls, so only the decisions that both runs passed are compared.
+    both = rule.decided().keys() & baseline.decided().keys()
+    assert {key: rule.decided()[key] for key in both} == {key: baseline.decided()[key] for key in both}
     for run in (rule, warm):
         assert [call for call in run.ordinary() if call.recorded and call.owner_full_release] == []
         assert run.ordinary_reads() == []
+        assert run.ordinary_evidence() == []
     # Today each ordinary path that a recorder without a hash records is read once, in full, to hash it.
     unhashed = {call.path for call in baseline.ordinary() if call.recorded and not call.hashed}
     read = {path for path, _ in baseline.ordinary_reads()}
     assert read == unhashed
-    whole = sizes(store_vault)
+    whole = sizes(root)
     assert all(size == whole[path] for path, size in baseline.ordinary_reads())
+    # Route 3 looks up each hash that it records with.
+    looked_up = set(baseline.ordinary_evidence())
+    route3_rows = {call.path for call in baseline.ordinary()
+                   if call.recorded and call.owner_full_release and call.recorder == "_stored_admission_many"}
+    assert route3_rows <= looked_up
     # Not vacuous: the baseline recorded an owner full release that `_receipt_bytes` hashed, so a baseline with no
     # such row fails here instead of passing the absence checks above.
     unhashed_rows = {call.path for call in baseline.ordinary()
@@ -197,8 +238,11 @@ def test_an_owner_request_neither_reads_nor_records_an_ordinary_full_release(sto
     served = {path for path in ORDINARY if path in json.dumps(baseline_answer, default=str)}
     if sample == "activate_context":
         assert served & read, "the activation must read a page that it serves for its receipt today"
+        if tombstoned:
+            assert looked_up, "the activation must reach Route 3 for an ordinary page when a tombstone exists"
     reached = sorted({(call.recorder, call.hashed) for call in baseline.ordinary() if call.owner_full_release})
-    warnings.warn(f"{sample} reached {reached}", stacklevel=1)
+    variant = "tombstoned" if tombstoned else "plain"
+    warnings.warn(f"{sample} ({variant}) reached {reached}, Route 3 looked up {sorted(looked_up)}", stacklevel=1)
 
 
 def decides_a_row(root, path, *, decision, outcome, principal) -> list[dict]:
@@ -344,49 +388,60 @@ def test_a_read_view_the_empty_policy_does_not_serve_still_records_withheld_rows
     assert {call.path for call in calls if call.outcome == "withheld" and call.recorded} == withheld
 
 
-def test_a_provider_decided_inside_an_owner_request_keeps_its_rows(store_vault, recording, monkeypatch):
-    """A provider's full-release rows lost with the owner's, or its boundary receipt no longer appended."""
-    placement = context_fit.Placement(
-        placement="api", runtime="openai", endpoint="https://provider.invalid/v1",
-        model="fixture-model", model_revision="fixture-model", runtime_version="fixture-api",
-        timeout_seconds=5.0, max_input_chars=32000, max_output_tokens=1000, resource_allowance_gib=1.0,
-        provider_audience=PROVIDER, disclosure_authorized=True,
-    )
-    pages = (ALPHA, BETA)
+def test_an_api_placement_keeps_a_row_for_every_page_sent_to_the_provider(store_vault, recording, monkeypatch, tmp_path):
+    """A page sent to an external model with no receipt row: under an empty policy the provider's own decision of an
+    ordinary candidate passes `content_ok` and records nothing, so only the owner's row records the page."""
+    config = tmp_path / "deployment" / "context-fit.json"
+    config.parent.mkdir()
+    config.write_text(json.dumps({
+        "placement": "api", "runtime": "openai", "endpoint": "https://provider.invalid/v1",
+        "model": "fixture-model", "model_revision": "fixture-model", "runtime_version": "fixture-api",
+        "timeout_seconds": 5.0, "max_input_chars": 32000, "max_output_tokens": 1000, "resource_allowance_gib": 1.0,
+        "provider_audience": PROVIDER, "disclosure_authorized": True,
+    }), encoding="utf-8")
+    monkeypatch.setenv(context_fit.CONTEXT_FIT_ENV, str(config))
+    assert context_fit.configured(store_vault).placement == "api"
+    interpret = context_fit.interpret
+    offered: list[list[str]] = []
+    sent: list[int] = []
 
-    def fit() -> tuple[Run, list[dict], bool]:
+    def offering(root, **kwargs):
+        offered.append([item["source_ref"] for item in kwargs["candidates"]])
+        return interpret(root, **kwargs)
+
+    # The one seam that leaves the process. It is reached only after every candidate was released to the provider.
+    async def unavailable(_config, _template, data, _schema, _name, _timeout, _transport=None):
+        sent.append(len(json.loads(data)["candidates"]))
+        raise httpx.ConnectError("provider unavailable")
+
+    monkeypatch.setattr(context_fit, "interpret", offering)
+    monkeypatch.setattr(context_fit, "_complete", unavailable)
+
+    def activation() -> tuple[object, Run, list[str]]:
+        offered.clear()
+        sent.clear()
         cold(store_vault)
-        run = recording.restart()
-        with egress.disclosure_boundary(store_vault, "activate_context") as collector:
-            caller = context_views.CallerView.current(store_vault)
-            candidates = []
-            for path in pages:
-                source = context_task.project_source(store_vault, path, caller)
-                assert source is not None
-                candidates.append({"ref": path, "source_ref": path, "source_version": source.version})
-            # The provider is down: the pool comes back unordered, after each page was decided for the provider.
-            ordered, _ = context_fit.interpret(
-                store_vault, caller=caller, candidates=candidates, turn=TURN,
-                conversation=working_set_conversation.NONE, placement=placement,
-                transport=httpx.MockTransport(lambda _request: httpx.Response(503)),
-            )
-            assert ordered == candidates
-            appended = egress.emit_boundary_receipt(collector)
-        return run, [outcome.value for outcome in collector.outcomes], appended
+        value, run = request(store_vault, recording, "activate_context")
+        assert len(offered) == 1 and sent == [len(offered[0])], "the activation sent no candidate to the provider"
+        return value, run, offered[0]
 
     with without_the_rule(monkeypatch):
-        baseline, _, _ = fit()
-    rule, rows, appended = fit()
+        baseline_answer, baseline, baseline_pages = activation()
+    rule_answer, rule, pages = activation()
 
-    def provider_rows(run: Run) -> set[tuple[str, str, str, int | None]]:
-        return {(call.recorder, call.path, call.outcome, call.level)
-                for call in run.calls if call.audience == PROVIDER and call.path in pages and call.recorded}
+    assert pages and pages == baseline_pages
+    assert rule_answer == baseline_answer
+    recorded = {call.path for call in rule.calls if call.recorded}
+    assert [page for page in pages if page not in recorded] == []
+    assert Counter(call for call in rule.calls if call.recorded) == Counter(
+        call for call in baseline.calls if call.recorded)
+    assert Counter(rule.reads) == Counter(baseline.reads)
 
-    # Containment, not equality: a provider row that the owner's row hid through the dedup may now record.
-    assert provider_rows(rule) >= provider_rows(baseline)
-    assert provider_rows(rule)
-    assert [call for call in rule.calls if call.path in pages and call.recorded and call.owner_full_release] == []
-    assert appended and any(row.get("audience") == PROVIDER for row in rows)
-    # The provider's own row reads each page, and may read one that the owner's row spared before.
-    assert len([read for read in rule.reads if read[0] in pages]) >= len(
-        [read for read in baseline.reads if read[0] in pages])
+
+def test_an_unreadable_placement_configuration_keeps_the_row(store_vault, tmp_path, monkeypatch):
+    """A context-fit configuration that cannot be read taken as no API placement, so a page an API placement may
+    send to an external model loses its row."""
+    monkeypatch.setenv(context_fit.CONTEXT_FIT_ENV, str(tmp_path / "deployment" / "missing.json"))
+    owner = effective_principal()
+    assert len(decides_a_row(store_vault, BETA, decision=Decision(DISCLOSURE_MAX), outcome="released",
+                             principal=owner)) == 1

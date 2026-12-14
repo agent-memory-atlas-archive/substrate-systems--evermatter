@@ -301,7 +301,10 @@ def past_deadline_fields(began: float) -> dict[str, int]:
 @recall_timing.collect_span
 @contextmanager
 def span(
-    name: str, fields: dict[str, Any] | None = None, *, observations: list[dict[str, Any]] | None = None,
+    name: str,
+    fields: dict[str, Any] | None = None,
+    *,
+    observations: list[dict[str, Any]] | None = None,
 ):
     """Time one named phase of the current MCP call.
 
@@ -323,7 +326,8 @@ def span(
         measured = {**(fields or {}), **cpu_fields(cpu)} if cpu is not None else fields
         elapsed_ms = (time.perf_counter() - started) * 1000.0
         record_span(name, elapsed_ms, measured)
-        # A REST activation has no MCP ledger token. Keep the same duration in its host log without caller fields.
+        # A REST activation has no MCP ledger token.
+        # Keep the same duration in its host log without caller fields.
         if observations is not None:
             observations.append({"name": name, "ms": round(elapsed_ms, 3)})
 
@@ -458,7 +462,8 @@ UNIT_PARENTS_INTERPRETED = "unit_parents_interpreted"
 #: decisions without kept hits.
 VIEWS_DECIDED = "views_decided"
 VIEWS_KEPT = "views_kept"
-# One store read can answer many paths. A later stage can replay those answers without deciding a view.
+# One store read can answer many paths.
+# A later stage can replay those answers without deciding a view.
 STORE_READS = "store_reads"
 STORE_REPLAYS = "store_replays"
 SKILL_VIEW_FIELDS = (VIEWS_DECIDED, VIEWS_KEPT, STORE_READS, STORE_REPLAYS)

@@ -178,7 +178,7 @@ def _companion_fields(text: str | None) -> dict[str, object]:
         return parse_frontmatter(text, custody=True)[0]
     except MALFORMED_FRONTMATTER_ERRORS:
         # A retirement image is re-rendered from parsed fields, so a text that fails to parse never
-        # hashes to a witness and has no backlink to honour. A RecursionError depends on stack depth and propagates.
+        # hashes to a witness and has no backlink to honour. A custody parse reports a RecursionError the same way.
         return {}
 
 

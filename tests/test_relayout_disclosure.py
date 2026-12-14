@@ -24,7 +24,11 @@ from relayout_fixture import (
     add_video_with_titled_pages,
     build_nested_vault,
 )
+from test_managed_collections_migration import coordinator_url  # noqa: F401
 from test_relayout_plan import PART_PAGE, full_report, tree_state
+from test_vault_store_migration import vault  # noqa: F401
+from test_vault_store_read_write import stored  # noqa: F401
+from test_vault_store_readers import restrict_external
 
 from evermatter.cli_ops import OpError
 from evermatter.governance import lifecycle, raw_protection
@@ -155,8 +159,6 @@ def renamed_note_vault(tmp_path):
 
 
 def test_apply_preflight_names_a_path_ref_to_a_renamed_page(renamed_note_vault):
-    from test_vault_store_readers import restrict_external
-
     restrict_external(renamed_note_vault, f'refs: ["{KB}/Notes/Insights/old-name.md"]')
 
     with pytest.raises(OpError, match="Replace the untranslatable path selectors") as refused:
@@ -431,3 +433,17 @@ def test_a_link_to_a_missing_collection_page_is_counted_as_retired_and_not_as_un
         RECORD_PAGE,
         RETIRED_LINKER,
     }
+
+
+def test_a_class_scope_leaves_every_moved_page_resolved(stored, capsys):  # noqa: F811
+    """A move keeps the classes that each file holds, so a class scope must not leave a page unresolved."""
+    restrict_external(stored, 'sensitivity: ["health"]')
+    capsys.readouterr()  # the migration's own report
+
+    disclosure = disclosure_of(capsys, stored)
+
+    assert disclosure["scopes"]["state"] == "evaluated"
+    assert disclosure["files_evaluated"] > 0
+    not_evaluated = disclosure["files_not_evaluated"]
+    assert (not_evaluated["membership_unresolved_today"], not_evaluated["membership_unresolved_after"]) == (0, 0)
+    preflight.require_plan(plan(stored))

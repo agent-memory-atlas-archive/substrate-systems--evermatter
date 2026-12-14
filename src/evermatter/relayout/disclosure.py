@@ -308,6 +308,8 @@ def _translated_policy(
             exclude_refs=_translate(scope.exclude_refs, registry, target),
         )
         for scope_id, scope in policy.scopes.items()
+        # A move does not change which classes a file holds, so class scopes stay out of the path comparison.
+        if not scope.sensitivity
     }
     return dataclasses.replace(policy, scopes=scopes)
 

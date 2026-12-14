@@ -462,6 +462,27 @@ class CorpusStatistics:
             idf_floor=0.25 * (terms_sum / len(frequency)) if frequency else 0.0,
         )
 
+    def of_texts(self, frames: Iterable[tuple[int, Iterable[str]]]) -> CorpusStatistics:
+        """These figures without the scene-frame pages `frames` (length, distinct terms of each).
+
+        A frame page is a piece of its video, not a text of its own: counted as a document, a set of them
+        shortens the average page and makes every word that slides lack look rare. A word that only frames
+        hold keeps a count of 0, so a frame still ranks on it. A corpus of frames alone keeps its own figures.
+        """
+        frequency = dict(self.document_frequency)
+        pages, length = self.pages, self.average_length * self.pages
+        for tokens, terms in frames:
+            pages, length = pages - 1, length - tokens
+            for word in terms:
+                frequency[word] -= 1
+        if pages == self.pages or not pages or length <= 0:
+            return self
+        held = [count for count in frequency.values() if count]
+        return CorpusStatistics(
+            pages=pages, average_length=length / pages, document_frequency=MappingProxyType(frequency),
+            idf_floor=0.25 * (idf_sum(idf_terms(pages, held)) / len(held)), k1=self.k1, b=self.b,
+        )
+
     def _idf(self, word: str) -> float:
         count = self.document_frequency.get(word)
         if count is None:
@@ -682,7 +703,16 @@ def score_token_corpus(
         if allowed_paths is None
         else {path: tokens for path, tokens in tokens_by_path.items() if path in allowed_paths}
     )
-    return CorpusStatistics.of(tokens_by_path).score(candidates, query_tokens, k)
+    frames = [(len(tokens), set(tokens)) for path, tokens in tokens_by_path.items() if is_scene_frame_page(path)]
+    return CorpusStatistics.of(tokens_by_path).of_texts(frames).score(candidates, query_tokens, k)
+
+
+def is_scene_frame_page(path: str) -> bool:
+    """Whether `path` is the page of a video's stored frame (`<video>.frames/scene-NNN-tNms.jpg.md`)."""
+    from . import scene_frames
+
+    folder, _, name = path.rpartition("/")
+    return folder.endswith(scene_frames.FRAMES_DIR_SUFFIX) and scene_frames.parse_frame_ts(name.removesuffix(".md")) is not None
 
 
 class BM25Index:

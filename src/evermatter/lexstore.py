@@ -4262,6 +4262,9 @@ class _AdmittedStatisticsEntry:
     #: occurrence, one dictionary slot, as its row ids and refs are `occurrences`' own objects (synthetic data,
     #: 2026-12-04); `_ADMITTED_STATISTICS_MAX` bounds it with the entry.
     occurrence_refs: Mapping[int, str] | None = None
+    #: The figures a page ranking scores on: `statistics` without the scene-frame pages. `postings` are checked
+    #: against `statistics`, whose counts cover every page; page corpora only.
+    scoring: Any = None
 
 
 #: Unique-term references that one scope's admitted-corpus base may keep. A corpus past it keeps no base, so every
@@ -4693,7 +4696,7 @@ def _in_order(
 
 
 def _admitted_corpus(
-    rows: Mapping[str, str], digests: Mapping[str, bytes], base: _AdmittedBase | None
+    rows: Mapping[str, str], digests: Mapping[str, bytes], base: _AdmittedBase | None, scoring_out: list | None = None,
 ) -> tuple[Any, Any, _AdmittedBase | None]:
     """The Okapi figures, postings and base of the corpus `rows` (page -> stemmed text), which `digests` fingerprints.
 
@@ -4733,6 +4736,10 @@ def _admitted_corpus(
     statistics = bm25_module.CorpusStatistics.from_counts(
         len(pages), sum(page.length for page in pages.values()), frequency, terms_sum
     )
+    if scoring_out is not None:
+        scoring_out.append(statistics.of_texts(
+            (page.length, page.terms) for path, page in pages.items() if bm25_module.is_scene_frame_page(path)
+        ))
     # The postings count a new word from the pages' terms only where the base keeps them: the same bound.
     postings = bm25_module.CorpusPostings(
         {path: page.length for path, page in pages.items()},
@@ -13674,7 +13681,7 @@ class LexicalStore:
                     if same_inputs(retained_key, entry)
                 ), None)
             if retained is not None:
-                statistics, postings = retained.statistics, retained.postings
+                statistics, postings, scoring = retained.statistics, retained.postings, retained.scoring
             else:
                 call_spans.measure(call_spans.STATS_REBUILT)
                 with self._term_frequency_cache_lock:
@@ -13689,7 +13696,9 @@ class LexicalStore:
                     path for path, page_digest in digests.items()
                     if (kept := held.get(path)) is None or kept.digest != page_digest
                 ])
-                statistics, postings, base = _admitted_corpus(rows, digests, base)
+                figures: list = []
+                statistics, postings, base = _admitted_corpus(rows, digests, base, figures)
+                scoring = figures[0]
                 with self._term_frequency_cache_lock:
                     self._admitted_bases.pop((scope, digest), None)
                     if base is not None:
@@ -13705,7 +13714,7 @@ class LexicalStore:
                 if len(self._admitted_statistics) >= _ADMITTED_STATISTICS_MAX:
                     self._admitted_statistics.pop(next(iter(self._admitted_statistics)))
                 entry = self._admitted_statistics[key] = _AdmittedStatisticsEntry(
-                    current_fingerprint, statistics, postings=postings
+                    current_fingerprint, statistics, postings=postings, scoring=scoring
                 )
             return entry, generation
         finally:
@@ -14082,6 +14091,26 @@ class LexicalStore:
             else:
                 self._term_frequency_cache = entry
 
+    @staticmethod
+    def _holds_scene_frames(conn: sqlite3.Connection, scope: str) -> bool:
+        col = "in_vault" if scope == "vault" else "in_kb"
+        return conn.execute(
+            f"SELECT 1 FROM {lexical_source(conn, 'pages')} WHERE emitted_parent_path > '' AND {col} = 1 "
+            "AND path LIKE '%.frames/scene-%' LIMIT 1"
+        ).fetchone() is not None
+
+    def _scope_paths(self, conn: sqlite3.Connection, scope: str) -> frozenset[str]:
+        owns = not conn.in_transaction
+        if owns:
+            conn.execute("BEGIN")
+        try:
+            in_scope = operator.attrgetter("in_vault" if scope == "vault" else "in_kb")
+            pages = self._catalogue_rows(conn, self._snapshot_generation(conn)).pages
+            return frozenset(path for path, row in pages.items() if in_scope(row) == 1)
+        finally:
+            if owns:
+                conn.rollback()
+
     def _bm25_query(
         self,
         conn: sqlite3.Connection,
@@ -14119,12 +14148,15 @@ class LexicalStore:
         if callable(k):
             raise ValueError("a row limit sized on admitted pages needs the request's query context")
         admitted_entry, admitted_generation = None, None
+        if admitted_paths is None and self._holds_scene_frames(conn, scope):
+            # FTS5's own bm25() counts every row of its table, frames included, and takes no other figures.
+            admitted_paths = self._scope_paths(conn, scope)
         if admitted_paths is not None:
             with call_spans.span(call_spans.LexicalStage.STATISTICS):
                 admitted_entry, admitted_generation = self._admitted_corpus_statistics(
                     conn, scope, admitted_paths
                 )
-        admitted = admitted_entry.statistics if admitted_entry is not None else None
+        admitted = admitted_entry.scoring if admitted_entry is not None else None
         counted = query_units
         if term_budget is not None and query_units is not None:
             from . import bm25 as bm25_module

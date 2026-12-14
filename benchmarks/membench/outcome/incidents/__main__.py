@@ -175,7 +175,9 @@ directories. A case whose digest has no ``run: admission`` line is refused, exce
 a ``run: fix`` line with the counts on the arm without the fix and on the fix arm.
 
 A unit passes (true), fails (false) or is unknown (null): a harness fault, a seeding error or a
-judge error is unknown, never a failure.
+judge error is unknown, never a failure. A failed unit's ``reason`` names its failed checks first. A run
+whose cases need the judge asks it one tiny question first and refuses, before any session, when it
+cannot answer.
 
     PYTHONPATH=benchmarks:src python -m membench.outcome.incidents \\
         --arm base=../exomem-base --arm changed=. --repeats 3 --run-root /var/tmp/exomem-outcome-evals/runs/incidents-<id>
@@ -201,6 +203,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 import uuid
@@ -294,6 +297,8 @@ CHECKS = (
     "follow_up_judge",
     *SOURCE_CHECKS,
 )
+#: The checks a judge decides; a run with one of them probes its judge before any session.
+JUDGE_CHECKS = ("judge", "follow_up_judge")
 #: What a `new_collection` condition on the collection itself can read: the collection's own manifest facts.
 COLLECTION_FIELDS = ("title", "semantic_profile", "natural_key", "fields", "manifest_path")
 #: A row condition on this field reads every declared field's value as one text: the agent names its own fields.
@@ -481,7 +486,7 @@ def validate_case(case: dict) -> None:
         raise SystemExit(
             f"case {case['id']}: pass rules must be among {CHECKS}, got {sorted(unknown)}"
         )
-    for name in ("judge", "follow_up_judge"):
+    for name in JUDGE_CHECKS:
         spec = rule.get(name)
         # An empty `require` would pass every answer, and a field the schema does not require may be absent.
         if spec and (
@@ -2737,6 +2742,30 @@ def upload_trace_summary(files: Sequence[str], calls: Sequence[dict]) -> dict[st
     return {"served_line_verbatim": exact, "measured_file": False if files and not extra_before_send else None}
 
 
+#: The judge's readiness probe: the smallest judgement that still has to come back as a structured verdict.
+PROBE_PROMPT = "This is a readiness check before a run. Set ok to true."
+PROBE_SCHEMA = {
+    "type": "object",
+    "properties": {"ok": {"type": "boolean"}},
+    "required": ["ok"],
+    "additionalProperties": False,
+}
+
+
+def judge_unready(spec: JudgeSpec, beside: Path) -> str | None:
+    """Why the run's judge cannot answer, or None once one tiny judgement came back with a verdict.
+
+    A judge that cannot answer leaves every judged unit unknown, after its sessions have been paid for. The
+    probe works in a temporary directory in ``beside`` (the run root's parent, which passed the run root's
+    ancestor check), so a refusal leaves no run root.
+    """
+    with tempfile.TemporaryDirectory(dir=beside, prefix=".judge-probe-") as work:
+        probe = Judge(spec, Path(work)).call(
+            PROBE_PROMPT, PROBE_SCHEMA, out=Path(work) / "probe.codex-out.json", timeout=JUDGE_TIMEOUT_SECONDS
+        )
+    return None if probe.verdict is not None else probe.error or "no structured verdict"
+
+
 def judge_answer(
     case: dict,
     answer: str,
@@ -3103,12 +3132,15 @@ def play_unit(
             name="follow_up_judge",
         )
         reasons += [reason] if reason else []
+    # A failed unit names its failed checks first: `reasons` explains unknowns, so a failure beside a judge
+    # error alone would read as the judge's.
+    failed = [name for name, value in checks.items() if value is False]
     return (
         record
         | extra
         | {
             "passed": settle(checks),
-            "reason": "; ".join(reasons) or None,
+            "reason": "; ".join(([f"failed: {', '.join(failed)}"] if failed else []) + reasons) or None,
             "checks": checks,
             "tools": played["tools"],
             "calls": played["calls"],
@@ -3347,9 +3379,15 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit(str(error)) from error
     if run_root.exists() and any(run_root.iterdir()):
         raise SystemExit(f"{run_root} already holds a run; use a new --run-root")
-    (run_root / "judge").mkdir(parents=True)
     envelope = discover_agent_envelope()
-    judge = Judge(JudgeSpec.of("claude", executable=str(envelope.executable)), run_root / "judge")
+    spec = JudgeSpec.of("claude", executable=str(envelope.executable))
+    if any(name in case["pass"] for case in cases for name in JUDGE_CHECKS):
+        run_root.parent.mkdir(parents=True, exist_ok=True)
+        problem = judge_unready(spec, run_root.parent)
+        if problem:
+            raise SystemExit(f"the judge cannot answer, so no session ran: {problem[:300]}")
+    (run_root / "judge").mkdir(parents=True)
+    judge = Judge(spec, run_root / "judge")
     manifest = {
         "cli": envelope.version,
         "actor": {

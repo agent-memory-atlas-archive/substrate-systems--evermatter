@@ -10,15 +10,21 @@ The request latency contract SHALL hold per-span CPU budgets for the hot read sp
 - **THEN** the call ledger records the call's wall time, its own CPU and its waits
 - **AND** the latency watch compares the tool's percentiles with its bar and each hot span's per-call CPU with its budget, and names a miss
 
-### Requirement: The store thread never waits on the resolver lock
+### Requirement: The store thread does not wait for a resolver build
 
-The store thread's commit hooks SHALL NOT block on the resolver lock. When another thread holds it, a hook SHALL leave the recall resolver for its next reader. Time spent acquiring a lock through the request budget's audited lock acquisition SHALL NOT count toward the derivation's cost per page. Other time off the store thread's CPU SHALL count.
+A store-thread commit hook SHALL wait for the resolver lock only up to a short bound, then leave the recall resolver for its next reader. Time spent acquiring a lock through the request budget's audited lock acquisition SHALL NOT count toward the derivation's cost per page. Other time off the store thread's CPU SHALL count.
 
 #### Scenario: A resolver rebuild holds the lock when a save commits
 
-- **WHEN** a save commits while another thread holds the resolver lock
-- **THEN** the store thread's commit hook returns without waiting
+- **WHEN** a save commits while another thread holds the resolver lock for a whole-vault build
+- **THEN** the store thread's commit hook returns once the short bound passes
 - **AND** the next save on the store thread does not wait for the resolver rebuild
+
+#### Scenario: A reader holds the resolver lock briefly when a save commits
+
+- **WHEN** a save commits while a reader holds the resolver lock for less than the bound
+- **THEN** the store thread's commit hook moves the resident resolver
+- **AND** the next reader gets a resolver that holds the saved page without a whole-vault rebuild
 
 ### Requirement: The sweep re-reads only what moved
 

@@ -8,7 +8,7 @@ On a large vault, a read tool call can miss its latency bar, and a save can wait
 ## What Changes
 
 - Give each read tool a CPU budget, and bring lexical scoring, the semantic masks and session-start context within it. Use array operations, integer ids and caches that survive writes. Native code is used only for a loop that a profile shows cannot be expressed that way.
-- The store thread never waits on the resolver lock, and a lock wait no longer shrinks later derivation batches.
+- The store thread does not wait for a resolver build: it waits for the resolver lock only up to a short bound, and a lock wait no longer shrinks later derivation batches.
 - Fold the catalogue from the store's changed-page log, not the whole vault.
 - Leave the query resolver's whole-vault warm-up as it is for now. Its wait on the read paths is measured first, and a follow-up builds it off its lock only if that wait matters.
 - Make the sweep compare each file's stat, taken by the walk, with the version that it last hashed. It skips the per-file open and observation when the two match. A version within the settling window is never trusted, and a daily full-hash pass stays.
@@ -18,7 +18,7 @@ On a large vault, a read tool call can miss its latency bar, and a save can wait
 - Find why the matrix load and the working-set and query-resolver warm-ups keep running beside a request although they yield, and fix it. Give media eviction a yield hook.
 - Make the latency watch judge each hot span's CPU, and record each call's CPU on the REST door.
 - Profile and budget the other hot activation spans (skills, the vocabulary delta, carry, projection, resolve, dataset values), with caches that survive writes that do not touch them.
-- The store thread tries the corpus lock without blocking, as it does the resolver lock.
+- The store thread tries the corpus lock without waiting for a reader's build, as it does the resolver lock.
 
 The change ships in slices. The first slice is the sweep, the contract data, the store thread off the resolver lock and the catalogue fold; it does not by itself reach the read bar. The other items stay open as tasks of this change.
 
@@ -26,7 +26,7 @@ The change ships in slices. The first slice is the sweep, the contract data, the
 
 ### New Capabilities
 
-- `request-latency-under-background-work`: read tools meet their observed bars while background work runs, the store thread never waits on the resolver lock, and the sweep re-reads only what moved.
+- `request-latency-under-background-work`: read tools meet their observed bars while background work runs, the store thread does not wait for a resolver build, and the sweep re-reads only what moved.
 
 ### Modified Capabilities
 

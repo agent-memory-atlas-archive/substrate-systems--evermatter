@@ -461,7 +461,6 @@ def test_a_save_does_not_wait_for_a_reader_that_holds_the_resolver_lock(served, 
     assert page.removesuffix(".md") in resolver.full_paths
 
 
-
 def test_a_save_beside_a_readers_short_hold_moves_the_resolver_instead_of_leaving_a_rebuild(
     served, writer, monkeypatch  # noqa: F811
 ):

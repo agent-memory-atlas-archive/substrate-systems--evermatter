@@ -10602,8 +10602,8 @@ def on_store_commit(
     ``deleted`` the resolver delta that its derivation applied, and ``paths`` every path that the
     commit names. A store reader builds the resolver from the store's page rows that the live access
     policy indexes, so a resident resolver at ``before`` with this policy, patched by the indexed
-    part of the delta, holds the maps of a build at ``after``. The hook never waits for the resolver
-    lock: while another thread holds it, the resolver is left. The corpus context moves the same way,
+    part of the delta, holds the maps of a build at ``after``. The hook waits for the resolver
+    lock only up to `_STORE_HOOK_RESOLVER_WAIT_SECONDS`: past that, the resolver is left. The corpus context moves the same way,
     by the pages that the commit names (``semantic_contract.advance_corpus_for_store_commit``), or
     on the S1 arm by the pages that the store's audit log names since the context's point
     (``semantic_contract.advance_corpus_to_audit_point``). Any other resident state stays as it is,

@@ -18,8 +18,8 @@
 
 ## 3. Store thread and shared locks
 
-- [x] 3.1 The store thread's commit hooks try the resolver lock without blocking, lock waits leave the cost-per-page estimate, and the corpus advance gets its own span (D2).
-      Verify: `test_a_save_does_not_wait_for_a_reader_that_holds_the_resolver_lock`, `test_a_batch_that_waits_on_a_readers_corpus_build_keeps_its_cost_per_page` and `test_a_hook_that_is_slow_without_a_lock_keeps_its_time_in_the_cost_per_page` pass.
+- [x] 3.1 The store thread's commit hooks wait for the resolver lock only up to a short bound, lock waits leave the cost-per-page estimate, and the corpus advance gets its own span (D2).
+      Verify: `test_a_save_does_not_wait_for_a_reader_that_holds_the_resolver_lock`, `test_a_save_beside_a_readers_short_hold_moves_the_resolver_instead_of_leaving_a_rebuild`, `test_a_batch_that_waits_on_a_readers_corpus_build_keeps_its_cost_per_page` and `test_a_hook_that_is_slow_without_a_lock_keeps_its_time_in_the_cost_per_page` pass.
 - [x] 3.2 In store mode, fold the catalogue from `pages_changed_since`. Fall back to the whole-vault fold, logging the trigger, on the named triggers (D3).
       Verify: `test_a_deleted_and_a_moved_page_leave_the_catalogue_without_a_whole_vault_fold` and `test_a_policy_change_folds_the_whole_vault_and_logs_that_the_policy_changed` pass.
 

@@ -52,9 +52,9 @@ Native code is used only for a loop that a profile shows cannot be expressed wit
 
 Rust is not the first lever. Native code can release the interpreter lock. But the work that holds the lock is spread over many Python subsystems, and the hot native-able work, hashing and inference, already releases it.
 
-### D2. The store thread never waits on the resolver lock
+### D2. The store thread does not wait for a resolver build
 
-The store thread's commit hooks try `_RESOLVER_LOCK` without blocking. These are `find.on_store_commit`, which is called from `_advance` and from `_derive` after their transactions. When another thread holds the lock, the hook leaves the recall resolver to its next reader, as the docstring of `on_store_commit` already allows. That reader rebuilds or patches it.
+The store thread's commit hooks wait for `_RESOLVER_LOCK` no longer than `_STORE_HOOK_RESOLVER_WAIT_SECONDS`, a bound longer than a reader's short hold and far shorter than a whole-vault build. Skipping on a short hold would leave the next reader a whole-vault rebuild, because in store mode nothing else patches a skipped resolver. These are `find.on_store_commit`, which is called from `_advance` and from `_derive` after their transactions. When another thread holds the lock, the hook leaves the recall resolver to its next reader, as the docstring of `on_store_commit` already allows. That reader rebuilds or patches it.
 
 The derivation's cost-per-page estimate leaves out the time that the hook spends acquiring a lock through `request_budget.locked`, which the corpus path uses. A wait there no longer shrinks later batches. A bare acquire elsewhere still counts as cost, which keeps batches smaller, not larger. Other time off the thread's CPU, such as a wait for the interpreter lock or a busy core, stays in the cost: it is real cost of the store thread's work.
 

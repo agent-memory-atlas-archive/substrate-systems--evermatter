@@ -183,7 +183,8 @@ class PriorClaims:
         if self._reserved is None:
             reserved: dict[str, list[str]] = {}
             for key, paths in self._by_key.items():
-                reserved.setdefault(reservation_key(key), []).extend(paths)
+                # The key already lost its one `.md`; `reservation_key` would strip a second, so `X.md.md` reserved `X.md`.
+                reserved.setdefault(_name_key(key), []).extend(paths)
             self._reserved = {key: tuple(dict.fromkeys(value)) for key, value in reserved.items()}
         return self._reserved
 

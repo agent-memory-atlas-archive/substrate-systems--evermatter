@@ -164,9 +164,15 @@ def _kind_outcome(result: MoveFileResult) -> dict[str, str]:
 class MoveFileError(Exception):
     code: str
     reason: str
+    #: A support code behind the refusal that the reader cannot act on, such as the vault's own code for
+    #: a path it refused. The reason names what to change; this part is marked apart and may be empty.
+    diagnostics: str = ""
 
     def as_dict(self) -> dict:
-        return {"code": self.code, "reason": self.reason}
+        payload = {"code": self.code, "reason": self.reason}
+        if self.diagnostics:
+            payload["diagnostics"] = self.diagnostics
+        return payload
 
 
 @dataclass(frozen=True)
@@ -347,8 +353,8 @@ def _unreadable_half(
     named = half if egress.caller_restricted(vault_root) else f"{half}, {rel},"
     return MoveFileError(
         "MOVE_FAILED",
-        f"the vault refused to read the {named} ({error.code}). Make it one ordinary file, not a link, "
-        "then retry the move",
+        f"the vault refused to read the {named}. Make it one ordinary file, not a link, then retry the move",
+        diagnostics=error.code,
     )
 
 
@@ -1322,11 +1328,18 @@ def _move_file_local(
                 if egress.caller_restricted(vault_root):
                     # A restricted caller hears nothing about a half that may be withheld from it.
                     raise MoveFileError("WRITE_REFUSED", "the other half of the capture is unavailable") from error
+                if error.code == "INVALID_PATH":
+                    # Making it one ordinary file would not mend a path that the vault refuses.
+                    raise MoveFileError(
+                        "INVALID_PATH",
+                        f"the other half of this capture, {sibling}, has a path the vault refuses: {error.reason}",
+                    ) from error
                 if error.code != "NOT_FOUND":
                     raise MoveFileError(
                         "MOVE_FAILED",
-                        f"the other half of this capture, {sibling}, is not one ordinary file ({error.code}); "
+                        f"the other half of this capture, {sibling}, is not one ordinary file; "
                         "make it one, then move the capture",
+                        diagnostics=error.code,
                     ) from error
                 raise MoveFileError(
                     "MISSING_ORIGINAL" if sibling == binary_rel else "WRITE_REFUSED",

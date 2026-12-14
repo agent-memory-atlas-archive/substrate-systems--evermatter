@@ -407,7 +407,7 @@ def test_a_kept_link_to_a_moved_markdown_original_resolves_to_its_capture(vault:
     captured = preserve_module.preserve(
         vault, scope="garden", category="logs", filename="rain.md", content="# Rain\n", today=TODAY
     )
-    referrer = vault / "Knowledge Base/Notes/Weather.md"
+    referrer = vault / "Knowledge Base/Notes/Insights/autovacuum-thresholds-prevent-table-bloat.md"
     before = f"# Weather\n\n[[{captured.path[:-3]}]]\n"
     referrer.write_text(before)
     original = captured.path.replace("/logs/", "/orchard/")
@@ -459,7 +459,7 @@ def test_an_original_that_recorded_its_own_move_may_move_back(vault: Path) -> No
 def test_a_protected_original_moved_back_takes_its_kept_links_again(vault: Path) -> None:
     """Defect: a protected note kept claiming its original's path after a move back, so the link opened the note."""
     original, _note = _field_log(vault)
-    referrer = vault / "Knowledge Base/Notes/Weather.md"
+    referrer = vault / "Knowledge Base/Notes/Insights/autovacuum-thresholds-prevent-table-bloat.md"
     referrer.write_text(f"# Weather\n\n[[{original[:-3]}]]\n")
     away = original.replace("garden/", "orchard/")
     for old, new in ((original, away), (away, original)):
@@ -491,6 +491,46 @@ def test_a_protected_note_whose_original_is_no_file_is_not_told_to_restore_it(va
     assert original in refused.value.reason and "restore" not in refused.value.reason
 
 
+def test_a_refused_capture_half_keeps_the_vault_code_out_of_the_reason(vault: Path) -> None:
+    """Defect: a refusal told the agent to make a path "one ordinary file (NOT_A_FILE)", a code it cannot act on."""
+    original, note = _field_log(vault)
+    (vault / original).unlink()
+    (vault / original).mkdir()
+    destination = note.replace("garden/", "orchard/")
+    with pytest.raises(move_module.MoveFileError) as refused:
+        move_module.move_file(vault, old_path=note, new_path=destination, today=TODAY)
+    assert refused.value.code == "MOVE_FAILED" and original in refused.value.reason
+    assert "NOT_A_FILE" not in refused.value.reason and refused.value.diagnostics == "NOT_A_FILE"
+    with pytest.raises(ValueError, match=r"make it one, then move the capture \(diagnostics: NOT_A_FILE\)$"):
+        commands.op_move_file(vault, old_path=note, new_path=destination)
+
+
+def test_an_unreadable_markdown_original_keeps_the_vault_code_out_of_the_reason(vault: Path) -> None:
+    """Defect: a link at the original's path drew its vault code in the reason text."""
+    original, note = _field_log(vault)
+    kept = vault / "Knowledge Base/Evidence/garden/kept.md"
+    kept.write_bytes((vault / original).read_bytes())
+    (vault / original).unlink()
+    (vault / original).symlink_to(kept)
+    with pytest.raises(move_module.MoveFileError) as refused:
+        move_module.move_file(vault, old_path=note, new_path=note.replace("garden/", "orchard/"), today=TODAY)
+    assert refused.value.code == "MOVE_FAILED" and original in refused.value.reason
+    assert refused.value.diagnostics and refused.value.diagnostics not in refused.value.reason
+
+
+def test_a_capture_half_at_a_refused_path_is_not_told_to_become_a_file(vault: Path, tmp_path: Path) -> None:
+    """Defect: an original that links outside the vault drew "make it one ordinary file", which cannot mend its path."""
+    original, note = _field_log(vault)
+    outside = tmp_path / "elsewhere.md"
+    outside.write_bytes((vault / original).read_bytes())
+    (vault / original).unlink()
+    (vault / original).symlink_to(outside)
+    with pytest.raises(move_module.MoveFileError) as refused:
+        move_module.move_file(vault, old_path=note, new_path=note.replace("garden/", "orchard/"), today=TODAY)
+    assert refused.value.code == "INVALID_PATH"
+    assert original in refused.value.reason and "make it one" not in refused.value.reason
+
+
 def test_a_restricted_undo_of_a_capture_move_keeps_the_original_path_it_vacates(
     vault: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -503,7 +543,7 @@ def test_a_restricted_undo_of_a_capture_move_keeps_the_original_path_it_vacates(
     original = captured.path.replace("/logs/", "/orchard/")
     note = captured.sidecar_path.replace("/logs/", "/orchard/")
     move_module.move_file(vault, old_path=captured.path, new_path=original, today=TODAY)
-    referrer = vault / "Knowledge Base/Notes/Weather.md"
+    referrer = vault / "Knowledge Base/Notes/Insights/autovacuum-thresholds-prevent-table-bloat.md"
     referrer.write_text(f"# Weather\n\n[[{original[:-3]}]]\n")
     with monkeypatch.context() as restricted:
         restricted.setattr(egress, "caller_restricted", lambda _root, **_kw: True)
@@ -561,7 +601,7 @@ def test_move_keeps_original_and_companion_links_distinct(vault: Path) -> None:
 
 def test_move_keeps_an_extensionless_link_to_the_original_through_two_folder_changes(vault: Path) -> None:
     original, note = _field_log(vault, ".MD")
-    referrer = vault / "Knowledge Base/Notes/Weather.md"
+    referrer = vault / "Knowledge Base/Notes/Insights/autovacuum-thresholds-prevent-table-bloat.md"
     referrer.write_text(f"# Weather\n\n[[{original[:-3]}]]\n")
     for folder in ("orchard", "grove"):
         destination = f"Knowledge Base/Evidence/{folder}/{Path(note).name}"
@@ -575,7 +615,7 @@ def test_move_keeps_an_extensionless_link_to_the_original_through_two_folder_cha
 
 def test_move_keeps_links_in_place_when_both_pages_share_a_resolver_key(vault: Path) -> None:
     original, note = _field_log(vault, ".MD")
-    referrer = vault / "Knowledge Base/Notes/Weather.md"
+    referrer = vault / "Knowledge Base/Notes/Insights/autovacuum-thresholds-prevent-table-bloat.md"
     before = f"# Weather\n\n[[{original}]] [[{original[:-3]}]] [[{note}|log]]\n"
     referrer.write_text(before)
     with pytest.raises(move_module.MoveFileError) as error:
@@ -1553,3 +1593,4 @@ def test_semantic_create_marks_generated_index_and_log_as_derived_auxiliaries(
     derived = captured["derived_auxiliary_writes"]
     assert {role for role, _write in derived} == {"index", "operation-log"}
     assert {(write.path.name) for _role, write in derived} >= {"index.md", "log.md"}
+

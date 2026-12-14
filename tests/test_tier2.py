@@ -14,8 +14,7 @@ from pathlib import Path
 import pytest
 
 from evermatter import append_to_file as append_module
-from evermatter import cli_ops
-from evermatter import commands, relation_review
+from evermatter import cli_ops, commands, relation_review
 from evermatter import create_directory as mkdir_module
 from evermatter import create_file as create_file_module
 from evermatter import delete_directory as rmdir_module

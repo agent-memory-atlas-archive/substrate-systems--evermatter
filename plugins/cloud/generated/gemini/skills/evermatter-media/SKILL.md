@@ -2,7 +2,7 @@
 name: evermatter-media
 description: 'Find, view, cite and keep media in Evermatter: PDFs, images, audio and video, with their transcripts, pages and frames. Use when the user asks about a recording, photo, scan or video, wants to look inside one, or shares media to keep.'
 metadata:
-  skill_contract: 9f22ef82989fb43ff62fa87d637703e1377d345b1bf071f5494b82501de1eb3f
+  skill_contract: 76e0cf0b3ecdd73873df8eb8cf7da4afb704a8e82dcb4837f85544ad04cb1d05
   version: "0.2.0"
 ---
 
@@ -24,8 +24,8 @@ The user asks about, views or shares a PDF, image, audio recording or video.
 ## Workflow
 1. Check the `skills` that `recall_context` returned for an owner skill that covers this task. If one does, read it with `read_page` and follow its method through the steps below: it decides what to look for and where it goes.
 2. Find media with `search_memory(query=..., file_types=["image", "video"])` or the artifact's terms. When the user gives a reference instead of a file, such as a title, a screenshot or an earlier mention, search Evermatter first with `search_memory`: an earlier private upload has no link. Only when the item is not there, resolve it to its link with your own search and vision, then check `inspect_memory(operation="sources.by_url", arguments={"url": ...})` before you save it.
-3. Look inside: `inspect_memory(operation="media.image", arguments={...})` for an image, `media.video` for frames of a video, `media.audio` to measure a passage of a recording, `media.preview` for a page or excerpt, and `read_page` for the extracted text, OCR or transcript. Check processing with `media.status`; `manage_memory(operation="media.retry", ...)` or `media.reprocess` fixes a failed or faulty run.
-4. Get the original bytes with `download_files` when the user needs the file itself. To let the person hear a passage, pass on the audio read's excerpt link instead.
+3. Look inside: `inspect_memory(operation="media.image", arguments={...})` for an image, `media.video` for frames of a video, `media.preview` for a page or excerpt, and `read_page` for the extracted text, OCR or transcript. Check processing with `media.status`; `manage_memory(operation="media.retry", ...)` or `media.reprocess` fixes a failed or faulty run.
+4. Get the original bytes with `download_files` when the user needs the file itself.
 5. Keep new media before you analyse it: `save_source(files=...)`, or `save_evidence(files=...)` for proof; `upload_files` when you hold no file handle.
 6. Cite the artifact with its timestamps, pages or frames. Write a note only for a durable finding, with the artifact in `sources`.
 7. For a set of recordings and documents to compile, follow the multi-source steps of the source compilation pass in [writing](references/writing.md).
@@ -35,18 +35,6 @@ A `media.image` view with a pixel `max_side` is a scaled JPEG: good for what a p
 
 ## When an operation seems missing
 If `read_instructions` says this client's tool list is older than this release, tell the person to refresh this connector, and do not say that the feature does not exist. If it says the list is not tracked, say only that you cannot find the operation here.
-
-## Frames at an exact time
-For the frame on screen at one moment, call `media.video` with `"at_sec": <seconds>` instead of a window. Each frame in a reply carries its own `timestamp_sec`; a reply to `at_sec` also gives `requested_sec`, the time you asked for. Cite the frame's own time, never the requested one. Without `at_sec`, `start_sec` and `end_sec` sample a window, and every listed time is a decoded frame's time.
-
-## Measuring audio
-`inspect_memory(operation="media.audio", arguments={"path": ..., "start_sec": ..., "end_sec": ...})` reads at most a capped stretch and returns a spectrogram, peak and RMS levels and one-third-octave band energies. `effective` gives the seconds it actually read. A search hit on a recording names its matched moment in `transcript_match_at`; read the seconds around it. You cannot hear the audio: report what the numbers show, never what it sounds like. The measurement can show where energy sits and where it stops. It cannot settle what a lossy file lost near its band edge, or whether a lossless file was lossy at an earlier stage: repeat the reply's `lossy_note` when it matters.
-
-## The excerpt link
-An audio read's `excerpt` holds a link that downloads the range it read as a lossless file, which the person can play. Pass the link to the person as it is; never fetch it, inline it or paste its bytes. It expires, so read again for a fresh one. When `excerpt` says the link is unavailable, give its `reason` and keep the measurement.
-
-## When an original is restoring
-An original that was moved to storage answers `MEDIA_RESTORING` while it comes back. The reply gives an estimate when it has one. Retry the same read after that time; the restore keeps running between calls. Never download or upload the file again to get around it.
 
 ## Declaring the language
 When a recording's languages are unknown at ingest, ask the user once: "One language or several?" Several is slower, because the engine detects the language in every window. Declare it on the first processing with `manage_memory(operation="media.process", arguments={"path": ..., "language": <code>})`, or `"multilingual": true` for several.
@@ -58,6 +46,9 @@ When each audio stream or channel of a recording holds one microphone, as in man
 Check the sidecar's `asr_language`, `asr_language_probability`, `asr_language_source`, `asr_language_mode` and `asr_speech_seconds` before trusting a transcript. A transcript in the wrong language, or one that repeats a line, is a processing fault, not content: fix it with `manage_memory(operation="media.reprocess", arguments={"path": ..., "language": <code>})`, or `"multilingual": true`. The old extraction stays on a linked prior page.
 ## Speech results from the owner's machine
 An owner's agent that transcribed or diarised a recording on its own machine attaches the result with `manage_memory(operation="media.attach_speech", arguments={"path": ..., "binary_sha256": ..., "binary_size": ..., "segments": [...], "turns": [...], "engine": ...})`. The call binds to the original by SHA-256 and size, fills a pending or failed Source, and replaces an unlabelled result while it keeps the old one on a linked prior page. A labelled or named result is replaced only with `"replace_labelled": true`, which the person asks for. A repeat writes nothing. Rename the labels afterwards with `manage_memory(operation="media.rename_speakers", arguments={"path": ..., "renames": {"Speaker A": ...}})`; it enrols no voice, which is the owner's `enroll-speaker` action. Process a page whose turns are merged, with no timestamps, again with speaker labels before an attach, because names carry only by timed lines.
+
+## Readings of an image
+When you or the person read text in a region of an image, save it with `manage_memory(operation="media.attach_readings", arguments={"path": ..., "binary_sha256": ..., "binary_size": ..., "engine": ..., "reader": "client" or "person", "readings": [{"region": [left, top, width, height], "text": ..., "confidence": ..., "alternatives": [...]}]})`. The region is in fractions of the upright image. Search then finds the reading's text and no longer finds the OCR words inside its region; the reading stands beside the image's text, so a phrase that runs across a corrected word does not match. The reply says when the image's text has no word boxes, so the old words stay searchable too. Correct a reading with `"revises": <id>` and withdraw it with `"retract": [<id>]`; the page keeps every earlier reading, and attaching the same reading again restores a withdrawn one. Save what the person read as `"reader": "person"`. A plain read of the Source page leaves the readings out; a `media.image` view lists the readings that overlap the part it shows, with their boxes in pixels, and `include_raw` returns the whole page.
 
 ## Discussing a recording
 Keep four kinds of statement apart: what the presenter claims, what viewers say in comments, facts you checked against an independent Source, and your own interpretation. Attribute each claim to the Source it came from, follow the rule "Distinguish attributed accounts from established facts" in [semantic authoring](references/semantic-authoring.md), and give a checked claim its unit `verdict`. When the user asks or the capture disposition allows, record the discussion's conclusions with `save_episode`, so a later session can answer from them.
@@ -72,4 +63,4 @@ What the media shows or says, cited by timestamp, page or frame, and what was ke
 Media stays in Sources or Evidence. Notes cite it instead of pasting whole transcripts.
 
 ## Mistakes to avoid
-Do not claim visual or audio content from a file name, or describe how audio sounds from its measurement. Do not discard media after extracting text. Read an extracted text in full before concluding from it.
+Do not claim visual or audio content from a file name. Do not discard media after extracting text. Read an extracted text in full before concluding from it.

@@ -2816,6 +2816,7 @@ def _store_resident_entry(
     The files that the store does not own have no such revision, so a walk proves them. This needs no
     freshness registry: a store-mode watcher seeds none. A file's entry holds what its build reads of it
     besides its bytes (``_file_entry``), so a chmod or a new hard link fails the proof as an edit does.
+    When the walk finds only such files changed, the entry advances by them (``_advance_unowned_files``).
     """
     share = _WRITER_CENSUS.get() if writer_resolver else None
     if _store_census_owns(root) is None:
@@ -2830,14 +2831,79 @@ def _store_resident_entry(
     if writer_proof is not None and writer_proof[0] == root and writer_proof[1] is entry:
         return entry
     disk = _disk_page_census(root)
-    if disk is None or disk != frozenset(item for item in entry[0] if item[1] == "f"):
+    if disk is None:
+        log.info("semantic corpus advance declined reason=%s", "census_unsafe")
         return None
+    if disk != frozenset(item for item in entry[0] if item[1] == "f"):
+        entry = _advance_unowned_files(root, cache_key, entry, disk, registry, language)
+        if entry is None:
+            return None
     if share is not None:
         from .collection_store.preview import bound_writer
 
         if bound_writer(root) is not None:
             share.proof = (root, entry)
     return entry
+
+
+def _advance_unowned_files(
+    root: Path,
+    cache_key: tuple[str, str],
+    entry: tuple[tuple, SemanticCorpusContext],
+    disk: frozenset[_FileEntry],
+    registry: relation_registry.RelationRegistry,
+    language: semantic_language_registry.SemanticLanguageRegistry,
+) -> tuple[tuple, SemanticCorpusContext] | None:
+    """The resident ``entry`` advanced by the files that the store does not own whose walk moved, else None.
+
+    ``disk`` is the walk that differed from the entry: a new or edited file of a script or an editor,
+    or a view page that the store publishes. Each such file costs a page delta, where a decline sends
+    the writer's resolver and the background builder to a read of every stored page. The new census
+    keeps the walk's own entries, taken before the delta reads the files, so a file that changes after
+    the walk differs again at the next walk and is read again.
+
+    It declines, logging the reason, and the caller builds from nothing as before, when no page delta
+    applies (``_markdown_census_delta``: a mode, link or owner change), more than
+    ``_PAGE_DELTA_LIMIT`` files moved, the store, its configuration or the entry moved, the delta's
+    locality is not provable, or a file cannot be read.
+    """
+    from .vault_store import read
+
+    def declined(reason: str) -> None:
+        log.info("semantic corpus advance declined reason=%s", reason)
+
+    walked = tuple(sorted({*(item for item in entry[0] if item[1] != "f"), *disk}))
+    changed = _markdown_census_delta(entry[0], walked)
+    if changed is None:
+        return declined("unowned_change_not_a_page_delta")
+    if len(changed) > _PAGE_DELTA_LIMIT:
+        return declined("too_many_pages_named")
+    with request_budget.locked(_CORPUS_CONTEXT_UPDATE_LOCK):
+        with _CORPUS_CONTEXT_CACHE_LOCK:
+            if _CORPUS_CONTEXT_CACHE.get(cache_key) is not entry:
+                return declined("census_moved")
+        # The configuration and the capture inventory's store witness read one store state.
+        with read.snapshot(root) as view, read.pinned(root, view):
+            if _config_census(root) != _stored_config_census(entry[0]):
+                return declined("census_moved")
+            try:
+                context = _reconcile_markdown_delta(
+                    root, entry[1], changed,
+                    relation_definitions=registry, language=language, patch_only=True,
+                )
+            except Exception:  # noqa: BLE001 - the build from nothing reads the file again and raises its own error.
+                log.info("semantic corpus advance declined reason=%s", "file_unreadable", exc_info=True)
+                return None
+        if context is None:
+            return declined("delta_not_local")
+        advanced = (walked, context)
+        with _CORPUS_CONTEXT_CACHE_LOCK:
+            if _CORPUS_CONTEXT_CACHE.get(cache_key) is not entry:
+                return declined("census_moved")
+            _CORPUS_CONTEXT_CACHE[cache_key] = advanced
+            # A store-mode vault keeps no caption (`advance_corpus_for_store_commit`).
+            _drop_corpus_caption_locked(cache_key)
+    return advanced
 
 
 def _bound_release_cache(root: Path):

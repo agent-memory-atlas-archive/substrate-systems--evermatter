@@ -118,7 +118,7 @@ When every fetched item is already stored, the refresh SHALL preserve nothing, i
 
 ### Requirement: A refresh sent again repeats its steps
 
-Each write of a refresh SHALL be keyed by the provider, the account and the kept document, so a refresh that fetches the same items repeats the same writes. A refresh SHALL read the current state of the import it finds. A failed import SHALL start again under a key of its own, and a paused import that can resume SHALL be reported as still saving.
+Each write of a refresh SHALL be keyed by the provider, the account and the kept document, so a refresh that fetches the same items repeats the same writes. A refresh SHALL read the current state of the import it finds. A failed import SHALL start again under a key of its own, up to a fixed number of times per fetch. Any other stopped import SHALL answer `import_failed`, saying that a refresh after a newer item saves the rest.
 
 #### Scenario: The import was lost
 - **WHEN** a refresh kept its file but its import start failed, and the agent refreshes again before any new listen

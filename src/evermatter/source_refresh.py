@@ -44,6 +44,8 @@ EVIDENCE_SCOPE = "connected-sources"
 FETCH_SECONDS = 30.0
 #: The longest a refresh waits for its own import before it answers `importing` with the job's ref.
 IMPORT_WAIT_SECONDS = 10.0
+#: How many failed imports of one fetch a refresh starts again; a resend walks the same chain from its start.
+MAX_IMPORT_RESTARTS = 10
 #: The longest a refresh retries its import start while a collection it created is still publishing.
 SERVED_WAIT_SECONDS = 15.0
 #: The time a call keeps for its writes after the fetch.
@@ -480,14 +482,16 @@ _PUBLISHING = frozenset({"COLLECTION_NOT_FOUND", "COLLECTION_STORE_BUSY", "IMPOR
 def _start(vault_root: Path, connected: _Connected, row: connected_sources.Provider, source_ref: str,
            key: str) -> Mapping[str, Any]:
     job = _start_once(vault_root, connected, row, source_ref, f"{key}:import")
-    for _ in range(2):
+    for _ in range(MAX_IMPORT_RESTARTS):
         # A resend replays the start's first reply, and a job runs between requests, so its state is read now.
         job = _current(vault_root, connected, job)
         if job.get("state") != "failed":
             return job
         # The importer starts a new job for a file whose last job failed; a key of its own keeps the resend apart.
         job = _start_once(vault_root, connected, row, source_ref, f"{key}:import:after:{job.get('continuation')}")
-    return _current(vault_root, connected, job)
+    job = _current(vault_root, connected, job)
+    # The chain is spent: a resend walks it to this same failed job, so no refresh of this fetch retries it.
+    return {**job, "spent": job.get("state") == "failed"}
 
 
 def _current(vault_root: Path, connected: _Connected, job: Mapping[str, Any]) -> Mapping[str, Any]:
@@ -620,12 +624,12 @@ def _refresh(vault_root: Path, row: connected_sources.Provider, connection: Mapp
         sentence = (f"Saved {added} new {row.label} items." if isinstance(added, int)
                     else f"Saved the new {row.label} items.")
         return _reply(REFRESHED, sentence, connected, fetched, diagnostics)
-    if state == "running" or status.get("resumable"):
+    if state == "running":
         return _reply(IMPORTING, f"Still saving the new {row.label} items; refresh again in a minute to finish.",
                       connected, fetched, diagnostics, continuation=job.get("continuation"))
-    # A failed import starts again on the next refresh. Any other stopped import keeps its file's job, so the rest
-    # is saved by a refresh whose fetch differs: one after a newer item arrives.
-    retry = ("refreshing again retries the rest" if state == "failed"
+    # A failed import starts again on the next refresh until its chain is spent. A paused or otherwise stopped import
+    # keeps its file's job, and nothing here resumes it, so the rest is saved by a refresh whose fetch differs.
+    retry = ("refreshing again retries the rest" if state == "failed" and not job.get("spent")
              else f"the rest is saved by a refresh after {row.label} has a newer item")
     return _reply(IMPORT_FAILED, f"Saving the new {row.label} items stopped ({status.get('reason') or state}); "
                   f"what was saved stays, and {retry}.", connected, fetched, diagnostics,

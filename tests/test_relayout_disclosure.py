@@ -33,7 +33,7 @@ from test_vault_store_readers import restrict_external
 from evermatter.cli_ops import OpError
 from evermatter.governance import lifecycle, raw_protection
 from evermatter.governance.principal import library_scope
-from evermatter.relayout import plan, preflight
+from evermatter.relayout import disclosure as disclosure_module, plan, preflight
 
 
 @pytest.fixture
@@ -450,3 +450,23 @@ def test_a_class_scope_leaves_every_moved_page_resolved(stored, capsys):  # noqa
     assert disclosure["scopes"]["not_evaluated_class_scopes"] == ["01ARZ3NDEKTSV4RRFFQ69G5FAV"]
     assert "01ARZ3NDEKTSV4RRFFQ69G5FAV" not in {item["scope"] for item in disclosure["scopes"]["items"]["items"]}
     preflight.require_plan(plan(stored))
+
+def test_a_class_scope_that_a_binding_places_by_path_is_counted(stored, capsys, monkeypatch):  # noqa: F811
+    """A registry binding keyed by a class scope places files by path; the plan once crashed on that scope's id."""
+    restrict_external(stored, 'sensitivity: ["health"]')
+    capsys.readouterr()  # the migration's own report
+    class_scope = "01ARZ3NDEKTSV4RRFFQ69G5FAV"
+    real = disclosure_module._assignment
+
+    def bound_to_the_class_scope(*args, **kwargs):
+        # Stands in for a configured private binding: building one needs the whole connector-boundary setup.
+        _assigned, public = real(*args, **kwargs)
+        return (lambda path: frozenset((class_scope,))), public
+
+    monkeypatch.setattr(disclosure_module, "_assignment", bound_to_the_class_scope)
+
+    disclosure = disclosure_of(capsys, stored)
+
+    assert disclosure["scopes"]["not_evaluated_class_scopes"] == [class_scope]
+    (placed,) = [item for item in disclosure["scopes"]["items"]["items"] if item["scope"] == class_scope]
+    assert placed["members_before"] > 0 and placed["members_after"] > 0

@@ -937,6 +937,10 @@ def _count_members(reading: _Reading, not_evaluated: dict[str, int]) -> tuple[in
     today = _World(original, facts, None, reading.edges_today, plan.current, assigned_before, public_before, proofs)
     after = _World(translated, facts, moved, reading.edges_after, plan.target, assigned_after, public_after, proofs)
     diffs = {scope_id: ScopeDiff(scope_id, scope.name) for scope_id, scope in original.scopes.items()}
+
+    def diff(scope_id: str) -> ScopeDiff:
+        # A registry binding can place a file in a class scope by path; that part is measured, so it is counted.
+        return diffs.setdefault(scope_id, ScopeDiff(scope_id, policy.scopes[scope_id].name))
     evaluated = 0
     elsewhere = _scoped_elsewhere(moved, facts, reading.edges_today)
     members = {}
@@ -955,15 +959,15 @@ def _count_members(reading: _Reading, not_evaluated: dict[str, int]) -> tuple[in
                 members[moved[item]] = then
             who = _identity(facts.get(item), item)
             for scope_id in before:
-                diffs[scope_id].before += 1
+                diff(scope_id).before += 1
             for scope_id in then:
-                diffs[scope_id].after += 1
+                diff(scope_id).after += 1
             for scope_id in then - before:
-                diffs[scope_id].entering += 1
-                _note(diffs[scope_id].entering_sample, who)
+                diff(scope_id).entering += 1
+                _note(diff(scope_id).entering_sample, who)
             for scope_id in before - then:
-                diffs[scope_id].leaving += 1
-                _note(diffs[scope_id].leaving_sample, who)
+                diff(scope_id).leaving += 1
+                _note(diff(scope_id).leaving_sample, who)
     return evaluated, list(diffs.values()), _scope_digest(members)
 
 

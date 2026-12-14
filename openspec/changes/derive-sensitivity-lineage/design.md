@@ -168,7 +168,7 @@ The owner version bump runs the owner pass once per store vault. The pass derive
 
 This change has reached the merge queue several times without landing. Two causes repeat:
 
-1. Generated files conflict with `main`. This change alters the tool contract, so the skill-contract stamp in every shipped skill changes, and every Claude Code and Cloud plugin file and `release.json` regenerates. Releases and skill changes on `main` regenerate the same files. An approved head therefore goes stale within hours, and the queue ejects it for a conflict.
+1. Generated files conflicted with `main`. The branch changed the scaffold text of `references/page-types.md` and `_Governance/README.md`. The skill-contract stamp is a hash over the scaffold's skill sources, so it changed in every shipped skill, and every Claude Code and Cloud plugin file and `release.json` regenerated. Releases and skill changes on `main` regenerate the same files, so an approved head went stale within hours and the queue ejected it for a conflict. The scaffold text therefore moves to task 6.3, which ships it after this change lands, and this pull request changes no generated plugin file.
 2. A failure in a test module that the pull request does not change surfaces only in the queue. The pull-request tier runs the changed test modules and the guard modules in `tests/pr_guard_modules.txt`. The queue runs every shard on the tree that `main` will have, and ejects the pull request when one fails. `main` stays green, but the failure costs a queue run and a review round after the approval.
 
 So after each merge of `main` into the branch, the author takes these steps before asking for a recheck:

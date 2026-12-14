@@ -17,7 +17,6 @@ notes.
 from __future__ import annotations
 
 import asyncio
-import threading
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -63,7 +62,7 @@ def read_with_own_session(read: Reader, deadline: float) -> tuple[int, dict]:
     work_deadline = deadline - min(CLEANUP_RESERVE_S, (deadline - time.monotonic()) / 4)
     try:
         # The port lookup reads service.env too, so it runs inside the bounded setup, after that file's own checks.
-        setup = _within(_setup, work_deadline)
+        setup = agenda_client.within(_setup, work_deadline)
     except _Unavailable as error:
         return agenda_client.refusal("LOCAL_SESSION_UNAVAILABLE", error.message, cause=error.cause)
     except Exception as error:  # noqa: BLE001 - a script reads one JSON envelope, never a traceback
@@ -77,30 +76,6 @@ def read_with_own_session(read: Reader, deadline: float) -> tuple[int, dict]:
         return asyncio.run(_mint_read_revoke(*setup, read, work_deadline, deadline))
     except _Unavailable as error:
         return agenda_client.refusal("LOCAL_SESSION_UNAVAILABLE", error.message, cause=error.cause)
-
-
-def _within(work: Callable, deadline: float):
-    """Run `work` by `deadline` and return its result, or None when the deadline passes first.
-
-    A daemon thread, so a setup stuck on a file or an import cannot hold the process past the deadline.
-    """
-    outcome: list = []
-
-    def run() -> None:
-        try:
-            outcome.append((True, work()))
-        except BaseException as error:  # noqa: BLE001 - handed to the caller's thread as is
-            outcome.append((False, error))
-
-    thread = threading.Thread(target=run, name="agenda-session-setup", daemon=True)
-    thread.start()
-    thread.join(max(0.0, deadline - time.monotonic()))
-    if not outcome:
-        return None
-    succeeded, value = outcome[0]
-    if not succeeded:
-        raise value
-    return value
 
 
 def _setup():

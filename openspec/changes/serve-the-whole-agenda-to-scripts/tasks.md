@@ -36,8 +36,8 @@ what it exercises.
   `service.env`; one test per cause shows it in the CLI's `LOCAL_SERVICE_UNREACHABLE` error; the hook tests pass
   unchanged.
 - [x] 2.3 Take the clock at the entry module's first statement. Default the deadline to 18 seconds, let
-  `--deadline` lower it, and refuse a higher value. Before each socket read and send, set the socket's timeout
-  to the time that remains, in the CLI's own opener in `agenda_client.py`. Proof: a listener that never answers, and one that
+  `--deadline` lower it, and refuse a higher value. Send the request on a daemon thread joined with the time that
+  remains, in `agenda_client.py`. Proof: a listener that never answers, and one that
   sends its headers or its body a byte at a time past the deadline, each give exit 1 with
   `AGENDA_DEADLINE_PASSED` by the deadline; the trickle tests fail with one fixed timeout.
 - [x] 2.4 Map the outcomes to exit codes: 0 for a success envelope; 1 for `LOCAL_SERVICE_UNREACHABLE`,

@@ -68,12 +68,15 @@ Decisions:
   change: the hook module ships into every hook folder and the plugin, so it changes only in its lookup.
 - One deadline governs the call. The clock starts at the entry module's first statement, the earliest code the
   package controls. The default is 18 seconds. `--deadline SECONDS` may lower it and refuses a higher value.
-- Before each socket read and send, the CLI sets the socket's timeout to the time that remains. Its opener uses
-  an HTTP handler whose connection does this. The code lives in `agenda_client.py`, not in the hook module.
+- The CLI sends the request on a daemon thread and waits for it until the deadline. Past the deadline it answers
+  and exits, and leaves the thread behind. Its own session's setup waits the same way. The code lives in
+  `agenda_client.py`, not in the hook module.
 - Checked on a loopback listener that sent its answer one byte at a time: with one fixed timeout, `urlopen` read
   the whole answer long after the deadline, because that timeout bounds each socket operation, not the
-  exchange. With the timeout set before each read, the call ended at the deadline, through `http.client` and
-  through `urllib` alike, whether the headers or the body came slowly. So the deadline bounds the whole call.
+  exchange. With the request on a thread joined with the time left, the call ended at the deadline whether the
+  headers or the body came slowly, or no answer came. So the deadline bounds the whole call.
+- Rejected: setting the socket's timeout to the time left before each read. `http.client` reads through a file
+  object over the socket, so that needs a socket wrapper that relies on private socket internals.
 - The interpreter's own start-up runs before that clock. The default leaves two seconds of a 20-second scheduler
   budget for it.
 - Exit codes and output:

@@ -21,8 +21,8 @@ use. When the helper finds no usable token or port, it SHALL report the cause.
 ### Requirement: The agenda subcommand works under one deadline
 `evermatter agenda` SHALL run under one deadline, counted from the entry module's first statement. The deadline
 SHALL be 18 seconds by default. `--deadline` SHALL lower it and SHALL refuse a higher value as a usage error. The
-CLI SHALL set the socket's timeout to the time that remains before each socket read, and SHALL end its own
-session's setup and cleanup by the deadline, so the deadline bounds the whole call.
+CLI SHALL end the request, and its own session's setup and cleanup, by the deadline, however slowly the service
+answers, so the deadline bounds the whole call.
 
 #### Scenario: The own session's steps share the deadline
 - **WHEN** the command opens its own session

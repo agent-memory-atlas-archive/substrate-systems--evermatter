@@ -17,13 +17,13 @@ from __future__ import annotations
 
 import argparse
 import http.client
-import io
 import json
-import socket
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 
 from ._hooks import evermatter_local_credentials as credentials
 
@@ -119,60 +119,28 @@ def refusal(code: str, message: str, *, cause: str | None = None) -> tuple[int, 
     return 1, {"success": False, "error": error}
 
 
-class _DeadlineSocket:
-    """A connected socket whose timeout is set to the time that remains before each read and send.
+def within(work: Callable, deadline: float):
+    """Run `work` by `deadline` and return its result, or None when the deadline passes first.
 
-    One fixed timeout bounds each socket operation, not the exchange: an answer sent a byte at a
-    time would keep the call open long past its deadline.
+    A daemon thread, so work stuck on a file, an import or a socket cannot hold the process past the deadline.
     """
+    outcome: list = []
 
-    def __init__(self, sock: socket.socket, deadline: float) -> None:
-        self._sock, self._deadline = sock, deadline
+    def run() -> None:
+        try:
+            outcome.append((True, work()))
+        except BaseException as error:  # noqa: BLE001 - handed to the caller's thread as is
+            outcome.append((False, error))
 
-    def _arm(self) -> None:
-        left = self._deadline - time.monotonic()
-        if left <= 0:
-            raise TimeoutError("the deadline passed")
-        self._sock.settimeout(left)
-
-    def recv_into(self, buffer, nbytes: int = 0, flags: int = 0) -> int:
-        self._arm()
-        return self._sock.recv_into(buffer, nbytes, flags)
-
-    def sendall(self, data, flags: int = 0) -> None:
-        self._arm()
-        self._sock.sendall(data, flags)
-
-    def makefile(self, mode: str = "rb", buffering=None, **_options):
-        # As `socket.makefile` does: the reader holds a reference, so closing the connection
-        # does not close the socket under an answer still being read.
-        self._sock._io_refs += 1
-        return io.BufferedReader(socket.SocketIO(self, "rb"))
-
-    def _decref_socketios(self) -> None:
-        self._sock._decref_socketios()
-
-    def __getattr__(self, name: str):
-        return getattr(self._sock, name)
-
-
-class _DeadlineConnection(http.client.HTTPConnection):
-    def __init__(self, host: str, deadline: float) -> None:
-        super().__init__(host, timeout=max(0.001, deadline - time.monotonic()))
-        self._deadline = deadline
-
-    def connect(self) -> None:
-        super().connect()
-        self.sock = _DeadlineSocket(self.sock, self._deadline)
-
-
-class _DeadlineHandler(urllib.request.HTTPHandler):
-    def __init__(self, deadline: float) -> None:
-        super().__init__()
-        self._deadline = deadline
-
-    def http_open(self, req):
-        return self.do_open(lambda host, **_options: _DeadlineConnection(host, self._deadline), req)
+    thread = threading.Thread(target=run, name="agenda-bounded", daemon=True)
+    thread.start()
+    thread.join(max(0.0, deadline - time.monotonic()))
+    if not outcome:
+        return None
+    succeeded, value = outcome[0]
+    if not succeeded:
+        raise value
+    return value
 
 
 def _post(request: urllib.request.Request, deadline: float) -> tuple[int, bytes]:
@@ -182,14 +150,20 @@ def _post(request: urllib.request.Request, deadline: float) -> tuple[int, bytes]
     raises, and `TimeoutError` says the deadline passed.
     """
     # The hook module's no-redirect handler: a redirect would carry the token to another URL.
-    opener = urllib.request.build_opener(
-        urllib.request.ProxyHandler({}), credentials._NoRedirect(), _DeadlineHandler(deadline)
-    )
-    try:
-        with opener.open(request, timeout=max(0.001, deadline - time.monotonic())) as response:
-            return response.getcode(), response.read()
-    except urllib.error.HTTPError as error:
-        return error.code, error.read()
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), credentials._NoRedirect())
+
+    def exchange() -> tuple[int, bytes]:
+        try:
+            with opener.open(request, timeout=max(0.001, deadline - time.monotonic())) as response:
+                return response.getcode(), response.read()
+        except urllib.error.HTTPError as error:
+            return error.code, error.read()
+
+    # Not a socket timeout: it bounds each socket operation, so an answer trickled a byte at a time would run on.
+    answer = within(exchange, deadline)
+    if answer is None:
+        raise TimeoutError("the deadline passed")
+    return answer
 
 
 def _print(envelope: dict) -> None:

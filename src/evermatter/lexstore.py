@@ -13270,6 +13270,7 @@ class LexicalStore:
             _require_current_parser(conn)
             if context.visible is not visible or context.status_basis is not status_basis:
                 raise ValueError("query context belongs to another reader or lifecycle basis")
+            # Outside the engine seam: admission stays in Python (D5), so an oracle's gain bound pays for it too.
             admitted = self._request_admitted_paths(conn, context)
             pages = len(admitted)
             limit = path_limit(pages)
@@ -13296,42 +13297,50 @@ class LexicalStore:
                 # error handling, so a query over shipped labels never reads the policy.
                 return release_filter()(page)
 
-            frequencies: dict[str, int] = {}
-            paths: dict[str, tuple[str, ...]] = {}
-            scanned = 0
-            for token in stemmed_tokens:
-                count = 0
-                bounded: list[str] = []
-                # Unordered, so the scan can stop: the count is exact up to
-                # `limit` and reads `limit + 1` past it, and the paths are
-                # sorted here, where they are at most `limit + 1`.
-                rows = conn.execute(
-                    f"SELECT p.path, p.status FROM {_fts_pages(conn)} "
-                    "WHERE fts MATCH ? AND p.in_kb = 1" + excluded,
-                    (f'"{token}"', *params),
-                )
-                try:
-                    for path, status in rows:
-                        path = str(path)
-                        if path not in admitted:
-                            continue
-                        scanned += 1
-                        allowed = carryable.get(status)
-                        if allowed is None:
-                            allowed = by_path.get(path)
-                        if allowed is None:
-                            allowed = by_path[path] = _page_carryable(
-                                status_basis, status, path, carryable, released
-                            )
-                        if allowed:
-                            count += 1
-                            bounded.append(path)
-                            if count > limit:
-                                break
-                finally:
-                    rows.close()
-                frequencies[token] = count
-                paths[token] = tuple(sorted(bounded)[:limit])
+            def scan() -> tuple[dict[str, int], dict[str, tuple[str, ...]], int]:
+                """The carry's postings walk over the admitted set: the index stage that a read engine serves."""
+                frequencies: dict[str, int] = {}
+                paths: dict[str, tuple[str, ...]] = {}
+                scanned = 0
+                for token in stemmed_tokens:
+                    count = 0
+                    bounded: list[str] = []
+                    # Unordered, so the scan can stop: the count is exact up to
+                    # `limit` and reads `limit + 1` past it, and the paths are
+                    # sorted here, where they are at most `limit + 1`.
+                    rows = conn.execute(
+                        f"SELECT p.path, p.status FROM {_fts_pages(conn)} "
+                        "WHERE fts MATCH ? AND p.in_kb = 1" + excluded,
+                        (f'"{token}"', *params),
+                    )
+                    try:
+                        for path, status in rows:
+                            path = str(path)
+                            if path not in admitted:
+                                continue
+                            scanned += 1
+                            allowed = carryable.get(status)
+                            if allowed is None:
+                                allowed = by_path.get(path)
+                            if allowed is None:
+                                allowed = by_path[path] = _page_carryable(
+                                    status_basis, status, path, carryable, released
+                                )
+                            if allowed:
+                                count += 1
+                                bounded.append(path)
+                                if count > limit:
+                                    break
+                    finally:
+                        rows.close()
+                    frequencies[token] = count
+                    paths[token] = tuple(sorted(bounded)[:limit])
+                return frequencies, paths, scanned
+
+            # Its key is the query's own inputs, never a snapshot: see `read_engine.Tape`.
+            frequencies, paths, scanned = read_engine.engine_for(self.vault_root).carry_statistics(
+                self.vault_root, stemmed_tokens, scan,
+            )
             call_spans.measure(call_spans.ADMITTED_PAGES, pages)
             call_spans.measure(call_spans.STEM_ROWS, scanned)
             return frequencies, pages, paths, admitted

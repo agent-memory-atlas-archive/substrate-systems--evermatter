@@ -1958,24 +1958,21 @@ def rare_turn_terms(
     counted. `held`, when given, receives the distinctive stems that at least one admitted page does hold.
     """
     status_basis = status_basis or lifecycle_statuses.Basis(vault_root)
-    from . import lexstore, read_engine
+    from . import lexstore
 
     query_context = request_admission(vault_root, visible, status_basis, query_context)
-    result = read_engine.engine_for(vault_root).carry_statistics(
+    # The store reaches the read engine for the postings walk alone, once it has built the admitted set (D5).
+    result = lexstore.carry_term_statistics(
         vault_root,
         stems,
-        lambda: lexstore.carry_term_statistics(
-            vault_root,
-            stems,
-            visible=query_context.visible,
-            status_basis=status_basis,
-            path_limit=lambda pages: (
-                working_set.rare_document_cap(pages) + working_set.RETRIEVAL_CARRY_FETCH
-            ),
-            freshness=freshness,
-            recall_checkpoint=recall_checkpoint,
-            query_context=query_context,
+        visible=query_context.visible,
+        status_basis=status_basis,
+        path_limit=lambda pages: (
+            working_set.rare_document_cap(pages) + working_set.RETRIEVAL_CARRY_FETCH
         ),
+        freshness=freshness,
+        recall_checkpoint=recall_checkpoint,
+        query_context=query_context,
     )
     if not result.readiness.complete:
         return (), 0, result.readiness.status

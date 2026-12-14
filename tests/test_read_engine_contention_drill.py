@@ -471,12 +471,15 @@ class Timings:
     def __init__(self):
         self.lock = threading.Lock()
         self.values = defaultdict(list)
+        #: The same durations by the stage of the thread that spent them, so a report can give a stage's share.
+        self.staged = defaultdict(lambda: defaultdict(float))
         #: Tape outcomes (`recorded`, `hit`, `miss`) by stage and operation: what the replay answered, per request kind.
         self.tape = defaultdict(lambda: defaultdict(lambda: defaultdict(int)))
 
     def add(self, name, milliseconds):
         with self.lock:
             self.values[name].append(milliseconds)
+            self.staged[name][getattr(THREAD, "stage", "background")] += milliseconds
 
     def count_tape(self, operation, outcome):
         # One foreground thread serves each stage, so the calling thread's stage names whose request asked.
@@ -698,8 +701,12 @@ def run_arm(root, output, kind, seconds, pages):
         "index_operations": operations,
         # Every taped engine of this process: the recorder reports as `python`, the replay as `oracle`.
         "tape": {"engines": read_engine.report()["engines"], "by_stage": tape_by_stage},
+        # Python builds the admitted set on every engine (D5), so both arms of a pair report it, by stage.
         "admitted_set_build_ms": {
-            name.removeprefix("admitted_build."): {"calls": len(values), "total_ms": sum(values), "p95_ms": percentile(values, 95)}
+            name.removeprefix("admitted_build."): {
+                "calls": len(values), "total_ms": sum(values), "p95_ms": percentile(values, 95),
+                "by_stage_total_ms": dict(timings.staged[name]),
+            }
             for name, values in timings.values.items() if name.startswith("admitted_build.")
         },
         "peak_rss_mb": peak["mb"],

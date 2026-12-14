@@ -77,6 +77,8 @@ class ClipSearch(NamedTuple):
     #: calibrate one; "off" no band was asked for (alpha outside (0, 1)); "not_attempted"
     #: there was no image to score.
     band: str
+    #: The similarity that clears the band; None when `band` is not "applied".
+    floor: float | None = None
 
 
 class ClipIndex:
@@ -705,6 +707,7 @@ class ClipIndex:
         allowed_paths: set[str] | None,
         alpha: float,
         min_population: int,
+        withhold: bool = True,
     ) -> ClipSearch:
         """`search`, keeping only the images whose similarity clears the chance maximum.
 
@@ -713,10 +716,11 @@ class ClipIndex:
         match scores. The in-memory scan alone sees that whole population. The KNN backend
         returns k rows, so it is never used here and the band is never bypassed. An alpha
         outside (0, 1) has no chance level, so it switches the band off instead of failing
-        the lane.
+        the lane. With `withhold` false every image is returned and `floor` tells the caller
+        which ones cleared.
         """
         band = (alpha, min_population) if 0.0 < alpha < 1.0 else None
-        return self._brute_force(query_vec, k, allowed_paths, band)
+        return self._brute_force(query_vec, k, allowed_paths, band, withhold)
 
     def _brute_force(
         self,
@@ -724,6 +728,7 @@ class ClipIndex:
         k: int,
         allowed_paths: set[str] | None,
         band: tuple[float, int] | None,
+        withhold: bool = True,
     ) -> ClipSearch:
         paths, frame_ts, matrix = self.all_vectors()
         if not paths:
@@ -739,10 +744,10 @@ class ClipIndex:
         top = np.argpartition(-in_rows, wanted - 1)[:wanted]
         window = [int(i) for i in rows[top[np.argsort(-in_rows[top])]]]
         state = "off"
-        cleared = None
+        floor = None
         if band is not None:
-            cleared = chance_band.semantic_band(scores, alpha=band[0], min_population=band[1])
-            state = "uncalibrated" if cleared is None else "applied"
-        kept = window if cleared is None else [i for i in window if i in cleared]
+            floor = chance_band.semantic_threshold(scores, alpha=band[0], min_population=band[1])
+            state = "uncalibrated" if floor is None else "applied"
+        kept = window if floor is None or not withhold else [i for i in window if float(scores[i]) >= floor]
         withheld = {paths[i] for i in window} - {paths[i] for i in kept}
-        return ClipSearch([(paths[i], frame_ts[i], float(scores[i])) for i in kept], len(withheld), state)
+        return ClipSearch([(paths[i], frame_ts[i], float(scores[i])) for i in kept], len(withheld), state, floor)

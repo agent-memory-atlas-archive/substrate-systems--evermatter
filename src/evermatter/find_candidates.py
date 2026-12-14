@@ -408,6 +408,10 @@ CROSSING_VOTES_WITHHELD = find_policy.CROSSING_VOTES_WITHHELD
 CROSSING_UNMATCHED = find_policy.CROSSING_UNMATCHED
 WITHHELD_REASON = find_policy.WITHHELD_REASON
 
+#: Fusion weight of a picture that a restricted search lists but that matches only by chance: it orders
+#: such pictures by similarity and is too small to outrank any lane's vote.
+_LISTED_WEIGHT = 1e-6
+
 
 def _lexical_visibility(
     *,
@@ -773,6 +777,8 @@ def collect_candidates(
     clip_ranking: list[str] = []
     clip_score_by_path: dict[str, float] = {}
     clip_frame_ts_by_path: dict[str, float | None] = {}
+    clip_floor: float | None = None
+    clip_cleared: dict[str, bool] = {}
     clip_input = (
         prepared_queries.clip if prepared_queries is not None
         else _prepare_clip_query(vault_root, query)
@@ -822,12 +828,13 @@ def collect_candidates(
                     clip_qvec,
                     k=candidate_k * 8,
                     allowed_paths=allowed_images,
-                    # The caller restricted this search to pictures. The band guards mixed results
-                    # against a picture that matches only by chance; among pictures alone it only
-                    # withholds. An alpha of 0 has no chance level, so the index applies no band.
-                    alpha=0.0 if media_restricted else config.clip_semantic_alpha,
+                    alpha=config.clip_semantic_alpha,
                     min_population=config.clip_semantic_min_population,
+                    # The caller restricted this search to pictures, so a picture that matches only
+                    # by chance is still listed. Fusion below gives it no say in the order.
+                    withhold=not media_restricted,
                 )
+                clip_floor = clip_search.floor
                 for img_rel, frame_ts, score in clip_search.hits:
                     if len(clip_ranking) >= candidate_k:
                         break
@@ -841,6 +848,8 @@ def collect_candidates(
                         clip_ranking.append(sidecar_rel)
                         clip_score_by_path[sidecar_rel] = score
                         clip_frame_ts_by_path[sidecar_rel] = frame_ts
+                        if clip_floor is not None and score >= clip_floor:
+                            clip_cleared[sidecar_rel] = True
                 if capture_trace:
                     lane_statuses["clip"] = {
                         "status": "participated" if clip_ranking else "available_nonmatching",
@@ -957,6 +966,9 @@ def collect_candidates(
                     "reason": "dependency_unavailable",
                 }
             log.warning("BM25 unavailable (%s); using vector-only", e)
+            record_degradation("bm25")
+            if failed_out is not None:
+                failed_out.append("bm25")
             if timings is not None:
                 timings.error("bm25", e)
         except Exception as e:  # noqa: BLE001 - BM25 search is best-effort
@@ -966,6 +978,9 @@ def collect_candidates(
                     "reason": "search_failed",
                 }
             log.warning("BM25 search failed: %s; using vector-only", e)
+            record_degradation("bm25")
+            if failed_out is not None:
+                failed_out.append("bm25")
             if timings is not None:
                 timings.error("bm25", e)
         with _span(timings, "keyword"):
@@ -1086,12 +1101,18 @@ def collect_candidates(
         frame_attribution,
         clip_score_by_path,
         clip_frame_ts_by_path,
+        clip_cleared,
         parent_hints=parent_hints,
         recall_paths=recall_paths,
         metadata_paths=metadata_paths,
         frame_sources=frame_sources,
     )
     clip_ranking = _eligible(clip_ranking)
+    # Empty unless the search is restricted to pictures: elsewhere the index has withheld these.
+    clip_listed = [] if clip_floor is None else [path for path in clip_ranking if path not in clip_cleared]
+    clip_voting = [path for path in clip_ranking if path in clip_cleared] if clip_listed else clip_ranking
+    if clip_listed and capture_trace:
+        lane_statuses["clip"]["votes_withheld"] = {"count": len(clip_listed), "reason": "below_chance_band"}
     bm25_ranking = collapse_frame_children(
         bm25_ranking,
         vault_root,
@@ -1458,7 +1479,9 @@ def collect_candidates(
     with _span(timings, "fusion"):
         intent_label = intent or find_policy.classify_intent(query)
         weights = config.intent_weights(intent_label)
-        if media_restricted:
+        # Only a match above chance earns the raised weight. Raised for every picture, the luckiest
+        # unrelated one outvotes a page that both word lanes rank first.
+        if media_restricted and clip_floor is not None:
             weights = tuple(
                 config.clip_media_restricted_weight if lane == "clip" else weight
                 for lane, weight in zip(LANE_ORDER, weights, strict=True)
@@ -1470,7 +1493,7 @@ def collect_candidates(
             vector_ranking,
             bm25_ranking,
             keyword_ranking,
-            clip_ranking,
+            clip_voting,
             graph_ranking,
             temporal_ranking,
         ]
@@ -1480,6 +1503,9 @@ def collect_candidates(
             if lane:
                 active_lists.append(lane)
                 active_weights.append(w)
+        if clip_listed:
+            active_lists.append(clip_listed)
+            active_weights.append(_LISTED_WEIGHT)
         fused = fusion.reciprocal_rank_fusion_weighted(
             active_lists, active_weights, k=config.rrf_k
         )

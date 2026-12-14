@@ -1,6 +1,6 @@
 """Silent-degradation alarm: process counter + the find `degraded` envelope marker.
 
-The three semantic lanes each soft-fall-back on failure (vector→BM25, CLIP→skip,
+The search lanes each soft-fall-back on failure (vector→BM25, CLIP→skip, BM25→skip,
 all-empty→keyword). Those fallbacks used to be invisible — a log line and nothing
 else. This pins the two signals that now make a POST-WARM failure observable:
 
@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from evermatter import cli_ops, commands, runtime_resources
+from evermatter import bm25, cli_ops, commands, lexstore, runtime_resources
 from evermatter import embeddings as embeddings_module
 from evermatter import find as find_module
 
@@ -55,6 +55,23 @@ def test_vector_lane_failure_bumps_counter_and_sets_degraded_marker(
 
     counts = find_module.degradation_counts()
     assert counts.get("vector", 0) >= 1, counts
+
+
+def test_word_lane_failure_bumps_counter_and_sets_degraded_marker(
+    vault: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A BM25 exception leaves hits from the other lanes, and the caller is told."""
+    def _boom(*_a, **_k):
+        raise RuntimeError("word index corrupt")
+
+    monkeypatch.setattr(bm25, "search", _boom)
+    monkeypatch.setattr(lexstore, "search_bm25_result", _boom)
+
+    result = commands.op_find(vault, query="metabolic", mode="hybrid", scope="kb-only")
+
+    assert result["degraded"] == ["bm25"]
+    assert result["hits"], "the keyword lane should still return hits"
+    assert find_module.degradation_counts() == {"bm25": 1}
 
 
 def test_healthy_keyword_find_has_no_degraded_marker(vault: Path) -> None:

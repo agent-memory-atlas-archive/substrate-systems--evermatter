@@ -992,7 +992,7 @@ def test_available_clip_lane_is_metric_labelled_without_optional_artifacts(
         def has_vectors(self):
             return True
 
-        def search_above_chance(self, _query_vector, *, k: int, allowed_paths=None, alpha, min_population):
+        def search_above_chance(self, _query_vector, *, k: int, allowed_paths=None, alpha, min_population, withhold=True):
             return clip_index.ClipSearch([(rel.removesuffix(".md"), None, 0.654321987)], 0, "off")
 
     monkeypatch.setenv("EVERMATTER_DISABLE_EMBEDDINGS", "1")

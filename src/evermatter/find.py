@@ -157,7 +157,8 @@ def degradation_counts() -> dict[str, int]:
     """Snapshot of per-lane post-warm silent-degradation counts (process-scoped).
 
     Keys: "vector" (vector lane failed post-warm → BM25-only ranking), "clip"
-    (CLIP image lane failed → image search skipped), "no_candidates" (every lane
+    (CLIP image lane failed → image search skipped), "bm25" (word lane failed →
+    ranked without it), "no_candidates" (every lane
     produced nothing → keyword fallback). Empty when nothing degraded this
     process. These count genuine fallbacks, NOT warm-time deferrals.
     """

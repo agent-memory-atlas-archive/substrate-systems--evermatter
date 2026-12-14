@@ -462,8 +462,8 @@ def test_the_clip_trace_reports_the_band_and_what_it_withheld(
 def test_a_search_restricted_to_images_ranks_the_photos_the_band_would_withhold(
     vault, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The caller said the answer is a picture. Among pictures alone the band only hides the one
-    # the person means when the query matches it weakly, so the restricted lane runs unbanded.
+    # The caller said the answer is a picture. Hiding a weak match could hide the one the person
+    # means, so the restricted lane lists every picture, best match first.
     rng = np.random.default_rng(11)
     vectors = _unit_rows(rng, 60)
     query = _unit_rows(rng, 1)[0]
@@ -480,6 +480,71 @@ def test_a_search_restricted_to_images_ranks_the_photos_the_band_would_withhold(
     hits = find_module.find(vault, query="kill switch for risky releases", mode="hybrid", file_types=["image"])
 
     assert [h.path for h in hits] == expected
+
+
+def _ask_for_pictures(vault, monkeypatch: pytest.MonkeyPatch, query: str, query_vector: np.ndarray, **kw):
+    monkeypatch.delenv("EVERMATTER_DISABLE_CLIP", raising=False)
+    monkeypatch.setattr(
+        embeddings, "embed_texts",
+        lambda texts, **kw: np.zeros((len(texts), embeddings.VECTOR_DIM), dtype=np.float32),
+    )
+    monkeypatch.setattr(embeddings, "embed_clip_text", lambda q: query_vector)
+    find_module.clear_cache()
+    return [hit.path for hit in find_module.find(vault, query=query, mode="hybrid", **kw)]
+
+
+def _library_with_a_written_word(vault, vectors: np.ndarray, kind: str, *, pages: int = 6) -> list[str]:
+    """`_photo_library`, but page 0 is a picture of `kind` that holds the word "quillwort"."""
+    index = embeddings.ClipIndex(vault)
+    sidecars = []
+    for number, vector in enumerate(vectors):
+        if number >= pages:
+            index.upsert(f"Knowledge Base/Evidence/Rental/photos/other-{number}.jpg", vector, 1.0)
+            continue
+        suffix = "jpg" if kind == "image" else "mp4"
+        saved = preserve.preserve_bytes(
+            vault, scope="Rental", category="photos", filename=f"item-{number}.{suffix}",
+            data=b"\xff\xd8\xff" + bytes([number]),
+            text="Please water the quillwort today" if number == 0 else "(no text detected)",
+        )
+        if kind == "image":
+            index.upsert(saved.path, vector, 1.0)
+        else:
+            index.upsert_frames(saved.path, [(0.0, vector)], 1.0)
+        sidecars.append(saved.sidecar_path)
+    return sidecars
+
+
+@pytest.mark.parametrize("kind", ["image", "video"])
+@pytest.mark.parametrize("library_size", [60, 12])  # with and without a measurable chance level
+@pytest.mark.parametrize("words", ["quillwort", "quillwort zeppelin"])  # no page holds the second word
+def test_a_picture_that_holds_the_word_leads_pictures_that_match_by_chance(
+    vault, monkeypatch: pytest.MonkeyPatch, kind: str, library_size: int, words: str
+) -> None:
+    rng = np.random.default_rng(11)
+    vectors = _unit_rows(rng, library_size)
+    query = _unit_rows(rng, 1)[0]
+    vectors[0] = -query  # the picture that holds the word looks least like the query
+    library = _library_with_a_written_word(vault, vectors, kind)
+
+    ranked = _ask_for_pictures(vault, monkeypatch, words, query, file_types=[kind])
+
+    assert ranked[0] == library[0]
+    assert set(ranked) == set(library)  # the filter still lists every picture
+
+
+def test_a_picture_that_matches_the_description_leads_one_that_shares_its_words(
+    vault, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rng = np.random.default_rng(11)
+    vectors = _unit_rows(rng, 60)
+    query = _unit_rows(rng, 1)[0]
+    vectors[0], vectors[3] = -query, query  # picture 3 really is what the query describes
+    library = _library_with_a_written_word(vault, vectors, "image")
+
+    ranked = _ask_for_pictures(vault, monkeypatch, "quillwort in a pond", query, file_types=["image"])
+
+    assert ranked[:2] == [library[3], library[0]]
 
 
 def test_a_restriction_that_still_admits_notes_keeps_the_band(

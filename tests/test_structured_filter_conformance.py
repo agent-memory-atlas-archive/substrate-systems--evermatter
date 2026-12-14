@@ -449,6 +449,7 @@ def test_optional_clip_backend_receives_and_cannot_escape_exact_eligibility(
             allowed_paths: set[str] | None = None,
             alpha: float,
             min_population: int,
+            withhold: bool = True,
         ) -> ClipSearch:
             assert k > 0
             assert allowed_paths == expected_allowed

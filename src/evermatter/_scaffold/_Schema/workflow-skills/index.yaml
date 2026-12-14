@@ -43,7 +43,7 @@ skills:
       - organize these notes
       - link this better
   - name: evermatter-merge
-    # `install-skill` moves a copy installed under an earlier name to the backup folder.
+    # Oldest first. `install-skill` moves a copy installed under an earlier name to the backup folder.
     former_names: [evermatter-defrag]
     standalone_authoring: true
     purpose: Merge duplicate, stale, or conflicting memory.

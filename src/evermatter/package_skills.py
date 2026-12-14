@@ -549,6 +549,11 @@ def package_skills(out_dir: Path | None = None, *, vault: Path | None = None) ->
         "out_dir": str(out_dir),
         "archives": archives,
         "count": len(archives),
-        "former_names": [str(old) for skill in workflow_skills.list_skills() for old in skill.get("former_names", [])],
+        "former_names": [
+            old
+            for skill in workflow_skills.list_skills()
+            if skill.get("former_names")
+            for old in workflow_skills.earlier_skill_names(str(skill["name"]))
+        ],
         "personalized": vault is not None,
     }

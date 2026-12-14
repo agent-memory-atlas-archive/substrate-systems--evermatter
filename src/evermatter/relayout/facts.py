@@ -13,7 +13,6 @@ from pathlib import Path
 import yaml
 
 from .. import fold_leaf, memory_refs, originals, vault
-from ..cli_ops import OpError
 from ..find_types import ParsedPage
 from ..governance import membership
 
@@ -32,6 +31,15 @@ CONTAINER_PATH_KEYS = ("parent_path", "parent_page", "artifact_path")
 #: descriptor's artifact, and the data file of a dataset card (the companion registry binds both).
 # nosemgrep: ep-word-set -- closed pointer-field names of the companion registry, not vocabulary.
 COMPANION_FIELDS = (f"{originals.GOVERNANCE_COMPANION}.{originals.NESTED_PATH_KEY}", "data_file")
+
+
+class FrontmatterUnread(Exception):
+    """A page whose frontmatter the parser refuses. The inventory collects these so one refusal names every page."""
+
+    def __init__(self, path: str, reason: str) -> None:
+        super().__init__(f"{path}: {reason}")
+        self.path = path
+        self.reason = reason
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,11 +107,9 @@ def read_fact(path: str, data: bytes | None) -> PageFact:
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     try:
         frontmatter, body, block = vault.parse_frontmatter(text)
-    except ValueError as error:  # YAML reads an impossible date, such as 2026-99-99, as a ValueError
-        raise OpError(
-            "RELAYOUT_FRONTMATTER",
-            f"{path}: its frontmatter does not read ({error}). Fix it, then run relayout --plan again.",
-        ) from error
+    except vault.MALFORMED_FRONTMATTER_ERRORS as error:
+        # YAML reads an impossible date as a ValueError and `!!bool maybe` as a KeyError; the type name tells them apart.
+        raise FrontmatterUnread(path, f"{type(error).__name__}: {error}") from error
     pointers: list[tuple[str, str]] = []
     for key in originals.SCALAR_POINTERS:
         value = frontmatter.get(key)

@@ -778,6 +778,38 @@ def test_relayout_cli_checks_the_backup_and_verifies_a_completed_move(stored, tm
     assert relayout_record.load(stored).by_new_path["Alpha.md"] == (ALPHA,)
 
 
+@pytest.mark.parametrize(
+    ("attempts", "failed_code", "named_page", "says"),
+    [
+        (0, None, ALPHA, "Start the service until it finishes deriving"),
+        (derivation.ATTEMPTS, derivation.NO_ROOM, BETA, "(code no_room), so waiting will not finish it. Free disk space"),
+        (derivation.ATTEMPTS, derivation.FAILED, BETA, "(code derivation_failed), so waiting will not finish it. Start the service, repair"),
+    ],
+    ids=["pending", "failed_for_room", "failed_derivation"],
+)
+def test_the_derivation_refusal_tells_a_row_that_waits_from_one_that_failed(
+    stored, writer, tmp_path, attempts, failed_code, named_page, says,  # noqa: F811
+):
+    """A row that reached the attempt cap never finishes by waiting, so the old advice to start the service looped an owner forever."""
+    settle_generated_collection(stored, writer)
+    assert not projector.drain(stored, writer)
+    assert not derivation.drain(stored, writer).failed
+    with writer.handle.transaction() as tx:
+        # A pending row that sorts first, so the failed row is chosen by its state and not by its place in the queue.
+        derivation.enqueue(tx, [ALPHA, BETA], [], 1, "2000-01-01T00:00:00Z")
+        if attempts:
+            tx.execute(
+                "UPDATE store_derivation_queue SET attempts = ?, failed_code = ? WHERE path = ?",
+                (attempts, failed_code, BETA),
+            )
+
+    with read.snapshot(stored) as view, pytest.raises(OpError) as refused:
+        preflight.require_store(stored, view.connection, tmp_path / "backup.sqlite3")
+
+    assert refused.value.code == "RELAYOUT_DERIVATION_PENDING"
+    assert named_page in refused.value.message and says in refused.value.message
+
+
 @pytest.mark.timeout(140)
 def test_relayout_preserves_the_restricted_readers_search_page_and_graph(stored, tmp_path, monkeypatch, capsys):  # noqa: F811
     """Stored path aliases and release membership must agree after the move."""

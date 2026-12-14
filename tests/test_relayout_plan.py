@@ -494,6 +494,50 @@ def test_a_page_whose_frontmatter_does_not_read_fails_the_plan_and_names_the_fix
     assert "frontmatter does not read" in failure["reason"] and "repeated key" in failure["reason"]
 
 
+def test_a_frontmatter_value_that_raises_a_key_error_names_its_page_instead_of_crashing_the_plan(vault, capsys):
+    """`!!bool maybe` raises KeyError, which the plan did not catch, so it ended in a traceback with no page named."""
+    page = f"{KB}/Notes/Insights/maybe-flag.md"
+    (vault / page).write_text("---\ntype: insight\ntitle: Maybe flag\nready: !!bool maybe\n---\n\nBody.\n", encoding="utf-8")
+
+    code, out, err = run(capsys, vault)
+
+    assert (code, out) == (1, "")
+    assert "RELAYOUT_FRONTMATTER" in err and page in err and "KeyError" in err
+
+
+def test_one_refusal_names_every_page_whose_frontmatter_does_not_read_inside_and_outside_the_managed_folder(vault, capsys):
+    """The plan stopped at the first such page, so an owner with several ran it once per page."""
+    inside = f"{KB}/Notes/Insights/maybe-flag.md"
+    dated = f"{KB}/Notes/Insights/impossible-date.md"
+    outside = "Reference/impossible-date.md"
+    (vault / inside).write_text("---\nready: !!bool maybe\n---\n\nBody.\n", encoding="utf-8")
+    (vault / dated).write_text("---\nreviewed: 2026-99-99\n---\n\nBody.\n", encoding="utf-8")
+    (vault / outside).parent.mkdir(exist_ok=True)
+    (vault / outside).write_text("---\nreviewed: 2026-99-99\n---\n\nBody.\n", encoding="utf-8")
+
+    code, _out, err = run(capsys, vault)
+
+    assert code == 1
+    assert "(3)" in err
+    assert all(page in err for page in (inside, dated, outside))
+
+
+def test_the_frontmatter_refusal_lists_a_bounded_number_of_pages_and_counts_the_rest(vault, capsys):
+    """A vault with thousands of bad pages must not print thousands of lines; the refusal shows the sample limit and the count."""
+    from evermatter.relayout.sampled import SAMPLE_LIMIT
+
+    total = SAMPLE_LIMIT + 5
+    folder = vault / KB / "Notes" / "Insights"
+    for number in range(total):
+        (folder / f"flag-{number:03}.md").write_text("---\nready: !!bool maybe\n---\n\nBody.\n", encoding="utf-8")
+
+    code, _out, err = run(capsys, vault)
+
+    assert code == 1
+    assert f"({total})" in err and "and 5 more" in err
+    assert err.count("KeyError") == SAMPLE_LIMIT
+
+
 def test_a_quoted_link_is_resolved_by_what_it_reads_as(vault):
     """`''` in a single-quoted value is one apostrophe, so the link names the page and moves with it."""
     from evermatter import vault as vault_module

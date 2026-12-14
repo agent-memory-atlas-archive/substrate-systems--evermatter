@@ -893,10 +893,9 @@ def require_membership(root: Path, audit: dict, destinations: Collection[str]) -
             raise OpError("RELAYOUT_DISCLOSURE_CHANGED", "The committed layout has different access tiers.")
         members = {}
         if state != STATE_NONE:
-            facts, unreadable = inventory.page_facts()
-            outside_facts, unreadable_outside = inventory.outside_facts()
-            facts.update(outside_facts)
-            unreadable.extend(path for path in unreadable_outside if _governed_path(path))
+            read_facts = inventory.read_facts()
+            facts = {**read_facts.managed, **read_facts.outside}
+            unreadable = [*read_facts.unreadable, *(path for path in read_facts.unreadable_outside if _governed_path(path))]
             if unreadable:
                 raise OpError("RELAYOUT_DISCLOSURE_UNVERIFIED", f"Restore the unreadable page {unreadable[0]}.")
             assigned, public = _assignment(root, compiled, requirement, registry, selected)

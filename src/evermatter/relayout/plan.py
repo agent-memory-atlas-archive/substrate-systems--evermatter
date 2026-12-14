@@ -347,8 +347,9 @@ def plan(vault_root: Path, target: layout.Layout | str = layout.Layout.ROOT) -> 
     marks: dict[str, float] = {}
     with open_inventory(root) as inventory:
         marks["inventory"] = time.monotonic()
-        facts, unreadable = inventory.page_facts()
-        outside_facts, unreadable_outside = inventory.outside_facts()
+        read_facts = inventory.read_facts()
+        facts, outside_facts = read_facts.managed, read_facts.outside
+        unreadable, unreadable_outside = read_facts.unreadable, read_facts.unreadable_outside
         entries = _resolver_entries(facts, outside_facts)
         reverts = None
         audit = {}

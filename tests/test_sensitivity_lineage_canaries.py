@@ -588,3 +588,22 @@ def test_a_trash_and_a_recovery_in_one_derivation_batch_keep_the_citer_classifie
 
     assert stored_body(served, CLINIC) == clinic("sensitivity: [Health]\n")
     assert withheld_from_external(served, [CLINIC, SUMMARY, OPEN]) == {CLINIC, SUMMARY}
+
+
+def test_a_view_write_on_a_vault_with_a_class_scope_is_judged_by_its_own_bytes(stored):  # noqa: F811
+    """Defect: on a vault whose policy holds a class scope, every write under a read view was refused as outside
+    the view. The view check read the proposed bytes' classes from stored lineage, which new bytes do not have."""
+    from evermatter.cli_ops import OpError
+
+    restrict_external(stored, HEALTH)
+    (policy.governance_root(stored) / "scopes" / "memory.yaml").write_text(
+        'governance_version: 1\nid: 01ARZ3NDEKTSV4RRFFQ69G5FB2\nname: Memory\npaths: ["Notes/**"]\n'
+        "serves_view: owner_memory\n", encoding="utf-8",
+    )
+    inside, outside = "Knowledge Base/Notes/Tide Table.md", "Knowledge Base/Entities/Concepts/Tide Table.md"
+
+    with request_scope(OWNER.with_read_view("owner_memory")):
+        connector_boundary.require_in_view(stored, inside, content=note("title: Tide Table\ntype: note\n"))
+        with pytest.raises(OpError) as refused:
+            connector_boundary.require_in_view(stored, outside, content=note("title: Tide Table\ntype: note\n"))
+    assert refused.value.code == "READ_VIEW_WRITE_OUTSIDE"

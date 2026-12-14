@@ -7,6 +7,7 @@ the file names on disk, not the helper that chose them.
 
 from __future__ import annotations
 
+import datetime as dt
 import shutil
 from dataclasses import replace
 from pathlib import Path
@@ -15,7 +16,16 @@ import pytest
 from test_artifact_census_publication import _withhold_from_external
 from test_vault_store_readers import EXTERNAL
 
-from evermatter import commands, find, memory_refs, title_occupancy, vault, writer_lease
+from evermatter import (
+    adoption_run,
+    commands,
+    find,
+    lexstore,
+    memory_refs,
+    title_occupancy,
+    vault,
+    writer_lease,
+)
 from evermatter.governance.principal import library_scope, request_scope
 from tests.conftest import FIXTURE_VAULT, bind_root_vault, initialize_vault_state_offline
 
@@ -429,3 +439,99 @@ def test_a_restricted_retitling_write_suggests_the_same_name_whether_a_withheld_
         )["structure_suggestion"]
 
     assert suggestion["planned_name"] == f"Retry budget ({identity.replace('-', '')[-16:]}).md"
+
+
+ADOPTION_DAY = dt.date(2026, 7, 14)
+JOURNAL_RULE = {"path": "Coll/Journal", "adopt_as": "note", "note_type": "insight"}
+
+
+@pytest.fixture
+def journal_vault(root_vault: Path) -> Path:
+    """A `root` vault with a legacy folder outside its managed root, holding one Markdown file to adopt as a note."""
+    (root_vault / "_Schema" / "vault-layout.yaml").write_text(
+        "layout: root\nunmanaged:\n  - Coll\n", encoding="utf-8"
+    )
+    # Serving the vault again binds the process's managed root from the record, as the service does at start.
+    vault.resolve_vault()
+    journal = root_vault / "Coll" / "Journal"
+    journal.mkdir(parents=True)
+    (journal / "entry.md").write_text("---\ntitle: Entry\n---\n# Entry\n\nText.\n", encoding="utf-8")
+    assert lexstore.get_store(root_vault).rebuild_atomic()
+    return root_vault
+
+
+def _plan_journal(vault: Path) -> tuple[str, dict]:
+    run_id = adoption_run.start(vault, path="Coll", today=ADOPTION_DAY)["run_id"]
+    adoption_run.select(vault, run_id=run_id, include=[JOURNAL_RULE])
+    planned = adoption_run.plan(vault, run_id=run_id, today=ADOPTION_DAY)
+    while planned.get("continuation"):
+        planned = adoption_run.plan(vault, run_id=run_id, continuation=planned["continuation"], today=ADOPTION_DAY)
+    return run_id, planned
+
+
+def _apply_journal(vault: Path, run_id: str, plan_id: str) -> dict:
+    applied = adoption_run.apply(vault, run_id=run_id, plan_id=plan_id, today=ADOPTION_DAY)
+    while applied.get("continuation"):
+        applied = adoption_run.apply(
+            vault, run_id=run_id, plan_id=plan_id, continuation=applied["continuation"], today=ADOPTION_DAY
+        )
+    return applied
+
+
+def _planned_note(planned: dict) -> dict:
+    (item,) = planned["plan"]["items"]
+    return item["note"]
+
+
+@pytest.mark.parametrize("namesake", [False, True], ids=["alone", "beside-a-withheld-namesake"])
+def test_a_restricted_adoption_names_its_note_the_same_whether_a_withheld_page_holds_the_title(
+    journal_vault: Path, namesake: bool
+) -> None:
+    """A ` (2)` frozen into a restricted caller's plan would say that a page it cannot see holds the title."""
+    if namesake:
+        with library_scope():
+            assert _write(journal_vault, "Entry", note_type="insight") == "Insights/Entry.md"
+    _withhold_from_external(journal_vault, "Insights/Entry.md")
+
+    with request_scope(RESTRICTED_WRITER):
+        run_id, planned = _plan_journal(journal_vault)
+        planned_note = _planned_note(planned)
+        applied = _apply_journal(journal_vault, run_id, planned["plan"]["plan_id"])
+
+    identity = planned_note["identity"]
+    assert planned_note["target_path"] == f"Insights/Entry ({identity.replace('-', '')[-16:]}).md"
+    assert "name_number" not in planned_note
+    outcome = applied["outcomes"]["Coll/Journal/entry.md"]["note"]
+    assert outcome["target_path"] == planned_note["target_path"]
+    written = (journal_vault / outcome["target_path"]).read_text(encoding="utf-8")
+    assert memory_refs.identity_from_markdown(written) == identity
+
+
+def test_a_plan_a_restricted_caller_made_is_refused_stale_when_the_owner_applies_it(journal_vault: Path) -> None:
+    """The owner's leaf takes no suffix, so it cannot land on the planned name; it says so without naming a withheld page."""
+    with library_scope():
+        assert _write(journal_vault, "Entry", note_type="insight") == "Insights/Entry.md"
+    _withhold_from_external(journal_vault, "Insights/Entry.md")
+    with request_scope(RESTRICTED_WRITER):
+        run_id, planned = _plan_journal(journal_vault)
+
+    with library_scope():
+        applied = _apply_journal(journal_vault, run_id, planned["plan"]["plan_id"])
+
+    refusal = applied["outcomes"]["Coll/Journal/entry.md"]
+    assert "PLAN_STALE" in str(refusal)
+    assert "Insights/Entry.md" not in str(refusal)
+    assert not (journal_vault / _planned_note(planned)["target_path"]).exists()
+
+
+def test_an_unrestricted_adoption_plan_records_no_identity_and_keeps_its_numbered_name(journal_vault: Path) -> None:
+    """Only a name that took the suffix depends on an identity; the owner's plan stays as it was."""
+    with library_scope():
+        assert _write(journal_vault, "Entry", note_type="insight") == "Insights/Entry.md"
+        run_id, planned = _plan_journal(journal_vault)
+        applied = _apply_journal(journal_vault, run_id, planned["plan"]["plan_id"])
+
+    planned_note = _planned_note(planned)
+    assert "identity" not in planned_note
+    assert planned_note["target_path"] == "Insights/Entry (2).md"
+    assert applied["outcomes"]["Coll/Journal/entry.md"]["note"]["target_path"] == "Insights/Entry (2).md"

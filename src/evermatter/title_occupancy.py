@@ -160,7 +160,9 @@ class TitleCheck:
         derived = derives_title_name(slug, vault_root, dated=dated)
         self._applies = not frozen and derived
         self._derived = derived and (title is None or title_filename(title) is not None)
-        self._identity = None if frozen else identity
+        # Kept when frozen: an import plan fixed this page's identity beside its name, so the leaf that applies the plan
+        # derives the same restricted suffix from it. A leaf that dropped it would land off the planned name.
+        self._identity = identity
         self._source = resolver or (page_index_source(self._root) if self.vault_wide else None)
         self._asked = False
         self._answerer: WikilinkResolver | None = None

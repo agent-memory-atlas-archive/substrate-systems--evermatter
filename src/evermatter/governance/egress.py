@@ -42,7 +42,7 @@ import time
 import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path, PurePosixPath
@@ -200,6 +200,10 @@ class DisclosureCollector:
     credential_purpose: str | None = None
     #: A collector that nothing emits (`disclosure_boundary(sink=True)`): a decision made inside it records no outcome.
     sink: bool = False
+    #: Whether each decided principal is restricted (`caller_restricted`), asked once per boundary; a failed ask is True.
+    restricted_by_principal: dict[RequestPrincipal, bool] = field(default_factory=dict)
+    #: Whether the deployment sends candidate pages to an API model (`_api_placement`), read once per boundary.
+    api_placement: bool | None = None
 
     def discard_release_outcomes(self) -> None:
         """Keep withheld outcomes and credential redactions for a rejected whole reply."""
@@ -533,6 +537,94 @@ def _decision_receipt_dimensions(
     return value
 
 
+def _receipt_ordinary_path(vault_root: Path, rel_path: str) -> bool:
+    """Whether no per-path rule treats this path specially: the tests a receipt and a published verdict share.
+
+    It reads the path and the process state alone, never a cache, the store or the page's bytes.
+    """
+    from .. import document_containers
+    from ..collection_store import ownership
+
+    # `ownership.relevant`, not `owned`: a layer page can become store-owned with no byte change, and `owned`
+    # needs a store read. Do not merge this with the `owned` test of `release_level_for` (design D2).
+    return not (raw_protection.marked(rel_path) or document_containers.in_payload_tree(rel_path)
+                or ownership.relevant(rel_path) or bound_writer(vault_root) is not None)
+
+
+def _api_placement(vault_root: Path) -> bool:
+    """Whether a context-fit or method-fit configuration places its judgment on an API model.
+
+    It reads each configuration through `context_fit.configured`, the loader the judgment itself uses. A
+    configuration that cannot be read counts as an API placement.
+    """
+    from .. import context_fit
+
+    try:
+        return any(
+            config is not None and config.placement == "api"
+            for config in (context_fit.configured(vault_root, env)
+                           for env in (context_fit.CONTEXT_FIT_ENV, context_fit.METHOD_FIT_ENV))
+        )
+    except (Exception, request_budget.ReadBudgetExhausted):  # noqa: BLE001 - recording a receipt never raises
+        return True
+
+
+def _unrestricted_full_release(
+    vault_root: Path, rel_path: str, *, decision: Decision | None, policy: Policy, outcome: str,
+    principal: RequestPrincipal | None,
+) -> bool:
+    """Whether this is a full release of an ordinary path, under an empty policy and no API placement, to a principal
+    nothing restricts.
+
+    No rule could need its receipt row. The principal is the one decided for, which is not always the request's
+    caller (a context provider inside an owner's request); `None` is restricted, never `current_principal()`.
+    """
+    # Only a full release skips: a withheld row records a content-floor refusal that no empty policy makes moot.
+    if (outcome != "released" or decision is None or decision.level != DISCLOSURE_MAX or not policy.empty
+            or not _receipt_ordinary_path(vault_root, rel_path) or principal is None):
+        return False
+    collector = _collector()
+    if collector is None:
+        api = _api_placement(vault_root)
+    else:
+        if collector.api_placement is None:
+            collector.api_placement = _api_placement(vault_root)
+        api = collector.api_placement
+    # Under an API placement the provider's ordinary candidates pass `content_ok` and record nothing under an empty
+    # policy, so the owner's row may be the only record of a page sent to the external model.
+    if api:
+        return False
+    memo = collector.restricted_by_principal if collector is not None else {}
+    try:
+        restricted = memo.get(principal)
+        if restricted is None:
+            restricted = caller_restricted(vault_root, principal=principal)
+            memo[principal] = restricted
+    except (Exception, request_budget.ReadBudgetExhausted):  # noqa: BLE001 - recording a receipt never raises
+        # A failed ask is restricted for the rest of the boundary, so a spent budget or a broken session read is
+        # not retried for every later path; the row records as it always did.
+        with suppress(TypeError):  # an unhashable principal cannot be memoized; its lookup fails closed again
+            memo[principal] = True
+        return False
+    return not restricted
+
+
+def _receipt_row_skipped(
+    vault_root: Path, rel_path: str, *, decision: Decision | None, policy: Policy, outcome: str,
+    principal: RequestPrincipal | None,
+) -> bool:
+    """Whether `_outcome_for_decision` writes no row for this decision.
+
+    The per-path full-release rule first, because it reads no ownership; then the whole-vault skip, unchanged.
+    """
+    if _unrestricted_full_release(
+        vault_root, rel_path, decision=decision, policy=policy, outcome=outcome, principal=principal,
+    ):
+        return True
+    return (decision is not None and _file_policy_empty(vault_root, policy)
+            and not raw_protection.marked(rel_path))
+
+
 def _outcome_for_decision(
     vault_root: Path,
     rel_path: str,
@@ -541,6 +633,7 @@ def _outcome_for_decision(
     policy: Policy,
     audience: str,
     outcome: str,
+    principal: RequestPrincipal | None = None,
     purpose: str | None = None,
     content_hash: str | None = None,
     size: int | None = None,
@@ -558,8 +651,10 @@ def _outcome_for_decision(
     # whole-vault gate below is not worth its proof and claiming a path would only hash the page for nobody.
     if collector is None or collector.sink:
         return
-    if (decision is not None and _file_policy_empty(vault_root, policy)
-            and not raw_protection.marked(rel_path)):
+    # `principal` is the one decided for; a call site that omits it keeps its row, never loses one.
+    if _receipt_row_skipped(
+        vault_root, rel_path, decision=decision, policy=policy, outcome=outcome, principal=principal,
+    ):
         return
     if not _claim_path_outcome(
         collector, rel_path, outcome, decision.level if decision is not None else None,
@@ -2401,12 +2496,7 @@ def _page_local_path(vault_root: Path, rel_path: str, *, withheld: bool) -> bool
     read error the same way they refuse a restricted page, and a refusal that a
     retry could lift must not outlast the retry.
     """
-    from .. import document_containers
-    from ..collection_store import ownership
-
-    if (not _is_markdown_path(rel_path) or raw_protection.marked(rel_path)
-            or document_containers.in_payload_tree(rel_path)
-            or bound_writer(vault_root) is not None or ownership.relevant(rel_path)):
+    if not _is_markdown_path(rel_path) or not _receipt_ordinary_path(vault_root, rel_path):
         return False
     if withheld:
         from ..vault_store import read
@@ -2740,11 +2830,13 @@ def _stored_admission_many(
         permitted, decision = classes[scopes]
         tombstoned = check_tombstones and lifecycle.is_tombstoned_in(tombstones, path)
         allowed = permitted and not tombstoned
+        outcome = "released" if allowed else "withheld"
+        # No request reaches this route (proven by the receipt tests), so it keeps main's evidence read; the shared rule still drops the row.
         if record_outcomes and not tombstoned and decision is not None and recording:
             content_hash, size = page_admission.evidence(root, path)
             _outcome_for_decision(
                 root, path, decision=_resolve_l4_bridge(root, decision, policy=policy, audience=who.audience_id),
-                policy=policy, audience=who.audience_id, outcome="released" if allowed else "withheld",
+                policy=policy, audience=who.audience_id, principal=who, outcome=outcome,
                 purpose=purpose, content_hash=content_hash, size=size,
             )
         answers[path] = (allowed, publish)
@@ -3656,7 +3748,7 @@ def annotate_projected_hits(
                 rel_path,
                 decision=decision,
                 policy=policy,
-                audience=principal.audience_id,
+                audience=principal.audience_id, principal=principal,
                 outcome="released",
                 purpose=purpose,
                 content_hash=content_hash,
@@ -3703,7 +3795,7 @@ def annotate_projected_hits(
             rel_path,
             decision=decision,
             policy=policy,
-            audience=principal.audience_id,
+            audience=principal.audience_id, principal=principal,
             outcome="withheld",
             purpose=purpose,
             content_hash=content_hash,
@@ -4004,7 +4096,7 @@ def annotate_hits(
             rel_path,
             decision=decision,
             policy=policy,
-            audience=who.audience_id,
+            audience=who.audience_id, principal=who,
             outcome="withheld",
             purpose=declared_purpose,
         )
@@ -4017,7 +4109,7 @@ def annotate_hits(
                 rel_path,
                 decision=decision,
                 policy=policy,
-                audience=who.audience_id,
+                audience=who.audience_id, principal=who,
                 outcome="released",
                 purpose=declared_purpose,
             )
@@ -4206,7 +4298,7 @@ def guard_graph_context(
                 authorization_context=who.verified_authorization_session,
             ),
             policy=policy,
-            audience=who.audience_id,
+            audience=who.audience_id, principal=who,
             outcome="withheld" if rel_path in withheld else "released",
             purpose=declared_purpose,
         )
@@ -4300,7 +4392,7 @@ def guard_referents(
                 rel_path,
                 decision=decision,
                 policy=policy,
-                audience=who.audience_id,
+                audience=who.audience_id, principal=who,
                 outcome="withheld" if rel_path in withheld else "released",
                 purpose=declared_purpose,
             )
@@ -4787,7 +4879,7 @@ class _PacketRelease:
                 rel_path,
                 decision=decision,
                 policy=self.policy,
-                audience=self.who.audience_id,
+                audience=self.who.audience_id, principal=self.who,
                 outcome=outcome,
                 purpose=self.declared_purpose,
             )
@@ -6892,7 +6984,7 @@ def _annotate_page(
             rel_path,
             decision=decision,
             policy=policy,
-            audience=who.audience_id,
+            audience=who.audience_id, principal=who,
             outcome="withheld",
             purpose=declared_purpose,
             content_hash=snapshot_hash,
@@ -6908,7 +7000,7 @@ def _annotate_page(
         rel_path,
         decision=decision,
         policy=policy,
-        audience=who.audience_id,
+        audience=who.audience_id, principal=who,
         outcome="released" if decision.level >= RELEASE_FLOOR else "withheld",
         purpose=declared_purpose,
         content_hash=snapshot_hash,
@@ -8660,7 +8752,7 @@ def annotate_dataset(
             rel_path,
             decision=decision,
             policy=policy,
-            audience=who.audience_id,
+            audience=who.audience_id, principal=who,
             outcome="withheld",
             purpose=declared_purpose,
         )
@@ -8670,7 +8762,7 @@ def annotate_dataset(
         rel_path,
         decision=decision,
         policy=policy,
-        audience=who.audience_id,
+        audience=who.audience_id, principal=who,
         outcome="released",
         purpose=declared_purpose,
     )
@@ -8755,7 +8847,7 @@ def release_level_for(
         rel_path,
         decision=decision,
         policy=policy,
-        audience=who.audience_id,
+        audience=who.audience_id, principal=who,
         outcome=(
             receipt_decision
             if level is not None and level >= RELEASE_FLOOR and receipt_decision is not None
@@ -8974,13 +9066,13 @@ def _unplaced(
             and _refused_by_its_reader(vault_root, rel_path)):
         if receipt_decision is not None:
             _outcome_for_decision(
-                vault_root, rel_path, decision=None, policy=policy, audience=who.audience_id,
+                vault_root, rel_path, decision=None, policy=policy, audience=who.audience_id, principal=who,
                 outcome=receipt_decision, purpose=purpose,
             )
         return DISCLOSURE_MAX
     if receipt_decision is not None:
         _outcome_for_decision(
-            vault_root, rel_path, decision=None, policy=policy, audience=who.audience_id,
+            vault_root, rel_path, decision=None, policy=policy, audience=who.audience_id, principal=who,
             outcome="withheld", purpose=purpose,
         )
     return DISCLOSURE_MIN
@@ -9049,7 +9141,7 @@ def _release_level_for_path_only_snapshot(
         if receipt_decision is not None:
             _outcome_for_decision(
                 vault_root, rel_path, decision=canonical, policy=policy,
-                audience=who.audience_id, purpose=declared_purpose,
+                audience=who.audience_id, principal=who, purpose=declared_purpose,
                 outcome=receipt_decision if canonical.level >= LEVEL_FULL else "withheld",
             )
         return canonical.level
@@ -9100,7 +9192,7 @@ def _release_level_for_path_only_snapshot(
                     rel_path,
                     decision=None,
                     policy=policy,
-                    audience=who.audience_id,
+                    audience=who.audience_id, principal=who,
                     outcome="withheld",
                     purpose=declared_purpose,
                 )
@@ -9128,7 +9220,7 @@ def _release_level_for_path_only_snapshot(
             rel_path,
             decision=decision,
             policy=policy,
-            audience=who.audience_id,
+            audience=who.audience_id, principal=who,
             outcome=receipt_decision if decision.level >= LEVEL_FULL else "withheld",
             purpose=declared_purpose,
         )
@@ -9648,7 +9740,7 @@ class _ArtifactReferenceGate:
                 rel_path,
                 decision=decision,
                 policy=self.policy,
-                audience=self.who.audience_id,
+                audience=self.who.audience_id, principal=self.who,
                 outcome="released" if allowed else "withheld",
                 purpose=self.purpose,
             )
@@ -9994,7 +10086,7 @@ def release_walk_filter(
             rel_path,
             decision=decision,
             policy=policy,
-            audience=who.audience_id,
+            audience=who.audience_id, principal=who,
             outcome="released" if allowed else "withheld",
             purpose=declared_purpose,
         )
@@ -11776,7 +11868,7 @@ def filter_withheld_entries(
             rel_path,
             decision=decision,
             policy=policy,
-            audience=who.audience_id,
+            audience=who.audience_id, principal=who,
             outcome="released" if allowed else "withheld",
             purpose=declared_purpose,
         )

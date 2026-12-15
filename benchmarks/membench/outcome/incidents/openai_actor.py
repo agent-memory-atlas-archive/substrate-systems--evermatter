@@ -359,7 +359,6 @@ def play(
     client that does not show MCP server instructions does.
     """
     shown = case.get("server_instructions", True)
-    memory = case.get("client_memory")
     # One builder for both paths, as headed sections, so the client's own memory cannot read as the server's text
     # and the unit record below never claims a section the agent did not get.
     sections = []
@@ -372,16 +371,23 @@ def play(
         sections.append(skill_text(arm, REPLAY_SUITE))
     if custom_instructions is not None:
         sections.append(f"# The user's custom instructions\n\n{custom_instructions}")
-    if shown:
-        # Unheaded when it is all the agent gets: the bytes the server sends, as admitted cases were run on.
-        # `mcp` keeps the heading whatever else the agent gets; only the openai-mcp client takes the bare text.
-        alone = not sections and memory is None and surface != "mcp"
-        sections.append(server_instructions if alone else f"# Exomem server instructions\n\n{server_instructions}")
-    if memory is not None:
-        sections.append(f"# Saved memories (from the client's own memory feature)\n\n{memory}")
-    if default := connectors.client_context(case):
-        sections.append(default)
-    instructions = "\n\n".join(sections)
+
+    def laid(memory: str | None) -> str:
+        parts = list(sections)
+        if shown:
+            # Unheaded when it is all the agent gets: the bytes the server sends, as admitted cases were run on.
+            # `mcp` keeps the heading whatever else the agent gets; only the openai-mcp client takes the bare text.
+            alone = not parts and memory is None and surface != "mcp"
+            parts.append(server_instructions if alone else f"# Exomem server instructions\n\n{server_instructions}")
+        if memory is not None:
+            parts.append(f"# Saved memories (from the client's own memory feature)\n\n{memory}")
+        if default := connectors.client_context(case):
+            parts.append(default)
+        return "\n\n".join(parts)
+
+    memory = case.get("client_memory")
+    later = case.get("follow_up_client_memory", memory)
+    instructions = laid(memory)
     record["surface"] = surface
     record["instructions_chars"] = len(instructions)
     # The hash of the custom-instructions text alone, so a unit shows which text its arm laid.
@@ -389,6 +395,8 @@ def play(
         hashlib.sha256(custom_instructions.encode()).hexdigest() if custom_instructions is not None else None
     )
     record["client_memory_sha256"] = hashlib.sha256(memory.encode()).hexdigest() if memory is not None else None
+    if "follow_up_client_memory" in case:
+        record["follow_up_client_memory_sha256"] = hashlib.sha256(later.encode()).hexdigest() if later is not None else None
     record["server_instructions"] = shown
     record["skill_text"] = with_skill
     http = case.get("transport", "stdio") == "http"
@@ -438,7 +446,7 @@ def play(
                             converse(
                                 spec,
                                 root,
-                                instructions,
+                                laid(later) if number else instructions,
                                 session_turns,
                                 model,
                                 max_turns,

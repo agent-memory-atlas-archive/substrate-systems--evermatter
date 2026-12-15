@@ -29,7 +29,7 @@ from .cli_ops import OpError
 from .graph_released import governed_reads
 from .move_file import mover_view
 from .unit_edges import StoredPlan
-from .vault_store import derivation, mode, read, rederive, relationships, unit_anchors
+from .vault_store import batch, derivation, mode, read, rederive, relationships, unit_anchors
 from .vault_store.write import Expect
 
 
@@ -198,7 +198,7 @@ def changed_lines(pages: Iterable[tuple[str, str, str]]) -> list[dict]:
 
 
 def relocation_preview(
-    reply: dict, preflight: semantic_writes.ExistingPreflight, shown: Iterable[tuple[str, str, str]], *,
+    root: Path, reply: dict, preflight: semantic_writes.ExistingPreflight, shown: Iterable[tuple[str, str, str]], *,
     complete: bool = True,
 ) -> dict:
     """An embed's or a move's preview reply: the lines it would write, and the token that commits exactly them.
@@ -207,6 +207,16 @@ def relocation_preview(
     """
     from . import capabilities
 
+    # The visible diff may omit referrers. Check every proposed page before offering a token.
+    plan = preflight.relationship_plan
+    assert plan is not None
+    try:
+        batch.validate_write_access(root, [*plan.writes, preflight.primary_write(root)])
+    except (OSError, ValueError) as error:
+        raise OpError(
+            "UNIT_PAGE_NOT_WRITABLE",
+            "The operation needs write access to every page it changes. Check the home and destination.",
+        ) from error
     semantic = preflight.as_dict()
     # A relocation commits with `transition_token`, never with `review`, and a public caller previews on the read
     # door, so "the same call" would only preview again: the step names the call that commits.
@@ -331,9 +341,7 @@ def move(
                 if rewritten == raw:
                     left.append(referrer)
                     continue
-                change = unit_references.plan_reference_edit(
-                    root, referrer, rewritten, guard, validate_only=validate_only,
-                )
+                change = unit_references.plan_reference_edit(root, referrer, rewritten, guard)
             except (OSError, ValueError):
                 left.append(referrer)
                 continue
@@ -379,6 +387,7 @@ def move(
     unchanged = [path for path in left if view.visible is None or view.visible(path)]
     if validate_only:
         return relocation_preview(
+            root,
             {"operation": "move", "path": destination, "unit_ref": current_ref, "unchanged_referrers": unchanged},
             preflight, shown, complete=complete_view,
         )

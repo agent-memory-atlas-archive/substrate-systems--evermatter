@@ -10,7 +10,6 @@ from pathlib import Path
 from sqlite3 import Connection
 
 from . import (
-    access,
     context_refs,
     epistemic_graph,
     memory_refs,
@@ -19,8 +18,8 @@ from . import (
     vault,
 )
 from .cli_ops import OpError
-from .governance import connector_boundary, egress, trusted_views
-from .vault_store import mode, read, relationships, unit_anchors
+from .governance import egress, trusted_views
+from .vault_store import batch, mode, read, relationships, unit_anchors
 
 
 @dataclass(frozen=True, slots=True)
@@ -78,17 +77,11 @@ def locate(root: Path, reference: str, *, expected_fingerprint: str | None = Non
 
 
 def plan_reference_edit(
-    root: Path, path: str, source: str, guard: vault.PathGuard, *, validate_only: bool,
+    root: Path, path: str, source: str, guard: vault.PathGuard,
 ) -> vault.PlannedWrite:
     """Check a stored page that needs a block ID or a rewritten link."""
     write = vault.PlannedWrite(root / path, source, guard=guard)
-    if validate_only:
-        # The store supplies the guarded page name. Resolving its disk projection would make a preview read it.
-        connector_boundary.require_write(root, path, content=source.encode("utf-8"), proposed={path: write})
-        if reason := access.writable_reason(root, path):
-            raise ValueError(reason)
-    else:
-        vault._validate_batch_write_access(root, (write,))
+    batch.validate_write_access(root, [write])
     return write
 
 

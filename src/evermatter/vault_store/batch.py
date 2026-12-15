@@ -421,18 +421,22 @@ def _check_held(plan: _Plan) -> None:
                 raise vault.PathGuardError(code, "guarded content changed") from conflict
 
 
-def _validate(
-    root: Path, writes: list[vault.PlannedWrite], vocabulary_auxiliaries: Any | None, *, final: bool
+def validate_write_access(
+    root: Path, writes: list[vault.PlannedWrite], vocabulary_auxiliaries: Any | None = None,
+    *, final: bool = False,
 ) -> None:
-    """The access gates that a file-mode batch passes before staging and again before its writes."""
-    if final:
-        vault._validate_batch_write_access(
-            root, writes, proposed=writes, auxiliary_manifest=vocabulary_auxiliaries
-        )
-    else:
-        vault._validate_batch_write_access(
-            root, writes, auxiliary_manifest=vocabulary_auxiliaries, defer_registry=True
-        )
+    """Admit a guarded page by the same name that the store transaction binds."""
+    stored_pages = {}
+    for write in writes:
+        if write.guard is None or write.guard.leaf_policy != "store":
+            continue
+        rel = _relative(root, write.path)
+        if rel == write.guard.target and _holder_of(rel) is _Holder.PAGE:
+            stored_pages[write.path] = rel
+    vault._validate_batch_write_access(
+        root, writes, auxiliary_manifest=vocabulary_auxiliaries, defer_registry=not final,
+        stored_pages=stored_pages,
+    )
 
 
 def _stop_at_preparation(
@@ -445,7 +449,7 @@ def _stop_at_preparation(
 ) -> None:
     """Native preparation: judge the batch as a commit would, run the preparer, write nothing."""
     vault._require_distinct_destinations(writes)
-    _validate(root, writes, vocabulary_auxiliaries, final=False)
+    validate_write_access(root, writes, vocabulary_auxiliaries)
     _check_held(_Plan(root, writes, required_guards, completion_guards))
     prepare(writes)
     raise ValueError("native preparation must stop before publication")
@@ -474,7 +478,7 @@ def _commit(
     )
 
     vault._require_distinct_destinations(writes)
-    _validate(root, writes, vocabulary_auxiliaries, final=False)
+    validate_write_access(root, writes, vocabulary_auxiliaries)
     plan = _Plan(root, writes, required_guards, completion_guards, lifecycle)
     if retained_original is not None:
         from .. import vocabulary_auxiliaries as auxiliaries
@@ -515,7 +519,7 @@ def _commit(
         # before its commit point, so a failure restores the published files.
         if validate_prepared_bindings is not None:
             validate_prepared_bindings()
-        _validate(root, writes, vocabulary_auxiliaries, final=True)
+        validate_write_access(root, writes, vocabulary_auxiliaries, final=True)
         change = StoreChange(
             origin=Origin.GOVERNED,
             reason=_reason(),

@@ -1203,6 +1203,9 @@ class ExistingPreflight:
     weak_relations: tuple[relation_barrier.WeakEdge, ...] = ()
     weak_relation_count: int = 0
 
+    def primary_write(self, root: Path) -> vault.PlannedWrite:
+        return vault.PlannedWrite(root / self.path, self.after_source, guard=self.primary_guard)
+
     @property
     def before_hash(self) -> str:
         return vault.content_hash(self.exact_before_source)
@@ -2583,7 +2586,8 @@ def _preflight_existing(
             )
 
     relationship_digest = relationship_plan.digest if relationship_plan is not None else None
-    token = transition_token or _existing_transition_token(
+    # A supplied empty token must reach the decoder. Minting its replacement would skip preview.
+    token = transition_token if transition_token is not None else _existing_transition_token(
         operation=operation,
         path=path,
         before_hash=raw_before_hash,
@@ -3014,11 +3018,7 @@ def _commit_existing_locked(
             )
         writes.extend(relationship_plan.writes)
         relationship_guards = relationship_plan.guards
-    primary_write = vault.PlannedWrite(
-            root / preflight.path,
-            preflight.after_source,
-            guard=preflight.primary_guard,
-        )
+    primary_write = preflight.primary_write(root)
     writes.append(primary_write)
     origin_guards = _origin_commit_guards(root, preflight.origin_inputs, writes)
     from .governance import catalog_publication, graph_producer

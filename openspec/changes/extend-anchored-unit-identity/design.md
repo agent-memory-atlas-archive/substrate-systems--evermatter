@@ -109,6 +109,14 @@ A unit operation is a page write that names one unit by its reference and leaves
 
 An operation that names an unanchored unit writes its anchor in the same commit, gives it a unit id and records an alias from the fingerprint-bound reference. Its reply names the anchored reference.
 
+**Preview and commit of a move or embed.** A preview lists the visible edits and binds the proposed bytes to a transition token. A profile that gains a line requires that token. The writer validates every supplied token, including an empty string. Only an omitted token allows the preview to issue a new one. Adding an anchor or rewriting an inbound link alone does not trigger the profile requirement.
+
+A move leaves an unwritable optional referrer unchanged. Before returning a token, the planner checks the entire remaining write set together, including the home and destination when they change. A required read-only page stops the preview.
+
+The store batch checks the guarded page name against its ownership rule and the write's vault-relative path. When both match, the planner and both commit checks use that name for access decisions and proposed content. A Markdown projection can lag or point elsewhere. File targets still resolve on disk. Commit rechecks access and the stored revision, so a change after preview can still stop the write.
+
+The regression case embeds an unanchored unit into a profile while the home page's projection points outside the vault. Preview leaves the page unchanged. Commit with the token stores the anchor and embed together and leaves the outside file untouched.
+
 A caller's page revision is optional, as supersede's `expected_hash` is. The operation binds the revision that it read itself, so a race refuses and retries. A write follows an alias as a read does. A fingerprint-bound reference that matches nothing and has no alias refuses with `STALE_UNIT_REFERENCE`, supersession's code, and changes nothing. An operation that needs an anchor in a visible page that the caller may not write, such as an embed's home page, refuses with `UNIT_PAGE_NOT_WRITABLE` and names that page.
 
 The released short unit ID carries a reference head and a fingerprint version. It returns `UNIT_NOT_FOUND` when the head identifies no unit and `STALE_UNIT_REFERENCE` when that head's version changed. Keep these responses for short IDs. The stale refusal above applies to the full fingerprint-bound reference.

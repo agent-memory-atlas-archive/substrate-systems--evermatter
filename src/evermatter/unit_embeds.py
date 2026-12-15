@@ -122,7 +122,7 @@ def embed(
                 raise ValueError("the store does not hold the unit's home")
             if vault.in_append_only_tree(home) is not None:
                 raise ValueError("the unit's home is append-only")
-            proposed = unit_references.plan_reference_edit(root, home, updated, guard, validate_only=validate_only)
+            proposed = unit_references.plan_reference_edit(root, home, updated, guard)
         except (ValueError, OSError) as error:
             raise OpError("UNIT_PAGE_NOT_WRITABLE", f"the unit needs a block ID in {home}, which cannot be edited") from error
         if not same:
@@ -149,7 +149,7 @@ def embed(
         shown = [(destination.rel_path, destination.raw_text, after)]
         if writes:
             shown.append((home, raw, updated))
-        return relocation_preview({
+        return relocation_preview(root, {
             "operation": "embed", "path": destination.rel_path, "embed": embed_text,
             "unit_ref": semantic_units._anchored_unit_ref(state.document.parent_ref, anchor),
         }, preflight, shown)

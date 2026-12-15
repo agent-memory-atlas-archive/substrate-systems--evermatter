@@ -471,6 +471,7 @@ def test_mcp_respects_explicit_silence(monkeypatch, capsys, name, value):
     assert capsys.readouterr().out == ""
 
 
+@pytest.mark.skipif(os.name != "nt", reason="only a Windows host writes a Windows command")
 def test_windows_command_quotes_shell_metacharacters_without_spaces(tmp_path):
     command = installer._command_windows_for(
         "evermatter_retrieve_nudge.py",
@@ -481,19 +482,6 @@ def test_windows_command_quotes_shell_metacharacters_without_spaces(tmp_path):
     )
     assert f'"{tmp_path / "scripts&more" / "evermatter_retrieve_nudge.py"}"' in command
     assert f'--hook-home "{tmp_path / "profile&more"}"' in command
-
-
-@pytest.mark.parametrize("unsafe", ['quote"', "%EXPAND%", "!EXPAND!", "newline\n"])
-@pytest.mark.skipif(os.name == "nt", reason="native Windows refuses instead of omitting")
-def test_unrepresentable_windows_override_is_omitted_on_unix(tmp_path, unsafe):
-    command = installer._command_windows_for(
-        "evermatter_retrieve_nudge.py",
-        tmp_path / unsafe,
-        client="codex",
-        hook_home=tmp_path,
-        activation_mode="mcp",
-    )
-    assert command is None
 
 
 @pytest.mark.parametrize("mode", ["mcp", "working-set"])

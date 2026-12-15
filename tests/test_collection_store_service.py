@@ -5760,6 +5760,33 @@ def test_a_planning_status_for_a_store_collection_is_refused_while_the_store_is_
         write_intake.stop(root)
 
 
+def test_an_add_with_two_bad_values_and_no_parent_is_refused_at_once_while_the_store_is_busy(service, monkeypatch):
+    """Defect: once a refusal named every bad value and the new item's parent chain, the call-time check, which named
+    only the first bad value, no longer matched the commit's refusal, so the add came back "Queued, not saved yet"
+    and failed at its replay."""
+    from evermatter import write_intake
+
+    root = service.root
+    text = sqlite_text(manifest_text("planning").replace(CID, RELEASE_PLAN_ID).replace("title: Work", f"title: {RELEASE_PLAN}"))
+    call(root, "plan_memory", action="create", manifest_path=manifest_path("planning").replace("Work", "Release"),
+         manifest_text=text, why="plan the releases")
+    command = next(c for c in commands.product_commands_for("mcp") if c.name == "plan_memory")
+    try:
+        with _store_thread_held_with_intake_on(service, monkeypatch), request_scope(OWNER):
+            with pytest.raises(OpError) as refusal:
+                writer_lease.invoke_command(
+                    command, root, implicit_idempotency_scope="principal:session-b", action="add",
+                    collection=RELEASE_PLAN, item={"title": "Ship it", "status": "bogus", "priority": "bogus"},
+                    why="plan it")
+        message = refusal.value.message
+        assert refusal.value.code == "INVALID_PLAN"
+        assert "status must be one of" in message and "priority must be one of" in message
+        assert "once committed, kind work-item takes an active parent" in message
+        assert _queue_listing(root) == []
+    finally:
+        write_intake.stop(root)
+
+
 def test_an_area_update_that_deletes_a_field_it_lacks_is_refused_for_its_value_while_the_store_is_busy(
         service, monkeypatch):
     """Defect: an update of an area that deleted a parent it never had and set an undeclared effort queued, and its

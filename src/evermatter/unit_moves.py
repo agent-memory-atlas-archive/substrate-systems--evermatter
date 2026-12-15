@@ -331,8 +331,9 @@ def move(
                 if rewritten == raw:
                     left.append(referrer)
                     continue
-                change = vault.PlannedWrite(root / referrer, rewritten, guard=guard)
-                vault._validate_batch_write_access(root, (change,))
+                change = unit_references.plan_reference_edit(
+                    root, referrer, rewritten, guard, validate_only=validate_only,
+                )
             except (OSError, ValueError):
                 left.append(referrer)
                 continue

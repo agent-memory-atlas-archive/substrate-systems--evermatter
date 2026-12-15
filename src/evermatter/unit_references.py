@@ -9,9 +9,17 @@ from dataclasses import dataclass
 from pathlib import Path
 from sqlite3 import Connection
 
-from . import context_refs, epistemic_graph, memory_refs, semantic_index, semantic_units, vault
+from . import (
+    access,
+    context_refs,
+    epistemic_graph,
+    memory_refs,
+    semantic_index,
+    semantic_units,
+    vault,
+)
 from .cli_ops import OpError
-from .governance import egress, trusted_views
+from .governance import connector_boundary, egress, trusted_views
 from .vault_store import mode, read, relationships, unit_anchors
 
 
@@ -67,6 +75,21 @@ def locate(root: Path, reference: str, *, expected_fingerprint: str | None = Non
             raise OpError(code, "the unit reference needs to be read again")
         raise _missing(reference)
     return LocatedUnit(raw, guard, state, resolved.unit)
+
+
+def plan_reference_edit(
+    root: Path, path: str, source: str, guard: vault.PathGuard, *, validate_only: bool,
+) -> vault.PlannedWrite:
+    """Check a stored page that needs a block ID or a rewritten link."""
+    write = vault.PlannedWrite(root / path, source, guard=guard)
+    if validate_only:
+        # The store supplies the guarded page name. Resolving its disk projection would make a preview read it.
+        connector_boundary.require_write(root, path, content=source.encode("utf-8"), proposed={path: write})
+        if reason := access.writable_reason(root, path):
+            raise ValueError(reason)
+    else:
+        vault._validate_batch_write_access(root, (write,))
+    return write
 
 
 @dataclass(frozen=True, slots=True)

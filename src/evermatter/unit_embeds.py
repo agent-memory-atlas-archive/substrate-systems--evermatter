@@ -117,13 +117,12 @@ def embed(
     same = home == destination.rel_path
     writes = ()
     if page.edits:
-        proposed = vault.PlannedWrite(root / home, updated, guard=guard)
         try:
             if home_meta is None:
                 raise ValueError("the store does not hold the unit's home")
             if vault.in_append_only_tree(home) is not None:
                 raise ValueError("the unit's home is append-only")
-            vault._validate_batch_write_access(root, (proposed,))
+            proposed = unit_references.plan_reference_edit(root, home, updated, guard, validate_only=validate_only)
         except (ValueError, OSError) as error:
             raise OpError("UNIT_PAGE_NOT_WRITABLE", f"the unit needs a block ID in {home}, which cannot be edited") from error
         if not same:

@@ -163,7 +163,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 # save_source says when to keep a file unasked on 2026-12-15, because clients that see only the MCP tools get no
 # setup-written instruction (keep-shown-files-unasked), 200 B. The total and the save_source ceiling round it up to 10.
 # `observations.move` and `observations.embed` joined the read door's enum on 2026-12-15, so an MCP client can preview a
-# move or an embed before it lands a line on a profile (relocation preview), 34 B. The total and the inspect_memory
+# move or an embed before it lands a line on a profile (relocation preview), 41 B. The total and the inspect_memory
 # ceiling round the measured wire up to 10.
 TOTAL_BUDGET = 39_950
 

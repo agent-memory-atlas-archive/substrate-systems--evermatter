@@ -9782,8 +9782,11 @@ def _get_query_resolver(
     (from the request's FreshnessSnapshot) to skip the walk; None computes it
     here for out-of-request callers.
 
-    The build is serialized by a double-checked lock so the background warm
-    thread and a racing request build the resolver once, not twice. Once built,
+    A double-checked lock serializes the whole-vault build, so the background
+    warm thread and a racing request build the resolver once, not twice. In
+    store mode each concurrent miss also takes the resident corpus's copy of
+    the maps outside that lock; the first to take the lock stores its copy and
+    the others find it cached. Once built,
     the file watcher keeps it warm across vault edits via
     `on_resolver_files_changed` (incremental patch), so a single note change no
     longer forces a full-vault re-read + YAML reparse on the next graph-lane

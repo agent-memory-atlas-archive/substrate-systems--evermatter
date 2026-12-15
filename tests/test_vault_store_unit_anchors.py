@@ -2159,6 +2159,7 @@ def test_public_mcp_moves_a_unit_out_of_a_profile_through_the_step_its_refusal_n
         assert {page["path"] for page in preview["pages"]} == shown
         assert preview["unchanged_referrers"] == [unchanged]
         assert preview["pages_complete"] is (ceiling is None)
+        assert "transition_token" not in preview["semantic"]
         token = preview["transition_token"]
         if ceiling is None:
             with held_elsewhere(stored):
@@ -2230,6 +2231,7 @@ def test_public_embed_preview_releases_only_admitted_changes(stored, monkeypatch
     else:
         assert home in {page["path"] for page in preview["pages"]}
         assert "When `pages_complete` is false, say that some changes are missing" in preview["semantic"]["next_action"]
+        assert "transition_token" not in preview["semantic"]
         assert preview["transition_token"]
 
 

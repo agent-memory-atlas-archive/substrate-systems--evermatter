@@ -271,6 +271,8 @@ def relocation_preview(
             "The operation needs write access to every page it changes. Check the home and destination.",
         ) from error
     semantic = preflight.as_dict()
+    # The unsigned inner token is only for semantic preflight. The caller must echo the signed proof below.
+    semantic.pop("transition_token", None)
     # A relocation commits with `transition_token`, never with `review`, and a public caller previews on the read
     # door, so "the same call" would only preview again: the step names the call that commits.
     if "next_action" in semantic:
@@ -278,7 +280,7 @@ def relocation_preview(
         semantic["next_action"] = semantic["next_action"].replace(
             semantic_writes.PROFILE_PREVIEW_NEXT_ACTION,
             semantic_writes.profile_preview_next_action(
-                "`transition_token` set to this preview's `transition_token`",
+                "`transition_token` set to this preview's top-level `transition_token`",
                 "the same operation and arguments to manage_memory" if public else "the same call without validate_only",
                 relocation=True,
             ),
@@ -420,7 +422,7 @@ def move(
         # A commit reports only unresolved links. A preview also shows each visible rewrite.
         visible = set(left).union(preview_edits)
         if visible and view.visible is not None:
-            with snapshot.prefetch(visible):
+            with snapshot.prefetch(visible, max_bytes=_REFERRER_BATCH_BYTES):
                 visible.intersection_update(egress.admitted(view.visible, visible))
 
         previous = None

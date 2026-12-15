@@ -372,7 +372,7 @@ _WITHHELD_TEXT = {
     ),
     skill_serving.UNREADABLE: (
         "The server cannot read one of the skill's files",
-        "Make the file readable to the server, or move it out of the skill's folder.",
+        "Check the file's read permissions, rename it if the server rejects its name, or move it out of the skill's folder.",
     ),
     skill_serving.FRONTMATTER_LIMIT: (
         "The skill's front matter exceeds the size, nesting, or merge limit; the size limit counts each value as it is "

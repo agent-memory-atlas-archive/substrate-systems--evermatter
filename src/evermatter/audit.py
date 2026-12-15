@@ -837,12 +837,20 @@ def audit(
             findings.extend(outcome_findings)
             if outcome_metadata:
                 metadata["unreflected_outcomes"] = outcome_metadata
+            if outcome_metadata.get("unevaluated"):
+                # The worklist and the review pass read coverage, not this family's metadata: a collection the
+                # check could not evaluate may hold findings, so the family reads unknown, never clean.
+                metadata.setdefault("coverage", {})["unreflected_outcomes"] = "unknown"
     with stage('recurring_outcomes') as run:
         if run:
             recurring_findings, recurring_metadata = _check_recurring_outcomes(vault_root)
             findings.extend(recurring_findings)
             if recurring_metadata:
                 metadata["recurring_outcomes"] = recurring_metadata
+            if recurring_metadata.get("unevaluated"):
+                # The worklist and the review pass read coverage, not this family's metadata: a collection the
+                # check could not evaluate may hold findings, so the family reads unknown, never clean.
+                metadata.setdefault("coverage", {})["recurring_outcomes"] = "unknown"
     with stage('unreflected_observations') as run:
         if run:
             findings.extend(

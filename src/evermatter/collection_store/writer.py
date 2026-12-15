@@ -1045,11 +1045,21 @@ class CollectionWriter:
         if action != "create":
             self._collection(selector, action=action)
         else:
+            key = collections._reference_key(self.root, str(selector))
             existing = self.connection.execute("SELECT collection_id FROM collections WHERE manifest_path=?",
-                                               (collections._reference_key(self.root, str(selector)),)).fetchone()
+                                               (key,)).fetchone()
             if existing is not None:
+                # A target that this caller may not create at refuses as an absent one does; the collection's own
+                # refusal below would tell a private key from a free path.
+                self._require_create_target(key)
                 self._collection(existing[0], action=action)
         return self._request_identity(action, selector, args, request_id)
+
+    def _require_create_target(self, path: str) -> None:
+        try:
+            connector_boundary.require_create(self.root, path)
+        except ValueError as error:
+            raise collections.CollectionError("WRITE_REFUSED", "target is unavailable") from error
 
     def _identified_collection(self, action, selector, args, request_id, *, facade_profile=None):
         """Authorize the current collection once before selecting an exact request replay."""
@@ -2514,11 +2524,8 @@ class CollectionWriter:
             manifest, manifest_text, declared, supplied = self._prepare_create(
                 manifest_path, manifest_text, scaffold, "create"
             )
-            try:
-                connector_boundary.require_create(self.root, manifest.path)
-                connector_boundary.require_create(self.root, manifest.storage.source)
-            except ValueError as error:
-                raise collections.CollectionError("WRITE_REFUSED", "target is unavailable") from error
+            self._require_create_target(manifest.path)
+            self._require_create_target(manifest.storage.source)
             conflicts = self.connection.execute(
                 "SELECT collection_id FROM collections WHERE collection_id = ? OR manifest_path = ? OR source_path = ?",
                 (manifest.collection_id, manifest.path, manifest.storage.source),

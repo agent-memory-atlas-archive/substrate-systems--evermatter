@@ -457,15 +457,21 @@ UNDECIDED = (BoundaryUnavailable, membership.MembershipUnresolved, OSError)
 
 
 def decide_scopes(root: Path, who: RequestPrincipal, scope_ids, *, compiled: policy.Policy,
-                   mutation: bool = False, capture: frozenset[str] | None = None, strict: bool = False) -> Decision:
+                   mutation: bool = False, capture: frozenset[str] | None = None, strict: bool = False,
+                   path: str | None = None) -> Decision:
     """The connector ceiling over ``scope_ids``; ``capture`` is the subject's ``capture_membership``.
 
+    ``path`` is the subject's policy path. A subject in another key's private namespace is withheld whatever its
+    scopes, and a write to one in the caller's own namespace needs no writable scope, as for a page (`_writable`).
     ``strict`` raises the ``UNDECIDED`` error instead, for a caller that must not remember the withholding.
     """
     try:
         scope_ids = frozenset(scope_ids)
         bound = ceiling(root, who, compiled)
-        if mutation and (ceiling_refuses(root, who, scope_ids) or capture_refuses(scope_ids, capture, compiled=compiled)):
+        if path is not None and bound.namespace_refuses(path):
+            return Decision(policy.DISCLOSURE_MIN)
+        if mutation and (ceiling_refuses(root, who, scope_ids, path=path)
+                         or capture_refuses(scope_ids, capture, compiled=compiled)):
             return Decision(policy.DISCLOSURE_MIN)
         return Decision(policy.DISCLOSURE_MAX if bound.admits(scope_ids) else policy.DISCLOSURE_MIN)
     except UNDECIDED:
@@ -474,11 +480,15 @@ def decide_scopes(root: Path, who: RequestPrincipal, scope_ids, *, compiled: pol
         return Decision(policy.DISCLOSURE_MIN)
 
 
-def ceiling_refuses(root: Path, who: RequestPrincipal, scope_ids) -> bool:
-    """Whether the write ceiling refuses ``who`` a write to a subject in ``scope_ids``. Raises one of ``UNDECIDED``."""
+def ceiling_refuses(root: Path, who: RequestPrincipal, scope_ids, *, path: str | None = None) -> bool:
+    """Whether the write ceiling refuses ``who`` a write to a subject in ``scope_ids``. Raises one of ``UNDECIDED``.
+
+    ``path`` is the subject's policy path; one in the writer's own namespace is judged as a private page is.
+    """
     # Canonical SQL subjects need the same write ceiling without relying on a projected file's existence.
     ceiling = write_ceiling(root, who)
-    return ceiling is not None and not _writable(ceiling, frozenset(scope_ids))
+    return ceiling is not None and not _writable(
+        ceiling, frozenset(scope_ids), private=path is not None and _own_namespace(ceiling, path))
 
 
 def capture_refuses(scope_ids, capture: frozenset[str] | None, *, compiled: policy.Policy) -> bool:

@@ -2308,7 +2308,8 @@ class OperationAuthorization:
         ``connector_boundary.UNDECIDED``.
         """
         ceiling = connector_boundary.decide_scopes(self.root, self.who, scope_ids, compiled=self.policy,
-                                                   mutation=mutation, capture=capture, strict=True)
+                                                   mutation=mutation, capture=capture, strict=True,
+                                                   path=basis.subject.path)
         if ceiling.level == 0:
             return ceiling
         memo = key() if key is not None else None
@@ -3965,7 +3966,8 @@ class OperationAuthorization:
             inputs = path_inputs(self, subject, subject.basis.subject.path, mutation=True)
             return (not inputs.write_withheld
                     and not connector_boundary.capture_refuses(inputs.scopes, inputs.capture, compiled=self.policy)
-                    and connector_boundary.ceiling_refuses(self.root, self.who, inputs.scopes))
+                    and connector_boundary.ceiling_refuses(self.root, self.who, inputs.scopes,
+                                                           path=subject.basis.subject.path))
         except (*connector_boundary.UNDECIDED, ValueError, TypeError, sqlite3.Error,
                 authorization_session_lifecycle.AuthorizationSessionUnavailable):
             return False  # An input that cannot be read leaves the content-free refusal.

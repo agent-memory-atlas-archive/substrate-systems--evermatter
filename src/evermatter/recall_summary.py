@@ -201,6 +201,11 @@ _BLOCK_ITEM_KEEP: Mapping[str, frozenset[str]] = {
 }
 #: The blocks whose every state the compact reply keeps, so a client tells "none" from "could not check".
 _EVERY_STATE = frozenset({"standing_rules"})
+#: A task lead also keeps the connections the allowance already charged it with (`context_task.item_line`), so an
+#: agent reading the compact reply sees a fact another page records about the lead, and the count it left out.
+CANDIDATE_ITEM_KEEP = ITEM_KEEP | frozenset({"links", "links_omitted", "links_truncated"})
+#: The fields of a kept link: what the hook's own line shows (title, read handle, reason) and the ended-relation mark.
+LINK_KEEP = frozenset({"title", "target_ref", "why", "history"})
 DUE_ITEM_KEEP = frozenset({"id", "category", "ref", "fingerprint", "due_since", "anchor"})
 
 #: Kept top-level keys that carry a flat list of items, reduced to ITEM_KEEP in
@@ -509,6 +514,37 @@ def _reduce_list(block: Mapping[str, Any], key: str, keep: frozenset[str]) -> An
     return [_reduce_item(item, keep) for item in value]
 
 
+def _reduce_candidate(item: Any) -> Any:
+    reduced = _reduce_item(item, CANDIDATE_ITEM_KEEP)
+    if isinstance(reduced, dict) and isinstance(reduced.get("links"), list):
+        reduced["links"] = [_reduce_item(link, LINK_KEEP) for link in reduced["links"]]
+    return reduced
+
+
+def _dropped_candidate_fields(item: Any) -> dict[str, Any]:
+    dropped = _dropped_item_fields(item, CANDIDATE_ITEM_KEEP)
+    links = item.get("links") if isinstance(item, Mapping) else None
+    # The compact reply serves each link's kept fields, so only the trimmed ones go here, link by link:
+    # repeating the whole list would carry every `why` twice. `_restore_item` puts them back.
+    trimmed = [_dropped_item_fields(link, LINK_KEEP) for link in links] if isinstance(links, list) else []
+    if any(trimmed):
+        dropped["links"] = trimmed
+    return dropped
+
+
+def _restore_item(item: Any, extra: Any) -> Any:
+    """An item with its dropped fields merged back; a candidate's per-link dropped fields merge link by link."""
+    if not isinstance(item, Mapping) or not isinstance(extra, Mapping):
+        return item
+    restored = {**item, **extra}
+    if isinstance(item.get("links"), list) and isinstance(extra.get("links"), list):
+        restored["links"] = [
+            {**link, **more} if isinstance(link, Mapping) and isinstance(more, Mapping) else link
+            for link, more in zip(item["links"], extra["links"], strict=False)
+        ]
+    return restored
+
+
 def _compact_block(name: str, block: Any) -> dict[str, Any] | None:
     """The kept face of a served block, or None for an empty, unavailable or unchanged one."""
     if not isinstance(block, Mapping):
@@ -522,6 +558,8 @@ def _compact_block(name: str, block: Any) -> dict[str, Any] | None:
         if key in out:
             out[key] = _reduce_list(block, key, _BLOCK_ITEM_KEEP.get(name, ITEM_KEEP))
     if name == "task_context":
+        if isinstance(out.get("candidates"), list):
+            out["candidates"] = [_reduce_candidate(item) for item in block["candidates"]]
         methods = block.get("methods")
         if isinstance(methods, Mapping):
             out["methods"] = {
@@ -541,7 +579,10 @@ def _block_diagnostics(name: str, block: Any) -> dict[str, Any] | None:
         value = block.get(key)
         if not isinstance(value, list):
             continue
-        dropped = [_dropped_item_fields(item, _BLOCK_ITEM_KEEP.get(name, ITEM_KEEP)) for item in value]
+        if (name, key) == ("task_context", "candidates"):
+            dropped = [_dropped_candidate_fields(item) for item in value]
+        else:
+            dropped = [_dropped_item_fields(item, _BLOCK_ITEM_KEEP.get(name, ITEM_KEEP)) for item in value]
         if any(dropped):
             items[key] = dropped
     if name == "task_context":
@@ -690,8 +731,6 @@ def expand(reply: Mapping[str, Any]) -> dict[str, Any]:
                 continue
             items = merged.get(list_name)
             if isinstance(items, list) and isinstance(dropped, list):
-                merged[list_name] = [
-                    {**item, **extra} for item, extra in zip(items, dropped, strict=False)
-                ]
+                merged[list_name] = [_restore_item(item, extra) for item, extra in zip(items, dropped, strict=False)]
         packet[name] = merged
     return packet

@@ -7261,15 +7261,18 @@ def _speech_pages(
 
 def _place_cited_recording(
     hits: list[Hit],
-    recordings: Mapping[str, Hit],
+    recordings: Sequence[str],
+    recording: Callable[[str], Hit | None],
     *,
     limit: int,
     listed: Callable[[Hit], list[str] | None],
 ) -> tuple[list[Hit], str, tuple[str, str] | None]:
     """`hits` with one cited recording placed after its note, the step's outcome, and `(note, recording)`.
 
-    `recordings` are the recordings chosen for the notes, best score against the query first. `listed` gives a compiled
-    hit's `sources` links and None for any other hit. The notes are the first three compiled hits
+    `recordings` are the paths of the recordings chosen for the notes, best score against the query first.
+    `recording` gives a path's hit, or None when it has no timed passage; it is asked only for a path that
+    the note cites. `listed` gives a compiled hit's source links and None for any other hit.
+    The notes are the first three compiled hits
     before the last returned hit: after the last of `limit` hits a recording is cut, and with fewer
     hits every ranked recording is already among them.
     """
@@ -7281,8 +7284,10 @@ def _place_cited_recording(
     ]
     shown = False
     for at, links in notes:
-        for path, recording in recordings.items():
+        for path in recordings:
             if not links or not transcript_passages.cites_path(links, path):
+                continue
+            if (hit := recording(path)) is None:
                 continue
             current = next((index for index, hit in enumerate(hits) if hit.path == path), None)
             if current is not None and current <= at + 1:
@@ -7291,7 +7296,7 @@ def _place_cited_recording(
             # After its note, unlike the lift that puts a Source above its summary: the note stays the
             # answer and the recording is its evidence, so the note's own rank is never taken.
             order = [hit for hit in hits if hit.path != path]
-            order.insert(at + 1, recording)
+            order.insert(at + 1, hit)
             return order, "inserted", (hits[at].path, path)
     if shown:
         return hits, "already_shown", None
@@ -7300,8 +7305,12 @@ def _place_cited_recording(
     return hits, "none_listed", None
 
 
+_PassageMatch = Callable[[], dict[str, object] | None]
+
+
 def _part_match(
-    vault_root: Path, page: ParsedPage, matched: ParsedPage, query_norm: str, *, chunk: str | None = None
+    vault_root: Path, page: ParsedPage, matched: ParsedPage, query_norm: str, *, chunk: str | None = None,
+    defer_to: dict[str, _PassageMatch] | None = None,
 ) -> dict[str, object] | None:
     """The part and passage that a hit on `page` matched, when its extracted text has parts.
 
@@ -7318,10 +7327,16 @@ def _part_match(
         )
     except (OSError, UnicodeError):
         return None
-    return find_parts.matched_passage(
+    match = find_parts.prepare_passage(
         vault_root, matched.rel_path, source=page.rel_path, number=number, base=base, chunk=chunk,
         query_norm=query_norm,
     )
+    if match is None:
+        return None
+    if defer_to is None:
+        return match()
+    defer_to[page.rel_path] = match
+    return None
 
 
 def _frame_image_page(frame_image: str) -> str:
@@ -8049,6 +8064,7 @@ def _find_semantic(
     cited_scores: dict[str, float] = {}
     # Recordings that the shipped rank rule chose: their score is the lane's order, not a similarity.
     cited_by_rank: set[str] = set()
+    pending_passages: dict[str, _PassageMatch] = {}
     # Collect and rank with the original limit. Only an entirely proved page
     # prefix can join units before hydration; rerank passages retain their path.
     if (
@@ -8279,14 +8295,21 @@ def _find_semantic(
             # The page whose text matched: where the semantic chunk came from, else the part
             # that collapsed into this Source, else the Source itself.
             matched_page = (chunk_page if ref is not None else frame_page) or page
-            part_match = _part_match(vault_root, page, matched_page, query_norm, chunk=chunk)
             transcript = _transcript_match(vault_root, page, query, chunk, type_basis=type_basis)
             if transcript is not None:
                 verified_transcripts.add(page.rel_path)
                 part_match = {"matched_part": 1, "passage": transcript.passage()}
                 excerpt = _collapse(transcript.text)[:EXCERPT_MAX_LEN]
-            elif part_match is not None and "transcript_ts" in part_match:
-                timed_passages.add(page.rel_path)
+            else:
+                # Read evidence under selection. Only the passage scan can wait for placement:
+                # reranking and unit filters need the hit, and video needs its time to select a frame.
+                defer = rel_path in extra_paths and rel_path in cited_scores and page.media_type == "audio"
+                part_match = _part_match(
+                    vault_root, page, matched_page, query_norm, chunk=chunk,
+                    defer_to=pending_passages if defer else None,
+                )
+                if part_match is not None and "transcript_ts" in part_match:
+                    timed_passages.add(page.rel_path)
             hit = Hit(
                 path=page.rel_path,
                 type=page.page_type,
@@ -8317,11 +8340,13 @@ def _find_semantic(
                 snapshot_hash=page.snapshot_hash,
                 **(part_match or {}),
             )
-            hit.transcript_ts = (
-                transcript.timestamp if transcript else _transcript_ts_for_hit(
+            if transcript is not None:
+                hit.transcript_ts = transcript.timestamp
+            elif page.rel_path not in pending_passages:
+                # Only the chosen passage can supply a deferred recording's time.
+                hit.transcript_ts = _transcript_ts_for_hit(
                     page, chunk, query_norm, passage_ts=(part_match or {}).get("transcript_ts"),
                 )
-            )
             if hit.scene_frame is None and page.media_type == "video" and page.media_file:
                 # A localized match on a video — CLIP keyframe first (existing), else a
                 # timed-transcript match — attaches the nearest PERSISTED frame so the
@@ -8599,10 +8624,16 @@ def _find_semantic(
         if cited_recording_skipped:
             cited_outcome = "skipped_deadline"
         elif prefer_source_passages:
-            recordings = {
-                path: built[path] for path in sorted(cited_scores, key=lambda p: (-cited_scores[p], p))
-                if path in timed_passages and path in built and built[path].media_type in media_engines.SPEECH_KINDS
-            }
+            def cited_hit(path: str) -> Hit | None:
+                hit = built.get(path)
+                if hit is None or hit.media_type not in media_engines.SPEECH_KINDS:
+                    return None
+                if match := pending_passages.pop(path, None):
+                    passage = match()
+                    if passage is not None and "transcript_ts" in passage:
+                        built[path] = hit = replace(hit, **passage)
+                        timed_passages.add(path)
+                return hit if path in timed_passages else None
 
             def listed_by(hit: Hit) -> list[str] | None:
                 note = _page_of(hit.path)
@@ -8612,7 +8643,11 @@ def _find_semantic(
 
             shown_before = [hit.path for hit in hits[:limit]]
             hits, cited_outcome, placement = _place_cited_recording(
-                hits, recordings, limit=limit, listed=listed_by,
+                hits,
+                sorted(cited_scores, key=lambda p: (-cited_scores[p], p)),
+                cited_hit,
+                limit=limit,
+                listed=listed_by,
             )
             if cited_recording_failed and cited_outcome == "cited_not_retrieved":
                 # The shipped rank rule found nothing either; the reader learns the read failed (Honest values).

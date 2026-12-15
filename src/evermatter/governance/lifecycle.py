@@ -1966,6 +1966,9 @@ def finish_recovery(
     if classify_recovery(operation) != operation.target_digest:
         return False
     with receipts._receipt_lock(operation.vault_root) if evidence is not None else nullcontext():
+        if evidence is not None:
+            assert operation.event_id and operation.tombstone_path
+            evidence.verify_endpoints(operation.event_id, operation.tombstone_path.stem.removeprefix("recovery-"))
         _record_lifecycle(operation, "recovery", operation.target_digest, evidence)
         _checkpoint("recovery_record")
         receipts.terminal_event(
@@ -2543,7 +2546,7 @@ def pending_recoveries(
         return
     root = _validated_operational_directory(vault_root, _tombstone_root(vault_root), create=False)
     for path, marker in candidates:
-        records = evidence.records.get(marker["event_id"], [])
+        records = evidence.check(evidence.directory, marker["event_id"])
         if not _marker_shape_valid(marker, frozenset({"recovery"}), records):
             continue
         event_id = marker["event_id"]

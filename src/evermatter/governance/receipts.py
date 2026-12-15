@@ -1571,67 +1571,114 @@ class RecoveryChanged(ReceiptError):
     """The service appended after the drain took its snapshot. Retry from a fresh sweep."""
 
 
+def _directory_stamp(path: Path) -> tuple:
+    entry = path.lstat()
+    if not stat.S_ISDIR(entry.st_mode):
+        raise ReceiptError("receipt directory is unsafe")
+    return entry.st_dev, entry.st_ino, entry.st_mtime_ns, entry.st_ctime_ns
+
+
 class RecoveryEvidence:
-    """One sweep of staged pages. Keep only the receipts named by those markers."""
+    """One sweep of staged pages. Only the active instance accepts new receipts.
+
+    The guard may come from a different machine. Verify each chain independently, retaining
+    only the receipts named by the markers. Name changes, a changed endpoint or a new head
+    invalidate the prepared append. A retry leaves the page hidden.
+    """
 
     def __init__(self, vault_root: Path, wanted: set[str]):
         self.root = vault_root
         self.wanted = wanted
         self.records: dict[str, list[dict[str, Any]]] = {}
         self.parts: dict[Path, tuple] = {}
+        self.directories: dict[Path, tuple] = {}
         self.tail = (0, GENESIS_HASH)
+        self.tip: Path | None = None
+        self.ready = False
 
     def prepare(self) -> Iterator[bool]:
-        """Verify and flush one receipt part per background turn, outside both writers."""
         instance_id = _read_sidecar_instance_id(self.root)
         if not instance_id:
             raise ReceiptError("missing receipt instance")
         self.directory = _instance_dir(self.root, instance_id)
-        names, issues = _monthly_evidence_names(self.directory)
-        if issues:
-            raise ReceiptError("receipt evidence requires reconciliation")
-        month = None
-        for name in names:
-            path = self.directory / name
-            signature = _receipt_file_signature(path)
-            rows, errors = _read_evidence_file(self.directory, name)
-            rows, errors = _verify_records(
-                rows, errors, expected_seq=self.tail[0] + 1, expected_hash=self.tail[1], previous_month=month,
-            )
-            if not errors:
-                _fsync_path(path)
-            if _receipt_file_signature(path) != signature:
-                raise RecoveryChanged("receipt evidence changed while reading")
-            if errors:
-                raise ReceiptError("receipt chain requires reconciliation")
-            self.parts[path] = signature
-            for row in rows:
-                self._remember(row)
-            if rows:
-                month = name[:7]
-            # Leave no idle interval between checking the active tail and requesting the writer.
-            if name != names[-1]:
+        root = self.directory.parent
+        self.directories[root] = _directory_stamp(root)
+        # Visit the active tail last so a disclosure can proceed while older parts are read.
+        peers = [_instance_dir(self.root, path.name) for path in root.iterdir()
+                 if path.is_dir() and path != self.directory]
+        for directory in [*peers, self.directory]:
+            self.directories[directory] = _directory_stamp(directory)
+            names, issues = _monthly_evidence_names(directory)
+            if issues:
+                raise ReceiptError("receipt evidence requires reconciliation")
+            seq, digest, month = 0, GENESIS_HASH, None
+            for name in names:
+                path = directory / name
+                signature = _receipt_file_signature(path)
+                rows, errors = _read_evidence_file(directory, name)
+                rows, errors = _verify_records(
+                    rows, errors, expected_seq=seq + 1, expected_hash=digest, previous_month=month,
+                )
+                if not errors and directory == self.directory:
+                    _fsync_path(path)
+                if _receipt_file_signature(path) != signature:
+                    raise RecoveryChanged("receipt evidence changed while reading")
+                if errors or any(row["instance_id"] != directory.name for row in rows):
+                    raise ReceiptError("receipt chain requires reconciliation")
+                self.parts[path] = signature
+                for row in rows:
+                    self._remember(row)
+                if rows:
+                    seq, digest, month = rows[-1]["seq"], rows[-1]["hash"], name[:7]
+                    if directory == self.directory:
+                        self.tip = path
+                        self.tail = seq, digest
                 del rows
-                yield True
+                if directory != self.directory or name != names[-1]:
+                    yield True
+
+        # Do the namespace walk and prefix check once per sweep, before requesting the writer.
+        if _conflicted_evidence(self.directory):
+            raise ReceiptError("conflicted receipt evidence must be resolved")
+        if any(_receipt_file_signature(path) != stamp for path, stamp in self.parts.items()):
+            raise RecoveryChanged("receipt evidence changed during recovery preparation")
+        self.ready = True
 
     def _remember(self, row: dict[str, Any]) -> None:
-        self.tail = (row["seq"], row["hash"])
         for key in {row["event_id"], row.get("causation_id")}:
             if key in self.wanted:
                 self.records.setdefault(key, []).append(row)
 
+    def verify_endpoints(self, event_id: str, guard_id: str) -> None:
+        # A rotation or sync conflict changes its producer directory. Check one stamp per
+        # producer and the two operations' files directly, independent of receipt history.
+        if not self.ready or self.tip is None:
+            raise ReceiptError("recovery requires a verified active instance")
+        if any(_directory_stamp(path) != stamp for path, stamp in self.directories.items()):
+            raise RecoveryChanged("receipt namespace changed since verification")
+        paths = {Path(row["_path"]) for key in (event_id, guard_id) for row in self.records[key]}
+        if any(_receipt_file_signature(path) != self.parts[path] for path in paths):
+            raise RecoveryChanged("recovery receipt changed since verification")
+
+    def read_tail(self, directory: Path) -> dict[str, Any] | None:
+        if not self.ready or directory != self.directory or self.tip is None:
+            raise ReceiptError("receipt proof does not cover this instance")
+        if _receipt_file_signature(self.tip) != self.parts[self.tip]:
+            raise RecoveryChanged("receipt tail changed since verification")
+        return _read_tail_at(directory, self.tip.name)
+
     def check(self, directory: Path, key: str) -> list[dict[str, Any]]:
-        """Recheck the file identities under the append lock before using preverified records."""
-        if directory != self.directory or key not in self.wanted:
+        if not self.ready or directory != self.directory or key not in self.wanted:
             raise ReceiptError("receipt proof does not cover this operation")
-        names, errors = _monthly_evidence_names(directory)
-        if errors or {directory / name: _receipt_file_signature(directory / name) for name in names} != self.parts:
-            raise RecoveryChanged("receipt evidence changed after recovery preparation")
-        return self.records.get(key, [])
+        return [r for r in self.records.get(key, []) if r["instance_id"] == directory.name]
 
     def appended(self, path: Path, row: dict[str, Any]) -> None:
+        self.tip = path
+        self.tail = row["seq"], row["hash"]
+        if path not in self.parts:
+            self.directories[self.directory] = _directory_stamp(self.directory)
         self.parts[path] = _receipt_file_signature(path)
-        self._remember(row)
+        self._remember({**row, "_path": str(path)})
 
 
 def _matching_existing_event(
@@ -1769,7 +1816,7 @@ def append_event(
             if create:
                 _publish_receipt_identity(vault_root, instance_dir)
         instance_dir = _instance_dir(vault_root, instance_id)
-        if _conflicted_evidence(instance_dir, checkpoint=prepare_check):
+        if _recovery is None and _conflicted_evidence(instance_dir, checkpoint=prepare_check):
             raise ReceiptError("conflicted receipt evidence must be resolved")
         (
             durable_seq,
@@ -1784,7 +1831,8 @@ def append_event(
             # append crashes. Reacquire if bootstrap released the lock.
             _admit_disclosure_write(conn, check)
         eid = event_id or uuid.uuid4().hex
-        tail = _read_tail_record(instance_dir, checkpoint=prepare_check)
+        tail = (_read_tail_record(instance_dir, checkpoint=prepare_check) if _recovery is None
+                else _recovery.read_tail(instance_dir))
         actual_seq, actual_hash = (0, GENESIS_HASH) if tail is None else (tail["seq"], tail["hash"])
         if durable_seq > actual_seq or not _durable_locator_matches(
             vault_root,

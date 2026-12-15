@@ -3544,6 +3544,14 @@ def test_a_recovered_page_returns_when_the_vector_drain_catches_up(stored, servi
     assert tombstones(stored)[0]["state"] == ("pending" if pending else "committed")
     [item] = tombstones(stored)[0]["manifest"]
     catch_up(stored)
+    if not pending:
+        # Only the vault syncs. A second machine restores the page with a fresh receipt sidecar.
+        from evermatter.governance import store as governance_store
+
+        with closing(governance_store.open_connection(stored)) as sidecar:
+            sidecar.execute("DELETE FROM receipt_instance")
+            sidecar.execute("DELETE FROM receipts_head")
+            sidecar.commit()
     call(stored, "manage_memory_file", operation="recover", trash_path=item["trash_path"])
     assert lifecycle.is_tombstoned(stored, BETA)
 
@@ -3570,7 +3578,11 @@ def test_a_recovered_page_returns_when_the_vector_drain_catches_up(stored, servi
     finally:
         worker.stop()
     assert call(stored, "read_memory", path=BETA)["path"] == BETA
-    assert len([r for r in receipts.event_records(stored) if r["event_type"] == "recovery"]) == 1
+    records = receipts.event_records(stored)
+    [restored] = [r for r in records if r["event_type"] == "recovery"]
+    if not pending:
+        [deleted] = [r for r in records if r["event_type"] == "deletion"]
+        assert deleted["instance_id"] != restored["instance_id"]
 
 
 def test_a_drain_that_keeps_failing_is_retried_no_sooner_than_its_retry_delay(

@@ -2494,7 +2494,10 @@ def search_finds(answer: Any, page: dict[str, Any]) -> bool:
     """Only a ready answer that names the sampled page can count toward parity."""
     from evermatter.commands import _search_notice
 
-    if not isinstance(answer, dict) or refusal_code(answer) or _search_notice(answer):
+    if not isinstance(answer, dict) or refusal_code(answer):
+        return False
+    # Agent replies fold partial results into a notice. A timed call can also retain raw lag.
+    if answer.get("notice") or answer.get("lag") or _search_notice(answer):
         return False
     hits = answer.get("hits")
     for hit in hits or []:

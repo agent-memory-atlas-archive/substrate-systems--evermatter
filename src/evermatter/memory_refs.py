@@ -305,16 +305,18 @@ def holds_content_identities(
         return {}
 
     def compare(conn: sqlite3.Connection) -> dict[str, bool]:
-        answers = {}
+        answers = {rel: digest is None for rel, digest in expected.items()}
         identities = _identities(conn)
-        for rel, digest in expected.items():
-            row = conn.execute(
-                f"SELECT source_hash FROM {identities} WHERE path = ?", (rel,)  # noqa: S608
-            ).fetchone()
-            if digest is None:
-                answers[rel] = row is None
-            else:
-                answers[rel] = row is not None and str(row[0]) == digest
+        paths = list(expected)
+        for start in range(0, len(paths), REFS_QUERY_CHUNK):
+            batch = paths[start : start + REFS_QUERY_CHUNK]
+            placeholders = ",".join("?" for _ in batch)
+            rows = conn.execute(
+                f"SELECT path, source_hash FROM {identities} WHERE path IN ({placeholders})",  # noqa: S608
+                batch,
+            )
+            for rel, digest in rows:
+                answers[rel] = expected[rel] == str(digest)
         return answers
 
     try:

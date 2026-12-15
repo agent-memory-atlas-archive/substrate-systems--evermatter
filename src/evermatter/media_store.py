@@ -5040,10 +5040,8 @@ def _room_covers(vault: Path, ledger: MediaJobStore, parameters: dict[str, objec
         if conn.execute("SELECT COALESCE(SUM(size), 0) " + eligible, parameters).fetchone()[0] < shortfall:
             return False
     room = remaining = 0
-    budget = foreground_priority.PassBudget()
     while page := _candidates(ledger, parameters, remaining):
         for relative, size in page:
-            foreground_priority.give_way(budget)
             verdict = _cached_original(vault, ledger, vault / relative)
             if verdict == PRUNED:
                 continue  # The pruned row left the candidates, so the next page starts no later.

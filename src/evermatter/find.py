@@ -18,6 +18,7 @@ import time
 from collections import ChainMap, OrderedDict
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -5254,6 +5255,9 @@ RETRIEVAL_WARMING_SITES = (
     # managed reader must not build it on the request thread. The lexical
     # corpus already declines under `catalog_outcome`.
     "reference_sidecar",
+    # A page named by title or short id under a request budget, before the title resolver is ready
+    # (`page_names.PageTitlesWarming`): the request may not build it from every page.
+    "page_names",
 )
 
 
@@ -5274,6 +5278,8 @@ class RetrievalIndexWarming(cli_ops.OpError):
     CODE = "RETRIEVAL_INDEX_WARMING"
     fixed_terminal = True
     MESSAGE = "the maintained semantic recall index is still warming; retry the exact recall shortly"
+    #: None keeps the code's remediation; a subclass that asks for another action sets its own.
+    REMEDIATION: str | None = None
 
     def __init__(
         self,
@@ -5321,7 +5327,7 @@ class RetrievalIndexWarming(cli_ops.OpError):
             "n/a" if waited_ms is None else waited_ms,
             request_id or "unbound",
         )
-        super().__init__(self.CODE, self.MESSAGE, details=details)
+        super().__init__(self.CODE, self.MESSAGE, details=details, remediation=self.REMEDIATION)
 
 
 #: How long a caller waits before it asks again. The retry meets the same cold read, which the cut read
@@ -7261,15 +7267,18 @@ def _speech_pages(
 
 def _place_cited_recording(
     hits: list[Hit],
-    recordings: Mapping[str, Hit],
+    recordings: Sequence[str],
+    recording: Callable[[str], Hit | None],
     *,
     limit: int,
     listed: Callable[[Hit], list[str] | None],
 ) -> tuple[list[Hit], str, tuple[str, str] | None]:
     """`hits` with one cited recording placed after its note, the step's outcome, and `(note, recording)`.
 
-    `recordings` are the recordings chosen for the notes, best score against the query first. `listed` gives a compiled
-    hit's `sources` links and None for any other hit. The notes are the first three compiled hits
+    `recordings` are the paths of the recordings chosen for the notes, best score against the query first.
+    `recording` gives a path's hit, or None when it has no timed passage; it is asked only for a path that
+    the note cites. `listed` gives a compiled hit's source links and None for any other hit.
+    The notes are the first three compiled hits
     before the last returned hit: after the last of `limit` hits a recording is cut, and with fewer
     hits every ranked recording is already among them.
     """
@@ -7281,8 +7290,10 @@ def _place_cited_recording(
     ]
     shown = False
     for at, links in notes:
-        for path, recording in recordings.items():
+        for path in recordings:
             if not links or not transcript_passages.cites_path(links, path):
+                continue
+            if (hit := recording(path)) is None:
                 continue
             current = next((index for index, hit in enumerate(hits) if hit.path == path), None)
             if current is not None and current <= at + 1:
@@ -7291,7 +7302,7 @@ def _place_cited_recording(
             # After its note, unlike the lift that puts a Source above its summary: the note stays the
             # answer and the recording is its evidence, so the note's own rank is never taken.
             order = [hit for hit in hits if hit.path != path]
-            order.insert(at + 1, recording)
+            order.insert(at + 1, hit)
             return order, "inserted", (hits[at].path, path)
     if shown:
         return hits, "already_shown", None
@@ -7300,8 +7311,12 @@ def _place_cited_recording(
     return hits, "none_listed", None
 
 
+_PassageMatch = Callable[[], dict[str, object] | None]
+
+
 def _part_match(
-    vault_root: Path, page: ParsedPage, matched: ParsedPage, query_norm: str, *, chunk: str | None = None
+    vault_root: Path, page: ParsedPage, matched: ParsedPage, query_norm: str, *, chunk: str | None = None,
+    defer_to: dict[str, _PassageMatch] | None = None,
 ) -> dict[str, object] | None:
     """The part and passage that a hit on `page` matched, when its extracted text has parts.
 
@@ -7318,10 +7333,16 @@ def _part_match(
         )
     except (OSError, UnicodeError):
         return None
-    return find_parts.matched_passage(
+    match = find_parts.prepare_passage(
         vault_root, matched.rel_path, source=page.rel_path, number=number, base=base, chunk=chunk,
         query_norm=query_norm,
     )
+    if match is None:
+        return None
+    if defer_to is None:
+        return match()
+    defer_to[page.rel_path] = match
+    return None
 
 
 def _frame_image_page(frame_image: str) -> str:
@@ -8049,6 +8070,7 @@ def _find_semantic(
     cited_scores: dict[str, float] = {}
     # Recordings that the shipped rank rule chose: their score is the lane's order, not a similarity.
     cited_by_rank: set[str] = set()
+    pending_passages: dict[str, _PassageMatch] = {}
     # Collect and rank with the original limit. Only an entirely proved page
     # prefix can join units before hydration; rerank passages retain their path.
     if (
@@ -8279,14 +8301,21 @@ def _find_semantic(
             # The page whose text matched: where the semantic chunk came from, else the part
             # that collapsed into this Source, else the Source itself.
             matched_page = (chunk_page if ref is not None else frame_page) or page
-            part_match = _part_match(vault_root, page, matched_page, query_norm, chunk=chunk)
             transcript = _transcript_match(vault_root, page, query, chunk, type_basis=type_basis)
             if transcript is not None:
                 verified_transcripts.add(page.rel_path)
                 part_match = {"matched_part": 1, "passage": transcript.passage()}
                 excerpt = _collapse(transcript.text)[:EXCERPT_MAX_LEN]
-            elif part_match is not None and "transcript_ts" in part_match:
-                timed_passages.add(page.rel_path)
+            else:
+                # Read evidence under selection. Only the passage scan can wait for placement:
+                # reranking and unit filters need the hit, and video needs its time to select a frame.
+                defer = rel_path in extra_paths and rel_path in cited_scores and page.media_type == "audio"
+                part_match = _part_match(
+                    vault_root, page, matched_page, query_norm, chunk=chunk,
+                    defer_to=pending_passages if defer else None,
+                )
+                if part_match is not None and "transcript_ts" in part_match:
+                    timed_passages.add(page.rel_path)
             hit = Hit(
                 path=page.rel_path,
                 type=page.page_type,
@@ -8317,11 +8346,13 @@ def _find_semantic(
                 snapshot_hash=page.snapshot_hash,
                 **(part_match or {}),
             )
-            hit.transcript_ts = (
-                transcript.timestamp if transcript else _transcript_ts_for_hit(
+            if transcript is not None:
+                hit.transcript_ts = transcript.timestamp
+            elif page.rel_path not in pending_passages:
+                # Only the chosen passage can supply a deferred recording's time.
+                hit.transcript_ts = _transcript_ts_for_hit(
                     page, chunk, query_norm, passage_ts=(part_match or {}).get("transcript_ts"),
                 )
-            )
             if hit.scene_frame is None and page.media_type == "video" and page.media_file:
                 # A localized match on a video — CLIP keyframe first (existing), else a
                 # timed-transcript match — attaches the nearest PERSISTED frame so the
@@ -8599,10 +8630,16 @@ def _find_semantic(
         if cited_recording_skipped:
             cited_outcome = "skipped_deadline"
         elif prefer_source_passages:
-            recordings = {
-                path: built[path] for path in sorted(cited_scores, key=lambda p: (-cited_scores[p], p))
-                if path in timed_passages and path in built and built[path].media_type in media_engines.SPEECH_KINDS
-            }
+            def cited_hit(path: str) -> Hit | None:
+                hit = built.get(path)
+                if hit is None or hit.media_type not in media_engines.SPEECH_KINDS:
+                    return None
+                if match := pending_passages.pop(path, None):
+                    passage = match()
+                    if passage is not None and "transcript_ts" in passage:
+                        built[path] = hit = replace(hit, **passage)
+                        timed_passages.add(path)
+                return hit if path in timed_passages else None
 
             def listed_by(hit: Hit) -> list[str] | None:
                 note = _page_of(hit.path)
@@ -8612,7 +8649,11 @@ def _find_semantic(
 
             shown_before = [hit.path for hit in hits[:limit]]
             hits, cited_outcome, placement = _place_cited_recording(
-                hits, recordings, limit=limit, listed=listed_by,
+                hits,
+                sorted(cited_scores, key=lambda p: (-cited_scores[p], p)),
+                cited_hit,
+                limit=limit,
+                listed=listed_by,
             )
             if cited_recording_failed and cited_outcome == "cited_not_retrieved":
                 # The shipped rank rule found nothing either; the reader learns the read failed (Honest values).
@@ -9507,15 +9548,15 @@ _RECALL_RESOLVER_BUILD_WAIT_SECONDS = 120.0
 #: follower waits briefly, then declines with `retry_after_ms` instead of
 #: either blocking or duplicating the leader's whole-vault walk.
 _RECALL_RESOLVER_FOLLOWER_WAIT_SECONDS = 3.0
-_RECALL_RESOLVER_REBUILDS: set[Path] = set()
+_RECALL_RESOLVER_REBUILDS: dict[Path, Future] = {}
 #: Vaults with a broad-resolver background build running; same lock as above.
-_QUERY_RESOLVER_REBUILDS: set[Path] = set()
+_QUERY_RESOLVER_REBUILDS: dict[Path, Future] = {}
 #: Vaults with an inbound-index background build running; same lock as above.
-_INBOUND_INDEX_REBUILDS: set[Path] = set()
-_TOMBSTONE_PROOF_REBUILDS: set[Path] = set()
+_INBOUND_INDEX_REBUILDS: dict[Path, Future] = {}
+_TOMBSTONE_PROOF_REBUILDS: dict[Path, Future] = {}
 #: Vaults with a background corpus warm running for a Records query's link index; same lock as above.
-_LINK_INDEX_WARMS: set[Path] = set()
-_STORE_CORPUS_WARMS: set[Path] = set()
+_LINK_INDEX_WARMS: dict[Path, Future] = {}
+_STORE_CORPUS_WARMS: dict[Path, Future] = {}
 
 
 def _follower_wait_seconds(*, allow_fallback: bool) -> float:
@@ -9585,18 +9626,19 @@ def _schedule_recall_resolver_rebuild(root: Path) -> None:
     )
 
 
-def _schedule_query_resolver_rebuild(root: Path, *, require_checkpoint: bool = False) -> None:
-    """Start at most one background broad-resolver build per vault.
+def _schedule_query_resolver_rebuild(
+    root: Path, *, require_checkpoint: bool = False, optional: bool = True,
+) -> Future | None:
+    """Share one background resolver build among all readers waiting for this vault."""
+    def build(root: Path):
+        # A cache that predates the watcher can match its digest but lacks its checkpoint.
+        watched = not find_corpus.store_serves(root) and freshness.is_live(root, "vault")
+        started = time.monotonic()
+        resolver = _get_query_resolver(root, require_checkpoint=require_checkpoint or watched)
+        return started, watched, resolver
 
-    The owner that restores the resolver a server's context pack borrowed and
-    found missing (`borrow_query_resolver`). Nothing else rebuilds a broad
-    resolver that was evicted or never primed, and the pack must not build it.
-    """
-    _schedule_resolver_warm(
-        root,
-        _QUERY_RESOLVER_REBUILDS,
-        lambda root: _get_query_resolver(root, require_checkpoint=require_checkpoint),
-        "exomem-query-resolver-warm",
+    return _schedule_resolver_warm(
+        root, _QUERY_RESOLVER_REBUILDS, build, "exomem-query-resolver-warm", optional=optional,
     )
 
 
@@ -9644,7 +9686,7 @@ def schedule_link_index_warm(vault_root: Path) -> bool:
 
     return _schedule_resolver_warm(
         vault_root, _LINK_INDEX_WARMS, semantic_contract.warm_corpus_context, "exomem-link-index-warm",
-    )
+    ) is not None
 
 
 def schedule_store_corpus_warm(vault_root: Path, *, stop: threading.Event) -> bool:
@@ -9660,41 +9702,43 @@ def schedule_store_corpus_warm(vault_root: Path, *, stop: threading.Event) -> bo
         "exomem-store-corpus-warm",
         stop=stop,
         optional=False,
-    )
+    ) is not None
 
 
 def _schedule_resolver_warm(
     root: Path,
-    inflight: set[Path],
+    inflight: dict[Path, Future],
     build: Callable[[Path], object],
     thread_name: str,
     *,
     stop: threading.Event | None = None,
     optional: bool = True,
-) -> bool:
+) -> Future | None:
     """Run `build(root)` once on a daemon thread, unless one already runs in `inflight`.
 
-    Returns whether a build now runs for `root`.
+    Return the shared result, or None if no build could start.
     """
     if optional and os.environ.get("EVERMATTER_DISABLE_RESOLVER_WARM"):
-        return False
+        return None
     key = Path(root)
     with _RECALL_REBUILD_LOCK:
         if key in inflight:
-            return True
-        inflight.add(key)
+            return inflight[key]
+        result = inflight[key] = Future()
 
     def _run() -> None:
+        value = None
         try:
             with foreground_priority.bulk(stop=stop):
-                build(key)
+                value = build(key)
         except foreground_priority.BulkCancelled:
             return
         except Exception as error:  # noqa: BLE001 - a daemon must not escape
             log.warning("background rebuild skipped (%s)", error)
         finally:
             with _RECALL_REBUILD_LOCK:
-                inflight.discard(key)
+                inflight.pop(key)
+            result.set_result(value)
 
     # A literal thread name, like every other Evermatter thread: names reach the
     # log through `JsonLinesFormatter`, and hosted-cell redaction blanks a
@@ -9705,9 +9749,10 @@ def _schedule_resolver_warm(
         thread.start()
     except RuntimeError:
         with _RECALL_REBUILD_LOCK:
-            inflight.discard(key)
-        return False
-    return True
+            inflight.pop(key)
+        result.set_result(None)
+        return None
+    return result
 
 
 def await_recall_resolver_warm(timeout: float = 30.0) -> bool:
@@ -9850,6 +9895,38 @@ def borrow_query_resolver(
             return cached[1]
     if schedule_rebuild:
         _schedule_query_resolver_rebuild(root)
+    return None
+
+
+def await_query_resolver_build(vault_root: Path, seconds: float):
+    """Wait briefly for a current resolver. Only the worker may walk the vault to prove freshness."""
+    root = Path(vault_root)
+    requested = time.monotonic()
+    deadline = requested + seconds
+    # A caller that joined after an unwatched disk check began needs a fresh proof within the same wait.
+    for _attempt in range(2):
+        if time.monotonic() >= deadline:
+            return None
+        build = _schedule_query_resolver_rebuild(root, optional=False)
+        if build is None:
+            return None
+        # The worker would otherwise park for the foreground request waiting on it.
+        with foreground_priority.awaiting_bulk():
+            try:
+                result = build.result(timeout=max(0.0, deadline - time.monotonic()))
+            except TimeoutError:
+                return None
+        if find_corpus.store_serves(root):
+            # The worker may have built at a different revision than the caller's pinned snapshot.
+            return borrow_query_resolver(root, schedule_rebuild=False)
+        live = freshness.preview_reference_generation(root)
+        if live is None or live[1] is not None or live[3] is not None:
+            return borrow_preview_resolver(root, schedule_rebuild=False)
+        if result is None:
+            return None
+        started, watched, resolver = result
+        if not watched and started >= requested:
+            return resolver
     return None
 
 

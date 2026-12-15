@@ -203,33 +203,40 @@ A restored governed page stays hidden until its indexes and receipts agree. A de
 The last receipt and the directory timestamps cannot prove that a closed receipt file still contains the bytes the drain verified.
 An ordinary edit can change the bytes without changing the directory.
 
-The vector drain owns one temporary proof for the staged single-page recoveries of a sweep.
-It reads and verifies each producer chain independently, one part per turn, outside the store writer.
-It flushes the active prefix there. It retains only the relevant events, part identities and active head.
+The vector drain prepares one proof for the staged single-page recoveries of a sweep.
+It verifies each producer chain independently and flushes the active prefix outside the store writer.
+It retains the relevant events, part identities, directory stamps and active head.
 The deletion guard and recovery intent must each match the corresponding manifest.
 The full reconciliation path still owns ambiguous, damaged and older markers.
 
-On Linux, use the existing file watcher dependency's synchronous inotify interface.
-Watch each closed file before the final comparison of its identity, size, modification and change times.
-Include other producers' tips. Exclude only the active tip, which each append checks directly.
-Treat any queued write, attribute change, removal, invalidation or queue overflow as a stale proof.
-The writer checks for pending events directly, without waiting for an observer thread.
-Close the descriptor at sweep end, on cancellation and on errors. Start a fresh sweep after rotation.
-This costs one temporary watch per closed part during recovery. It adds no resident service or persistent index.
+Group the work by elapsed time rather than sleeping after every historical part.
+Between parts, check for shutdown and yield to vector work when the slice expires.
+Use the existing projector hold budget for a slice. Keep runnable continuation distinct from idle polling and retry backoff.
 
-Where notification is unavailable, compare all part identities and times once per settlement under the existing projector hold budget.
-Use the native file change time on Windows. End the attempt if the budget expires, leaving the page hidden.
-A persistent inability to finish needs the existing reconciliation path and a visible diagnostic.
-This fallback trades a possible delay for the owner against a stalled foreground writer or release without valid receipts.
+Submit a bounded group of ready pages to the writer. Take the receipt lock for that group.
+Before the first append compare each prepared part's identity, size, modification and change times once.
+On Windows use the native file change time. Recheck producer directories and the active head.
+A file watcher cannot certify this prefix because notifications can miss changes on shared filesystems.
+The writer reads metadata only. It never enumerates the history, reads closed receipt contents or flushes the prefix again.
 
-Under the writer, recheck both markers, placement, indexes, producer directories, receipt evidence and the active head.
-Hold the receipt lock across both appends. Append the recovery and its terminal in order.
-Only then remove the guard and marker. A concurrent append or changed evidence invalidates the proof and defers the page.
-Never continue extending a chain whose verification failed.
+Count the metadata checks and page settlements against the same projector hold budget.
+Check the deadline between files and before each page. Leave the writer when the budget expires.
+A hold can overrun by one filesystem operation or one page settlement, as in the projector.
+If the metadata pass alone exhausts the budget, publish nothing, report the delayed recovery and retry at idle cadence.
+Persistent delay needs the existing reconciliation path and fails the recovery window for switching the owner.
+This costs the owner a delayed page instead of making every queued save wait for unbounded history.
+A history that cannot pass this budget is a measured limit to resolve before the switch.
 
-Exercise an in-place change to a closed, unrelated receipt part after preparation, preserving its length and modification time.
-The drain must leave the page hidden and append nothing. Repeat with notification unavailable.
-Prove a disclosure can still win the writer, a different producer's deletion can settle, and the Linux writer does no historical walk.
+For each page, recheck both markers, placement, indexes and receipt endpoints.
+Append the recovery and its terminal in order. Never interrupt the pair for a deadline or rotation.
+Update the verified head and part stamps on both appends, including a rotation by either append.
+Only then remove the guard and marker. Do not retain the guarded check across holds.
+Any intervening disclosure or change to prepared evidence requires a new proof before publication.
+
+Exercise a same-size in-place edit to an unrelated closed part after preparation, preserving its modification time.
+The drain must leave the page hidden and append nothing. Force a part rotation on the first append and verify one terminal.
+Exercise concurrent disclosure, a different producer's deletion and expiry during metadata checks.
+Trace several ready pages with substantial history. Check one metadata pass per hold and no fixed wait per historical file.
 
 ### D8. Migration and rollback
 

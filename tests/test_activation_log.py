@@ -283,6 +283,7 @@ def test_stage_attribution_is_recorded_without_public_timing_payload(
     assert any(span["name"] == "working_set.readiness" for span in logged["spans"])
     [observed] = watch.verdicts()
     assert observed["observed"] == 1
-    assert observed["verdict"] == "pending"
+    # One sample is below the bar's minimum, so the bar judges nothing yet.
+    assert observed["verdict"] == "insufficient"
     assert all("ms" in span and "name" in span for span in logged["spans"])
     assert TURN not in json.dumps(logged)

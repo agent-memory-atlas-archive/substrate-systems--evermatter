@@ -9462,6 +9462,9 @@ _RECALL_RESOLVER_CHECKPOINTS: dict[Path, freshness.RecallFreshnessCheckpoint] = 
 #: old builder's captured generation current again.
 _RECALL_RESOLVER_GENERATIONS: dict[Path, int] = {}
 _RESOLVER_LOCK = threading.Lock()
+#: The longest the store thread waits for `_RESOLVER_LOCK` in its commit hook: longer than a reader's
+#: short hold, far shorter than a whole-vault build.
+_STORE_HOOK_RESOLVER_WAIT_SECONDS = 0.05
 
 #: Vaults with a projected-resolver build already running.
 #:
@@ -10612,7 +10615,8 @@ def on_store_commit(
     ``deleted`` the resolver delta that its derivation applied, and ``paths`` every path that the
     commit names. A store reader builds the resolver from the store's page rows that the live access
     policy indexes, so a resident resolver at ``before`` with this policy, patched by the indexed
-    part of the delta, holds the maps of a build at ``after``. The corpus context moves the same way,
+    part of the delta, holds the maps of a build at ``after``. The hook waits for the resolver
+    lock only up to `_STORE_HOOK_RESOLVER_WAIT_SECONDS`: past that, the resolver is left. The corpus context moves the same way,
     by the pages that the commit names (``semantic_contract.advance_corpus_for_store_commit``), or
     on the S1 arm by the pages that the store's audit log names since the context's point
     (``semantic_contract.advance_corpus_to_audit_point``). Any other resident state stays as it is,
@@ -10627,12 +10631,14 @@ def on_store_commit(
         from . import semantic_contract
         from .collection_store import runtime
 
-        if not runtime.worker_writes_enabled():
-            semantic_contract.advance_corpus_for_store_commit(
-                root, before[1], after[1], list(paths)
-            )
-        elif not semantic_contract.advance_corpus_to_audit_point(root, named=paths):
-            runtime.request_corpus_warm(root)
+        # Its own span: the ledger shows what the corpus half costs a save, apart from the resolver's.
+        with call_spans.span("store.cache_advance.corpus"):
+            if not runtime.worker_writes_enabled():
+                semantic_contract.advance_corpus_for_store_commit(
+                    root, before[1], after[1], list(paths)
+                )
+            elif not semantic_contract.advance_corpus_to_audit_point(root, named=paths):
+                runtime.request_corpus_warm(root)
     except Exception:  # noqa: BLE001 - the commit has landed; a context left behind is reconciled by its next reader.
         log.debug("corpus context left behind by a store commit", exc_info=True)
 
@@ -10665,7 +10671,14 @@ def _advance_recall_resolver(
     indexed = [(rel, title) for rel, title in entries if indexable is None or indexable(rel)]
     withheld = [rel for rel, _title in entries if indexable is not None and not indexable(rel)]
     touched = [*(rel for rel, _title in entries), *deleted]
-    with _RESOLVER_LOCK:
+    # Wait only briefly: a whole-vault resolver build holds this lock for the length of the build, and the
+    # store thread runs this hook, so the save and every save queued behind it would wait too. A reader's
+    # short hold (a fork of the cached resolver) ends within the wait; skipping then would leave the next
+    # reader a whole-vault rebuild. A resolver left at `before` fails its checkpoint at its next reader.
+    if not _RESOLVER_LOCK.acquire(timeout=_STORE_HOOK_RESOLVER_WAIT_SECONDS):
+        log.debug("recall resolver left for its next reader: another thread holds the resolver lock")
+        return
+    try:
         for key in keys:
             cached = _RECALL_RESOLVER_CACHE.get(key)
             if (
@@ -10688,6 +10701,8 @@ def _advance_recall_resolver(
                 _recall_checkpoint_identity(advanced), resolver, resolver.publication
             )
             _RECALL_RESOLVER_CHECKPOINTS[key] = advanced
+    finally:
+        _RESOLVER_LOCK.release()
 
 
 def unload_ram_caches(

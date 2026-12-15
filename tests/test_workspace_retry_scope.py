@@ -37,7 +37,8 @@ KEY = command_surface.MCP_IDEMPOTENCY_META_KEY
 
 async def _save(client, gateway, actor, arguments, *, key=None, revision=5, **claims):
     """One `create_note` of one member, with an explicit idempotency key when `key` is given."""
-    name, arguments = public_call("create_note", arguments)
+    # Full detail includes the replay marker used to distinguish a retry from a new save.
+    name, arguments = public_call("create_note", {**arguments, "response_detail": "full"})
     params = {"name": name, "arguments": arguments}
     if key is not None:
         params["_meta"] = {KEY: key}

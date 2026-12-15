@@ -249,7 +249,7 @@ def normalize_item(
     planning_values = PlanningValues(vault_root)
     values = dict(item)
     if apply_defaults:
-        values.setdefault("kind", "work-item")
+        values.setdefault("kind", _DEFAULT_KIND)
         if not _is_area(values):
             values.setdefault("status", "candidate")
             values.setdefault("lifecycle", "active")
@@ -270,24 +270,40 @@ def normalize_item(
         )
     # The registry names the governed fields. A deliverable must declare each
     # governed field an area may not carry; any other governed field is optional.
-    # Every refused value is named in one refusal, so the agent corrects them in one retry.
     refused: list[str] = []
     for name in planning_values.fields():
         if name != "kind" and (name in values or (not area and name in _AREA_FORBIDDEN)):
-            try:
-                _governed(planning_values, values, stored, name)
-            except CollectionError as error:
-                if error.code != "INVALID_PLAN":
-                    raise
-                refused.append(error.reason)
+            if (refusal := _governed_refusal(planning_values, values, stored, name)) is not None:
+                if refusal.code != "INVALID_PLAN":
+                    # A value refused already stays the answer; unreadable values only stop the collection.
+                    if refused:
+                        break
+                    raise refusal
+                refused.append(refusal.reason)
     if refused:
-        if not area and stored is None and values.get("parent") is None:
-            refused.append(_new_item_parent_hint(planning_values, values))
-        _invalid("; ".join(item for item in refused if item))
+        raise _values_refusal(planning_values, values, refused, new_item=not area and stored is None)
     if not area:
         _validate_lifecycle(values, planning_values, stored)
     _validate_optional(values, validate_motivation=validate_motivation)
     return values
+
+
+#: The kind that `normalize_item` gives an item that names none.
+_DEFAULT_KIND = "work-item"  # nosemgrep: ep-word-literal -- the shipped default kind, which `normalize_item` already fixed
+
+
+def _values_refusal(
+    planning_values: PlanningValues, values: Mapping[str, Any], refused: list[str], *, new_item: bool
+) -> CollectionError:
+    """One refusal that names every refused value, and a new item's parent rule when it names no parent.
+
+    `normalize_item` and `supplied_value_refusal` both build it here: a busy store refuses at call time only when
+    this text equals the commit's, so a second copy that drifted would queue a save that later fails.
+    """
+    reasons = list(refused)
+    if new_item and values.get("parent") is None:
+        reasons.append(_new_item_parent_hint(planning_values, {"kind": _DEFAULT_KIND, **values}))
+    return CollectionError("INVALID_PLAN", "; ".join(reason for reason in reasons if reason))
 
 
 def _new_item_parent_hint(planning_values: PlanningValues, values: Mapping[str, Any]) -> str:
@@ -355,12 +371,19 @@ def supplied_value_refusal(
     if (_is_area(values) or (stored is not None and _is_area(stored))) and _AREA_FORBIDDEN & governed.keys():
         return None
     planning_values = PlanningValues(vault_root)
-    for name in planning_values.fields():
-        if name not in governed:
-            continue
+    # The commit refuses a bad kind alone and every other bad value together, so this does too.
+    names = [name for name in ("kind", *planning_values.fields()) if name in governed]
+    refused: list[str] = []
+    for name in dict.fromkeys(names):
         refusal = _governed_refusal(planning_values, governed, stored, name)
-        if refusal is not None and refusal.code != _VALUES_UNAVAILABLE:
+        if refusal is None or refusal.code == _VALUES_UNAVAILABLE:
+            continue
+        if name == "kind" or refusal.code != "INVALID_PLAN":
             return refusal
+        refused.append(refusal.reason)
+    if refused:
+        new_item = adding and not _is_area(values)
+        return _values_refusal(planning_values, governed, refused, new_item=new_item)
     return records.supplied_value_refusal(manifest, supplied)
 
 
@@ -2400,6 +2423,9 @@ def _parent_rule(
     while kinds is not None and level:
         upper: list[str] = []
         for name in level:
+            # Two parents can share an ancestor; its rule is named once.
+            if name in seen:
+                continue
             seen.add(name)
             try:
                 definition = kinds.find("kind", name)

@@ -294,7 +294,7 @@ class ShownImage:
 class Shown:
     images: list[ShownImage]
     #: Requested paths left out, in request order, because the call reached its byte limit
-    #: (`not_shown_reason` "size") or its request time (`"time"`).
+    #: (`not_shown_reason` "size"), its request time ("time") or both after adding readings ("size_and_time").
     not_shown: list[str]
     not_shown_reason: str | None = None
     #: A tile call's tiles left out, in request order, for the same two reasons.

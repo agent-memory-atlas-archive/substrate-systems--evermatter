@@ -12463,7 +12463,12 @@ def _show_images(
         result, [_shown_image_entry(vault_root, item, pages) for item in result.images], image_view.limits().call_bytes,
     )
     shown = result.images
-    cause = "ran out of request time" if result.not_shown_reason == "time" else "did not fit in this call"
+    if result.not_shown_reason == "time":
+        cause = "ran out of request time"
+    elif result.not_shown_reason == "size_and_time":
+        cause = "were left out because the call reached both its size and time limits"
+    else:
+        cause = "did not fit in this call"
     # A tile call names one image; the time can run out before its first tile, so name it from the request.
     shown_path = shown[0].path if shown else selected[0]
     if tile is not None:
@@ -12520,18 +12525,18 @@ def _fit_reply_text(result, images: list[dict], call_bytes: int):
     """
     from . import image_view
 
-    kept = len(images)
-    wire = [image_view.wire_bytes(item.data) for item in result.images]
-    # The structured copy is the readings' JSON; the text block holds that JSON as a string, which the wire escapes again.
-    text = [
-        len((once := json.dumps(entry.get("readings", []), ensure_ascii=False)).encode())
-        + len(json.dumps(once, ensure_ascii=False).encode())
-        for entry in images
-    ]
-    while kept > 1 and sum(wire[:kept]) + sum(text[:kept]) > call_bytes:
-        kept -= 1
-    if kept == len(images):
+    used = 0
+    for kept, (item, entry) in enumerate(zip(result.images, images, strict=True)):
+        used += image_view.wire_bytes(item.data)
+        if readings := entry.get("readings"):
+            # The text block escapes the structured readings again. Empty lists fit in the fixed text allowance.
+            once = json.dumps(readings, ensure_ascii=False)
+            used += len(once.encode()) + len(json.dumps(once, ensure_ascii=False).encode())
+        if kept and used > call_bytes:
+            break
+    else:
         return result, images
+    reason = "size_and_time" if result.not_shown_reason == "time" else "size"
     left = result.images[kept:]
     if left[0].part.tile is not None:
         skipped = tuple(
@@ -12539,11 +12544,11 @@ def _fit_reply_text(result, images: list[dict], call_bytes: int):
         )
         return replace(
             result, images=result.images[:kept], tiles_not_shown=skipped + result.tiles_not_shown,
-            not_shown_reason=result.not_shown_reason or "size",
+            not_shown_reason=reason,
         ), images[:kept]
     return replace(
         result, images=result.images[:kept], not_shown=[item.path for item in left] + result.not_shown,
-        not_shown_reason=result.not_shown_reason or "size",
+        not_shown_reason=reason,
     ), images[:kept]
 
 

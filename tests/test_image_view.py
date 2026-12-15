@@ -1047,7 +1047,7 @@ def test_every_tile_call_for_claude_code_fits_its_measured_limits(served, vault)
         line = json.dumps({
             "content": [block.model_dump(mode="json", by_alias=True, exclude_none=True) for block in result.content],
             "structuredContent": meta,
-        })
+        }, ensure_ascii=False).encode()
         assert len(line) < line_limit
         for entry, block in zip(meta["images"], result.content[1:], strict=True):
             assert block.mime_type == "image/png" and len(base64.b64decode(block.data)) <= reencoded_above
@@ -1094,23 +1094,25 @@ def test_readings_in_a_call_s_entries_leave_tiles_out_so_the_whole_reply_stays_w
         for tile in tiles
     ]
     # Quotes and backslashes weigh more in the text block, which holds the entry's JSON as an escaped string.
-    entries = [{"tile": list(tile), "readings": ['"\\' * 200_000]} for tile in tiles]
-    result = image_view.Shown(items, [], None, (image_view.SkippedTile((9, 9), (0, 0, 1, 1), 5, False),))
+    entries = [{"tile": list(tile), "readings": ['"\\ü' * 150_000]} for tile in tiles]
+    result = image_view.Shown(items, [], "time", (image_view.SkippedTile((9, 9), (0, 0, 1, 1), 5, False),))
 
     fitted, kept = commands._fit_reply_text(result, entries, call_bytes)  # noqa: SLF001 - the reply fit has no other door
 
     assert 1 <= len(kept) < len(tiles) and len(fitted.images) == len(kept)
     # The reply as the client receives it: the text block and the structured content, serialized together.
     sent = json.dumps({
-        "content": [{"type": "text", "text": json.dumps({"images": kept})}], "structuredContent": {"images": kept},
-    })
+        "content": [{"type": "text", "text": json.dumps({"images": kept}, ensure_ascii=False)}],
+        "structuredContent": {"images": kept},
+    }, ensure_ascii=False).encode()
     assert sum(image_view.wire_bytes(item.data) for item in fitted.images) + len(sent) < call_bytes
     # The left-out tiles come back in request order, before the one that was already left out.
     assert [skipped.tile for skipped in fitted.tiles_not_shown] == tiles[len(kept):] + [(9, 9)]
-    assert fitted.not_shown_reason == "size"
-    # A call with no readings to carry keeps every tile it filled.
-    bare = [{"tile": list(tile)} for tile in tiles[:3]]
-    whole, same = commands._fit_reply_text(image_view.Shown(items[:3], []), bare, call_bytes)  # noqa: SLF001
+    assert fitted.not_shown_reason == "size_and_time"
+    # Empty readings must not displace a tile when the images fit exactly.
+    bare = [{"tile": list(tile), "readings": []} for tile in tiles[:3]]
+    exact = sum(image_view.wire_bytes(item.data) for item in items[:3])
+    whole, same = commands._fit_reply_text(image_view.Shown(items[:3], []), bare, exact)  # noqa: SLF001
     assert len(whole.images) == 3 and same == bare
 
 

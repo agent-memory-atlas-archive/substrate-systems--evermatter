@@ -1785,8 +1785,9 @@ def current(vault: Path, conn: sqlite3.Connection, *, kind: str = EVICTION) -> b
     """Check the source frontier under the caller's canonical guard before using object facts.
 
     In store mode the frontier is the audit head (design D8), and ``kind`` adds what its caller needs: EVICTION no
-    flagged unknown row, ALLOWANCE a side table in step with the checkpoint, and CURSOR (for `recover` and upload
-    admission) that side table and the followed row's identity, without the head. In file mode it is unchanged.
+    flagged unknown row, ALLOWANCE (the owner total and the offload scan's candidate rows) a side table in step with
+    the checkpoint, and CURSOR (for `recover` and upload admission) that side table and the followed row's identity,
+    without the head. In file mode it is unchanged.
     """
     from . import freshness
     from .vault_store import mode
@@ -2910,7 +2911,9 @@ def unreferenced(
     if not ledger.path.exists():
         return None
     with closing(ledger._connect(readonly=True)) as conn:
-        if not current(vault, conn):
+        # Not EVICTION: a flagged page binds no original that the walk would yield (its front matter or binding does
+        # not resolve), so one flagged page would make every offload scan walk the whole vault instead.
+        if not current(vault, conn, kind=ALLOWANCE):
             return None
 
     def rows() -> Iterator[tuple[str, str]]:

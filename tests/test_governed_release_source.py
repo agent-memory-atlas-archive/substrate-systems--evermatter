@@ -14,6 +14,9 @@ import time
 from pathlib import Path
 
 import pytest
+from _vault_backend import coordinator_url as coordinator_url  # noqa: F401
+from _vault_backend import put_page
+from _vault_backend import store_backend as store_backend  # noqa: F401
 from test_governed_workspace_claims import (  # noqa: F401 - the fixtures that the imported ones request by name
     LOGIN,
     _digest,
@@ -37,8 +40,7 @@ from test_workspace_members import (  # noqa: F401 - fixtures that these tests b
     gateway,
     membership_key,
     shared,
-    switched,
-    unswitched,
+    store_cell,
 )
 
 from evermatter import cloud_origin, download_links, reserved_paths
@@ -74,10 +76,8 @@ def revision_key(membership_key):  # noqa: F811
     return membership_key
 
 
-@pytest.fixture
-def switched_cell(switched):  # noqa: F811
-    return switched
-
+# A cell that serves its store migrates the vault for real, which takes longer than the default test timeout on a loaded runner.
+SERVED_TIMEOUT = 300
 
 TRANSFER = "3f6c1d2e-9a4b-4c8d-8e7f-1a2b3c4d5e6f"
 OTHER_TRANSFER = "8b7a6c5d-4e3f-4a2b-9c1d-0e9f8a7b6c5d"
@@ -109,10 +109,16 @@ def _ticket(age_keys, **overrides) -> bytes:
 
 
 def _write(vault: Path, relative: str, text: str) -> Path:
+    """A file that the store does not own: a governance document or an attachment."""
     target = vault / relative
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(text, encoding="utf-8")
     return target
+
+
+def _page(vault: Path, relative: str, text: str) -> None:
+    """A page where the vault keeps its pages: the store once the cell serves it, a file before."""
+    put_page(vault, relative, text.encode())
 
 
 def _grant_document(vault: Path, name: str, text: str) -> Path:
@@ -121,10 +127,10 @@ def _grant_document(vault: Path, name: str, text: str) -> Path:
 
 def _approve(vault: Path, *, draft_text: str = DRAFT_TEXT, bound_source: bool = False, **fields) -> None:
     """A draft, and the export approval that fingerprints its exact bytes (and the bound source's version)."""
-    _write(vault, DRAFT, draft_text)
+    _page(vault, DRAFT, draft_text)
     bridge_of = "[]"
     if bound_source:
-        _write(vault, SOURCE, SOURCE_TEXT)
+        _page(vault, SOURCE, SOURCE_TEXT)
         live = bridges.current_dependency(
             vault, SOURCE_REF, policy=policy.load(vault), audience=principal_module.UNNAMED_AUDIENCE_PROBE)
         assert live is not None
@@ -158,18 +164,46 @@ def _refusal(vault: Path, transfer: str = TRANSFER) -> release_transfer.ReleaseR
 
 
 @pytest.fixture
-def workspace(vault, switched_cell, revision_key):
-    """A vault whose cell holds membership revision 5, which names the workspace that a seal puts in its manifest."""
-    _govern(vault)  # a second member needs a default-closed policy
-    workspace_members.apply(vault, _revision(revision_key, 5))
-    return vault
+def open_workspace(vault, store_cell, revision_key):  # noqa: F811
+    """Serves the vault from the canonical store at membership revision 5, which names the workspace that a seal puts in its manifest.
+
+    A second member is seated only on the store, so a test that plants a draft or a source calls this afterwards: a
+    page that the store does not hold is missing to the seal, as a file that is gone is.
+    """
+    def open() -> Path:  # noqa: A001 - reads as the act it names
+        store_cell()
+        workspace_members.apply(vault, _revision(revision_key, 5))
+        return vault
+
+    return open
 
 
 @pytest.fixture
-def direct(vault, workspace, age_keys):
-    """A vault with an approved draft and a delivered ticket, sealed by the owner in process."""
+def served(vault, store_cell, membership_key, gateway):  # noqa: F811
+    """The cell of `shared`, with the store thread that a seal through the governance tool needs: it writes through the store."""
+    _govern(vault)
+    app = store_cell(writes=True)
+
+    async def scenario(client):
+        return await _deliver(client, gateway, _revision(membership_key, 5))
+
+    assert _run(app, scenario).status_code == 200
+    return app
+
+
+@pytest.fixture
+def approved(vault):
+    """The approved draft, planted before a cell opens: list it ahead of the cell."""
     _govern(vault)
     _approve(vault)
+
+
+@pytest.fixture
+def direct(vault, open_workspace, age_keys):
+    """A vault on the store with an approved draft and a delivered ticket, sealed by the owner in process."""
+    _govern(vault)
+    _approve(vault)
+    open_workspace()
     release_transfer.accept_ticket(vault, TRANSFER, _ticket(age_keys))
     return vault
 
@@ -202,14 +236,16 @@ def _govern_call(client, proof_key, actor, operation, transfer=TRANSFER, revisio
     return _mcp(client, proof_key, actor, revision, "govern_memory", {"operation": operation, "transfer_id": transfer})
 
 
-def test_an_administrator_seals_the_approved_draft_and_only_the_destination_key_reads_it(cell, vault, proof_key, age_keys):
-    _approve(vault)
+@pytest.mark.timeout(SERVED_TIMEOUT)
+def test_an_administrator_seals_the_approved_draft_and_only_the_destination_key_reads_it(
+    approved, served, vault, proof_key, age_keys
+):
     release_transfer.accept_ticket(vault, TRANSFER, _ticket(age_keys))
 
     async def scenario(client):
         return await _govern_call(client, proof_key, BOB, "release")
 
-    failed, text = _outcome(_run(cell, scenario))
+    failed, text = _outcome(_run(served, scenario))
 
     assert not failed
     assert json.loads(text)["user_summary"].startswith("The release is sealed and waiting for the destination.")
@@ -223,8 +259,8 @@ def test_an_administrator_seals_the_approved_draft_and_only_the_destination_key_
     assert _held(vault) == [f"ciphertext-{TRANSFER}.age", f"record-{APPROVAL}.json", f"ticket-{TRANSFER}.json"]
 
 
-def test_a_member_who_is_not_an_approver_can_neither_seal_nor_read_a_transfer(cell, vault, proof_key, age_keys):
-    _approve(vault)
+@pytest.mark.timeout(SERVED_TIMEOUT)
+def test_a_member_who_is_not_an_approver_can_neither_seal_nor_read_a_transfer(approved, served, vault, proof_key, age_keys):
     release_transfer.accept_ticket(vault, TRANSFER, _ticket(age_keys))
 
     async def scenario(client):
@@ -234,7 +270,7 @@ def test_a_member_who_is_not_an_approver_can_neither_seal_nor_read_a_transfer(ce
         read_by_administrator = await _govern_call(client, proof_key, BOB, "release-status")
         return sealed_by_member, sealed, read_by_member, read_by_administrator
 
-    by_member, sealed, read_by_member, read_by_administrator = (_outcome(item) for item in _run(cell, scenario))
+    by_member, sealed, read_by_member, read_by_administrator = (_outcome(item) for item in _run(served, scenario))
 
     assert by_member[0] and "cannot release or read releases" in by_member[1]
     assert not sealed[0]
@@ -243,7 +279,7 @@ def test_a_member_who_is_not_an_approver_can_neither_seal_nor_read_a_transfer(ce
     assert DESTINATION not in read_by_administrator[1]
 
 
-def test_a_requester_whom_the_current_revision_demotes_is_refused_under_the_lease(direct, switched_cell, revision_key, age_keys):
+def test_a_requester_whom_the_current_revision_demotes_is_refused_under_the_lease(direct, revision_key, age_keys):
     # The principal was resolved at revision 5, where Bob was an administrator; revision 6 is what the cell holds when it seals.
     demoted = [{"actor": OWNER, "role": "owner"}, {"actor": BOB, "role": "member"}]
     workspace_members.apply(direct, _revision(revision_key, 6, demoted))
@@ -316,7 +352,7 @@ def test_exports_switched_off_refuse_every_seal_whatever_the_approvals_say(direc
 
 
 def test_a_draft_that_changed_after_approval_is_refused(direct):
-    _write(direct, DRAFT, DRAFT_TEXT + "One more sentence.\n")
+    _page(direct, DRAFT, DRAFT_TEXT + "One more sentence.\n")
 
     assert _refusal(direct).code == "RELEASE_STALE"
     assert _nothing_sealed(direct)
@@ -332,9 +368,10 @@ def test_a_source_that_changed_after_approval_is_refused(vault, proof_key, age_k
     assert _nothing_sealed(vault)
 
 
-def test_a_source_that_is_unchanged_lets_the_seal_through(vault, workspace, age_keys):
+def test_a_source_that_is_unchanged_lets_the_seal_through(vault, open_workspace, age_keys):
     _govern(vault)
     _approve(vault, bound_source=True)
+    open_workspace()
     release_transfer.accept_ticket(vault, TRANSFER, _ticket(age_keys))
 
     sealed = _owner_seal(vault)
@@ -361,10 +398,11 @@ def test_the_manifest_names_the_workspace_and_no_cell_or_pod(direct, age_keys):
     assert b"cellabcdefgh2345" not in plain.stdout
 
 
-def test_a_draft_over_the_payload_cap_is_refused_and_one_at_the_cap_seals(vault, workspace, age_keys):
+def test_a_draft_over_the_payload_cap_is_refused_and_one_at_the_cap_seals(vault, open_workspace, age_keys):
     _govern(vault)
     at_cap = "x" * (release_transfer.MAX_PAYLOAD_BYTES - 1) + "\n"
     _approve(vault, draft_text=at_cap + "x")
+    open_workspace()
     release_transfer.accept_ticket(vault, TRANSFER, _ticket(age_keys))
 
     refused = _refusal(vault)
@@ -466,11 +504,12 @@ def test_a_short_download_id_that_the_server_holds_is_refused_at_the_seal(vault,
     assert _refusal(vault).code == "RELEASE_SOURCE_IDENTITY"
 
 
-def test_a_plain_lesson_about_a_known_word_seals(vault, workspace, age_keys):
+def test_a_plain_lesson_about_a_known_word_seals(vault, open_workspace, age_keys):
     # Words that merely resemble a page title are not references: only a resolver's match refuses.
     _govern(vault)
-    _write(vault, SOURCE_PAGE, "# Source page\n")
+    _page(vault, SOURCE_PAGE, "# Source page\n")
     _approve(vault, draft_text="The source of an error is often the page you did not read.\n")
+    open_workspace()
     release_transfer.accept_ticket(vault, TRANSFER, _ticket(age_keys))
 
     assert _owner_seal(vault)["state"] == "sealed-awaiting-receipt"
@@ -496,10 +535,10 @@ async def _collect(client, proof_key, transfer=TRANSFER, **options):
                             headers=_step(proof_key, options.pop("proves", transfer), b"", **options))
 
 
+@pytest.mark.timeout(SERVED_TIMEOUT)
 def test_the_control_plane_delivers_the_ticket_collects_the_ciphertext_and_reports_the_outcome(
-    cell, vault, proof_key, age_keys
+    approved, served, vault, proof_key, age_keys
 ):
-    _approve(vault)
     ticket = _ticket(age_keys)
 
     async def scenario(client):
@@ -517,7 +556,7 @@ def test_the_control_plane_delivers_the_ticket_collects_the_ciphertext_and_repor
         return delivered, redelivered, early, sealed, collected, reported, reported_again, contradicted, gone, status
 
     delivered, redelivered, early, sealed, collected, reported, reported_again, contradicted, gone, status = _run(
-        cell, scenario)
+        served, scenario)
 
     assert (delivered.status_code, redelivered.status_code) == (200, 200)
     assert (early.status_code, early.json()["code"], early.headers["retry-after"]) == (409, "RELEASE_NOT_SEALED", "5")
@@ -555,8 +594,10 @@ def test_a_ticket_that_carries_any_other_identifier_is_refused_so_the_store_keep
     assert _held(vault) == []
 
 
-def test_a_proof_for_one_transfer_delivers_collects_and_reports_nothing_of_another(cell, vault, proof_key, age_keys):
-    _approve(vault)
+@pytest.mark.timeout(SERVED_TIMEOUT)
+def test_a_proof_for_one_transfer_delivers_collects_and_reports_nothing_of_another(
+    approved, served, vault, proof_key, age_keys
+):
     release_transfer.accept_ticket(vault, TRANSFER, _ticket(age_keys))
     other_body = _ticket(age_keys, transfer_id=OTHER_TRANSFER)
 
@@ -567,7 +608,7 @@ def test_a_proof_for_one_transfer_delivers_collects_and_reports_nothing_of_anoth
         reported = await _post(client, proof_key, TRANSFER, "outcome", b'{"outcome":"failed"}', proves=OTHER_TRANSFER)
         return delivered, collected, reported
 
-    answers = _run(cell, scenario)
+    answers = _run(served, scenario)
 
     assert [answer.status_code for answer in answers] == [401, 401, 401]
     assert [answer.json()["code"] for answer in answers] == ["RELEASE_PROOF_REQUIRED"] * 3

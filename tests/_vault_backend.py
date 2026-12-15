@@ -156,20 +156,24 @@ def backend_writer(root):
             preview._BOUND.reset(token)
 
 
-def write_page(root, rel, body):
-    """Commit a fixture edit to the canonical backend when it already serves this vault.
+def _commit(root, change):
+    """Commit one fixture change to the store that serves the vault.
 
-    While a store thread serves the vault it holds the one writer, so the edit goes through the thread's own door.
+    While a store thread serves the vault it holds the one writer, so the change goes through the thread's own door.
     """
-    if not mode.store_mode_for_reads(root):
-        return
-    change = write.StoreChange(write.Origin.GOVERNED, "privacy fixture edit", puts=(write.PagePut(rel, body),))
     server = runtime._SERVERS.get(Path(root).resolve())
     if server is not None and server.runtime is not None:
         projector.store_thread_runner(root)(lambda writer: write.commit(writer, change))
         return
     with backend_writer(root):
         write.commit(preview.bound_writer(root), change)
+
+
+def write_page(root, rel, body):
+    """Commit a fixture edit to the canonical backend when it already serves this vault."""
+    if not mode.store_mode_for_reads(root):
+        return
+    _commit(root, write.StoreChange(write.Origin.GOVERNED, "privacy fixture edit", puts=(write.PagePut(rel, body),)))
 
 
 def delete_page(root, rel):
@@ -211,3 +215,11 @@ def put_page(root, rel, body):
         return
     (root / rel).parent.mkdir(parents=True, exist_ok=True)
     (root / rel).write_bytes(body)
+
+
+def remove_page(root, rel):
+    """Withdraw one page where the vault keeps its pages: from the store once it serves them, else its file."""
+    if mode.store_mode_for_reads(root):
+        _commit(root, write.StoreChange(write.Origin.GOVERNED, "fixture withdrawal", deletes=(write.PageDelete(rel),)))
+        return
+    (root / rel).unlink()

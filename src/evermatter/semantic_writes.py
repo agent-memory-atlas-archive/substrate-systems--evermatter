@@ -1206,6 +1206,10 @@ class ExistingPreflight:
     def primary_write(self, root: Path) -> vault.PlannedWrite:
         return vault.PlannedWrite(root / self.path, self.after_source, guard=self.primary_guard)
 
+    def require_contract(self) -> None:
+        if self.contract_result.should_block:
+            raise _contract_blocked(self.contract_result)
+
     @property
     def before_hash(self) -> str:
         return vault.content_hash(self.exact_before_source)
@@ -3852,8 +3856,7 @@ def _commit_existing(
 ) -> ExistingCommit:
     status_basis = status_basis or lifecycle_statuses.Basis(vault_root)
     root = Path(vault_root)
-    if preflight.contract_result.should_block:
-        raise _contract_blocked(preflight.contract_result)
+    preflight.require_contract()
 
     try:
         closure_plan = preflight.source_closure_plan or source_closure.prepare_source_closure(
@@ -3918,8 +3921,7 @@ def _commit_existing(
             preflight = _revalidate_existing_preflight(
                 root, preflight, status_basis=status_basis, timings=timings
             )
-        if preflight.contract_result.should_block:
-            raise _contract_blocked(preflight.contract_result)
+        preflight.require_contract()
     with _timed_boundary(
         timings,
         active_manager().mutation_guard(
@@ -3962,8 +3964,7 @@ def _commit_existing(
                 preflight = _revalidate_existing_preflight(
                     root, preflight, status_basis=status_basis, timings=timings
                 )
-            if preflight.contract_result.should_block:
-                raise _contract_blocked(preflight.contract_result)
+            preflight.require_contract()
         elif timings is not None and not revalidated_early:
             timings.skipped("commit.revalidate")
 

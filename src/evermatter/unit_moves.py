@@ -26,6 +26,7 @@ from . import (
     vault,
 )
 from .cli_ops import OpError
+from .governance import egress
 from .graph_released import governed_reads
 from .move_file import mover_view
 from .unit_edges import StoredPlan
@@ -207,6 +208,7 @@ def relocation_preview(
     """
     from . import capabilities
 
+    preflight.require_contract()
     # The visible diff may omit referrers. Check every proposed page before offering a token.
     plan = preflight.relationship_plan
     assert plan is not None
@@ -322,8 +324,7 @@ def move(
         if result_unit is None or result_unit.form != unit.form or result_unit.kind != unit.kind:
             raise OpError("INVALID_SEMANTIC_UNIT", "the destination does not recognize the moved unit")
         planned = [vault.PlannedWrite(root / destination, new_destination, guard=destination_guard)]
-        shown = [(home, located.raw, new_home), (destination, target.raw_text, new_destination)]
-        complete_view = True
+        preview_edits = {}
         expect = {
             home: _revision(snapshot, home, located.guard.expected_content_hash),
             destination: destination_expect,
@@ -348,11 +349,15 @@ def move(
             if not complete:
                 left.append(referrer)
             planned.append(change)
-            if view.visible is None or view.visible(referrer):
-                shown.append((referrer, raw, rewritten))
-            else:
-                complete_view = False
+            if validate_only:
+                preview_edits[referrer] = (raw, rewritten)
             expect[referrer] = _revision(snapshot, referrer, guard.expected_content_hash)
+
+        # A commit reports only unresolved links. A preview also shows each visible rewrite.
+        visible = set(left).union(preview_edits)
+        if visible and view.visible is not None:
+            with snapshot.prefetch(visible):
+                visible.intersection_update(egress.admitted(view.visible, visible))
 
         previous = None
         if unit.anchor is not None:
@@ -386,12 +391,14 @@ def move(
         # Only the destination gains a line; a referrer's rewritten link changes no line's meaning.
         profile_pages=(destination,),
     )
-    unchanged = [path for path in left if view.visible is None or view.visible(path)]
+    unchanged = [path for path in left if path in visible]
     if validate_only:
+        shown = [(home, located.raw, new_home), (destination, target.raw_text, new_destination)]
+        shown.extend((path, before, after) for path, (before, after) in preview_edits.items() if path in visible)
         return relocation_preview(
             root,
             {"operation": "move", "path": destination, "unit_ref": current_ref, "unchanged_referrers": unchanged},
-            preflight, shown, complete=complete_view,
+            preflight, shown, complete=visible.issuperset(preview_edits),
         )
     preflight = replace(preflight, store_expectations=expect, anchor_landings=landings)
     committed = semantic_writes.commit_existing(root, preflight=preflight, history_reason=reason)

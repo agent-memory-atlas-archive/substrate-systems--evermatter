@@ -159,11 +159,13 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 # The `change` text dropped its repeat of the tool's "only when the person asks", and `context` says its limit in
 # fewer words, so memory_settings grew 23 B and the total and its ceiling hold.
 # Domain packs share the read and write tools; `media.attach_readings` joined the write door's enum on 2026-12-13
-# (keep-originals-exact-to-the-agent), 18 B.
+# (keep-originals-exact-to-the-agent), 18 B. The total rounds the merged wire, 39,703 bytes, up to 10.
+# save_source says when to keep a file unasked on 2026-12-15, because clients that see only the MCP tools get no
+# setup-written instruction (keep-shown-files-unasked), 200 B. The total and the save_source ceiling round it up to 10.
 # `records.refresh_source` and `records.deliver_list` joined the write door's enum (add-connected-sources), 48 B,
 # and the door's description names them in one sentence, 139 B: a real model asked to pull a person's listens found
 # neither operation from the enum alone. The total and the manage_memory ceiling round the measured wire up to 10.
-TOTAL_BUDGET = 39_890
+TOTAL_BUDGET = 40_090
 
 #: Per-tool ceilings for the tools that discovery lists.
 TOOL_CEILINGS: dict[str, int] = {
@@ -212,8 +214,8 @@ TOOL_CEILINGS: dict[str, int] = {
     "save_episode": 1630,
     "save_evidence": 2280,
     # The one-call fetch sentence (acquire-sources-from-links), `options.link` (add-link-capture-local-file)
-    # and `upload` (keep-a-sandbox-file-in-one-step).
-    "save_source": 2630,
+    # and `upload` (keep-a-sandbox-file-in-one-step), and when to keep a file unasked (keep-shown-files-unasked).
+    "save_source": 2840,
     # `people`, the restriction to pictures of named people, took it to 1,401 B on 2026-11-27 (add-face-search).
     "search_memory": 1450,
     # A pointer to edit_note's supersede_observation joined 2026-11-24

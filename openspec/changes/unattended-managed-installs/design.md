@@ -90,7 +90,7 @@ So the stop runs only when every check below passes. The requirement "An unatten
 5. The unit's main PID is the only listener on the service port.
 6. No full lexical repair is running.
 7. A dry-run install of the serving release into the launcher resolves (`uv pip install --dry-run`).
-8. The installer rebuilds the launcher's complete package set offline from the rollback lock described below. A failed proof leaves the unit running.
+8. The installer rebuilds the launcher's complete package set offline from the private cache described below. A failed proof leaves the unit running.
 9. The backup of D4 succeeds and verifies.
 10. Ingress is quiet: consecutive status reads over a bounded window show active 0 and queued 0. Otherwise the run stops nothing.
 
@@ -113,24 +113,25 @@ The run uses the unit's vault and state paths. It takes `EXOMEM_VAULT_BACKUP_CON
 
 An unconfigured backup means no stop. A refresh with no restorable snapshot would risk the vault on a maintenance that a person did not watch.
 
-### D4a. One rollback lock for proof and recovery
+### D4a. Keep the installed launcher as a private local cache
 
-The freeze identifies the installed packages, including the launcher and local updates. It loses the registry that supplied a wheel. A replacement can also have the same version and different contents. Checking versions alone can therefore certify a launcher that cannot recover.
+A freeze loses the wheel source. Even an exact pin from the original index can supply different files today. The installed files supply the rollback set. The shared uv cache can disappear during recovery.
 
-1. Freeze the running launcher before the update. Ignore the incoming profile when selecting rollback packages.
-2. Match exact pins against the dependency locks in the installed release. Keep their sources and SHA-256 hashes.
-3. Allow a configured mirror for those pins only when it supplies the same hashed files. Fall back to the release sources for missing pins.
-4. Resolve the launcher and remaining pins with uv against the configured sources. Require hashes for the selected files.
-5. Write one private `pylock.rollback.toml`. Keep the registry for each indexed package separate from the wheel URL.
-6. Install the lock offline into an empty environment using the launcher's interpreter and cache. Compare the complete freeze.
-7. If the cache lacks a file, allow one online refill before the stop. Repeat the offline proof from empty.
-8. Save only the proved lock, its digest, the cache path and the original freeze with the rollback set.
+1. Check that the launcher has a dedicated virtual environment and a stable base interpreter.
+2. Exclude the worker, vault, state, service configuration and runtime from that directory.
+3. Prove atomic directory exchange on the same filesystem with two disposable directories.
+4. Copy the environment into the private runtime. Use copy-on-write where available and independent copies otherwise.
+5. Compare the original and copied trees by relative path, type, permissions, link target and file content.
+6. Verify the copied interpreter, complete freeze and launcher version offline.
+7. Save the tree digest, directory identity, version and freeze before recording the stop.
 
-The registry identifies the cache entry even when a separate host serves the wheel. Use uv's index information for the exact pin when its lock export omits the registry. Keep direct references distinct. Never widen the index search or substitute a different build for a release pin.
+Preserve internal links and the base interpreter binding. Refuse unsupported external package links, special files and nested mounts. Never share writable file inodes with the launcher or uv. Keep the copy until the transition closes. Insufficient space, unsupported layouts and failed checks leave the service running. The cost is a sequential read and up to one extra environment on disk during a refresh.
 
-On failure or resume, verify the saved digest and use the recorded cache. Force an exact, hash-checked offline reinstall from that lock into the existing launcher. This replaces same-version files and removes packages left by the failed update. Check the complete freeze and the launcher version before starting the unit. A mismatch keeps the unit stopped with the recovery instructions in D8. Older stop records without a lock retain their freeze recovery path.
+After a failed install, verify the saved identity and digest. Exchange the stopped launcher with the copy in one Linux rename operation. The original path keeps its interpreter, entry points and absolute references. Verify the restored tree, complete freeze and version before recording rollback and starting the service.
 
-Prove both paths with real wheels. Use a separate wheel path, an incomplete mirror, a changed profile and an extra package. Take the sources offline and restore over a different wheel with the same version. Check its installed contents as well as the package list. A missing required file must prevent the stop when the refill fails.
+Use the same recovery in the script and in the operator's explicit resume. If an interruption left the saved directory at the launcher path, finish verification there. Never exchange it back or retry the forward install over that copy. Keep the unit stopped and report any failed verification. Older transitions with only a freeze retain their existing offline recovery.
+
+Prove the restore with real packages from different sources. Include an extra package and a changed profile. Remove the shared cache and indexes, replace a wheel with another build of the same version and leave an extra file. Verify the original contents and absence of the extra file. Interrupt recovery after exchange and resume it. A damaged copy must prevent startup.
 
 ### D5. The maintenance as code
 
@@ -144,7 +145,7 @@ The maintenance is the runbook's offline procedure, run by the script:
 6. Reload the user manager, verify the loaded binding, and start the unit.
 7. Check the running binding, `--status`, `/health/ready`, and the unauthenticated `/mcp` returns 401.
 
-When step 5 fails, the run reinstalls the rollback set with `uv pip install --offline`, then starts and verifies the recorded worker. Precondition 8 already proved that this install works without an index. A failure during startup or verification stops a proved replacement with the protected stop. Report the unit stopped after proving exit. If proof is missing, preserve the unit and report its observed state with the explicit recovery step.
+When step 5 fails, the run restores the launcher from D4a's private cache, then starts and verifies the recorded worker. Precondition 8 already proved that this install works without an index. A failure during startup or verification stops a proved replacement with the protected stop. Report the unit stopped after proving exit. If proof is missing, preserve the unit and report its observed state with the explicit recovery step.
 
 ### D6. Wait for full warm before staging
 

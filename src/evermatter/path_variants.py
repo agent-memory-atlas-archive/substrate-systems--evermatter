@@ -243,8 +243,9 @@ def _candidates(root: Path, view: Any, folder: str, projection: _Projection) -> 
             if pair is not None:
                 page, original = pair
                 if rel == page and ownership.is_markdown(original) and original not in present:
-                    if vault.folder_entries(root, view, original) is not None:
-                        # The move refuses such an original as it does here: no restore can clear it.
+                    if vault.folder_entries(root, view, original) is not None or (root / original).is_symlink():
+                        # The move refuses a folder or a link at the original's path as it does here: no
+                        # restore can clear it, and a link to a folder is no folder to `folder_entries`.
                         code, reason = "MOVE_FAILED", f"{original} is not one ordinary file; make it one before merging"
                     else:
                         code, reason = "MISSING_ORIGINAL", f"restore {original} before merging"

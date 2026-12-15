@@ -203,6 +203,12 @@ A restored governed page stays hidden until its indexes and receipts agree. A de
 The last receipt and the directory timestamps cannot prove that a closed receipt file still contains the bytes the drain verified.
 An ordinary edit can change the bytes without changing the directory.
 
+The snapshot covers changes visible on the owning machine, as in D15 and task 10.10.
+Other producers' histories include those of a vault moved between owners.
+The service supports one owning machine at a time. Clients on other machines go through its connector.
+The proof makes no claim about concurrent remote writes that the owner's filesystem has yet to expose.
+Read current attributes from the filesystem again. Reconcile if the owner cannot establish file identities and change times.
+
 The vector drain prepares one proof for the staged single-page recoveries of a sweep.
 It verifies each producer chain independently and flushes the active prefix outside the store writer.
 It retains the relevant events, part identities, directory stamps and active head.
@@ -213,11 +219,15 @@ Group the work by elapsed time rather than sleeping after every historical part.
 Between parts, check for shutdown and yield to vector work when the slice expires.
 Use the existing projector hold budget for a slice. Keep runnable continuation distinct from idle polling and retry backoff.
 
-Submit a bounded group of ready pages to the writer. Take the receipt lock for that group.
+Submit a bounded group of ready pages to the writer. Start the hold budget before taking the receipt lock.
+Limit both local and process lock acquisition to the remaining budget. On contention, return without appending and retry later.
+Hold that lock across the check and the group.
 Before the first append compare each prepared part's identity, size, modification and change times once.
 On Windows use the native file change time. Recheck producer directories and the active head.
 A file watcher cannot certify this prefix because notifications can miss changes on shared filesystems.
-The writer reads metadata only. It never enumerates the history, reads closed receipt contents or flushes the prefix again.
+Keep the mandatory bounded reads of the actual final record and durable locator on each append.
+The locator can point into an earlier part. Otherwise the writer checks only metadata for historical files.
+It never enumerates the history, replays a closed part or flushes the prefix again.
 
 Count the metadata checks and page settlements against the same projector hold budget.
 Check the deadline between files and before each page. Leave the writer when the budget expires.

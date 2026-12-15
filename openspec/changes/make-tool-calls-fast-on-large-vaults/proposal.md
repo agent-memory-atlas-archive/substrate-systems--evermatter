@@ -15,7 +15,7 @@ On a large vault, a read tool call can miss its latency bar, and a save can wait
 - Make a busy boundary in the sweep's final media step non-fatal, so the pass keeps its follow-up work.
 - Measure, per thread, how much time holds the interpreter lock. Move bulk computation to a separate process only for a Python-bound job that the measurement names. File hashing and embedding inference already release the lock, so moving them alone would not free it. The measurement names the holders, and any work that writes stays with the single writer.
 - Measure the read tools against the existing `watch-ordinary` and `watch-deep` bars, set the pending `activation-observed` threshold, and add per-span CPU budgets as contract data.
-- Find why the matrix load and the working-set and query-resolver warm-ups keep running beside a request although they yield, and fix it. Give media eviction a yield hook.
+- Find and fix the causes that let the matrix load and the working-set and query-resolver warm-ups run beside a request. Include matrix catch-up. Give media eviction a yield hook.
 - Make the latency watch judge each hot span's CPU, and record each call's CPU on the REST door.
 - Profile and budget the other hot activation spans (skills, the vocabulary delta, carry, projection, resolve, dataset values), with caches that survive writes that do not touch them.
 - The store thread tries the corpus lock without waiting for a reader's build, as it does the resolver lock.

@@ -12,7 +12,7 @@ One worker process serves MCP requests for a vault and runs its background work.
 
 The store keeps one writer. The writer lease and the vault boundary enforce it, and `docs/agent-guidance/live-cell.md` treats an out-of-process writer as a hazard.
 
-The matrix load and the working-set and query-resolver warm-ups use `foreground_priority.bulk`. The store thread uses `yield_to_foreground` and `_tick_may_start`. A request waiting for bulk work lets every pass run because any pass could hold a boundary it needs. Task 3.4 still needs to measure how often this happens. Background media eviction yields between candidates and rechecks disk pressure before removing a copy. Four costs motivated this change.
+The full matrix load and the working-set and query-resolver warm-ups use `foreground_priority.bulk`. Matrix catch-up runs before the full load's bulk scope. The store thread uses `yield_to_foreground` and `_tick_may_start`. Task 3.4 separates work outside yield points, waits that reach their limit, and passes that resume because a request waits for bulk work. Background media eviction yields between candidates and rechecks disk pressure before removing a copy. Four costs motivated this change.
 
 1. **A read's own work.** The call ledger records each span's CPU on its own thread. Lexical scoring, the semantic masks and session-start context each spend more than a sub-second answer allows.
 2. **Lock waits inside store-thread units.** Derivation already slices each turn by time and sizes its batches from the measured cost per page. But a commit hook, `find.on_store_commit`, takes `_RESOLVER_LOCK` on the store thread. While another thread holds that lock, a one-page unit waits. Every save queued behind it waits too, and the wait is counted into the cost per page, which shrinks later batches.
@@ -22,7 +22,7 @@ The matrix load and the working-set and query-resolver warm-ups use `foreground_
 
 4. **Background CPU beside a request.** Background work whose yields do not hold, and media eviction, compete with a request for the interpreter lock and the cores. A read then spends most of its wall time off its own CPU.
 
-The ledger's `thread_waits` field separates the two kinds of blocking. Reads show waits typical of the interpreter lock: many short waits. Saves show a few long waits, typical of a queue or a lock.
+The ledger's `thread_waits` field shows short waits on reads and longer waits on saves. These waits suggest where to look. Neither the wait counts nor a thread dump identifies which thread blocked a particular request.
 
 ## Goals / Non-Goals
 
@@ -60,11 +60,11 @@ The derivation's cost-per-page estimate leaves out the time that the hook spends
 
 The corpus advance has its own span. It still waits on the corpus lock during a build. Task 3.3 lets it leave a busy corpus to the next reader.
 
-A save changes the writer's shared resolver key. On a store-mode miss without a required checkpoint, `find._get_query_resolver` calls `semantic_contract.current_store_writer_resolver`. It takes a detached copy only if the resident corpus matches the reader's snapshot. The proof takes the corpus lock, so the reader requests the copy outside `_RESOLVER_LOCK`. Under `_RESOLVER_LOCK`, the reader checks the cache again before publishing the copy or rebuilding. Callers that require a checkpoint still check it.
+A save changes the writer's shared resolver key. On a store-mode miss without a required checkpoint, `find._get_query_resolver` calls `semantic_contract.current_store_writer_resolver`. It takes a detached copy when the corpus matches the inputs in the resolver requirement. The proof takes the corpus lock, so the reader requests the copy outside `_RESOLVER_LOCK`. Under `_RESOLVER_LOCK`, the reader checks the cache again before publishing the copy or rebuilding. Callers that require a checkpoint still check it.
 
 ### D3. The catalogue folds only what changed
 
-Without a required checkpoint, the query resolver's warm-up can reuse those maps. Its fallback build holds `_RESOLVER_LOCK`. Task 4.1 measures reader waits. If they matter, a follow-up will build outside the lock and catch up through `read.StoreSnapshot.pages_changed_since` or `freshness.delta_since` in file mode. It will publish at the revision it reached without replaying the hooks' path lists.
+Without a required checkpoint, the query resolver's warm-up can reuse those maps. Its fallback build holds `_RESOLVER_LOCK`. At the load target in `make-vault-store-canonical`, task 4.1 measures map copying during concurrent misses and reader waits on the fallback. If fallback waits matter, a follow-up will build outside the lock and catch up through `read.StoreSnapshot.pages_changed_since` or `freshness.delta_since` in file mode. It will publish at the revision it reached without replaying the hooks' path lists.
 
 **The catalogue.** In store mode, a managed request serves the current rows and reports lag while the vault's background job advances the catalogue. The job alone publishes rows and advances the audit point, so an older request cannot overwrite a newer fold. It reads the changed pages from `read.StoreSnapshot.pages_changed_since`, including deletes and moves. It checks the graph token even when no page changed, because a relationship can change membership on its own. The job falls back to `_fold_all` and logs the trigger in these cases.
 - more pages changed than its limit;
@@ -96,7 +96,7 @@ The media step now treats a busy boundary as `BOUNDARY_BUSY`. It leaves the offl
 
 ### D6. A second process only for a measured, Python-bound job
 
-The ledger and repeated thread dumps attribute interpreter-lock time per thread. A job moves to a separate compute-only process only when two things hold:
+Use the ledger and repeated thread dumps to identify candidate work. Verify interpreter-lock time per thread before deciding whether to move a job. A job moves to a separate compute-only process only when two things hold:
 - it holds the lock for a measured share of a read's wall time;
 - it can compute without the store.
 

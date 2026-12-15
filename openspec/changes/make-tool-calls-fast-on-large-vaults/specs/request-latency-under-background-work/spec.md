@@ -28,7 +28,7 @@ A store-thread commit hook SHALL wait for the resolver lock only up to a short b
 
 ### Requirement: A save lets the writer reuse current resolver maps
 
-On a store-mode miss without a required checkpoint, the writer's shared resolver SHALL reuse resident maps that match the reader's snapshot. If the corpus cannot prove that match and the cache still misses, the resolver SHALL rebuild. The maps SHALL equal a full build at that snapshot.
+On a store-mode miss without a required checkpoint, the writer's shared resolver SHALL reuse resident maps only after proving currency. The proof SHALL cover the store snapshot, corpus configuration, and Markdown files the store does not own. If the proof fails and the cache still misses, the resolver SHALL rebuild. The reused maps SHALL equal a full build from the same inputs.
 
 #### Scenario: A writer asks for the resolver after a save
 

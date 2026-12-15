@@ -118,10 +118,11 @@ def unreadable() -> WorkspaceAccessUnavailable:
 
 
 def needs_store() -> WorkspaceAccessUnavailable:
+    # Members exist only on Cloud cells, which refuse `evermatter store-mode migrate`: cellctl moves them at an upgrade.
     return WorkspaceAccessUnavailable(
         "WORKSPACE_STORE_REQUIRED",
         "This workspace has several members, but its vault is not on the canonical store, so it serves no content. "
-        "Run `evermatter store-mode migrate` on its cell.")
+        "Name its cell in the platform's store migration values; the cell's next upgrade moves the vault.")
 
 
 def on_store(vault_root: Path) -> bool:

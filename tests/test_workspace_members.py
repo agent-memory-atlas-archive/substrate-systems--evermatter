@@ -541,7 +541,7 @@ def test_a_shared_workspace_whose_vault_returns_to_file_mode_serves_no_member(sh
     assert refusals and {getattr(each, "code", "served a principal") for each in refusals} == {"WORKSPACE_STORE_REQUIRED"}
     for answer in (after, search):
         failed, text = _outcome(answer)
-        assert failed and "not on the canonical store" in text and "evermatter store-mode migrate" in text, text
+        assert failed and "not on the canonical store" in text and "store migration" in text, text
 
 
 def test_a_workspace_with_one_member_serves_the_bare_bearer_as_before(unswitched, membership_key, gateway):

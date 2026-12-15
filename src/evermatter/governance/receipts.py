@@ -1143,7 +1143,7 @@ def _disclosure_checkpoint() -> request_budget.ReadCheckpoint | None:
 
 
 @contextmanager
-def _receipt_lock(vault_root: Path):
+def _receipt_lock(vault_root: Path, *, hold_deadline: float | None = None):
     """Lean process/thread append lock acquired before sidecar bootstrap.
 
     Receipt serialization needs one stable OS lock, not the mutation boundary's
@@ -1169,12 +1169,16 @@ def _receipt_lock(vault_root: Path):
     with request_budget.checking(check), request_budget.locked(_RECEIPT_LOCAL_LOCKS_GUARD):
         local_lock = _RECEIPT_LOCAL_LOCKS.setdefault(lock_path, threading.RLock())
     deadline = time.monotonic() + _RECEIPT_LOCK_TIMEOUT_SECONDS
+    if hold_deadline is not None:
+        deadline = min(deadline, hold_deadline)
     if check is not None:
         deadline = min(deadline, check.budget.deadline)
 
     def timed_out():
         if check is not None:
             check()
+        if hold_deadline is not None:
+            raise RecoveryChanged("receipt lock busy during staged recovery")
         raise ReceiptError("receipt append lock timed out")
 
     if not local_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
@@ -1595,6 +1599,18 @@ class RecoveryEvidence:
         self.tail = (0, GENESIS_HASH)
         self.tip: Path | None = None
         self.ready = False
+        self._checked = False
+        self._deadline: float | None = None
+
+    def _stamp(self, path: Path) -> tuple:
+        if os.name != "nt":
+            return _receipt_file_signature(path)
+        # Windows stat reports creation time as ctime. The held file exposes native ChangeTime.
+        with held_fs.acquire(self.root).require() as fs:
+            with fs.parent(_relative_locator(self.root, path.parent)).require() as parent:
+                with fs.file(parent, path.name, access="identity").require() as held:
+                    version = held.version()
+                    return version.identity, version.size, version.mtime_ns, version.change_time_ns
 
     def prepare(self) -> Iterator[bool]:
         instance_id = _read_sidecar_instance_id(self.root)
@@ -1614,14 +1630,14 @@ class RecoveryEvidence:
             seq, digest, month = 0, GENESIS_HASH, None
             for name in names:
                 path = directory / name
-                signature = _receipt_file_signature(path)
+                signature = self._stamp(path)
                 rows, errors = _read_evidence_file(directory, name)
                 rows, errors = _verify_records(
                     rows, errors, expected_seq=seq + 1, expected_hash=digest, previous_month=month,
                 )
                 if not errors and directory == self.directory:
                     _fsync_path(path)
-                if _receipt_file_signature(path) != signature:
+                if self._stamp(path) != signature:
                     raise RecoveryChanged("receipt evidence changed while reading")
                 if errors or any(row["instance_id"] != directory.name for row in rows):
                     raise ReceiptError("receipt chain requires reconciliation")
@@ -1637,11 +1653,9 @@ class RecoveryEvidence:
                 if directory != self.directory or name != names[-1]:
                     yield True
 
-        # Do the namespace walk and prefix check once per sweep, before requesting the writer.
+        # Only the drain enumerates the namespace. The writer compares existing paths by name.
         if _conflicted_evidence(self.directory):
             raise ReceiptError("conflicted receipt evidence must be resolved")
-        if any(_receipt_file_signature(path) != stamp for path, stamp in self.parts.items()):
-            raise RecoveryChanged("receipt evidence changed during recovery preparation")
         self.ready = True
 
     def _remember(self, row: dict[str, Any]) -> None:
@@ -1649,21 +1663,44 @@ class RecoveryEvidence:
             if key in self.wanted:
                 self.records.setdefault(key, []).append(row)
 
+    @contextmanager
+    def hold(self, deadline: float) -> Iterator[None]:
+        with _receipt_lock(self.root, hold_deadline=deadline):
+            self._deadline = deadline
+            try:
+                yield
+            finally:
+                self._deadline = None
+                self._checked = False
+
+    def _check_budget(self) -> None:
+        if self._deadline is None or time.monotonic() >= self._deadline:
+            raise ReceiptError("receipt check exhausted the store hold; a persistent delay needs reconciliation")
+
     def verify_endpoints(self, event_id: str, guard_id: str) -> None:
-        # A rotation or sync conflict changes its producer directory. Check one stamp per
-        # producer and the two operations' files directly, independent of receipt history.
         if not self.ready or self.tip is None:
             raise ReceiptError("recovery requires a verified active instance")
-        if any(_directory_stamp(path) != stamp for path, stamp in self.directories.items()):
-            raise RecoveryChanged("receipt namespace changed since verification")
+        if not self._checked:
+            # An in-place edit to an older part leaves the directory stamp and tip unchanged.
+            # Share one time-bounded metadata pass across the pages in this receipt lock hold.
+            for path, stamp in self.parts.items():
+                self._check_budget()
+                if self._stamp(path) != stamp:
+                    raise RecoveryChanged("receipt evidence changed since verification")
+            for path, stamp in self.directories.items():
+                self._check_budget()
+                if _directory_stamp(path) != stamp:
+                    raise RecoveryChanged("receipt namespace changed since verification")
+            self._check_budget()
+            self._checked = True
         paths = {Path(row["_path"]) for key in (event_id, guard_id) for row in self.records[key]}
-        if any(_receipt_file_signature(path) != self.parts[path] for path in paths):
+        if any(self._stamp(path) != self.parts[path] for path in paths):
             raise RecoveryChanged("recovery receipt changed since verification")
 
     def read_tail(self, directory: Path) -> dict[str, Any] | None:
         if not self.ready or directory != self.directory or self.tip is None:
             raise ReceiptError("receipt proof does not cover this instance")
-        if _receipt_file_signature(self.tip) != self.parts[self.tip]:
+        if self._stamp(self.tip) != self.parts[self.tip]:
             raise RecoveryChanged("receipt tail changed since verification")
         return _read_tail_at(directory, self.tip.name)
 
@@ -1677,7 +1714,7 @@ class RecoveryEvidence:
         self.tail = row["seq"], row["hash"]
         if path not in self.parts:
             self.directories[self.directory] = _directory_stamp(self.directory)
-        self.parts[path] = _receipt_file_signature(path)
+        self.parts[path] = self._stamp(path)
         self._remember({**row, "_path": str(path)})
 
 

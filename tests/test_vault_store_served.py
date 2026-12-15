@@ -3552,6 +3552,9 @@ def test_a_recovered_page_returns_when_the_vector_drain_catches_up(stored, servi
             sidecar.execute("DELETE FROM receipt_instance")
             sidecar.execute("DELETE FROM receipts_head")
             sidecar.commit()
+        receipts.append_event(
+            stored, event_type="disclosure", payload={"outcomes": []}, timestamp="2000-01-01T00:00:00Z",
+        )
     call(stored, "manage_memory_file", operation="recover", trash_path=item["trash_path"])
     assert lifecycle.is_tombstoned(stored, BETA)
 
@@ -3569,6 +3572,34 @@ def test_a_recovered_page_returns_when_the_vector_drain_catches_up(stored, servi
             return finish(*args, **kwargs)
 
         monkeypatch.setattr(lifecycle, "finish_recovery", concurrent_read)
+    else:
+        from evermatter.vault_store import governed
+
+        catch_up(stored)
+        [closed] = receipts._events_root(stored).glob("*/2000-01.jsonl")
+        original, stamp = closed.read_bytes(), closed.stat()
+        finish = lifecycle.finish_recovery
+
+        def edit_closed_part(*args, **kwargs):
+            # Neither the active head nor the directory entry changes during this edit.
+            closed.write_bytes(original.replace(b'"durable":false', b'"durable":true ', 1))
+            os.utime(closed, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            return finish(*args, **kwargs)
+
+        with monkeypatch.context() as changes:
+            changes.setattr(lifecycle, "finish_recovery", edit_closed_part)
+            turns = governed.recovery_turns(stored, threading.Event(), limit=8)
+            with pytest.raises(receipts.RecoveryChanged):
+                while next(turns):
+                    pass
+        closed.write_bytes(original)
+        assert lifecycle.is_tombstoned(stored, BETA)
+        assert not any(row["event_type"] == "recovery" for row in receipts.event_records(stored))
+        # Fill the current part so the successful retry must rotate before recording the recovery.
+        active = max(closed.parent.glob("*.jsonl"), key=lambda path: path.name)
+        while active.stat().st_size < 4096:
+            receipts.append_event(stored, event_type="disclosure", payload={"outcomes": []})
+        monkeypatch.setattr(receipts, "_RECEIPT_PART_BYTES", active.stat().st_size)
     worker = semantic_drain.StoreVectorDrain(stored).start()
     try:
         deadline = time.monotonic() + 30

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from itertools import islice
@@ -184,21 +185,30 @@ def recovery_turns(root: Path, stop: threading.Event, limit: int) -> Iterator[bo
     """Take a bounded slice after embedding or at idle. Yield whether the sweep has more work.
 
     Both drain policies keep their own cursor. Scan a staged marker once per sweep, including
-    after a restart. Validate the receipts together outside the writer and publish one at a time.
+    after a restart. Validate receipts outside the writer and settle ready pages in bounded groups.
     """
     from .. import embeddings
     from ..governance import lifecycle, receipts
     from . import batch, projector
 
-    def settle(pending: lifecycle.PendingRecovery, proof: receipts.RecoveryEvidence) -> None:
+    def settle(group: list[lifecycle.PendingRecovery], proof: receipts.RecoveryEvidence) -> int:
+        completed = 0
+
         def finish(_writer: Any) -> None:
-            if stop.is_set() or not pending.unchanged():
-                return
-            operation = pending.operation
-            report = batch.row_report("upsert", [operation.manifest[0].source_path], root=root)
-            lifecycle.finish_recovery(operation, index_report=report.as_dict(), evidence=proof)
+            nonlocal completed
+            deadline = time.monotonic() + projector.HOLD_BUDGET_SECONDS
+            with proof.hold(deadline):
+                for pending in group:
+                    if stop.is_set() or time.monotonic() >= deadline:
+                        break
+                    if pending.unchanged():
+                        operation = pending.operation
+                        report = batch.row_report("upsert", [operation.manifest[0].source_path], root=root)
+                        lifecycle.finish_recovery(operation, index_report=report.as_dict(), evidence=proof)
+                    completed += 1
 
         projector.store_thread_runner(root, operation="governed_settle")(finish)
+        return completed
 
     while not stop.is_set():
         markers = lifecycle.recovery_candidates(root)
@@ -228,17 +238,24 @@ def recovery_turns(root: Path, stop: threading.Event, limit: int) -> Iterator[bo
                 m["event_id"], m["guard_id"], m["operation_nonce"], m["event_id"] + ":committed",
             )}
             proof = receipts.RecoveryEvidence(root, wanted)
+            # Cheap parts can share a turn. Sleeping after each one delays an already embedded page.
+            deadline = time.monotonic() + projector.HOLD_BUDGET_SECONDS
             for _ in proof.prepare():
                 if stop.is_set():
                     return
-                yield True
-            for pending in lifecycle.pending_recoveries(root, ready, proof):
-                if stop.is_set():
-                    return
+                if time.monotonic() >= deadline:
+                    yield True
+                    deadline = time.monotonic() + projector.HOLD_BUDGET_SECONDS
+            pending = lifecycle.pending_recoveries(root, ready, proof)
+            group = list(islice(pending, limit))
+            while group and not stop.is_set():
                 try:
-                    settle(pending, proof)
+                    completed = settle(group, proof)
                 except (projector.BoundaryBusy, projector.StoreNotServed):
-                    break  # The marker stays staged for the next sweep.
+                    break  # The markers stay staged for the next sweep.
+                if not completed:
+                    break
+                group = group[completed:] or list(islice(pending, limit))
                 yield True
             del proof
         yield False

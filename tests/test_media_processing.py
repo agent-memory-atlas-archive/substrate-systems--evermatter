@@ -1225,8 +1225,8 @@ def test_a_busy_refusal_does_not_move_the_cursor_past_the_only_media_file(
 def test_a_busy_offload_scan_defers_and_the_pass_still_reconciles_its_files(
     vault: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The watcher's store sweep ends with this pass. A busy vault boundary during the offload
-    scan raised out of it, so every sweep failed at its end and skipped its follow-up work."""
+    """A busy vault boundary during the offload scan stopped the whole media pass before its
+    per-file work, so a busy vault kept every file waiting for a later sweep."""
     from evermatter import media_store
 
     media_processing = _media_processing()

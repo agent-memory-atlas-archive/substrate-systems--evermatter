@@ -202,14 +202,7 @@ def uv(args):
             state["launcher_version"] = next(line for line in frozen if line.startswith("exomem==")).split("==")[1]
             save(state)
             return 0
-        if CONFIG.get("cache_pruned") and not state.get("cache_refilled"):
-            return 1
         return 1 if CONFIG.get("offline_proof_fails") else 0
-    if "rollback-proof" in python:
-        # An online install of the frozen set into the proof venv: uv stores what it fetches in the cache.
-        state["cache_refilled"] = True
-        save(state)
-        return 0
     if "--requirements" in args:
         return 0 if args[args.index("--requirements") + 1] == CONFIG["release_lock"] else 1
     if CONFIG.get("install_fails"):
@@ -1076,17 +1069,6 @@ def test_the_throwaway_venv_of_the_offline_proof_is_deleted(tmp_path: Path) -> N
     assert f"uv pip freeze --python {world.config['launcher_python']}" in next_step
     cache = shlex.quote(str(ROOT / ".uv-cache"))
     assert f'UV_CACHE_DIR={cache} uv pip install --python "$cache_proof/rollback-proof/bin/python"' in next_step
-
-
-def test_a_pruned_uv_cache_is_refilled_before_the_offline_proof(tmp_path: Path) -> None:
-    """Another tool cleaned the shared uv cache before an install, and the install stopped at the offline proof."""
-    require_posix_executable_scripts()
-    world = _world(tmp_path)
-    world.set(cache_pruned=True)
-    world.run("--unattended", env={"UV_CACHE_DIR": ".uv-cache"})
-
-    assert world.lines("backup run"), "the run went on to the next precondition"
-    assert len(world.lines("uv pip install --offline --python " + str(world.runtime))) == 2
 
 
 # --- The trigger: a newer release whose supervisor modules differ -------------------------------------------------

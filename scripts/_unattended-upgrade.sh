@@ -610,14 +610,11 @@ unattended_preconditions() {
         UNATT_ROLLBACK_CACHE="$(realpath -m -- "$cache_dir")" \
         || unattended_die unchanged "check UV_CACHE_DIR and rerun the upgrade" "the offline rollback cache could not be resolved"
     UNATT_ROLLBACK_VERSION="$(evermatter_installed_version "$VENV_PYTHON" -I || true)"
-    # A shared cache is pruned by other tools. When the set is gone, one online install of the same frozen set
-    # refills it; the offline proof then runs again in a fresh venv, so the rollback still rests on the cache alone.
     if ! { [[ -n "$UNATT_ROLLBACK_VERSION" ]] \
         && uv pip freeze --python "$VENV_PYTHON" >"$freeze" 2>/dev/null \
-        && { unattended_offline_rollback_proof "$freeze" \
-            || { echo "The uv cache lacks the launcher's package set; refilling it from the package index..." \
-                && unattended_refill_rollback_cache "$freeze" \
-                && unattended_offline_rollback_proof "$freeze"; }; }; }; then
+        && uv venv --python "$VENV_PYTHON" "$UNATT_SCRATCH/rollback-proof" >/dev/null 2>&1 \
+        && UV_CACHE_DIR="$UNATT_ROLLBACK_CACHE" uv pip install --offline \
+            --python "$UNATT_SCRATCH/rollback-proof/bin/python" -r "$freeze" >/dev/null 2>&1; }; then
         printf -v launcher_python '%q' "$VENV_PYTHON"
         printf -v repo_directory '%q' "$REPO_ROOT"
         printf -v cache_setting 'UV_CACHE_DIR=%q ' "$UNATT_ROLLBACK_CACHE"
@@ -635,22 +632,6 @@ unattended_preconditions() {
 
     unattended_backup
     unattended_quiet
-}
-
-# Install the frozen launcher set into a fresh throwaway venv from the rollback cache alone.
-unattended_offline_rollback_proof() {
-    rm -rf -- "$UNATT_SCRATCH/rollback-proof"
-    uv venv --python "$VENV_PYTHON" "$UNATT_SCRATCH/rollback-proof" >/dev/null 2>&1 \
-        && UV_CACHE_DIR="$UNATT_ROLLBACK_CACHE" uv pip install --offline \
-            --python "$UNATT_SCRATCH/rollback-proof/bin/python" -r "$1" >/dev/null 2>&1
-}
-
-# Install the frozen launcher set online through the rollback cache, which stores what it fetches.
-unattended_refill_rollback_cache() {
-    rm -rf -- "$UNATT_SCRATCH/rollback-proof"
-    uv venv --python "$VENV_PYTHON" "$UNATT_SCRATCH/rollback-proof" >/dev/null 2>&1 \
-        && UV_CACHE_DIR="$UNATT_ROLLBACK_CACHE" uv pip install \
-            --python "$UNATT_SCRATCH/rollback-proof/bin/python" -r "$1" >/dev/null 2>&1
 }
 
 # D6: wait until the catalogue repair and the embedding matrix warm have settled.

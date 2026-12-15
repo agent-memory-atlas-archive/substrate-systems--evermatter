@@ -2260,13 +2260,12 @@ with closing(sqlite3.connect(f"file:{connection.store_path(vault)}?mode=ro", uri
         "SELECT COUNT(*) FROM store_relationships WHERE retired_revision IS NOT NULL").fetchone()[0]
     units = conn.execute("SELECT id, parent_path, parent_ref, anchor FROM store_unit_ids ORDER BY id").fetchall()
 with library_scope():
-    report = audit.audit(vault, categories=[audit.RELATIONSHIP_ORPHAN])
-# The audit also reports duplicate block names under this category. Only an endpoint of a
-# live edge can witness survival of an unresolved target.
+    endpoints = list(audit._check_relationship_orphans(vault, stored_only=True))
+# Missing sources alone cannot witness survival of an unresolved target.
 unit_targets = {row[3] for row in live if row[3] is not None}
 page_targets = {(row[4], row[5]) for row in live if row[4] is not None}
 orphans = set()
-for entry in report.findings:
+for entry in endpoints:
     meta = entry.meta or {}
     if meta.get("unit_id") in unit_targets:
         orphans.add((entry.path, meta["unit_id"], meta["anchor"]))
@@ -2493,7 +2492,9 @@ def read_returns(answer: Any, page: dict[str, Any]) -> bool:
 
 def search_finds(answer: Any, page: dict[str, Any]) -> bool:
     """Only a ready answer that names the sampled page can count toward parity."""
-    if not isinstance(answer, dict) or refusal_code(answer) or (answer.get("warming") or {}).get("components"):
+    from evermatter.commands import _search_notice
+
+    if not isinstance(answer, dict) or refusal_code(answer) or _search_notice(answer):
         return False
     hits = answer.get("hits")
     for hit in hits or []:

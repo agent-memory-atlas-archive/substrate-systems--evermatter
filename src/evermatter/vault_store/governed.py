@@ -187,21 +187,22 @@ def recovery_turns(root: Path, stop: threading.Event, limit: int) -> Iterator[bo
     after a restart. Validate the receipts together outside the writer and publish one at a time.
     """
     from .. import embeddings
-    from ..governance import lifecycle
+    from ..governance import lifecycle, receipts
     from . import batch, projector
 
-    def settle(pending: lifecycle.PendingRecovery) -> None:
+    def settle(pending: lifecycle.PendingRecovery, proof: receipts.RecoveryEvidence) -> None:
         def finish(_writer: Any) -> None:
             if stop.is_set() or not pending.unchanged():
                 return
             operation = pending.operation
             report = batch.row_report("upsert", [operation.manifest[0].source_path], root=root)
-            lifecycle.finish_recovery(operation, index_report=report.as_dict())
+            lifecycle.finish_recovery(operation, index_report=report.as_dict(), evidence=proof)
 
         projector.store_thread_runner(root, operation="governed_settle")(finish)
 
     while not stop.is_set():
         markers = lifecycle.recovery_candidates(root)
+        ready = []
         while not stop.is_set():
             candidates = list(islice(markers, limit))
             pages = [
@@ -212,23 +213,34 @@ def recovery_turns(root: Path, stop: threading.Event, limit: int) -> Iterator[bo
             ]
             if pages:
                 stamps = embeddings.get_embedding_index(root).store_stamps({rel for _, _, rel in pages})
-                ready = [
+                ready.extend(
                     (path, marker) for path, marker, rel in pages
-                    if (stamp := stamps.get(rel)) is not None and not stamp.owed
+                    if receipts._hex(marker.get("event_id")) and receipts._hex(marker.get("guard_id"))
+                    and receipts._hex32(marker.get("operation_nonce"))
+                    and (stamp := stamps.get(rel)) is not None and not stamp.owed
                     and stamp.bytes_hash == marker["manifest"][0].get("content_hash")
-                ]
-                # Release the verified history before yielding across drain turns.
-                for pending in list(lifecycle.pending_recoveries(root, ready)):
-                    if stop.is_set():
-                        return
-                    try:
-                        settle(pending)
-                    except (projector.BoundaryBusy, projector.StoreNotServed):
-                        break  # The marker stays staged for the next sweep.
-                    yield True
+                )
             if len(candidates) < limit:
                 break
             yield True
+        if ready and not stop.is_set():
+            wanted = {key for _, m in ready for key in (
+                m["event_id"], m["guard_id"], m["operation_nonce"], m["event_id"] + ":committed",
+            )}
+            proof = receipts.RecoveryEvidence(root, wanted)
+            for _ in proof.prepare():
+                if stop.is_set():
+                    return
+                yield True
+            for pending in lifecycle.pending_recoveries(root, ready, proof):
+                if stop.is_set():
+                    return
+                try:
+                    settle(pending, proof)
+                except (projector.BoundaryBusy, projector.StoreNotServed):
+                    break  # The marker stays staged for the next sweep.
+                yield True
+            del proof
         yield False
 
 

@@ -280,6 +280,8 @@ def test_a_fast_search_that_missed_the_page_cannot_pass_parity():
     page = {"path": "target.md"}
     assert not rehearsal.search_finds({"hits": [{"path": "another.md"}]}, page)
     assert not rehearsal.search_finds({"hits": [page], "warming": {"components": ["lexical"]}}, page)
+    assert not rehearsal.search_finds({"hits": [page], "degraded": ["semantic"]}, page)
+    assert not rehearsal.search_finds({"hits": [page], "budget": {"cut": True}}, page)
     assert rehearsal.search_finds({"hits": [page]}, page)
 
 

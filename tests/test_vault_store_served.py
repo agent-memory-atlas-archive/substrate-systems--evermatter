@@ -3551,6 +3551,16 @@ def test_a_recovered_page_returns_when_the_vector_drain_catches_up(stored, servi
     assert catch_up(stored).owed
     assert lifecycle.is_tombstoned(stored, BETA)
     encoder.refuse = None
+    if pending:
+        # A disclosure can land after the drain reads the intent but before it acquires the writer.
+        finish = lifecycle.finish_recovery
+
+        def concurrent_read(*args, **kwargs):
+            monkeypatch.setattr(lifecycle, "finish_recovery", finish)
+            receipts.append_event(stored, event_type="disclosure", payload={"outcomes": []})
+            return finish(*args, **kwargs)
+
+        monkeypatch.setattr(lifecycle, "finish_recovery", concurrent_read)
     worker = semantic_drain.StoreVectorDrain(stored).start()
     try:
         deadline = time.monotonic() + 30

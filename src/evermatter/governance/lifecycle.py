@@ -1434,13 +1434,17 @@ def _lifecycle_payload(operation: LifecycleOperation, exact_state_digest: str) -
     }
 
 
-def _record_lifecycle(operation: LifecycleOperation, event_type: str, exact_state_digest: str) -> None:
+def _record_lifecycle(
+    operation: LifecycleOperation, event_type: str, exact_state_digest: str,
+    evidence: receipts.RecoveryEvidence | None = None,
+) -> None:
     receipts.append_event(
         operation.vault_root,
         event_type=event_type,
         payload=_lifecycle_payload(operation, exact_state_digest),
         event_id=operation.operation_nonce,
         critical=True,
+        _recovery=evidence,
     )
 
 
@@ -1695,9 +1699,10 @@ def begin_recovery(
         guard = _marker_payload(operation, state="active")
         guard["operation"] = "recovery_guard"
         _write_durable_json(vault_root, tombstone_path, guard)
-    _write_durable_json(
-        vault_root, marker_path, _marker_payload(operation, state="staged")
-    )
+    staged = _marker_payload(operation, state="staged")
+    # The vector drain needs a direct lookup. This hint never substitutes for the guard's own intent.
+    staged["guard_id"] = tombstone_marker.get("event_id") if tombstone_marker is not None else event_id
+    _write_durable_json(vault_root, marker_path, staged)
     _checkpoint("recovery_marker")
     return operation
 
@@ -1950,16 +1955,22 @@ def _scene_derivatives_exact(vault_root: Path, videos: tuple[str, ...]) -> bool:
     return True
 
 
-def finish_recovery(operation: LifecycleOperation, *, index_report: Mapping[str, Any] | None = None) -> bool:
+def finish_recovery(
+    operation: LifecycleOperation, *, index_report: Mapping[str, Any] | None = None,
+    evidence: receipts.RecoveryEvidence | None = None,
+) -> bool:
     if not operation.governed:
         return True
     if not _index_report_is_exact(index_report):
         return False
     if classify_recovery(operation) != operation.target_digest:
         return False
-    _record_lifecycle(operation, "recovery", operation.target_digest)
-    _checkpoint("recovery_record")
-    receipts.commit_event(operation.vault_root, str(operation.event_id), outcome="recovered")
+    with receipts._receipt_lock(operation.vault_root) if evidence is not None else nullcontext():
+        _record_lifecycle(operation, "recovery", operation.target_digest, evidence)
+        _checkpoint("recovery_record")
+        receipts.terminal_event(
+            operation.vault_root, str(operation.event_id), phase="committed", outcome="recovered", _recovery=evidence,
+        )
     _checkpoint("recovery_terminal")
     if operation.tombstone_path is not None:
         _unlink_durable(operation.vault_root, operation.tombstone_path)
@@ -2525,34 +2536,37 @@ class PendingRecovery:
 
 
 def pending_recoveries(
-    vault_root: Path, candidates: list[tuple[Path, dict[str, Any]]],
+    vault_root: Path, candidates: list[tuple[Path, dict[str, Any]]], evidence: receipts.RecoveryEvidence,
 ) -> Iterator[PendingRecovery]:
     """Verify one batch before taking the writer. Ambiguous or interrupted receipts need reconcile."""
     if not candidates:
         return
-    records = _records(vault_root)
-    guards = {}
-    for path, guard in _iter_tombstones(vault_root):
-        manifest = guard.get("manifest")
-        if isinstance(manifest, list) and len(manifest) == 1 and isinstance(manifest[0], Mapping):
-            trash = str(manifest[0].get("trash_path"))
-            guards[trash] = (path, guard) if trash not in guards else None
+    root = _validated_operational_directory(vault_root, _tombstone_root(vault_root), create=False)
     for path, marker in candidates:
+        records = evidence.records.get(marker["event_id"], [])
         if not _marker_shape_valid(marker, frozenset({"recovery"}), records):
             continue
         event_id = marker["event_id"]
         if path != _recovery_root(vault_root) / f"{event_id}.json" or _has_terminal(records, event_id):
             continue
-        pair = guards.get(marker["manifest"][0]["trash_path"])
-        if pair is None:
+        guard_id = marker.get("guard_id")
+        if not receipts._hex(guard_id):
+            continue  # Older markers still use the full reconciliation path.
+        guard_path = root / (f"recovery-{event_id}.json" if guard_id == event_id else f"{guard_id}.json")
+        guard = _read_json(vault_root, guard_path)
+        if not guard or guard.get("event_id") != guard_id:
             continue
-        guard_path, guard = pair
-        if not _marker_shape_valid(guard, frozenset({"deletion", "recovery_guard"}), records):
+        guard_records = evidence.records.get(guard_id, [])
+        if not _marker_shape_valid(guard, frozenset({"deletion", "recovery_guard"}), guard_records):
+            continue
+        if (len(guard["manifest"]) != 1
+                or guard["manifest"][0]["trash_path"] != marker["manifest"][0]["trash_path"]
+                or guard["manifest"][0]["content_hash"] != marker["manifest"][0]["content_hash"]):
             continue
         if guard["operation"] == "deletion":
             expected = _tombstone_root(vault_root) / f"{guard['event_id']}.json"
             if (guard_path != expected or guard["state"] != "committed"
-                    or not _has_terminal(records, guard["event_id"], "committed")):
+                    or not _has_terminal(guard_records, guard["event_id"], "committed")):
                 continue
         elif guard["event_id"] != event_id or guard_path != _tombstone_root(vault_root) / f"recovery-{event_id}.json":
             continue

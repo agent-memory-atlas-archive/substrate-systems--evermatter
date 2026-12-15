@@ -209,11 +209,14 @@ def _store_vector_turn(
 
 
 def _recovery_turns(root: Path, stop: threading.Event) -> Iterator[bool]:
+    from .governance import receipts
     from .vault_store import governed
 
     while not stop.is_set():
         try:
             yield from governed.recovery_turns(root, stop, TURN_LIMIT)
+        except receipts.RecoveryChanged:
+            yield True  # A concurrent receipt is ordinary traffic. Retry on the next turn.
         except Exception:  # noqa: BLE001 - marker damage must not stall unrelated vector work
             log.warning("a recovery stays staged for the next turn or owner reconcile", exc_info=True)
             yield False

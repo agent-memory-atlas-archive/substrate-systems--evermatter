@@ -26,6 +26,7 @@ from . import (
     state_paths,
 )
 from .derived_receipts import DerivedComponentStatus, RecoveryOutcome
+from .governance.principal import owner_local_thread
 
 if TYPE_CHECKING:
     from .mutation_lock import VaultMutationCoordinator
@@ -933,7 +934,7 @@ class DerivedDrain:
             self._wake.set()
             self._cadence = DrainCadence()
             self._thread = threading.Thread(
-                target=self._run,
+                target=owner_local_thread(self._run),
                 name="exomem-derived-drain",
                 daemon=True,
             )
@@ -998,10 +999,12 @@ class DerivedDrain:
                 if pending and processed:
                     interval = RETRY_SECONDS
                 elif pending:
+                    # A busy pass leaves the wait at zero, and doubling zero stays zero: without the floor a
+                    # stranded batch keeps the drain taking the boundary pass after pass.
                     interval = min(
                         MAX_RETRY_SECONDS,
                         RETRY_SECONDS
-                        if interval >= IDLE_POLL_SECONDS
+                        if interval >= IDLE_POLL_SECONDS or interval < RETRY_SECONDS
                         else interval * 2,
                     )
                 else:

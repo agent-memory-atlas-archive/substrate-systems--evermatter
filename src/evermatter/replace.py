@@ -68,6 +68,7 @@ from .vault import (
     document_newline,
     find_body_wikilinks,
     kb_root,
+    kept_name_refusal,
     parse_frontmatter,
     plan_log_writes,
     render_frontmatter_document,
@@ -108,6 +109,10 @@ def _read_replace_source(
                 missing=["old_path"],
                 reason=f"file does not exist: {relative}",
             ) from None
+        # Supersession rewrites the old page, and a write opens a path as the writers do, so a kept
+        # name is refused here with the move that renames the page, not as a reserved path.
+        if error.code == "UNSAFE_PATH" and (kept := kept_name_refusal(relative, action="superseded")) is not None:
+            raise ReplaceError(code="UNSAFE_PATH", missing=["old_path"], reason=kept) from None
         if error.code in {
             "CAPABILITY_UNAVAILABLE",
             "IDENTITY_CHANGED",
@@ -526,6 +531,44 @@ def _refuse_moved_predecessor(
         raise _stale_predecessor(rel_old_with_ext) from error
 
 
+def _load_predecessor(root: Path, old_path: str) -> tuple[Path, str, bytes, str, Any]:
+    """The page a supersession replaces, as `replace` reads it: its file, path, bytes, text and parsed page.
+
+    Refuses a missing, append-only or unreadable page, so the call and the commit refuse the same predecessor.
+    """
+    old_resolved, rel_old_with_ext = _resolve_kb_path(root, old_path)
+    if "/Sources/" in "/" + rel_old_with_ext or "/Evidence/" in "/" + rel_old_with_ext:
+        raise ReplaceError(
+            "INVALID_REPLACE",
+            ["old_path"],
+            f"{rel_old_with_ext} is in an append-only tree",
+        )
+    old_bytes, old_text, old_mtime = _read_replace_source(root, rel_old_with_ext)
+    old_parsed = find_module._parse_page(
+        old_resolved,
+        old_mtime,
+        root,
+        content=old_bytes,
+        resolved_relative=rel_old_with_ext,
+    )
+    if old_parsed is None:
+        raise ReplaceError("UNREADABLE", ["old_path"], "old page is unreadable")
+    return old_resolved, rel_old_with_ext, old_bytes, old_text, old_parsed
+
+
+def require_predecessor_page(vault_root: Path, old_path: str) -> None:
+    """Raise the `ReplaceError` that `replace` gives a predecessor that the vault does not hold (`OLD_NOT_FOUND`)."""
+    _resolve_kb_path(Path(vault_root), old_path)
+
+
+def predecessor_type(vault_root: Path, old_path: str) -> object | None:
+    """The `type` of the page that `replace` would supersede, or None where `replace` refuses that page first."""
+    try:
+        return _load_predecessor(Path(vault_root), old_path)[4].frontmatter.get("type")
+    except ReplaceError:
+        return None
+
+
 def replace(
     vault_root: Path,
     *,
@@ -583,27 +626,8 @@ def replace(
     A draft replay that the predecessor's backlink proves is not refused.
     """
     root = Path(vault_root)
-    old_resolved, rel_old_with_ext = _resolve_kb_path(root, old_path)
+    old_resolved, rel_old_with_ext, old_bytes, old_text, old_parsed = _load_predecessor(root, old_path)
     rel_old_no_ext = rel_old_with_ext.removesuffix(".md")
-    if "/Sources/" in "/" + rel_old_with_ext or "/Evidence/" in "/" + rel_old_with_ext:
-        raise ReplaceError(
-            "INVALID_REPLACE",
-            ["old_path"],
-            f"{rel_old_with_ext} is in an append-only tree",
-        )
-    old_bytes, old_text, old_mtime = _read_replace_source(
-        root,
-        rel_old_with_ext,
-    )
-    old_parsed = find_module._parse_page(
-        old_resolved,
-        old_mtime,
-        root,
-        content=old_bytes,
-        resolved_relative=rel_old_with_ext,
-    )
-    if old_parsed is None:
-        raise ReplaceError("UNREADABLE", ["old_path"], "old page is unreadable")
     held = set(sensitivity_classes.held_keys(root))
     carried_classes = list(dict.fromkeys(
         key for key in map(registry.token, sensitivity_classes.classes_of(old_parsed.frontmatter))

@@ -19,6 +19,7 @@ import sqlite3
 import time
 import uuid
 from collections.abc import Callable, Collection, Mapping, Sequence
+from contextlib import closing
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -1903,21 +1904,22 @@ class MediaJobStore:
         finally:
             conn.close()
 
-    def bind_original(self, job: MediaJob, object_key: str, *, claimed_path: str | None = None) -> bool:
+    def bind_original(self, job: MediaJob, object_key: str) -> bool:
         """Bind a current claim to its first acquired bytes, retaining that key across slices."""
         if job.id is None:
-            return claimed_path is None  # In-memory jobs cannot prove admission.
-        conn = self._connect()
-        try:
-            with conn:
-                return conn.execute(
-                    "UPDATE jobs SET object_key = ? WHERE id = ? AND claim_revision = ? "
-                    "AND state = 'running' AND pinned = 1 AND (object_key IS NULL OR object_key = ?) "
-                    "AND (? IS NULL OR binary_rel = ?)",
-                    (object_key, job.id, job.claim_revision, object_key, claimed_path, claimed_path),
-                ).rowcount == 1
-        finally:
-            conn.close()
+            return True  # In-memory jobs have no durable claim to narrow.
+        with closing(self._connect()) as conn, conn:
+            return self.bind_claim(conn, job, object_key)
+
+    @staticmethod
+    def bind_claim(conn: sqlite3.Connection, job: MediaJob, object_key: str, *, claimed_path: str | None = None) -> bool:
+        """Keep claim validation and the first custody marker in one ledger transaction."""
+        return conn.execute(
+            "UPDATE jobs SET object_key = ? WHERE id = ? AND claim_revision = ? "
+            "AND state = 'running' AND pinned = 1 AND (object_key IS NULL OR object_key = ?) "
+            "AND (? IS NULL OR binary_rel = ?)",
+            (object_key, job.id, job.claim_revision, object_key, claimed_path, claimed_path),
+        ).rowcount == 1
 
     def complete(self, job: MediaJob) -> None:
         """Clear stages this claim processed, preserving stages added mid-flight."""

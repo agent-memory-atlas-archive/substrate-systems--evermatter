@@ -53,14 +53,14 @@ def _metadata(root: Path, work: Callable[[], _T]) -> _T:
 class HydrationCopy:
     """Keep one expected original copy and its temporary allocation under their existing owners."""
 
-    def __init__(self, root: Path, snapshot, ledger, token: str, reference: str, manifest):
+    def __init__(self, root: Path, snapshot, ledger, token: str, reference: str, manifest, *, job=None):
         self.root, self.snapshot, self.reference = root, snapshot, reference
         self.store = generated_fragment_store.GeneratedFragmentStore(root)
         self.native = source_native_custody.NativeCustody(root)
         self.copies = native_copy_custody.NativeCopyCustody(root, store=self.store, native=self.native)
         self.publication = None
-        self._mark(ledger, token, None)
         try:
+            self._mark(ledger, token, None, job=job)
             head = self.store.initialize()
             source_custody.register_owner(root, reference, source_custody.OwnerLocator(
                 owner=generated_fragment_store.OWNER, locator=head.catalogue_id, version=str(head.version)))
@@ -79,11 +79,18 @@ class HydrationCopy:
             self.store.close()
             raise
 
-    @staticmethod
-    def _mark(ledger, token, binding):
+    def _mark(self, ledger, token, binding, *, job=None):
+        from . import media_store
+
+        relative = self.snapshot.path.relative_to(self.root).as_posix()
         with closing(ledger._connect()) as conn, conn:
-            conn.execute("UPDATE media_access SET source_custody_json=? WHERE token=?",
-                         (json.dumps({"version": 1, "binding_id": binding}, separators=(",", ":")), token))
+            conn.execute("BEGIN IMMEDIATE")
+            if job is not None and not ledger.bind_claim(conn, job, relative, claimed_path=relative):
+                raise media_store.MediaStoreError("MEDIA_ORIGINAL_CHANGED", "the job no longer owns these original bytes")
+            marker = json.dumps({"version": 1, "binding_id": binding}, separators=(",", ":"))
+            if conn.execute("UPDATE media_access SET source_custody_json=? WHERE token=? AND binary_rel=?",
+                            (marker, token, relative)).rowcount != 1:
+                raise media_store.MediaStoreError("MEDIA_ORIGINAL_CHANGED", "the original is no longer pinned")
 
     def _check(self):
         source_custody.require_publishable(self.root, self.reference)
@@ -157,16 +164,17 @@ def require_restorable(root: Path, snapshot):
 
     selected = _selection(root, snapshot)
     if selected is not None and serving_vault.frozen(root):
-        raise media_store.MediaStoreError(
-            media_store.RESTORE_READ_ONLY_CODE,
-            "This vault is read-only. Read the original from the writable vault or wait until this vault accepts writes.",
-        )
+        raise media_store.RestoreReadOnly(snapshot)
     return selected
 
 
-def prepare(root: Path, snapshot, ledger, token) -> HydrationCopy | None:
+def prepare(root: Path, snapshot, ledger, token, *, job=None) -> HydrationCopy | None:
     """Use enrolled Source custody. Ordinary unregistered originals retain their existing path."""
-    selected = require_restorable(root, snapshot)
+    from . import serving_vault
+
+    # Only the ledger can admit this job. Never exempt unrelated work while waiting for metadata.
+    claim = job if serving_vault.frozen(root) else None
+    selected = _selection(root, snapshot) if claim is not None else require_restorable(root, snapshot)
     if selected is None:
         return None
 
@@ -174,6 +182,6 @@ def prepare(root: Path, snapshot, ledger, token) -> HydrationCopy | None:
         current = _selection(root, snapshot)
         if current is None or (current[0], current[1].allocated_hash) != (selected[0], selected[1].allocated_hash):
             raise OpError("SOURCE_CUSTODY_TARGET_CHANGED", "Source enrollment changed before original acquisition")
-        return HydrationCopy(root, snapshot, ledger, token, *current)
+        return HydrationCopy(root, snapshot, ledger, token, *current, job=claim)
 
     return _metadata(root, work)

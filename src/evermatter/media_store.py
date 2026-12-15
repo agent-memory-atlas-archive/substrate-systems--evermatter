@@ -25,7 +25,7 @@ import threading
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterator, Sequence
-from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
+from contextlib import ExitStack, closing, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import partial
@@ -90,6 +90,15 @@ RESTORE_READ_ONLY_CODE = "MEDIA_RESTORE_READ_ONLY"
 # The hydration failures that return a job to the queue: this module's own transport and capacity codes.
 STORE_BUSY_CODE = "MEDIA_STORE_BUSY"
 RETRYABLE_HYDRATION_CODES = frozenset({"MEDIA_STORE_UNAVAILABLE", STORE_BUSY_CODE})
+
+
+class RestoreReadOnly(MediaStoreError):
+    """The evicted binding whose canonical copy must wait."""
+
+    def __init__(self, snapshot: OriginalSnapshot):
+        self.snapshot = snapshot
+        super().__init__(RESTORE_READ_ONLY_CODE,
+            "This vault is read-only. Read the original from the writable vault or wait until this vault accepts writes.")
 
 
 def _resident(vault: Path, snapshot: OriginalSnapshot, config: dict[str, object]) -> bool:
@@ -3522,7 +3531,7 @@ def _shared_restore_key(vault: Path, snapshot: OriginalSnapshot) -> str | None:
 
 
 def _hydrate(vault: Path, snapshot: OriginalSnapshot, ledger: MediaJobStore, token: str, *,
-             progress: Progress | None = None) -> None:
+             progress: Progress | None = None, job: MediaJob | None = None) -> None:
     """Hydrate in one stream into one temporary file in the original's folder (D12, choice 3).
 
     The reservation names the temporary before it exists, so a stop at any point
@@ -3548,7 +3557,7 @@ def _hydrate(vault: Path, snapshot: OriginalSnapshot, ledger: MediaJobStore, tok
     custody = None
     with ExitStack() as lifetime:
         try:
-            custody = source_original_custody.prepare(vault, snapshot, ledger, token)
+            custody = source_original_custody.prepare(vault, snapshot, ledger, token, job=job)
             _hydrate_reserved(vault, snapshot, ledger, token, temporary, lifetime=lifetime, custody=custody,
                               progress=progress)
         except OpError as error:
@@ -4204,14 +4213,7 @@ def open_original(vault: Path, path: str | Path, *, physical: bool = False, read
                 from . import media_restore
 
                 media_restore.answer(vault, target, snapshot)  # evicted between the first look and the pin
-            from . import serving_vault
-
-            # A stale job must fail before it can register custody. The pin rechecks after transfer.
-            admitted = job is not None and serving_vault.frozen(vault) and _shared_restore_key(vault, snapshot) is None
-            if admitted and not ledger.bind_original(job, relative, claimed_path=relative):
-                raise MediaStoreError("MEDIA_ORIGINAL_CHANGED", "the job no longer owns these original bytes")
-            with serving_vault.admitted_work() if admitted else nullcontext():
-                _hydrate(vault, snapshot, ledger, token)
+            _hydrate(vault, snapshot, ledger, token, job=job)
             snapshot = _read_state(vault, target, strict_custody=strict_custody)
         with ExitStack() as opened:
             try:
@@ -5868,6 +5870,11 @@ def require_restorable(vault: Path, snapshot: OriginalSnapshot) -> None:
     if size > limits.temporary_bytes:
         raise MediaStoreError(HYDRATION_TOO_LARGE_CODE, "the original exceeds the whole hydration capacity")
     media_capacity.require_hydration_room(vault, size)
+    require_custody_allowed(vault, snapshot)
+
+
+def require_custody_allowed(vault: Path, snapshot: OriginalSnapshot) -> None:
+    """Check only the read-only restriction, without opening the store or fetching the original."""
     from . import serving_vault, source_original_custody
 
     if serving_vault.frozen(vault) and _shared_restore_key(vault, snapshot) is None:

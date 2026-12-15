@@ -426,10 +426,10 @@ def test_a_fetch_with_no_room_to_restore_answers_space_busy_not_a_server_error(v
     assert "retry-after" not in fetched.headers
 
 
-@codecs
-def test_issued_links_only_report_read_only_restore_while_the_caller_can_download(
+@pytest.fixture
+def deferred_recording(
         vault, source_schema, selected_store, monkeypatch, tmp_path):
-    from test_governance_egress import _external, _reset_governance_caches, write_rule, write_scope
+    from test_governance_egress import _external
     from test_media_store import _offload
 
     from evermatter import add, media_store, writer_lease
@@ -452,6 +452,14 @@ def test_issued_links_only_report_read_only_restore_while_the_caller_can_downloa
         assert media_store.evict(vault, vault / path)
 
     monkeypatch.setenv("EVERMATTER_VAULT_READ_ONLY", "1")
+    return client, path, whole, excerpt
+
+
+@codecs
+def test_issued_links_only_report_read_only_restore_while_the_caller_can_download(vault, deferred_recording, monkeypatch):
+    from test_governance_egress import _reset_governance_caches, write_rule, write_scope
+
+    client, path, whole, excerpt = deferred_recording
     for url in (whole, excerpt):
         response = client.get(url)
         assert response.status_code == 409, response.text
@@ -486,3 +494,50 @@ def test_issued_links_only_report_read_only_restore_while_the_caller_can_downloa
         response = client.get(url)
         assert response.status_code == 404 and response.json()["code"] == "ORIGINAL_UNAVAILABLE"
     assert not (vault / path).exists()
+
+
+@codecs
+def test_direct_restore_notice_rechecks_an_expiring_download_credential(deferred_recording, monkeypatch):
+    from types import SimpleNamespace
+
+    from evermatter import auth_sessions
+
+    client, path, _, _ = deferred_recording
+    token = upload_tokens.mint_bound("transport-secret", audience="owner")
+    direct = {"params": {"path": path}, "headers": {"Authorization": f"Bearer {token}"}}
+    assert client.get("/download", **direct).status_code == 409
+
+    async def expire(who):
+        monkeypatch.setattr(upload_tokens, "time", SimpleNamespace(time=lambda: 10**12))
+        return True
+
+    monkeypatch.setattr(auth_sessions, "origin_session_active", expire)
+    assert client.get("/download", **direct).status_code == 401
+
+
+@codecs
+@pytest.mark.parametrize("loss", ["policy", "exclusion"])
+@pytest.mark.parametrize("ranged", [False, True])
+def test_restore_notice_rechecks_release_after_the_session_wait(vault, deferred_recording, monkeypatch, loss, ranged):
+    from test_governance_egress import _reset_governance_caches, write_rule, write_scope
+
+    from evermatter import auth_sessions
+
+    client, path, whole, excerpt = deferred_recording
+    checks = []
+
+    async def withdraw(who):
+        checks.append(who)
+        if len(checks) == 2:
+            if loss == "policy":
+                write_scope(vault, paths=path.removeprefix("Knowledge Base/"))
+                write_rule(vault, ceiling=5)
+                _reset_governance_caches()
+            else:
+                (vault / "Knowledge Base/_access.yaml").write_text("excluded:\n  - Sources\n")
+        return True
+
+    monkeypatch.setattr(auth_sessions, "origin_session_active", withdraw)
+    response = client.get(excerpt if ranged else whole)
+    assert len(checks) == 2
+    assert response.status_code == 404 and response.json()["code"] == "ORIGINAL_UNAVAILABLE"

@@ -1098,7 +1098,7 @@ def _restore_read_only(error: media_store.MediaStoreError) -> JSONResponse:
 async def _issued_restore_notice(root: Path, capability: str, who, error: artifact_recovery.RecoveryDeferred,
                                  *, excerpt: bool = False) -> JSONResponse:
     # The login and the signed link can both expire while the original is being staged.
-    if await auth_sessions.origin_session_active(who):
+    if await auth_sessions.origin_session_active(who) and (notice := await run_in_threadpool(error.notice)):
         try:
             if excerpt:
                 artifact_recovery.excerpt_claim(root, capability)
@@ -1107,7 +1107,7 @@ async def _issued_restore_notice(root: Path, capability: str, who, error: artifa
         except artifact_recovery.RecoveryUnavailable:
             pass
         else:
-            return _restore_read_only(error.refusal)
+            return _restore_read_only(notice)
     return JSONResponse({"code": "ORIGINAL_UNAVAILABLE", "reason": "original recovery is unavailable"},
                         status_code=404, headers=_RECOVERY_HEADERS)
 
@@ -2273,8 +2273,8 @@ class _CloudOriginalDownloadResponse(Response):
             # An evicted original whose store cannot supply it is retryable; anything else says nothing about the path.
             if isinstance(error, artifact_recovery.RecoveryDeferred):
                 with cloud_origin.bound(self.request_origin):
-                    if await auth_sessions.origin_session_active(who):
-                        await _restore_read_only(error.refusal)(scope, receive, send)
+                    if await auth_sessions.origin_session_active(who) and (notice := await run_in_threadpool(error.notice)):
+                        await _restore_read_only(notice)(scope, receive, send)
                         return
             if isinstance(error, artifact_recovery.RecoveryBusy):
                 refusal = _original_busy()
@@ -3417,13 +3417,17 @@ out.textContent=r.status+' '+await r.text();}}catch(err){{out.textContent='Error
                     status_code=409,
                 )
             except media_store.MediaStoreError as error:
-                if error.code == media_store.RESTORE_READ_ONLY_CODE:
-                    if not artifact_recovery.permits_restore_notice(vault_root, rel, who):
-                        raise VaultPathError("NOT_FOUND", f"path does not exist: {rel}") from None
-                    if not await auth_sessions.origin_session_active(who):
+                if isinstance(error, media_store.RestoreReadOnly):
+                    active = await auth_sessions.origin_session_active(who)
+                    notice = await run_in_threadpool(
+                        artifact_recovery.restore_notice, vault_root, rel, who, expected=error.snapshot,
+                    ) if active else None
+                    if not active or not _authorized(request, scope="download"):
                         return JSONResponse({"code": "UNAUTHORIZED", "reason": "missing or invalid download credential"},
                                             status_code=401)
-                    return _restore_read_only(error)
+                    if notice is None:
+                        raise VaultPathError("NOT_FOUND", f"path does not exist: {rel}") from None
+                    return _restore_read_only(notice)
                 return _hydration_too_large(error) or JSONResponse(
                     {"code": "ORIGINAL_UNAVAILABLE", "reason": "the stored original is unavailable; retry later"},
                     status_code=503,

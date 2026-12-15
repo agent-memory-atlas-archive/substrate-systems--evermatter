@@ -71,11 +71,11 @@ class RecoveryUnavailable(ValueError):
 
 
 class RecoveryDeferred(RecoveryUnavailable):
-    """The path permits a restore notice. The transport must still confirm the login and any grant."""
+    """Check the notice at disclosure, after the transport has revalidated the issuing session."""
 
-    def __init__(self, refusal: media_store.MediaStoreError):
+    def __init__(self, notice: Callable[[], media_store.RestoreReadOnly | None]):
         super().__init__()
-        self.refusal = refusal
+        self.notice = notice
 
 
 class RecoveryBusy(RecoveryUnavailable):
@@ -328,11 +328,41 @@ def require_current(root: Path, copied: reserved_paths.GenericFileCopy, who, *, 
 def permits_restore_notice(root: Path, path: str, who, *, derived: bool = False) -> bool:
     """A byte-bound release cannot authorise a notice about an original we could not fetch."""
     with request_scope(who):
+        if not who.resolved or access.refuse_if_excluded(root, path):
+            return False
         if derived and raw_protection.permits(root, path, who, derived=True, resolve_bytes=False) is not True:
             return False
         return egress._release_level_for_path_only_snapshot(
             root, path, principal=who, resolve_bytes=False, content_fingerprint=None,
         ) >= egress.LEVEL_FULL
+
+
+def restore_notice(root: Path, path: str, who, *, derived: bool = False,
+                   expected: originals.OriginalSnapshot | None = None,
+                   binding_current: Callable[[], bool] | None = None) -> media_store.RestoreReadOnly | None:
+    """Re-establish both the deferral and its release in a fresh scope. An uncertain original stays missing."""
+    from .cli_ops import OpError
+
+    def fresh():
+        with request_scope(who):
+            if binding_current is not None and not binding_current():
+                return None
+            current = originals.original_state(root, path)
+            if current.state != "evicted" or expected is not None and current != expected:
+                return None
+            if permits_restore_notice(root, path, who, derived=derived):
+                try:
+                    media_store.require_custody_allowed(root, current)
+                except media_store.RestoreReadOnly as refusal:
+                    return refusal
+            return None
+
+    try:
+        return Context().run(fresh)
+    except (RecoveryUnavailable, reserved_paths.ReservedPathLeafError, media_store.MediaStoreError,
+            held_fs.HeldFsError, OSError, UnicodeError, vault.FrontmatterError, connector_boundary.BoundaryUnavailable,
+            originals.RetirementUnconfirmed, OpError):
+        return None
 
 
 @contextmanager
@@ -444,26 +474,21 @@ def stage(
                 vault.FrontmatterError,
                 connector_boundary.BoundaryUnavailable,
             ) as error:
-                if isinstance(error, media_store.MediaStoreError) and error.code == media_store.RESTORE_READ_ONLY_CODE:
-                    # A restore can stop before the held-byte check. Never ask for those bytes again here.
-                    def may_disclose():
-                        with request_scope(who):
-                            if bound is None or binding() != bound:
-                                return False
-                            recorded = _recorded_descriptor(*bound)
-                            if expected is not None and recorded != expected:
-                                return False
-                            if expected_sha256 is not None and recorded["sha256"] != expected_sha256:
-                                return False
-                            return permits_restore_notice(root, bound[0], who, derived=additional_release is not None)
+                if isinstance(error, media_store.RestoreReadOnly):
+                    if bound is None:
+                        raise RecoveryUnavailable from None
 
-                    try:
-                        if Context().run(may_disclose):
-                            raise RecoveryDeferred(error) from None
-                    except (reserved_paths.ReservedPathLeafError, media_store.MediaStoreError, held_fs.HeldFsError,
-                            OSError, UnicodeError, vault.FrontmatterError, connector_boundary.BoundaryUnavailable):
-                        pass
-                    raise RecoveryUnavailable from None
+                    def binding_current():
+                        if binding() != bound:
+                            return False
+                        recorded = _recorded_descriptor(*bound)
+                        return ((expected is None or recorded == expected)
+                                and (expected_sha256 is None or recorded["sha256"] == expected_sha256))
+
+                    raise RecoveryDeferred(partial(
+                        restore_notice, root, bound[0], who, derived=additional_release is not None,
+                        expected=error.snapshot, binding_current=binding_current,
+                    )) from None
                 raise RecoveryUnavailable from error
     finally:
         _SLOTS.release()

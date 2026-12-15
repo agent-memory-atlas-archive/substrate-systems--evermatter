@@ -279,7 +279,23 @@ def test_a_previously_queued_job_can_still_restore_its_source(vault, enrolled_or
             with media_store.open_original(vault, path, job=stale):
                 pytest.fail("an unclaimed job started custody")
         assert not path.exists()
-    job = current
+    from evermatter import source_original_custody
+
+    metadata = source_original_custody._metadata
+
+    def handoff(root, work):
+        # The queue can release its claim while the worker waits for metadata admission.
+        during.setattr(source_original_custody, "_metadata", metadata)
+        assert ledger.defer(current, free_hydration_slot=True)
+        return metadata(root, work)
+
+    with monkeypatch.context() as during:
+        during.setattr(source_original_custody, "_metadata", handoff)
+        with pytest.raises(media_store.MediaStoreError, match="MEDIA_ORIGINAL_CHANGED"):
+            with media_store.open_original(vault, path, job=current):
+                pytest.fail("the released claim registered an original")
+    assert not path.exists()
+    job = ledger.claim_next()
     with media_store.open_original(vault, path, job=job) as opened:
         assert opened.stream.read() == expected
     ledger.complete(job)

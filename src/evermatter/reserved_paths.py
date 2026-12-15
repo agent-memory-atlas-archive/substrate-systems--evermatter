@@ -2170,9 +2170,11 @@ def iter_stored_generic_prefixes(
     by_path: dict[str, list[str]] = {}
     for ref in refs:
         request_budget.checkpoint()
-        if not classify_logical(ref).blocked:
+        try:
             path = _generic_page_key(ref)
-            by_path.setdefault(path, []).append(ref)
+        except ReservedPathLeafError:
+            continue  # The individual read reports a refused spelling against the affected skill.
+        by_path.setdefault(path, []).append(ref)
     by_path = {path: by_path[path] for path, serves in read.serves_many(vault_root, by_path).items() if serves}
     if not by_path:
         return

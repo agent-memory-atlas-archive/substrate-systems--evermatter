@@ -482,6 +482,20 @@ def test_a_skill_with_a_file_the_server_cannot_read_is_withheld_and_its_finding_
     assert "zeta" not in _listed(skills_vault) and "alpha" in _listed(skills_vault)
 
 
+def test_a_file_name_the_server_cannot_open_does_not_stop_the_skills_audit(skills_vault):
+    relative = "references/notes：steps.md"
+    _put_file(skills_vault, f"{KB}/Skills/zeta/{relative}", b"# Steps\n")
+    _refresh(skills_vault)
+
+    (found,) = _of(skills_vault, skill_findings.WITHHELD)
+
+    assert (found.path, found.meta["reason"], found.paths) == (
+        f"{KB}/Skills/zeta/SKILL.md", skill_serving.UNREADABLE, [relative],
+    )
+    listed = _listed(skills_vault)
+    assert "zeta" not in listed and "alpha" in listed
+
+
 def test_a_file_removed_while_inspection_opens_it_leaves_partial_coverage(skills_vault, monkeypatch):
     skill = f"{KB}/Skills/zeta/SKILL.md"
     steps = f"{KB}/Skills/zeta/references/steps.md"

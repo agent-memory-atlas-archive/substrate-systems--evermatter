@@ -90,7 +90,7 @@ So the stop runs only when every check below passes. The requirement "An unatten
 5. The unit's main PID is the only listener on the service port.
 6. No full lexical repair is running.
 7. A dry-run install of the serving release into the launcher resolves (`uv pip install --dry-run`).
-8. The rollback install works offline. The script locks the installed versions before the stop. It takes matching artifact hashes from the installed release and resolves other pins through the configured package sources. A mirror can supply matching files. The script keeps the complete lock and its digest alongside the freeze for resume. A cache miss triggers one online refill and a fresh offline proof. Both proof and rollback must reproduce the original package list. A failed proof leaves the unit running.
+8. The installer rebuilds the launcher's complete package set offline from the rollback lock described below. A failed proof leaves the unit running.
 9. The backup of D4 succeeds and verifies.
 10. Ingress is quiet: consecutive status reads over a bounded window show active 0 and queued 0. Otherwise the run stops nothing.
 
@@ -113,11 +113,30 @@ The run uses the unit's vault and state paths. It takes `EXOMEM_VAULT_BACKUP_CON
 
 An unconfigured backup means no stop. A refresh with no restorable snapshot would risk the vault on a maintenance that a person did not watch.
 
+### D4a. One rollback lock for proof and recovery
+
+The freeze identifies the installed packages, including the launcher and local updates. It loses the registry that supplied a wheel. A replacement can also have the same version and different contents. Checking versions alone can therefore certify a launcher that cannot recover.
+
+1. Freeze the running launcher before the update. Ignore the incoming profile when selecting rollback packages.
+2. Match exact pins against the dependency locks in the installed release. Keep their sources and SHA-256 hashes.
+3. Allow a configured mirror for those pins only when it supplies the same hashed files. Fall back to the release sources for missing pins.
+4. Resolve the launcher and remaining pins with uv against the configured sources. Require hashes for the selected files.
+5. Write one private `pylock.rollback.toml`. Keep the registry for each indexed package separate from the wheel URL.
+6. Install the lock offline into an empty environment using the launcher's interpreter and cache. Compare the complete freeze.
+7. If the cache lacks a file, allow one online refill before the stop. Repeat the offline proof from empty.
+8. Save only the proved lock, its digest, the cache path and the original freeze with the rollback set.
+
+The registry identifies the cache entry even when a separate host serves the wheel. Use uv's index information for the exact pin when its lock export omits the registry. Keep direct references distinct. Never widen the index search or substitute a different build for a release pin.
+
+On failure or resume, verify the saved digest and use the recorded cache. Force an exact, hash-checked offline reinstall from that lock into the existing launcher. This replaces same-version files and removes packages left by the failed update. Check the complete freeze and the launcher version before starting the unit. A mismatch keeps the unit stopped with the recovery instructions in D8. Older stop records without a lock retain their freeze recovery path.
+
+Prove both paths with real wheels. Use a separate wheel path, an incomplete mirror, a changed profile and an extra package. Take the sources offline and restore over a different wheel with the same version. Check its installed contents as well as the package list. A missing required file must prevent the stop when the refill fails.
+
 ### D5. The maintenance as code
 
 The maintenance is the runbook's offline procedure, run by the script:
 
-1. Record the launcher's frozen package set and version as the rollback set.
+1. Record the launcher's version and the proved rollback set from D4a.
 2. Record the transition receipt in the installed unit's private runtime directory.
 3. Stop the unit with the sequence of D3. Prove that the main PID, the listener and the whole service cgroup are gone.
 4. Back up `service.env` and the unit file beside themselves.

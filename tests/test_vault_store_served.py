@@ -3616,6 +3616,43 @@ def test_a_recovered_page_returns_when_the_vector_drain_catches_up(stored, servi
         assert deleted["instance_id"] != restored["instance_id"]
 
 
+def test_a_receipt_part_changed_after_the_recovery_record_keeps_the_page_staged(stored, service, monkeypatch):
+    """Defect: the terminal committed and removed both markers although a closed part changed after the first check."""
+    from test_vault_store_embeddings import catch_up, install_encoder
+
+    from evermatter.governance import receipts
+    from evermatter.vault_store import governed
+
+    install_encoder(monkeypatch)
+    receipts.append_event(stored, event_type="disclosure", payload={"outcomes": []}, timestamp="2000-01-01T00:00:00Z")
+    govern(stored, BETA)
+    derived(stored)
+    catch_up(stored)
+    call(stored, "manage_memory_file", operation="delete", path=BETA, confirm=True, force_orphan=True)
+    [item] = tombstones(stored)[0]["manifest"]
+    catch_up(stored)
+    call(stored, "manage_memory_file", operation="recover", trash_path=item["trash_path"])
+    catch_up(stored)
+    [closed] = receipts._events_root(stored).glob("*/2000-01.jsonl")
+    original = closed.read_bytes()
+
+    def damage(point: str) -> None:
+        if point == "recovery_record":
+            closed.write_bytes(original.replace(b'"durable":false', b'"durable":true ', 1))
+
+    monkeypatch.setattr(lifecycle, "_checkpoint", damage)
+    turns = governed.recovery_turns(stored, threading.Event(), limit=8)
+    with pytest.raises(receipts.RecoveryChanged):
+        while next(turns):
+            pass
+    assert lifecycle.is_tombstoned(stored, BETA)
+    closed.write_bytes(original)
+    assert not any(
+        row.get("phase") == "committed" and row.get("outcome") == "recovered"
+        for row in receipts.event_records(stored)
+    )
+
+
 def test_a_drain_that_keeps_failing_is_retried_no_sooner_than_its_retry_delay(
     stored, monkeypatch, caplog
 ):

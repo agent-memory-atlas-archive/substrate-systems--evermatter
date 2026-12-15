@@ -2284,8 +2284,8 @@ with closing(sqlite3.connect(f"file:{connection.store_path(vault)}?mode=ro", uri
     live = conn.execute(
         "SELECT id, source_unit_id, relation_type, target_unit_id, target_page_path, target_page_ref "
         "FROM store_relationships WHERE retired_revision IS NULL ORDER BY id").fetchall()
-    retired = conn.execute(
-        "SELECT COUNT(*) FROM store_relationships WHERE retired_revision IS NOT NULL").fetchone()[0]
+    retired = [row[0] for row in conn.execute(
+        "SELECT id FROM store_relationships WHERE retired_revision IS NOT NULL ORDER BY id")]
     units = conn.execute("SELECT id, parent_path, parent_ref, anchor FROM store_unit_ids ORDER BY id").fetchall()
 with library_scope():
     endpoints = list(audit._check_relationship_orphans(vault, stored_only=True))
@@ -2494,8 +2494,13 @@ def compare_relationships(before: dict[str, Any], after: dict[str, Any]) -> dict
     rows = [{row[0]: row for row in side["relationships"]} for side in (before, after)]
     units = [{row[0]: row for row in side["units"]} for side in (before, after)]
     orphans = [{tuple(item) for item in side["orphans"]} for side in (before, after)]
+    # A retired relationship keeps its id. Losing it, or reviving it, loses history the store promised to keep.
+    retired = [set(side.get("retired") or ()) for side in (before, after)]
     found = {
         "relationships": len(rows[0]),
+        "retired_relationships": len(retired[0]),
+        "retired_lost": sorted(retired[0] - retired[1]),
+        "retired_new": sorted(retired[1] - retired[0]),
         "unresolved_targets": len(orphans[0]),
         "unit_ids": len(units[0]),
         "relationships_lost": sorted(rows[0].keys() - rows[1].keys()),
@@ -2512,6 +2517,8 @@ def compare_relationships(before: dict[str, Any], after: dict[str, Any]) -> dict
             "relationships_lost",
             "relationships_new",
             "relationships_changed",
+            "retired_lost",
+            "retired_new",
             "unit_ids_lost",
             "unit_ids_changed",
             "unresolved_lost",
@@ -2687,11 +2694,15 @@ def recovery_comparison(store: dict[str, Any]) -> bool | None:
     if len(controls) != CONTROL_SAVES or not store.get("matched_fixture"):
         return None
     samples = [row.get("vector_interval") for row in controls]
-    if not all(samples) or not store.get("vector_interval"):
+    if not all(samples):
         return None
     lower, upper = (statistics.median(values) for values in zip(*samples))
-    if store.get("unavailable_for", 0) > upper:
+    # Confirmed absence past the controls' bound is a miss even when the restored vectors never arrive.
+    if (store.get("commit_interval") and "observation_error" not in store
+            and store.get("unavailable_for", 0) > upper):
         return False
+    if not store.get("vector_interval"):
+        return None
     if (served := store.get("served_interval")) and served[1] <= lower:
         return True
     return None
@@ -3594,7 +3605,16 @@ class Acceptance(Rehearsal):
         }
         within = recovery_comparison(store)
         totals["window_within_vector_lag"] = within
-        reads_and_recovery = (totals["reads_no_slower"], within, store.get("governed"), files.get("governed"))
+        # A governed file-mode recovery that never serves the page, even after reconcile, is no reference.
+        after = files.get("after_reconcile") or {}
+        files_served = (
+            None if "served_after_seconds" not in files
+            else files["served_after_seconds"] is not None or bool(after.get("read") and after.get("search"))
+        )
+        totals["file_recovery_served"] = files_served
+        reads_and_recovery = (
+            totals["reads_no_slower"], within, store.get("governed"), files.get("governed"), files_served,
+        )
         totals["verdict"] = {
             "7.6": "fail" if False in reads_and_recovery else "incomplete" if None in reads_and_recovery else "pass",
             "5.7": "incomplete"
@@ -4019,6 +4039,13 @@ def prepare_command(args: argparse.Namespace) -> int:
     never = [Path(p) for p in args.never]
     stage = _resolved(args.stage_to)
     refuse_overlaps({**layout.writes(), "state stage": stage}, never)
+    # Staging replaces its destination before it reads the source the run writes.
+    for label, path in layout.writes().items():
+        if _overlap(stage, _resolved(path)):
+            raise Refusal(
+                f"--stage-to ({stage}) equals, sits inside or contains the {label} ({_resolved(path)}). "
+                "Choose a stage outside the run's own paths."
+            )
     if stage.exists() and any(stage.iterdir()):
         raise Refusal("--stage-to is not empty.")
     settings = Settings(free_port(), secrets.token_hex(16), secrets.token_hex(16))

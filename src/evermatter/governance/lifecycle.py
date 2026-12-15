@@ -1971,6 +1971,9 @@ def finish_recovery(
             evidence.verify_prefix()
         _record_lifecycle(operation, "recovery", operation.target_digest, evidence)
         _checkpoint("recovery_record")
+        if evidence is not None:
+            # The terminal removes both markers. A closed part changed after the first check must leave them for reconcile.
+            evidence.verify_prefix()
         receipts.terminal_event(
             operation.vault_root, str(operation.event_id), phase="committed", outcome="recovered", _recovery=evidence,
         )

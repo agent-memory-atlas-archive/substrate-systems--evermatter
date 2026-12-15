@@ -1705,7 +1705,14 @@ class RecoveryEvidence:
         self.tip = path
         self.tail = row["seq"], row["hash"]
         if path not in self.parts:
-            self.directories[self.directory] = _directory_stamp(self.directory)
+            # Adopt the new stamp only when rotation added exactly this part. A conflict copy or another
+            # name that arrived meanwhile keeps the old stamp, so the next verify_prefix refuses.
+            stamp = _directory_stamp(self.directory)
+            names, issues = _monthly_evidence_names(self.directory)
+            known = {p.name for p in self.parts if p.parent == self.directory} | {path.name}
+            if (not issues and set(names) == known and not _conflicted_evidence(self.directory)
+                    and _directory_stamp(self.directory) == stamp):
+                self.directories[self.directory] = stamp
         self.parts[path] = self._stamp(path)
         self._remember({**row, "_path": str(path)})
 

@@ -300,13 +300,13 @@ def test_read_parity_and_recovery_cannot_spend_polling_uncertainty_as_slack():
         for start in (0, 5, 80)
     ]
     store = {
-        "governed": True, "matched_fixture": True, "ordinary_saves": controls,
+        "governed": True, "matched_fixture": True, "ordinary_saves": controls, "commit_interval": [0.0, 0.1],
         "vector_interval": (0.1, 0.3), "unavailable_for": 5.9, "served_interval": (5.9, 6.9),
     }
     run = SimpleNamespace(steps=[], report={
         "reads_store": {"unusable": 0}, "reads_file": {"unusable": 0},
         "reads_compared": rehearsal.compare_reads(cells(100), cells(100)),
-        "recovery_store": store, "recovery_file": {"governed": True},
+        "recovery_store": store, "recovery_file": {"governed": True, "served_after_seconds": 2.0},
     })
     assert rehearsal.Acceptance.conclude(run)["verdict"]["7.6"] == "fail"
     store.update(unavailable_for=0.5, served_interval=(0.5, 0.9))
@@ -316,6 +316,66 @@ def test_read_parity_and_recovery_cannot_spend_polling_uncertainty_as_slack():
     for control in controls:
         control["vector_interval"] = (0, 0.6)
     assert rehearsal.Acceptance.conclude(run)["verdict"]["7.6"] == "incomplete"
+
+
+def test_a_recovery_hidden_past_the_controls_fails_even_if_its_vectors_never_arrive():
+    """Defect: a proven overrun read as incomplete because the restored page never got its own vectors."""
+    controls = [{"vector_interval": (0.1, 1.0)} for _ in range(rehearsal.CONTROL_SAVES)]
+    store = {"matched_fixture": True, "ordinary_saves": controls, "commit_interval": [0.0, 0.1], "unavailable_for": 4.0}
+    assert rehearsal.recovery_comparison(store) is False
+    # Absence seen without a valid commit bracket proves nothing either way.
+    del store["commit_interval"]
+    assert rehearsal.recovery_comparison(store) is None
+    store.update(commit_interval=[0.0, 0.1], observation_error="missing target commit or concurrent store changes")
+    assert rehearsal.recovery_comparison(store) is None
+
+
+def test_task_7_6_cannot_pass_when_file_mode_never_serves_the_recovered_page():
+    from types import SimpleNamespace
+
+    cells = {name: rehearsal.spread([100, 100]) for name in rehearsal.READ_CELLS}
+    controls = [{"vector_interval": (0.1, 1.0)} for _ in range(rehearsal.CONTROL_SAVES)]
+    files = {"governed": True, "served_after_seconds": None, "after_reconcile": {"read": False, "search": False}}
+    run = SimpleNamespace(steps=[], report={
+        "reads_store": {"unusable": 0}, "reads_file": {"unusable": 0},
+        "reads_compared": rehearsal.compare_reads(cells, cells),
+        "recovery_store": {
+            "governed": True, "matched_fixture": True, "ordinary_saves": controls, "commit_interval": [0.0, 0.1],
+            "vector_interval": (0.0, 0.05), "unavailable_for": 0.0, "served_interval": (0.0, 0.05),
+        },
+        "recovery_file": files,
+    })
+    assert rehearsal.Acceptance.conclude(run)["verdict"]["7.6"] == "fail"
+    files["after_reconcile"] = {"read": True, "search": True}
+    assert rehearsal.Acceptance.conclude(run)["verdict"]["7.6"] == "pass"
+
+
+def test_task_5_7_cannot_pass_after_losing_retired_relationships():
+    """Defect: the comparison read only live rows, so deleting every retired row still survived."""
+    side = {
+        "relationships": [[1, "u1", "cites", None, "b.md", "ref-b"]],
+        "retired": [7, 8],
+        "units": [["u1", "a.md", "ref-a", "anchor"]],
+        "orphans": [["a.md", None, "ref-b"]],
+    }
+    assert rehearsal.compare_relationships(side, side)["survived"]
+    lost = rehearsal.compare_relationships(side, {**side, "retired": [7]})
+    assert not lost["survived"] and lost["retired_lost"] == [8]
+    revived = rehearsal.compare_relationships(side, {**side, "retired": [7, 8, 9]})
+    assert not revived["survived"] and revived["retired_new"] == [9]
+
+
+@pytest.mark.parametrize("where", ["scratch", "inside scratch", "out"])
+def test_the_state_stage_cannot_overlap_the_runs_own_paths(layout, live, tmp_path, where):
+    """Staging empties its destination, so a stage on the scratch root erases the source it then reads."""
+    from argparse import Namespace
+
+    stage = {"scratch": layout.scratch, "inside scratch": layout.scratch / "stage", "out": layout.out}[where]
+    args = Namespace(
+        vault=layout.vault, scratch=layout.scratch, out=layout.out, never=[live], stage_to=stage, python=None,
+    )
+    with pytest.raises(rehearsal.Refusal, match="--stage-to"):
+        rehearsal.prepare_command(args)
 
 
 def test_recovery_probes_wait_for_both_guard_and_staging_marker(vault):

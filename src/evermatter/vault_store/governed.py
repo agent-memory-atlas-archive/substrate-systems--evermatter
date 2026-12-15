@@ -172,12 +172,19 @@ def _finish(operation: Any, report: Any, warnings: list[str]) -> dict:
     return index
 
 
-def _page(manifest: Any) -> str | None:
-    """A single page has bounded revalidation under the writer. Folders still need reconcile."""
-    if len(manifest) != 1:
+def _page(source_root: Any, trash_root: Any, manifest: Any) -> str | None:
+    """A single page has bounded revalidation under the writer. Folders still need reconcile.
+
+    A folder holding one page also has a one-item manifest. Only an operation whose roots are that item's own
+    paths moved a page alone.
+    """
+    if not isinstance(manifest, (list, tuple)) or len(manifest) != 1:
         return None
     item = manifest[0]
-    rel = item.get("source_path") if isinstance(item, dict) else getattr(item, "source_path", None)
+    field = item.get if isinstance(item, dict) else lambda name: getattr(item, name, None)
+    rel = field("source_path")
+    if source_root != rel or trash_root != field("trash_path"):
+        return None
     return rel if isinstance(rel, str) and rel.lower().endswith(".md") else None
 
 
@@ -201,6 +208,8 @@ def recovery_turns(root: Path, stop: threading.Event, limit: int) -> Iterator[bo
             current = vectors.current_page_hashes(
                 root, embeddings.get_embedding_index(root), {p.operation.manifest[0].source_path for p in group},
             )
+            # Settling one page derives nothing for another, so one queue read covers the hold.
+            reports = batch.row_reports("upsert", [p.operation.manifest[0].source_path for p in group], root=root)
             with proof.hold(deadline):
                 for pending in group:
                     if stop.is_set() or time.monotonic() >= deadline:
@@ -209,7 +218,7 @@ def recovery_turns(root: Path, stop: threading.Event, limit: int) -> Iterator[bo
                         operation = pending.operation
                         item = operation.manifest[0]
                         if current.get(item.source_path) == item.content_hash:
-                            report = batch.row_report("upsert", [item.source_path], root=root)
+                            report = reports[item.source_path]
                             lifecycle.finish_recovery(operation, index_report=report.as_dict(), evidence=proof)
                     completed += 1
 
@@ -224,8 +233,7 @@ def recovery_turns(root: Path, stop: threading.Event, limit: int) -> Iterator[bo
             pages = [
                 (path, marker, rel)
                 for path, marker in candidates
-                if isinstance(marker.get("manifest"), list)
-                and (rel := _page(marker["manifest"])) is not None
+                if (rel := _page(marker.get("source_root"), marker.get("trash_root"), marker.get("manifest"))) is not None
             ]
             if pages:
                 current = vectors.current_page_hashes(
@@ -274,7 +282,7 @@ def _not_exact(operation: Any) -> str:
 
     if operation.operation != "recovery":
         return lifecycle.TRASH_NOT_EXACT
-    if _page(operation.manifest) is None:
+    if _page(operation.source_root, operation.trash_root, operation.manifest) is None:
         return lifecycle.RECOVERY_NOT_EXACT
     return (
         "Recovery is staged. The content stays hidden until its indexes are ready. "

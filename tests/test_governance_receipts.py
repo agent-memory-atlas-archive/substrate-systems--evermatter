@@ -4086,6 +4086,26 @@ def test_recovery_detects_an_older_edit_between_pages_in_one_writer_turn(vault: 
             proof.verify_prefix()
 
 
+@pytest.mark.parametrize("conflict", [False, True], ids=["clean_rotation", "conflict_during_rotation"])
+def test_recovery_refuses_a_conflict_copy_that_arrives_while_a_part_rotates(vault: Path, conflict: bool):
+    """Defect: adopting the directory's stamp after rotation also adopted a conflict copy that landed meanwhile."""
+    receipts.append_event(vault, event_type="disclosure", payload={"outcomes": []}, timestamp="2000-01-01T00:00:00Z")
+    proof = receipts.RecoveryEvidence(vault, set())
+    list(proof.prepare())
+    [closed] = receipts._events_root(vault).glob("*/2000-01.jsonl")
+    rotated = closed.with_name("2000-01.0000000000000000001.jsonl")
+    with proof.hold(time.monotonic() + 5):
+        rotated.write_text("", encoding="utf-8")
+        if conflict:
+            (closed.parent / "2000-01 (conflicted copy).jsonl").write_text("", encoding="utf-8")
+        proof.appended(rotated, {"seq": 2, "hash": "0" * 64, "event_id": "rotated"})
+        if conflict:
+            with pytest.raises(receipts.RecoveryChanged):
+                proof.verify_prefix()
+        else:
+            proof.verify_prefix()
+
+
 def test_lifecycle_read_lock_contention_respects_the_disclosure_budget(vault: Path) -> None:
     receipts.begin_event(vault, operation="delete", prior=_PRIOR, target=_TARGET)
     held = threading.Event()

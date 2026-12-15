@@ -113,7 +113,7 @@ jobs:
           EOF
 
   store-load-drill:
-    if: inputs.skills_report_recipient == '' && inputs.drills != 'records'
+    if: &all-drills inputs.skills_report_recipient == '' && inputs.drills != 'records'
     name: store-mode load drill
     needs: repeats
     runs-on: ubuntu-24.04
@@ -214,7 +214,7 @@ jobs:
           retention-days: 7
 
   records-contention-drill:
-    if: inputs.skills_report_recipient == ''
+    if: &include-records inputs.skills_report_recipient == ''
     name: Records contention drill
     needs: repeats
     runs-on: ubuntu-24.04
@@ -302,7 +302,7 @@ jobs:
   store-records-drill:
     name: Store-mode Records drill
     needs: repeats
-    if: inputs.drills != 'records'
+    if: *all-drills
     runs-on: ubuntu-24.04
     timeout-minutes: 360
     env:
@@ -380,7 +380,7 @@ jobs:
           retention-days: 7
 
   served-write-load:
-    if: inputs.skills_report_recipient == ''
+    if: *include-records
     name: served save load drill
     needs: repeats
     runs-on: ubuntu-24.04

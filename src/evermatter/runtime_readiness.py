@@ -434,6 +434,8 @@ def _public_parser_pass(value: Mapping[str, Any] | None) -> dict[str, object]:
 
     A missing or unreadable measurement reads ``unknown`` with no counts, never ``current`` or zero.
     """
+    from .vault_store.read import PASS_CURRENT, PASS_RUNNING, PASS_UNKNOWN
+
     state = value.get("state") if isinstance(value, Mapping) else None
 
     def count(name: str) -> int | None:
@@ -441,7 +443,7 @@ def _public_parser_pass(value: Mapping[str, Any] | None) -> dict[str, object]:
         return raw if type(raw) is int and raw >= 0 else None
 
     return {
-        "state": state if state in {"running", "current", "unknown"} else "unknown",
+        "state": state if state in (PASS_RUNNING, PASS_CURRENT) else PASS_UNKNOWN,
         "pages_done": count("pages_done"),
         "pages_total": count("pages_total"),
         "required_parser": count("required_parser"),

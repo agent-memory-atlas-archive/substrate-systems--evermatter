@@ -191,6 +191,9 @@ def test_the_owner_searches_and_recalls_through_a_pass_and_the_notice_ends_with_
     graph = viewer_map.op_viewer_map(root)
     assert graph["state"] == "partial" and graph["counts"]["eligible_edges"] is None
     assert read.PARSER_PASS_LANE in graph["degraded"]
+    anchored = commands.op_graph_context(root, path=LATE, kinds=["claim"])
+    assert anchored["available"] and not anchored["seeds"]
+    assert read.PARSER_PASS_LANE in anchored["degraded"]
 
     recalled = commands.op_activate_context(root, turn="What does Harbour Signal say?")
     assert recalled["abstained"] is False
@@ -222,6 +225,7 @@ def test_the_owner_searches_and_recalls_through_a_pass_and_the_notice_ends_with_
         print(f"\nparser pass serving: search answered in {serving_seconds:.3f}s during the pass, {settled_seconds:.3f}s after")
 
     assert not {"degraded", "notice", "lag"} & set(after)
+    assert commands.op_graph_context(root, path=LATE, kinds=["claim"])["seeds"]
     assert "notice" not in commands.op_activate_context(root, turn="the harbour signal")
     assert {hit["path"] for hit in after["hits"]} == {LATE, SECRET}
     settled_units = ask(root, query="", result_level="unit", filters={"unit.kind": {"$eq": "claim"}})["hits"]

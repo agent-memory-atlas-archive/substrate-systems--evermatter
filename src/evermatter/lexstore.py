@@ -16384,6 +16384,23 @@ class LexicalStore:
             "lexical eligibility catalog query failed (%s); filter eligibility declines",
         )
 
+    def _eligible_parents(
+        self, conn: sqlite3.Connection, eligibility: Any, scope: str,
+    ) -> tuple[str, str, list[object]]:
+        """The candidate set shared by path selection and ordered browsing."""
+        self._require_row_key_projection(conn, eligibility)
+        if eligibility.has_unit_axis:
+            _require_current_parser(conn)  # A unit filter can serve a partial answer.
+        col = "in_vault" if scope == "vault" else "in_kb"
+        predicate, params = _eligibility_predicate(
+            conn, eligibility, col, _selected_axis_labels(self.vault_root, conn)
+        )
+        matched = (
+            f"SELECT p.path AS parent_path FROM {lexical_source(conn, 'pages')} p "
+            f"WHERE {_scope_term(eligibility, col)} AND ({predicate})"
+        )
+        return col, matched, params
+
     def _eligible_parent_paths_query(
         self,
         conn: sqlite3.Connection,
@@ -16403,17 +16420,9 @@ class LexicalStore:
         candidate lanes address the child while the final hit addresses the
         emitted parent, and both identities belong to one eligibility set.
         """
-        self._require_row_key_projection(conn, eligibility)
-        if eligibility.has_unit_axis:
-            _require_current_parser(conn)  # answer read: a unit filter serves partial, never exact (`parser_pass`)
-        col = "in_vault" if scope == "vault" else "in_kb"
-        predicate, params = _eligibility_predicate(
-            conn, eligibility, col, _selected_axis_labels(self.vault_root, conn)
-        )
+        col, matched, params = self._eligible_parents(conn, eligibility, scope)
         rows = conn.execute(
-            "WITH matched AS ("
-            f" SELECT p.path AS parent_path FROM {lexical_source(conn, 'pages')} p WHERE {_scope_term(eligibility, col)} AND (" + predicate + ")"
-            ") "
+            f"WITH matched AS ({matched}) "
             "SELECT parent_path FROM matched "
             "UNION "
             f"SELECT p.path FROM {lexical_source(conn, 'pages')} p WHERE p.{col} = 1 "
@@ -16464,17 +16473,9 @@ class LexicalStore:
         the exact key the hit list is sorted by, rather than relying on this
         connection's collation to agree with `str.__lt__`.
         """
-        self._require_row_key_projection(conn, eligibility)
-        if eligibility.has_unit_axis:
-            _require_current_parser(conn)  # answer read: a unit filter serves partial, never exact (`parser_pass`)
-        col = "in_vault" if scope == "vault" else "in_kb"
-        predicate, params = _eligibility_predicate(
-            conn, eligibility, col, _selected_axis_labels(self.vault_root, conn)
-        )
+        col, matched, params = self._eligible_parents(conn, eligibility, scope)
         rows = conn.execute(
-            "WITH matched AS ("
-            f" SELECT p.path AS parent_path FROM {lexical_source(conn, 'pages')} p WHERE {_scope_term(eligibility, col)} AND (" + predicate + ")"
-            ") "
+            f"WITH matched AS ({matched}) "
             f"SELECT p.path, p.updated, p.emitted_parent_path FROM {lexical_source(conn, 'pages')} p WHERE p.{col} = 1 "
             "AND (p.path IN (SELECT parent_path FROM matched)"
             " OR p.emitted_parent_path IN (SELECT parent_path FROM matched))",

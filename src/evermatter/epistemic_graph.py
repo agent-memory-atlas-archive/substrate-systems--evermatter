@@ -11109,10 +11109,10 @@ class EpistemicGraphIndex:
                         conn, required_version=rederive.UNIT_LINKS_OWNER_VERSION,
                     ):
                         return None
-                    # Decision read: `first_unit_referrer` decides whether an edit drops a referenced unit, and
-                    # the display page sharing this reader reports lag (`UnitLinkPage`) instead of a partial list.
+                    # A missing referrer can clear an edit. Display reports lag on refusal.
                     view = GraphView(
-                        self.vault_root, conn, keep=keep, resolver=resolver, check=check, exact=True,
+                        self.vault_root, conn, keep=keep, resolver=resolver,
+                        check=check, exact=True,
                     )
                     return read(view)
                 except GraphSnapshotUnavailable:
@@ -11979,7 +11979,7 @@ class EpistemicGraphIndex:
                     from .vault_store import read as store_read
 
                     registry = store_read.derived_registry(conn)
-                    # Answer read that reads as exact (a total, a membership): during a pass it reports its own unknown.
+                    # A total or membership needs every edge. Report unknown during a pass.
                     if registry is not None and registry.parser_behind:
                         return UnitEdgeResult(status="warming", reason=store_read.DERIVED_BEHIND)
                 if expected_meta is not None:
@@ -13166,31 +13166,43 @@ def _query_meaning(
     instance; an unanchored one uses public. Lookup success never selects.
     None means the selected definitions are unavailable to this caller.
     """
+    from .vault_store import read as store_read
     from .vocabulary import instances
 
-    anchor: str | None = None
+    def meaning(anchor: str) -> tuple[str, Mapping[str, Any] | None] | None:
+        if not view.allowed(anchor):
+            return None
+        parent = view.parent(anchor)
+        definitions = parent.definitions if parent is not None else None
+        if anchor in view.parents.awaiting_parser:
+            # The admitted page's own fields select its instance without interpreting old units.
+            snapshot = store_read.snapshot_for_connection(view.conn)
+            meta = snapshot.page_meta(anchor) if snapshot is not None else None
+            if meta is not None:
+                fields = json.loads(meta.frontmatter_json or "{}")
+                definitions = view.interpretations.definitions(anchor, fields)
+        if definitions is not None:
+            return definitions.instance_id, definitions.snapshots
+        if parent is not None or _node_by_key(view.conn, _file_key(anchor)) is not None:
+            return instances.PUBLIC_INSTANCE, None
+        return None
+
     if registry_scope is None and path:
-        anchor = _page_rel(path)
+        selected_anchor = meaning(_page_rel(path))
+        if selected_anchor is not None:
+            return selected_anchor
     elif registry_scope is None and unit_ref:
         candidates, _overflow = view.unit_parent_candidates(unit_ref)
         anchored = False
         for candidate in candidates:
-            if not view.allowed(candidate):
+            selected_anchor = meaning(candidate)
+            if selected_anchor is None:
                 continue
-            parent = view.parent(candidate)
-            if parent is not None and parent.definitions is not None:
-                return parent.definitions.instance_id, parent.definitions.snapshots
-            anchored |= (
-                parent is not None or _node_by_key(view.conn, _file_key(candidate)) is not None
-            )
+            if selected_anchor[1] is not None:
+                return selected_anchor
+            anchored = True
         if anchored:
             return instances.PUBLIC_INSTANCE, None
-    if anchor is not None and view.allowed(anchor):
-        parent = view.parent(anchor)
-        if parent is not None and parent.definitions is not None:
-            return parent.definitions.instance_id, parent.definitions.snapshots
-        if parent is not None or _node_by_key(view.conn, _file_key(anchor)) is not None:
-            return str(registry_scope or instances.PUBLIC_INSTANCE), None
     selected = view.interpretations.snapshots(registry_scope)
     return (
         str(registry_scope or instances.PUBLIC_INSTANCE),
@@ -13398,7 +13410,7 @@ def stored_family_edges(
 
     if conn is None:
         raise find_module.RetrievalIndexWarming(site="relation_graph")
-    # An omitted incoming answer can make a settled question look open. Display already handles unknown edges.
+    # A missing answer can make a settled question look open. Display handles unknown edges.
     if store_read.parser_withheld(conn, exact=True):
         raise find_module.RetrievalIndexWarming(site="relation_graph")
     generation = store_read.derived_registry(conn)
@@ -17290,7 +17302,7 @@ def _current_unit_status(
         return "ambiguous", paths, seeds, drift_counts, False
     if not paths:
         if view.parents.parser_pass:
-            # A page the pass has not re-derived may hold the unit: its stored parent reference is the old parser's.
+            # The old parser may have recorded the unit under another parent reference.
             return "stale", [], [], {**drift_counts, "parser_pass": 1}, False
         return "missing", [], [], drift_counts, False
     return "found", paths, seeds, drift_counts, False
@@ -17381,7 +17393,7 @@ def _current_unit_parent_paths(
     drift_counts: dict[str, int] = {}
     for rel in candidates:
         if view.parents.parser_pass and view.parent(rel) is None:
-            # A reference from an earlier parser cannot seed an exact match, even if the current bytes still parse.
+            # A reference from an earlier parser cannot seed an exact match.
             continue
         resolved = _current_page_unit(
             view.vault_root,
@@ -17822,13 +17834,13 @@ class GraphView:
         self._family_target_proofs: dict[tuple[str, str], vault_module.WikilinkMatches] = {}
 
     def _require_current_parser(self) -> None:
-        """Only answer reads can serve through a pass. Exact views already checked at construction."""
+        """Only answers can serve through a pass. Exact views check at construction."""
         from .vault_store import read as store_read
 
         store_read.require_current_parser(self.conn)
 
     def _summaries(self, paths: list[str]) -> dict[str, Mapping[str, Any]]:
-        self._require_current_parser()  # answer read in a serving request (a decision view is `exact`)
+        self._require_current_parser()  # Answer reads can skip stale summaries.
         if self.source_limit is not None:
             return self._bounded_summaries(paths)
         summaries: dict[str, Mapping[str, Any]] = {}
@@ -17954,7 +17966,7 @@ class GraphView:
 
     def parent(self, rel_path: str) -> semantic_index.SelectedParent | None:
         """The admitted page's selected interpretation, or None when unavailable."""
-        self._require_current_parser()  # answer read in a serving request; a stale parent answers None
+        self._require_current_parser()  # A stale parent contributes no unit.
         self.preflight([rel_path])
         if rel_path in self.interrupted:
             return None
@@ -18092,7 +18104,7 @@ class GraphView:
 
     def unit_parent_candidates(self, unit_ref: str) -> tuple[list[str], bool]:
         """Admit indexed parents before interpretation, diagnostics, or the cap."""
-        self._require_current_parser()  # answer read in a serving request; a lookup that finds nothing is unknown
+        self._require_current_parser()  # An empty lookup during the pass is inconclusive.
         parent_ref, separator, _fragment = str(unit_ref or "").rpartition("#")
         if not separator or not parent_ref:
             return [], False
@@ -18297,8 +18309,7 @@ class GraphView:
         `exomem_edge_behaves(EDGE_COLUMNS, behaviour)` returns 1 or 0 for whether the served
         relation has that behaviour, and NULL on the same candidates.
         """
-        # Reads as exact: its aggregates count edges and `proven_empty_for_write` decides a write, so the
-        # candidates that a page the pass has not reached would add must not read as absent.
+        # Edge counts and `proven_empty_for_write` need a complete graph.
         from .vault_store import read as store_read
 
         store_read.require_current_parser(self.conn, exact=True)
@@ -18333,7 +18344,7 @@ class GraphView:
     def node(self, key: str) -> dict[str, Any] | None:
         # These prefixes are the graph's closed node-key protocol for semantic occurrences.
         if key.startswith(("unit:", "block:")):
-            self._require_current_parser()  # answer read in a serving request (a decision view is `exact`)
+            self._require_current_parser()  # An answer can omit a stale node.
         if key not in self._nodes:
             path = self.node_path(key) if self.source_limit is not None else None
             if path is not None:
@@ -18446,7 +18457,7 @@ class GraphView:
 
     def _land(self, row: dict[str, Any]) -> dict[str, Any]:
         """Land a fragment on the unit the target page's own interpretation names."""
-        self._require_current_parser()  # answer read in a serving request; a stale target lands on no unit
+        self._require_current_parser()  # A stale target cannot identify a unit.
         metadata = dict(row.get("metadata") or {})
         if "alias_anchor" in metadata:
             return self._land_alias(row, metadata)

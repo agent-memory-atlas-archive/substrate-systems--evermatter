@@ -836,6 +836,7 @@ class AdmittedParents:
     ) -> None:
         self.interpretations = interpretations
         self.unavailable: set[str] = set()
+        self.awaiting_parser: set[str] = set()
         #: Whether a registry pass is still recording the running parser, which this operation serves through.
         self.parser_pass = parser_pass
         self._load = load
@@ -901,7 +902,9 @@ class AdmittedParents:
                 self.parser_pass and summary is not None and summary.get("structural_complete") is True
                 and type(summary.get("parser_version")) is int and 0 < summary["parser_version"] < PARSER_VERSION
             )
-            if not earlier:
+            if earlier:
+                self.awaiting_parser.add(path)
+            else:
                 try:
                     if summary is not None:
                         selected = self.interpretations.parent(path, summary)

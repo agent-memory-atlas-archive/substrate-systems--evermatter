@@ -17,6 +17,8 @@ Search, recall, activation and display reads mark the request as an answer read.
 
 `AdmittedParents` skips complete summaries that predate the running parser. `require_complete` still raises for other incompleteness. The parent stays a page hit where the lane returns pages. Only current units can qualify the page for a unit filter. Interpreting candidates precedes the result limit, so parsing them again at query time would have no bound.
 
+A graph filter can still use the vocabulary of an admitted anchor page. The reader selects it from the page's stored frontmatter without interpreting old units.
+
 ### Nothing reads as exact
 
 An unreached page can contain the answer to an earlier question. During the pass, display groups omit marks and counts that depend on edges. Filters propagate unknown membership through negation when a family could supply the missing evidence. A current kind or row key can still prove membership. A decision checks the parser before it enumerates candidates, including when there are none.
@@ -39,7 +41,7 @@ The worker counts the distinct paths in the walk on the first batch and after an
 
 Each batch checks the vault triple in its transaction and publishes its catalogue after commit. If the triple changes without a matching catalogue update, the next batch rebuilds the resolver. A refresh with unchanged paths and titles shares the existing maps. Only the transaction binds its prior claims. A name change updates a private copy so a rollback cannot affect later batches.
 
-The triple still counts the indexed pages. Resolver reuse removes repeated construction and map copies for unchanged names. It does not bound the total cost of each batch or guarantee a response time.
+The resolver has one entry for each indexed vault page. When the store revision and lexical generation match, the batch takes the count from the resolver. A cold start or a mismatch can still require a count over the vault. These checks do not bound the total cost of each batch or guarantee a response time.
 
 ## Risks
 

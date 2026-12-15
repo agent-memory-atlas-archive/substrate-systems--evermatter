@@ -1147,29 +1147,33 @@ def scope_triple(vault_root: Path, scope: str) -> tuple[int, int, str]:
         return found
 
 
-def vault_triple(conn: Connection, revision: int) -> tuple[int, int, str]:
+def vault_triple(conn: Connection, revision: int, *, indexed_pages: int | None = None) -> tuple[int, int, str]:
     """The vault scope's ``scope_triple`` that a reader at ``revision`` computes, read on ``conn``.
 
-    A commit reads it on its own transaction, before its writes and after them.
+    A batch that holds the vault catalogue already knows its size. The trigger stamp still has
+    to match before it can reuse that catalogue.
     """
+    if indexed_pages is not None:
+        row = conn.execute(_FREQUENCY_REVISION).fetchone()
+        if row is not None and row[0] is not None:
+            return _stamped_triple(indexed_pages, revision, row[0])
     return _triple(conn, _VAULT_PAGES, revision)
 
 
 def _triple(conn: Connection, statement: str, revision: int) -> tuple[int, int, str]:
     count, rows = conn.execute(statement.format(pages=trusted_views.source(conn, "pages_scopes"))).fetchone()
+    return _stamped_triple(count, revision, rows)
+
+
+def _stamped_triple(count: int, revision: int, rows: str | None) -> tuple[int, int, str]:
     return (count, revision, f"store:{revision}:{rows}:parser:{semantic_index.PARSER_VERSION}")
 
 
 #: The page rows of each scope, counted through the scope's own index (``pages_kb``,
 #: ``pages_vault``), with the revision that the catalogue's triggers give its rows.
-_KB_PAGES = (
-    "SELECT COUNT(*), (SELECT value FROM meta WHERE key = 'frequency_revision') "
-    "FROM {pages} WHERE in_kb = 1"
-)
-_VAULT_PAGES = (
-    "SELECT COUNT(*), (SELECT value FROM meta WHERE key = 'frequency_revision') "
-    "FROM {pages} WHERE in_vault = 1"
-)
+_FREQUENCY_REVISION = "SELECT value FROM meta WHERE key = 'frequency_revision'"
+_KB_PAGES = f"SELECT COUNT(*), ({_FREQUENCY_REVISION}) FROM {{pages}} WHERE in_kb = 1"
+_VAULT_PAGES = f"SELECT COUNT(*), ({_FREQUENCY_REVISION}) FROM {{pages}} WHERE in_vault = 1"
 
 
 def recall_checkpoint(vault_root: Path, scope: str):

@@ -431,7 +431,7 @@ def settle(root: Path, writer) -> str:
         revision = tx.execute("SELECT revision FROM store_mode WHERE id = 1").fetchone()[0]
         # The batch starts from the catalogue resolver that the last batch or commit left (one per pass,
         # not one per batch) while the store still stands at that triple, and builds one when it does not.
-        before = vault_triple(tx, revision)
+        before = resident_catalogue.batch_start(root, tx, revision)
         delta = derive.rederive_pages(tx, root, paths, before=before) if paths else None
         # A batch changes derived rows, and the last one the registry state, with no page commit.
         # Moving the store revision makes every cache keyed on it see that change (task 3.3).
@@ -474,7 +474,12 @@ def settle(root: Path, writer) -> str:
                 following.update(revision=revision + 1, pages_done=done, pages_total=total)
             _set(tx, PASS, json.dumps(following))
             outcome = ADVANCED
-        after = vault_triple(tx, revision + 1)
+        # The resolver has one entry for every in-vault page. Counting that index per batch
+        # would still make a pass quadratic even when every name stayed the same.
+        indexed = before[0]
+        if delta is not None:
+            indexed = len(delta.catalogue[0]) if delta.catalogue is not None else None
+        after = vault_triple(tx, revision + 1, indexed_pages=indexed)
     # After the commit, as a drain does: a rolled-back batch leaves the catalogue where it stood. A batch
     # with no page writes no catalogue row, so its resolver only moves to the new triple.
     if delta is None:

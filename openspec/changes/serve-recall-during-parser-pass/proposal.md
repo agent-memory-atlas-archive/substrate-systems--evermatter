@@ -12,7 +12,7 @@ Two further causes make the outage long. Each 32-page batch of the pass rereads 
 - While the pass runs, negative filters cannot rely on missing edges. An unread answer cannot make a question look open. Counts that depend on incomplete rows stay unknown.
 - Edits, unit moves, corrections and category removal check the parser before relying on any result, including an empty set of references.
 - `/health/ready` reports the pass state without changing the readiness verdict. Local probes also report progress. The unattended upgrade prints that progress and finishes.
-- The registry pass reuses the resident link resolver across batches and shares its maps when a refresh preserves the paths and titles. The vault-wide checks of catalogue identity still cost work as the store grows.
+- The registry pass reuses the link resolver and its page count across batches. A refresh that preserves the paths and titles shares the existing maps.
 - This change amends the scenario "A parser upgrade never becomes an exact empty answer" of the active change `make-epistemic-language-dynamic` to the partial-not-exact contract.
 
 ## Capabilities

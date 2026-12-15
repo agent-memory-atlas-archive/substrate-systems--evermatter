@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import importlib.util
 import json
 import os
 import shutil
@@ -91,11 +92,27 @@ def check_space(runtime: Path, size: tuple[int, int], copies: int) -> None:
             "insufficient space for launcher rollback and live writes")
 
 
-def digest(root: Path, *, sync: bool = False) -> str:
-    result = hashlib.sha256(str(root.stat().st_mode).encode() + b"\0")
+def source_cache(path: Path) -> bool:
+    if path.parent.name != "__pycache__" or path.suffix != ".pyc":
+        return False
+    try:
+        source = Path(importlib.util.source_from_cache(str(path)))
+    except ValueError:
+        return False
+    return source.is_file() and not source.is_symlink()
+
+
+def digest(root: Path, *, sync: bool = False, caches: list[Path] | None = None) -> str:
+    installed = hashlib.sha256(str(root.stat().st_mode).encode() + b"\0")
+    generated = hashlib.sha256()
     interpreter = (root / "bin/python").resolve(strict=True)
     for path, info in entries(root):
         relative = path.relative_to(root)
+        # A failed start can populate source-backed caches. Sourceless bytecode is package content.
+        cache = stat.S_ISREG(info.st_mode) and source_cache(path)
+        if cache and caches is not None:
+            caches.append(path)
+        result = generated if cache or (stat.S_ISDIR(info.st_mode) and path.name == "__pycache__") else installed
         result.update(os.fsencode(relative) + b"\0" + str(info.st_mode).encode() + b"\0")
         if stat.S_ISREG(info.st_mode):
             with path.open("rb") as stream:
@@ -113,7 +130,7 @@ def digest(root: Path, *, sync: bool = False) -> str:
             result.update(os.fsencode(os.readlink(path)) + b"\0")
     if sync:
         flush(root)
-    return result.hexdigest()
+    return installed.hexdigest() + "." + generated.hexdigest()
 
 
 def snapshot(root: Path, image: Path) -> str:
@@ -146,7 +163,15 @@ def recover(root: Path, image: Path, proof: str, *, restore: bool) -> str:
         require(pair == (saved, original), "launcher identity changed")
     flush(root.parent)
     flush(image.parent)
-    require(digest(root) == expected, "restored launcher differs from the saved copy")
+    caches: list[Path] = []
+    actual = digest(root, caches=caches)
+    if actual != expected:
+        require(actual.partition(".")[0] == expected.partition(".")[0], "restored launcher differs from the saved copy")
+        # Never execute changed cache bytes. Only the stopped, verified source tree can rebuild them.
+        for path in caches:
+            path.unlink()
+        for parent in {path.parent for path in caches}:
+            flush(parent)
     return "restored"
 
 
@@ -156,8 +181,17 @@ def main() -> None:
 
         base = set(sys.path)
         site.main()
+        root = Path(sys.prefix).resolve()
         for path in set(sys.path) - base:
-            require(Path(path).resolve().is_relative_to(Path(sys.prefix).resolve()), "external package path in the launcher")
+            require(Path(path).resolve().is_relative_to(root), "external package path in the launcher")
+        # Namespace packages can add import locations without changing the interpreter's search path.
+        allowed = [root, *(Path(path).resolve() for path in base)]
+        for module in list(sys.modules.values()):
+            spec = getattr(module, "__spec__", None)
+            for locations in (getattr(module, "__path__", None), getattr(spec, "submodule_search_locations", None)):
+                for location in locations or ():
+                    path = Path(location).resolve()
+                    require(any(path.is_relative_to(parent) for parent in allowed), "external package namespace in the launcher")
         return
     action, python, backup, record_name, reserve_name, *args = sys.argv[1:]
     root = Path(python).parents[1]

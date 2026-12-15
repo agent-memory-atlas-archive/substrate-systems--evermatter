@@ -1112,22 +1112,34 @@ def test_mirror_install_uses_the_hashed_export_instead_of_direct_downloads(tmp_p
     )
 
 
-def test_rollback_refuses_a_wheel_that_imports_from_outside_the_copy(tmp_path: Path) -> None:
+@pytest.mark.parametrize("namespace", [False, True])
+def test_rollback_refuses_a_wheel_that_imports_from_outside_the_copy(tmp_path: Path, namespace: bool) -> None:
     source = tmp_path / "source"
     source.mkdir()
     (source / "dependency.py").write_text("value = 1")
-    wheel = _wheel(tmp_path / "exomem-9.9.9-py3-none-any.whl", files={"external.pth": os.fsencode(source) + b"\n"})
+    files = {"external.pth": os.fsencode(source) + b"\n"}
+    if namespace:
+        files = {
+            "external.pth": b"import bridge\n",
+            "bridge.py": (
+                "import sys, types\n"
+                "pkg = sys.modules['sample_namespace'] = types.ModuleType('sample_namespace')\n"
+                f"pkg.__path__ = [{str(source)!r}]\n"
+            ).encode(),
+        }
+    wheel = _wheel(tmp_path / "exomem-9.9.9-py3-none-any.whl", files=files)
     python = tmp_path / "launcher/bin/python"
     scratch = tmp_path / "runtime/scratch"
     scratch.mkdir(parents=True)
     subprocess.run(["uv", "venv", "--python", sys.executable, python.parents[1]], check=True)
     subprocess.run(["uv", "pip", "install", "--offline", "--python", python, wheel], check=True)
-    subprocess.run([python, "-I", "-B", "-c", "import dependency"], check=True)
+    statement = "from sample_namespace import dependency" if namespace else "import dependency"
+    subprocess.run([python, "-I", "-B", "-c", statement], check=True)
     result = subprocess.run(
         [sys.executable, "-I", "-S", ROOT / "scripts/launcher_rollback.py", "prepare", python,
          scratch / "image", "record", "reserve"], capture_output=True, text=True,
     )
-    assert result.returncode and "external package path" in result.stderr
+    assert result.returncode and "external package" in result.stderr
 
 
 def test_rollback_restores_the_installed_set_after_its_mirror_disappears(tmp_path: Path) -> None:
@@ -1135,7 +1147,8 @@ def test_rollback_restores_the_installed_set_after_its_mirror_disappears(tmp_pat
     mirror = tmp_path / "mirror"
     wheels = tmp_path / "wheels"
     _wheel(mirror / "exomem-9.9.9-py3-none-any.whl", files={"evermatter/build": b"original"})
-    _wheel(mirror / "local_dep-2-py3-none-any.whl", name="local-dep", version="2")
+    _wheel(mirror / "local_dep-2-py3-none-any.whl", name="local-dep", version="2",
+           files={"resume_module.py": b"value = 7\n"})
     _wheel(wheels / "fixture_dep-1-py3-none-any.whl", name="fixture-dep", version="1")
     replacement = _wheel(tmp_path / "incoming/exomem-9.9.9-py3-none-any.whl",
                          files={"evermatter/build": b"replacement"})
@@ -1182,6 +1195,12 @@ def test_rollback_restores_the_installed_set_after_its_mirror_disappears(tmp_pat
     (tmp_path / "cache").unlink()
     assert run("uv", "pip", "freeze", "--python", launcher) == original
     assert build.read_bytes() == b"original" and not extra.exists()
+    # An interrupted first start can leave new bytecode next to unchanged installed sources.
+    run(launcher, "-I", "-c", "import resume_module")
+    [cache] = build.parents[1].glob("__pycache__/resume_module.*.pyc")
+    assert rollback('unattended_image check "$RUNTIME_DIR" "$UNATT_IMAGE"').strip() == "restored"
+    assert not cache.exists()
+    run(launcher, "-I", "-B", "-c", "import resume_module; assert resume_module.value == 7")
 
 
 def test_a_mirror_set_only_in_uv_toml_installs_the_hashed_export(tmp_path, monkeypatch, capsys):

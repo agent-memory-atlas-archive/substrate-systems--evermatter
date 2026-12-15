@@ -350,7 +350,9 @@ A failed reinstall leaves the unit stopped.
 Keep both `launcher-rollback` and `unattended-rollback.txt` in the private runtime until
 recovery finishes. The resume command below verifies the saved copy and completes an
 interrupted exchange at the original launcher path. Before restarting a stopped rollback,
-the script checks the restored files and package list again. If recovery reports a changed copy,
+the script checks the restored files and package list again. If a failed start changed the
+bytecode cache, the script clears the caches that Python can rebuild from verified source files.
+If recovery reports a changed copy,
 restore the original copy and record before you resume. The package index and shared cache
 can change without affecting this restore.
 

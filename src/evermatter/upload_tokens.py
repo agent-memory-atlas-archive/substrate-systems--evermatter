@@ -371,7 +371,7 @@ class _DerivativeKey:
 
 
 #: The optional keys a download grant may carry beside `_ARTIFACT_KEYS`; absence means the whole file. One table,
-#: keyed by name: `serve-media-moments` adds its time `range` here, whichever of the two changes lands first.
+#: keyed by name, covers both image boxes and audio excerpts.
 #: Every other key is refused, so an older checker refuses a newer key without sending bytes.
 DERIVATIVE_KEYS: dict[str, _DerivativeKey] = {
     "region": _DerivativeKey("pixels", _artifact_region),
@@ -406,6 +406,18 @@ def _derivative(payload: dict, *, delivery: str) -> dict | None:
     return derivative
 
 
+def image_recipe(value: dict) -> dict | None:
+    """Validate exactly one image box with the download protocol's own normalizers."""
+    if "tile" not in value and "region" not in value:
+        return None
+    if not value.keys() <= DERIVATIVE_KEYS.keys():
+        return None
+    try:
+        return _derivative(value, delivery=ARTIFACT_HTTPS)
+    except OverflowError:  # A JSON integer can exceed the range of a pixel fraction.
+        return None
+
+
 def _artifact_signature(signing_root: str, delivery: str, exp: int, claim: str) -> str:
     # Keeps its bytes: stored or signed data derives from it, so the rename never changes it.
     message = f"exomem.artifact-recovery/v4\0{delivery}\0{exp}\0{claim}"
@@ -432,9 +444,7 @@ def mint_artifact(signing_root: str, principal, descriptor: dict, *,
     if derivative is not None:
         if time_range is not None:
             raise ValueError("an image derivative cannot have a time range")
-        # A derivative key never replaces a required key: that would sign another descriptor.
-        checked = (_derivative({**payload, **derivative}, delivery=delivery)
-                   if set(derivative) <= set(DERIVATIVE_KEYS) else None)
+        checked = image_recipe(derivative) if delivery == ARTIFACT_HTTPS else None
         if not checked:
             raise ValueError("invalid artifact derivative")
         payload.update(checked)

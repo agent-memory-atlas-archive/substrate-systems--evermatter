@@ -294,7 +294,7 @@ class ShownImage:
 class Shown:
     images: list[ShownImage]
     #: Requested paths left out, in request order, because the call reached its byte limit
-    #: (`not_shown_reason` "size") or its request time (`"time"`).
+    #: (`not_shown_reason` "size"), its request time ("time") or both after adding readings ("size_and_time").
     not_shown: list[str]
     not_shown_reason: str | None = None
     #: A tile call's tiles left out, in request order, for the same two reasons.
@@ -1096,15 +1096,17 @@ def tile_call(path: str, tiles: Sequence[tuple[int, int]], side: int, rotate: in
     return _call_text("read_media", arguments)
 
 
-def original_link(vault_root: Path, path: str) -> str | None:
-    """The original's short HTTPS download link, or None when none can be minted."""
+def original_link(vault_root: Path, path: str) -> dict | None:
+    """Keep the original_link URL and its expiry together, including on a shrunk view."""
     from . import artifact_recovery
 
     try:
         https = artifact_recovery.prepare(vault_root, path).get("deliveries", {}).get("https")
     except ValueError:  # Includes RecoveryUnavailable: a refused or unsigned original gets no link.
         https = None
-    return https["url"] if https else None
+    if not https:
+        return None
+    return {"original_link": https["url"], "original_link_expires_at": https["expires_at"]}
 
 
 def whole_original_warning(path: str, subject: str, bound: int, call_bytes: int, *, link: str | None) -> str:
@@ -1149,7 +1151,10 @@ def _tiles_instead(
         # The same warning, and the same link, a tile reply carries: tiling all of it spends several calls of the
         # conversation. The link is minted only here, as the tile reply mints it only past one call.
         subject = path if box == (0, 0, *grid.image) else "this view"
-        link = None if vault_root is None else original_link(vault_root, path)
+        delivery = None if vault_root is None else original_link(vault_root, path)
+        link = None if delivery is None else (
+            f"{delivery['original_link']} (expires at Unix time {delivery['original_link_expires_at']})"
+        )
         rest = f" {whole_original_warning(path, subject, bound, request.call_bytes, link=link)} Or ask for a max_side in pixels"
     else:
         rest = f" Or ask for a max_side in pixels, or download the original with {_download_call(path)}"
@@ -1692,26 +1697,23 @@ def show(
 
 
 def box_derivative(image: ShownImage, region: Region | None) -> dict | None:
-    """The grant keys of a link to an exact PNG of what one view shows, at scale 1 and turned as it was turned.
-
-    None for a view of the whole image, whose link is the original's own, and for a box that the fetch could not
-    cut within the memory budget, so no reply offers a link that is sure to fail. `region` is the call's.
-    """
+    """The recipe for a region or tile, independent of whether the exact PNG fits the download budget."""
     part = image.part
     if part.tile is not None:
         derivative: dict = {"tile": {"side": image.grid.side, "col": part.tile[0], "row": part.tile[1]}}
-        cut, most = None, image.grid.side ** 2
     elif region is not None:
         derivative = {"region": [region.x, region.y, region.width, region.height]}
-        cut, most = region, None
     else:
-        return None
-    # The fetch decodes at the original scale, whose size is the upright size in either orientation.
-    if _cut_over(image.original_pixels, cut, most):
         return None
     if image.rotation:
         derivative["rotation"] = image.rotation
     return derivative
+
+
+def box_fits(image: ShownImage, region: Region | None) -> bool:
+    """A scaled view can fit even when the exact PNG would overrun the decode budget."""
+    most = image.grid.side ** 2 if image.part.tile is not None else None
+    return not _cut_over(image.original_pixels, region, most)
 
 
 def derivative_request(derivative: dict) -> ViewRequest:
@@ -1736,8 +1738,8 @@ def derivative_request(derivative: dict) -> ViewRequest:
     raise ImageViewError("DERIVATIVE_NO_BOX", "a derivative link names a region or a tile of the original")
 
 
-def render_derivative(held, descriptor: dict, request: ViewRequest) -> tuple[Part, str]:
-    """Decode a held original and cut the one box that `request` names: its PNG part, and the decoder that read it.
+def render_derivative(held, descriptor: dict, request: ViewRequest) -> tuple[Part, str, str]:
+    """Cut the requested PNG and compute its digest off the event loop, once for the header and the receipt.
 
     The bytes are read through the held handle, which refuses bytes read across a change. The decode waits for
     the process-wide decode slot until the request's deadline, then refuses with IMAGE_TIMEOUT.
@@ -1762,4 +1764,7 @@ def render_derivative(held, descriptor: dict, request: ViewRequest) -> tuple[Par
             _DECODE.release()
     finally:
         del data
-    return rendered.parts[0], rendered.decoder
+    import hashlib
+
+    part = rendered.parts[0]
+    return part, rendered.decoder, hashlib.sha256(part.data).hexdigest()

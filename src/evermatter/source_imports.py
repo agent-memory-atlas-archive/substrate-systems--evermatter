@@ -73,6 +73,17 @@ def _digest(value: object) -> str:
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
+def derivative_key(artifact, title: str, fields: dict, transcription: str | None) -> str:
+    """One filing per caller, file and requested recipe, independent of expiring handles and render proofs."""
+    who = effective_principal()
+    binding = who.client_binding
+    return _digest([
+        "image-derivative-v1", who.audience_id, who.issuer_family,
+        [binding.issuer, binding.client_id] if binding else None,
+        artifact.sha256, artifact.filename, artifact.content_type, title, fields, transcription,
+    ])
+
+
 class Receipt(BaseModel, frozen=True, extra="forbid"):
     version: Literal[1] = 1
     key: str
@@ -84,6 +95,11 @@ class Receipt(BaseModel, frozen=True, extra="forbid"):
     artifact: str
     protected: bool
     captured: str | None = None
+    derivative: dict | None = None
+
+    def serialized(self) -> str:
+        # Existing upload witnesses hash these bytes and older readers reject even a null extra field.
+        return self.model_dump_json(exclude={"derivative"} if self.derivative is None else None) + "\n"
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,14 +131,16 @@ class ImportCapture:
 
     def receipt(
         self, page: str, ref: str, artifact: str, source_hash: str, *, captured: str | None = None,
+        derivative: dict | None = None,
     ) -> Receipt:
         return Receipt(
             key=self.key, input_digest=self.input_digest, original_sha256=self.original_sha256,
             page=page, ref=ref, artifact=artifact, source_hash=source_hash, protected=self.protected, captured=captured,
+            derivative=derivative,
         )
 
     def planned_write(self, root: Path, receipt: Receipt) -> vault.PlannedWrite:
-        content = receipt.model_dump_json() + "\n"
+        content = receipt.serialized()
         if len(content.encode("utf-8")) > _MAX_RECEIPT_BYTES:
             raise source_capture.SourceCaptureError(f"IMPORT_RECEIPT_UNAVAILABLE: {_UNAVAILABLE}")
         path = self._path(root)
@@ -190,7 +208,7 @@ class ImportCapture:
             self._recover_original(root, receipt, artifact)
             duplicate = self._verified_duplicate(root, receipt)
             self._refresh_payload(root, receipt.page)
-            self.commit_duplicate(root, duplicate)
+            self.commit_duplicate(root, duplicate, derivative=receipt.derivative)
             return duplicate, True, None
         try:
             vault.PathGuard.capture(root, receipt.artifact, leaf_policy="absent")
@@ -293,7 +311,7 @@ class ImportCapture:
         lexstore.record_payload_commit(root, [path])
         due_state.refresh_after_writes(root, [due_state.PageWrite(path)])
 
-    def commit_duplicate(self, root: Path, duplicate: duplicates.Duplicate) -> None:
+    def commit_duplicate(self, root: Path, duplicate: duplicates.Duplicate, *, derivative: dict | None = None) -> None:
         from . import source_custody
 
         # A file import cannot enrol for whole-Source erasure. Refuse a durable
@@ -306,7 +324,8 @@ class ImportCapture:
         page_guard = vault.PathGuard.capture(
             root, duplicate.path, leaf_policy="content", expected_content_hash=source_hash,
         )
-        receipt = self.receipt(duplicate.path, duplicate.ref, duplicate.payload.artifact_path, source_hash)
+        receipt = self.receipt(duplicate.path, duplicate.ref, duplicate.payload.artifact_path, source_hash,
+                               derivative=derivative)
         write = self.planned_write(root, receipt)
         # The duplicate already passed the caller's byte and release checks.
         # Only the exact private receipt uses service authority.
@@ -333,7 +352,7 @@ class ResumableCapture(ImportCapture):
 
         path = self.file_witness
         pending = pending_file_commit_witness(path)
-        receipt_hash = vault.content_hash(receipt.model_dump_json() + "\n")
+        receipt_hash = vault.content_hash(receipt.serialized())
         pending_created = False
         proof_linked = False
 

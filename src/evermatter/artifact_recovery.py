@@ -391,6 +391,7 @@ def stage(
                     held = stack.enter_context(
                         media_store.hold_original(
                             root, path, recorded_sha256=recorded, deadline=deadline, strict_exit=strict_exit,
+                            restore=restore if materialize else media_store.RESTORE_LOCAL_ONLY,
                         )
                     )
                 descriptor = _descriptor(path, metadata, held)
@@ -612,7 +613,7 @@ def _derivative_target(root: Path, selected: str):
         path, metadata = _resolve(root, selected)
     except (reserved_paths.ReservedPathLeafError, vault.VaultPathError, vault.FrontmatterError, OSError, UnicodeError) as error:
         raise RecoveryUnavailable from error
-    # The fetch releases the range only to a caller who may download the original: say so now, not with a dead link.
+    # A link that fails the original's download check would be unusable from the start.
     with request_scope(who):
         if not egress.release_allows_download(root, path, principal=who):
             raise ValueError(NO_DOWNLOAD_REASON)

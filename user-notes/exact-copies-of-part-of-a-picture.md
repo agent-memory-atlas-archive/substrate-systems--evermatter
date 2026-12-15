@@ -1,4 +1,4 @@
 ---
 title: Exact copies of part of a picture
 ---
-When your assistant looks at part of a picture, it can now give you a link that opens an exact copy of just that part.
+Your assistant can give you an exact copy of part of a picture and save it separately with a link back to the original.

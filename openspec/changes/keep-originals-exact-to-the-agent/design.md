@@ -34,9 +34,25 @@ Vocabulary: operation names are closed API sets in code; media kinds, rotations 
 
 ## D4. Lineage; originals stay originals
 
-Every view and derivative response names `original_sha256`, its source box in original pixels, rotation, scale, the encoder, and the decoder with its version, and sends `Repr-Digest` (RFC 9530); whole-original downloads send it too. Lineage uses the registered `derived_from` relation: a saved derivative lists its original in `sources:`, so the double-counting audit and every census already see it. A derivative saves as its own filing; pool objects are immutable, Sources and Evidence are append-only, and preservation never overwrites.
+Every view and derivative response identifies the original hash, source box, rotation, scale and codecs. Downloads send `Repr-Digest` (RFC 9530). A derivative has its own filing. Neither the original binding nor the bytes of either object change.
 
-The server may verify a lossless recipe by recomputing it and comparing pixels, recording `verified` with the decoder identity. It does so only for a caller who may read the original under the same release decision; for anyone else the lineage is recorded as `declared` without telling whether it matches, so a guess cannot be tested against the original. `verified` holds for the decoder build that recorded it.
+For a region or tile, `read_media` returns the complete `derivative` argument beside the image. The agent passes it unchanged as `options.derivative` with one file to `save_source`. It contains the binary path `path`, `original_sha256` and the D1 region or tile, including any rotation. The server validates this shape before admission. It accepts no verdict, decoder, link or extra field. A correction, import, text or batch save cannot make this claim.
+
+The Source writer keeps the attachment as supplied and commits its page and private Source receipt together. Bypass file-only duplicate reuse. Scope the receipt to the caller, save fields, normalized claim and file identity. A different recipe for the same bytes creates another filing. An exact retry keeps the original verdict even after proof expires.
+
+Keep the claim, verdict and any decoder in the private receipt only. New and replayed replies confirm the save under the existing disclosure rules. Neither exposes those private fields.
+
+Separate parent identity from render verification. The existing `sources:` link records the caller's citation of a bound parent. At save time it requires the original's current full download authority, the exact path and hash and a readable companion. The writer emits the same citation for either verdict. An unbound or unauthorized claim never creates an edge. The double-counting audit and sensitivity inheritance follow the registered `derived_from` edge.
+
+At read time, existing provenance rules may show that citation to someone who can read the parent page without downloading its file. The link cannot signal a match. Check that the caller sees identical parent provenance for a matching PNG and a different encoding under partial access. Withhold the citation when the parent page falls below the release floor.
+
+Use the render already made by an exact view or a D1 download. Keep a bounded, process-local record of each lossless, scale-one PNG's digest and decoder. Key it by deployment, original path and hash, and normalized recipe. Store no pixels. Verification requires a matching render in the process handling the save. After eviction, restart or a handoff to another process without that render, keep the file as `declared`. This small cache avoids rerendering during a save, including in the Cloud codec sandbox.
+
+Before comparing digests, bind the original and its companion through the existing read and release checks under the saving caller. At commit, recheck the same binding and authority. Require a companion link that round-trips through the vault's link format. Only an exact match of the rendered and uploaded bytes earns `verified` and the recorded decoder.
+
+Without that match, record the caller's claim and `declared`. Never write a decoder or a reason. Never compare or infer parent facts for an unauthorized caller, including a queued write without the original caller's read authority.
+
+Verification has one short allowance within the save budget. Use the bounded read worker in `request_budget.py`, take no waiting slot and never restore an evicted original. Skip verification on expiry or contention. A late worker cannot publish its result. Cost per save is independent of vault size. Ordinary saves do no extra work.
 
 ## D5. Programmatic originals
 
@@ -57,11 +73,13 @@ Options: a page block, a Records collection, a companion file, private state. Ta
 
 ## D7. Rollout and rollback
 
-1. PR 1: the checker (one validator table shared with `range`, whichever lands first), routes refusing the keys, inline view fidelity, discovery, `Repr-Digest` and lineage. None mints a new key.
-2. PR 2: the minter and derivative route, after PR 1 has been released. Version skew costs a refused link, never leaked bytes, because the older checker refuses an unknown key; the minter therefore needs no proof that every deployment has upgraded.
+1. PR 1 adds the checker, routes that refuse the keys, inline views, discovery and `Repr-Digest`. None mints a new key.
+2. PR 2 adds the minter, derivative route and D4 lineage after the checker and client sizing fixes ship. An older checker refuses a link with an unknown key.
 3. PR 3: readings, independent of both.
 
-Rollback: PR 2 reverts cleanly; live derivative links (short TTL) fail closed. Readings enrol a compatibility identifier beside the existing ones, so no managed downgrade runs a release whose reconcile drops the block.
+Reverting PR 2 stops new links and claims. Outstanding derivative links fail closed. Keep the receipt reader for existing claims. Source pages keep their links.
+
+The first OCR write with word boxes or the first attached reading registers `media-readings-v1`. Older releases refuse that store. The supported rollback keeps the identifier and readings-aware search, plain reads and reprocessing. Never restore an export into an older release. It would expose withdrawn readings as searchable text.
 
 ## Not verified
 

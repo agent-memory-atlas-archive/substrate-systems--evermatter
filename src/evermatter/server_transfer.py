@@ -1187,7 +1187,7 @@ def _original_busy() -> JSONResponse:
                         status_code=503, headers={**_RECOVERY_HEADERS, "retry-after": "5"})
 
 
-def _derivative_headers(descriptor: dict, part, decoder: str, rotation: int, body: bytes) -> dict[str, str]:
+def _derivative_headers(descriptor: dict, part, decoder: str, rotation: int, digest: str) -> dict[str, str]:
     """What a derivative response is of: its original, box, turn, scale and codecs, and the digest of its bytes."""
     left, top, width, height = part.box
     stem = Path(descriptor["file_name"]).stem
@@ -1208,7 +1208,7 @@ def _derivative_headers(descriptor: dict, part, decoder: str, rotation: int, bod
         # Codec names and reasons are ASCII today; a header must never fail on one that is not.
         **{key: value.encode("ascii", "replace").decode("ascii") for key, value in identity.items()},
         "content-disposition": "inline; filename*=utf-8''" + quote(name, safe=""),
-        "repr-digest": repr_digest(hashlib.sha256(body).hexdigest()),
+        "repr-digest": repr_digest(digest),
     }
 
 
@@ -1218,7 +1218,7 @@ async def _send_derivative(vault_root: Path, capability: str, found: tuple, scop
     Nothing is filed and the original's bytes never leave. A busy download slot or decode slot answers 503 with
     `Retry-After`; a box that cannot be cut answers 422; every other refusal is the whole-file route's 404.
     """
-    from . import image_view
+    from . import image_lineage, image_view
 
     descriptor, who, _, derivative = found
     try:
@@ -1228,7 +1228,7 @@ async def _send_derivative(vault_root: Path, capability: str, found: tuple, scop
         async with artifact_recovery.staged(
             vault_root, descriptor["path"], who, expected=descriptor
         ) as (held, _, proofs):
-            part, decoder = await run_in_threadpool(image_view.render_derivative, held, descriptor, request)
+            part, decoder, digest = await run_in_threadpool(image_view.render_derivative, held, descriptor, request)
             # Authority is live: the grant can expire, the session end or the release change while the box decodes.
             if artifact_recovery.pixel_claim(vault_root, capability) is None:
                 raise artifact_recovery.RecoveryUnavailable
@@ -1258,9 +1258,11 @@ async def _send_derivative(vault_root: Path, capability: str, found: tuple, scop
                  "whole original instead"},
                 status_code=422, headers=_RECOVERY_HEADERS)
     else:
+        image_lineage.rendered(vault_root, descriptor["path"], descriptor["sha256"], derivative, part, decoder,
+                               digest=digest)
         rotation = derivative.get("rotation") or 0
         response = Response(part.data, media_type="image/png",
-                            headers=_derivative_headers(descriptor, part, decoder, rotation, part.data))
+                            headers=_derivative_headers(descriptor, part, decoder, rotation, digest))
     await response(scope, receive, send)
 
 

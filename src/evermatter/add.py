@@ -555,6 +555,7 @@ def add(
     sensitivity: Sequence[str] | None = None,
     link: Mapping[str, str] | None = None,
     discussion: str | None = None,
+    derivative: dict | None = None,
     transcript: str | None = None,
     _allocation: Mapping[str, str | None] | None = None,
     _prepare: Callable[[dict], None] | None = None,
@@ -922,6 +923,12 @@ def add(
 
     sidecar_shaped = bool(transcript and artifact is not None)
     capture_content = content
+    citation = lineage = None
+    if derivative is not None:
+        from . import image_lineage
+
+        assert artifact_digest is not None and import_capture is not None
+        citation, lineage = image_lineage.lineage(vault_root, derivative, artifact_digest)
     source_md = _render_source(
         title=title,
         source_type=kind.key,
@@ -957,6 +964,8 @@ def add(
             ).items()
         ), *(
             (f"{link_record.DISCUSSION_FIELD}: {yaml_scalar(discussion)}",) if discussion else ()
+        ), *(
+            (f"sources: [{yaml_scalar(citation)}]",) if citation else ()
         )),
         document_form=form_plan.key,
         identity_check=identity_check,
@@ -1185,7 +1194,7 @@ def add(
             receipt = import_capture.receipt(
                 source_path.relative_to(vault_root).as_posix(), source_reference,
                 artifact_path.relative_to(vault_root).as_posix(), content_hash(writes[0].content),
-                captured=stamp_iso,
+                captured=stamp_iso, derivative=lineage,
             )
             receipt_write = import_capture.planned_write(vault_root, receipt)
             if _import_resume is None:

@@ -2300,6 +2300,13 @@ def _commit_staged_sources(
                 ):
                     raise SafeFetchError("INVALID_IMPORT_IDENTITY", "Use the held Source's import ID in a single-file capture.")
                 key = import_key or held_key
+                derivative = source_fields.get("derivative")
+                if derivative is not None:
+                    if key is not None:
+                        raise SafeFetchError("INVALID_DERIVATIVE", "Use a new attachment without an import ID.")
+                    key = source_imports.derivative_key(
+                        artifact, item_title, dict(source_fields), (transcripts or {}).get(index),
+                    )
                 if key is not None:
                     source_imports.require_single_original(add_module.source_artifact_name(artifact.filename))
                 import_capture = (
@@ -2335,7 +2342,8 @@ def _commit_staged_sources(
                             continue
                     # Looked up and committed under this one acquisition, so two identical hand-overs
                     # cannot both find nothing.
-                    if source_fields.get("correction") is not None or resumed is not None:
+                    # A second recipe for the same PNG needs its own filing. Only its receipt proves a retry.
+                    if derivative is not None or source_fields.get("correction") is not None or resumed is not None:
                         duplicate, available = None, True
                     else:
                         duplicate, available = _earlier_source(

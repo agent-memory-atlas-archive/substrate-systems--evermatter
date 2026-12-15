@@ -107,6 +107,27 @@ def test_a_box_link_returns_the_exact_pixels_of_its_box(served, view):
     assert "box_link" not in whole
 
 
+@pytest.mark.usefixtures("owner_scope")
+def test_saving_the_downloaded_png_uses_the_render_from_the_link(served, vault, source_schema, tmp_path, monkeypatch):
+    """The inline region was a JPEG. Only the download rendered the PNG whose bytes the caller returns."""
+    from test_image_view import _save_panel
+
+    from evermatter import source_imports
+
+    mcp, client = served
+    original, path, entry = _region_view(mcp, client)
+    assert entry["lossy"]
+    response = _fetch(client, entry["box_link"])
+    assert response.status_code == 200
+    stored = _save_panel(vault, source_schema, tmp_path, monkeypatch, response.content, entry["derivative"])
+    [receipt] = source_imports.receipt_root(vault).glob("*.json")
+    saved = json.loads(receipt.read_bytes())
+    assert saved["page"] == stored["page"]
+    assert saved["derivative"]["verdict"] == "verified"
+    assert saved["derivative"]["decoder"] == response.headers["x-exomem-decoder"]
+    assert (vault / path).read_bytes() == original
+
+
 @pytest.mark.parametrize("view", [_region_view, _tile_view], ids=["region", "tile"])
 def test_an_older_checker_refuses_a_box_link_without_sending_bytes(served, monkeypatch, view):
     """Version skew: a server whose checker predates the link's key must refuse it, never fall back to the whole

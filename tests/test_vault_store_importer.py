@@ -1494,11 +1494,13 @@ def owned_paths(root):
     return {found.rel for found in ownership.iter_owned(root, include_relations=True)}
 
 
+@pytest.mark.skipif(not importer.vault.STAT_GENERATION_TRUSTED, reason="the walk cannot witness change time")
 def test_a_sweep_opens_no_file_whose_walk_shows_the_version_it_hashed_before(
     stored, importing, opened, monkeypatch
 ):
     """A sweep that opens and hashes every file of the vault each interval, however large, or one
     that trusts a version so far that it misses an edit that keeps the file's size."""
+    monkeypatch.setattr(importer.vault, "GENERATION_RACY_WINDOW_NS", 0)
     monkeypatch.setattr(importer.edit_back, "SETTLE_SECONDS", 0)
     owned = owned_paths(stored)
     assert {ALPHA, DIAGRAM} <= owned
@@ -1527,12 +1529,14 @@ def test_a_sweep_opens_no_file_whose_walk_shows_the_version_it_hashed_before(
     ]
 
 
+@pytest.mark.skipif(not importer.vault.STAT_GENERATION_TRUSTED, reason="the walk cannot witness change time")
 def test_a_sweep_that_trusts_a_files_version_still_settles_a_lost_page_and_a_held_delete(
     stored, writer, importing, opened, monkeypatch
 ):
     """A sweep that takes a file whose version it trusts for unchanged without comparing its kept
     hash with the store's record and held deletes: a page that the store lost is never adopted, and
     a held delete waits for ever while the file holds the recorded bytes."""
+    monkeypatch.setattr(importer.vault, "GENERATION_RACY_WINDOW_NS", 0)
     monkeypatch.setattr(importer.edit_back, "SETTLE_SECONDS", 0)
     importing.sweep()
     with writer.handle.transaction() as tx:
@@ -1551,12 +1555,25 @@ def test_a_sweep_that_trusts_a_files_version_still_settles_a_lost_page_and_a_hel
     assert set(opened) & owned_paths(stored) == {ALPHA, BETA}, "only the settle opened a file"
 
 
+def test_a_sweep_rereads_files_when_the_walk_cannot_witness_change_time(stored, importing, opened, monkeypatch):
+    """A same-size edit with restored mtime can otherwise escape a sweep after a missed file event."""
+    monkeypatch.setattr(importer.vault, "STAT_GENERATION_TRUSTED", False)
+    monkeypatch.setattr(importer.vault, "GENERATION_RACY_WINDOW_NS", 0)
+    monkeypatch.setattr(importer.edit_back, "SETTLE_SECONDS", 0)
+    importing.sweep()
+    opened.clear()
+
+    importing.sweep()
+
+    assert owned_paths(stored) <= set(opened)
+
+
 def test_a_sweep_hashes_again_a_file_written_within_the_settling_window_of_its_hash(
     stored, importing, opened, monkeypatch
 ):
     """A sweep that trusts a version taken in the same clock tick as a write: a second write in that
     tick keeps every field of the version, and the sweep would never read its bytes."""
-    monkeypatch.setattr(importer.edit_back, "SETTLE_SECONDS", 3600)
+    monkeypatch.setattr(importer.vault, "GENERATION_RACY_WINDOW_NS", 3600 * 1_000_000_000)
     owned = owned_paths(stored)
     importing.sweep()
     opened.clear()
@@ -1571,7 +1588,7 @@ def test_a_full_hash_pass_opens_every_file_whatever_its_version_shows(
 ):
     """A sweep that never reads a trusted file again, so that an edit that keeps every field of its
     version (a coarse clock, a tool that restores times) stays unsettled for ever."""
-    monkeypatch.setattr(importer.edit_back, "SETTLE_SECONDS", 0)
+    monkeypatch.setattr(importer.vault, "GENERATION_RACY_WINDOW_NS", 0)
     monkeypatch.setattr(importer, "FULL_HASH_SECONDS", 0)
     owned = owned_paths(stored)
     importing.sweep()

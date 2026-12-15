@@ -1,4 +1,4 @@
 ---
-title: Large vaults stay quick after saves
+title: Fewer interruptions after saves
 ---
-On a large vault, saves wait less behind background work, and your assistant spends far less effort checking for changes made outside it.
+While Evermatter updates a large vault after a save, your assistant can keep using the last available list of topics.

@@ -1791,7 +1791,12 @@ def _advance_delta(
         return True  # the rows stored now are served as they are, and the scheduled pass folds the movement
     key = root.absolute()
     if find_corpus.store_serves(root):
-        return _advance_by_store_log(root, catalogue, freshness_stamp, fold, owed=bool(pending) or not mirrored)
+        # Only the vault's one background job may write both the rows and their audit point.
+        # An older request snapshot could otherwise publish its rows after a newer fold.
+        if fold == FOLD_INLINE:
+            _schedule(root, freshness_stamp, None)
+            return True
+        return _advance_by_store_log(root, catalogue, freshness_stamp)
     checkpoint = _CHECKPOINTS.get(key)
     if checkpoint is None or not _kb_delta_bridges(root):
         return _catch_up(root, freshness_stamp, fold, "no_checkpoint" if checkpoint is None else "kb_registry_not_live")
@@ -1807,41 +1812,34 @@ def _advance_delta(
     return False
 
 
-def _advance_by_store_log(
-    root: Path, catalogue: ContextCatalogue, freshness_stamp: str, fold: str, *, owed: bool
-) -> bool:
-    """`_advance_delta` in store mode: fold the pages that the store's change log names since the last fold.
-
-    The log names a deleted page and both ends of a move, so the fold drops and moves their rows as
-    it does a changed page's (`_Fold._eligible`). `owed` says that the catalogue owes a fold of its
-    own (pending pages, or anchors that moved) even when the log names no page.
-    """
+def _advance_by_store_log(root: Path, catalogue: ContextCatalogue, freshness_stamp: str) -> bool:
+    """Fold the store's change log in the background slot shared with whole-vault folds."""
     from .collection_store import connection
     from .vault_store import read
 
     key = root.absolute()
     since = _STORE_POINTS.get(key)
     if since is None:
-        return _catch_up(root, freshness_stamp, fold, "no_point")
+        return _catch_up(root, freshness_stamp, FOLD_BACKGROUND, "no_point")
     try:
         with read.snapshot(root) as view:
             basis = _store_basis(root, view)
-            named = view.pages_changed_since(since[0])
+            named = view.pages_changed_since(since[0]) if basis == since[1] else None
+            if named is not None:
+                reached, changed = named
+                # A relationship can move the graph token without naming any page in the log.
+                view.prime_page_metadata(changed)
+                with read.pinned(root, view):
+                    if _fold_delta(root, catalogue, sorted(changed), (), None, freshness_stamp, FOLD_BACKGROUND):
+                        return True
+                _STORE_POINTS[key] = (reached, basis)
+                return False
+            fields = zip(_StoreBasis._fields, since[1], basis, strict=True)
+            reason = next((f"{name}_changed" for name, was, now in fields if was != now), "log_cannot_name_pages")
     except (connection.CollectionStoreError, sqlite3.Error):
-        # The whole-vault fold reads the store too, and the scheduled pass is where it may fail.
-        log.debug("context catalogue could not read the store's change log", exc_info=True)
-        return _catch_up(root, freshness_stamp, fold, "store_unreadable")
-    for name, was, now in zip(_StoreBasis._fields, since[1], basis, strict=True):
-        if was != now:
-            return _catch_up(root, freshness_stamp, fold, f"{name}_changed")
-    if named is None:
-        # More audit rows than one read takes, a row with no path, or a point from another store.
-        return _catch_up(root, freshness_stamp, fold, "log_cannot_name_pages")
-    reached, changed = named
-    if (changed or owed) and _fold_delta(root, catalogue, sorted(changed), (), None, freshness_stamp, fold):
-        return True
-    _STORE_POINTS[key] = (reached, basis)
-    return False
+        log.debug("context catalogue could not fold the store's change log", exc_info=True)
+        reason = "store_unreadable"
+    return _catch_up(root, freshness_stamp, FOLD_BACKGROUND, reason)
 
 
 def _store_basis(root: Path, view: Any) -> _StoreBasis:
@@ -1942,17 +1940,24 @@ def _inline_lock(root: Path) -> threading.Lock:
         return _INLINE_LOCKS.setdefault(root, threading.Lock())
 
 
-def _schedule(root: Path, freshness_stamp: str, reason: str) -> None:
-    """Single-flight one background pass for a vault: a rebuild when cold, else a signature diff.
+def _schedule(root: Path, freshness_stamp: str, reason: str | None) -> None:
+    """Schedule a whole-vault pass for a named reason, otherwise advance by the store log.
 
     The activation index's scheduler owns the slot, the shutdown binding and the
     thread, so a vault never runs both passes at once and a stopping runtime
     waits for either one. `reason` names the trigger that the pass logs.
     """
+    def advance() -> None:
+        if reason is not None:
+            _fold_all(root, freshness_stamp, reason)
+        else:
+            with closing(ContextCatalogue(root)) as catalogue:
+                _advance_by_store_log(root, catalogue, freshness_stamp)
+
     working_set_runtime._schedule_build(
         root,
         freshness_stamp=freshness_stamp,
-        job=lambda: _fold_all(root, freshness_stamp, reason),
+        job=advance,
         label="context catalogue",
     )
 

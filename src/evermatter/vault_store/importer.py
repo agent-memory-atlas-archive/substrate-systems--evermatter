@@ -297,23 +297,15 @@ def _version(version: held_fs.FileVersion | None) -> str | None:
 _WalkVersion = tuple[int, int, int, int, int]
 
 
-def _walk_version(info: os.stat_result) -> _WalkVersion:
-    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
-
-
 def _racy_clean(info: os.stat_result, disk: OnDisk, hashed_at_ns: int) -> bool:
-    """Whether a sweep may trust the walk's version ``info`` to name the bytes that ``disk`` hashed.
-
-    Git's racy-clean rule: a write in the same clock tick as the hash keeps every timestamp, so a
-    version is trusted only when its newest timestamp is older than the hash time minus the settling
-    window. The held read must also show the walk's size and modification time, or the file changed
-    between the walk and the read.
-    """
+    """Whether the walk and the held read witnessed the same stable file version."""
     version = disk.version
-    if version is None or (version.size, version.mtime_ns) != (info.st_size, info.st_mtime_ns):
+    # On Windows the walk reports creation time in st_ctime, which survives an in-place edit.
+    if version is None or not vault.generation_can_bind_bytes(info, hashed_at_ns):
         return False
-    newest = max(info.st_mtime_ns, info.st_ctime_ns, version.mtime_ns, version.change_time_ns)
-    return newest < hashed_at_ns - edit_back.SETTLE_SECONDS * 1_000_000_000
+    return held_fs.stat_witness(info) == (
+        version.identity.device, version.identity.inode, version.size, version.mtime_ns, version.change_time_ns,
+    )
 
 
 def _still_settling(version: held_fs.FileVersion | None) -> bool:
@@ -406,7 +398,7 @@ class Importer:
             for owned in foreground_priority.yielding_in_bulk(owned_files):
                 rel = owned.rel
                 seen.add(rel)
-                walked = _walk_version(owned.stat)
+                walked = held_fs.stat_witness(owned.stat)
                 kept = None if full else self._hashed.get(rel)
                 if kept is not None and kept[0] == walked:
                     sha256, trusted = kept[1], True

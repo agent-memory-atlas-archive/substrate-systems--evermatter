@@ -1,6 +1,7 @@
 ## 1. Sweep (first release)
 
-- [x] 1.1 The sweep compares the walk's stat with the version it last hashed and skips the open and observation on a match, and records a version only when its newer timestamp is older than the hash time minus the settling window. It still checks known hashes and held deletes. Ownership reads the layout once per pass. A daily full-hash pass yields to requests (D4).
+- [x] 1.1 The sweep skips unchanged files only if the walk and held read agree on a stable version with reliable change time. It still checks known hashes and held deletes. Ownership reads the layout once per pass. A daily full-hash pass yields to requests (D4).
+      Verify: `test_a_sweep_rereads_files_when_the_walk_cannot_witness_change_time` covers an unreliable walk.
       Verify: `test_a_sweep_opens_no_file_whose_walk_shows_the_version_it_hashed_before`, `test_a_sweep_that_trusts_a_files_version_still_settles_a_lost_page_and_a_held_delete`, `test_a_sweep_hashes_again_a_file_written_within_the_settling_window_of_its_hash` and `test_a_full_hash_pass_opens_every_file_whatever_its_version_shows` pass.
 - [x] 1.2 A busy boundary in the sweep's media step leaves its offloads for the next run, and the pass completes its follow-up (D5).
       Verify: `test_a_busy_boundary_in_the_sweeps_media_recovery_lets_the_pass_finish_its_follow_up` passes.
@@ -20,7 +21,8 @@
 
 - [x] 3.1 The store thread's commit hooks wait for the resolver lock only up to a short bound, lock waits leave the cost-per-page estimate, and the corpus advance gets its own span (D2).
       Verify: `test_a_save_does_not_wait_for_a_reader_that_holds_the_resolver_lock`, `test_a_save_beside_a_readers_short_hold_moves_the_resolver_instead_of_leaving_a_rebuild`, `test_a_batch_that_waits_on_a_readers_corpus_build_keeps_its_cost_per_page` and `test_a_hook_that_is_slow_without_a_lock_keeps_its_time_in_the_cost_per_page` pass.
-- [x] 3.2 In store mode, fold the catalogue from `pages_changed_since`. Fall back to the whole-vault fold, logging the trigger, on the named triggers (D3).
+- [x] 3.2 In store mode, the background job folds the catalogue from `pages_changed_since` and refreshes membership even on an empty page delta. It logs the trigger for each whole-vault fold (D3).
+      Verify: `test_a_request_with_an_older_snapshot_leaves_the_fold_to_the_background` and `test_a_relationship_only_commit_refreshes_membership_without_a_page_edit` pass.
       Verify: `test_a_deleted_and_a_moved_page_leave_the_catalogue_without_a_whole_vault_fold` and `test_a_policy_change_folds_the_whole_vault_and_logs_that_the_policy_changed` pass.
 
 - [ ] 3.3 The store thread's corpus advance tries the corpus lock without blocking, and leaves the corpus to its next reader when another thread holds it (D2).

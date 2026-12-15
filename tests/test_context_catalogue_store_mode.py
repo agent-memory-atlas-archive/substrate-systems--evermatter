@@ -13,11 +13,11 @@ import test_vault_store_read_write as read_write
 from test_managed_collections_migration import coordinator_url  # noqa: F401
 from test_vault_store_migration import ALPHA, BETA, vault  # noqa: F401
 
-from evermatter import access, freshness
+from evermatter import access, freshness, working_set_runtime
 from evermatter import context_catalogue as cc
 from evermatter.collection_store import connection
 from evermatter.collection_store.writer import CollectionWriter
-from evermatter.vault_store import read, write
+from evermatter.vault_store import read, relationships, write
 
 stored = read_write.stored
 
@@ -81,6 +81,40 @@ def test_a_store_write_reaches_the_catalogue_after_a_standby_made_the_kb_registr
     _background_fold(stored)
 
     assert _description(stored) == "Second store write."
+
+
+def test_a_request_with_an_older_snapshot_leaves_the_fold_to_the_background(stored, monkeypatch):  # noqa: F811
+    folds = _folded_once(stored, monkeypatch)
+    _save(stored, "Visible to the request.")
+    with read.request_snapshot(stored):
+        stamp = str(read.scope_triple(stored, "kb"))
+        _save(stored, "Committed after the request started.")
+        state, catalogue, behind = cc.ensure_unlisted(stored, freshness_stamp=stamp)
+
+    working_set_runtime.join_builds(stored)
+    assert state == cc.READY and catalogue is not None and behind
+    assert _description(stored) == "Committed after the request started."
+    assert folds == []
+
+
+def test_a_relationship_only_commit_refreshes_membership_without_a_page_edit(stored, monkeypatch):  # noqa: F811
+    folds = _folded_once(stored, monkeypatch)
+    _commit(stored, read_write.put(ALPHA, b"# Alpha\n\n- [rule] Check the tide. ^tide\n"))
+    _background_fold(stored)
+    assert BETA not in cc.ContextCatalogue(stored).membership_edges().get(ALPHA, ())
+
+    _commit(stored, write.StoreChange(
+        write.Origin.GOVERNED, "Link the rule to its topic.",
+        relationship_change=relationships.Change(
+            actor="owner",
+            identities=(relationships.UnitIdentity("tide-id", ALPHA, "tide"),),
+            added=(relationships.Relationship("edge-id", "tide-id", "member_of", target_page_path=BETA),),
+        ),
+    ))
+    _background_fold(stored)
+
+    assert BETA in cc.ContextCatalogue(stored).membership_edges()[ALPHA]
+    assert folds == []
 
 
 def test_a_deleted_and_a_moved_page_leave_the_catalogue_without_a_whole_vault_fold(stored, monkeypatch):  # noqa: F811

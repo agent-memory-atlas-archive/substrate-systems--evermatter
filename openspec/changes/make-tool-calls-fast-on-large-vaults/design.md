@@ -64,7 +64,7 @@ The corpus-advance half of the cache advance gets its own span. It still waits o
 
 The query resolver's whole-vault warm-up still holds `_RESOLVER_LOCK` while it builds. D2 already keeps the store thread from waiting on it. This change does not rebuild the resolver off its lock. Task 4.1 measures how long readers wait on that warm-up. If the wait matters, a follow-up builds off the lock and catches up from the sources that already name changes: `read.StoreSnapshot.pages_changed_since` in store mode and `freshness.delta_since` in file mode. It publishes at the point it reached, and never replays the path lists that the hooks receive.
 
-**The catalogue.** In store mode, the catalogue advance reads the changed pages from `read.StoreSnapshot.pages_changed_since`. That is the source `advance_corpus_to_audit_point` already uses, and it names deletes and moves. The advance falls back to `_fold_all`, and logs which trigger fired, when:
+**The catalogue.** In store mode, a managed request serves the current rows and reports lag while the vault's background job advances the catalogue. The job alone publishes rows and advances the audit point, so an older request cannot overwrite a newer fold. It reads the changed pages from `read.StoreSnapshot.pages_changed_since`, including deletes and moves. It checks the graph token even when no page changed, because a relationship can change membership on its own. The job falls back to `_fold_all` and logs the trigger in these cases.
 - more pages changed than its limit;
 - the log cannot name the pages;
 - the registry, the overlay, the policy or the store lineage changed;
@@ -76,7 +76,7 @@ The walk already `lstat`s each owned entry (`OwnedFile.stat`). The sweep keeps a
 1. **The versions match.** The sweep skips the file's open and observation. It still checks the path against the store's known hashes and held deletes, so a stored change and a pending delete are still found.
 2. **The versions differ, or the path has no recorded version.** The sweep observes and hashes the file as today.
 
-The sweep records a version only when the newer of the file's modification and change times is older than the hash time minus the settling window. This is git's racy-clean rule. A write in the same clock tick as the hash then leaves no record, so the next pass hashes the file again.
+The sweep uses `vault.generation_can_bind_bytes` and checks the walk's version against the held read. Both timestamps must predate the hash by more than the settling window. If the walk lacks a reliable change time, as on Windows, the sweep hashes the file on every pass.
 
 The record lives in memory, so the first pass after each start hashes everything. The importer still hashes on every file event. A full-hash pass runs once a day and yields to requests between files.
 

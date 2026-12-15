@@ -28,7 +28,12 @@ A store-thread commit hook SHALL wait for the resolver lock only up to a short b
 
 ### Requirement: The sweep re-reads only what moved
 
-The periodic store sweep SHALL skip opening a file when the stat taken by its walk matches the version that it last recorded. It SHALL record a version only when the newer of the file's modification and change times is older than the hash time minus the settling window. It SHALL still compare every path with the store's known hashes and held deletes. A full-hash pass SHALL run at least once a day.
+The periodic store sweep SHALL skip opening a file when its walk matches the version that it last recorded. It SHALL record a version only if the walk reports reliable change time and the held read matches the walk. Both modification time and change time SHALL predate the hash by more than the settling window. The sweep SHALL still compare every path with the store's known hashes and held deletes. It SHALL hash all files at least once a day.
+
+#### Scenario: Creation time cannot reveal an edit
+
+- **WHEN** the walk reports creation time in place of change time
+- **THEN** the sweep hashes the file on every pass
 
 #### Scenario: An unchanged page is not opened
 
@@ -60,6 +65,19 @@ A busy vault boundary in the sweep's media recovery SHALL leave that step's work
 ### Requirement: The catalogue advance folds only the changed pages
 
 In store mode, the context catalogue's advance SHALL fold the pages that the store's change log names since its last fold, including deleted and moved pages. It SHALL fall back to a whole-vault fold, and log the trigger, when the log cannot name the changed pages, when more pages changed than its limit, when the registry, the overlay, the policy or the store lineage changed, or when the catalogue's tags are not yet filled.
+
+The managed service SHALL advance the store catalogue in the vault's background job. That job SHALL publish the audit point only after it commits the rows. It SHALL refresh membership when the graph changes, even when the change log names no page.
+
+#### Scenario: A request holds an older snapshot
+
+- **WHEN** a request detects a stale store catalogue and another write has already advanced the store past its snapshot
+- **THEN** the request reports lag and leaves the fold to the background job
+- **AND** the job reads the newer write from its own snapshot
+
+#### Scenario: A relationship changes without a page edit
+
+- **WHEN** a commit adds a membership relationship without editing either page
+- **THEN** the next background fold reflects the new membership without a whole-vault fold
 
 #### Scenario: A page is deleted
 

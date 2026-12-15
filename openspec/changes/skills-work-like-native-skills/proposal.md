@@ -5,13 +5,13 @@
 An owner can now create a skill on the fly with Evermatter's own tools, from any client: one `SKILL.md` page and its folder. Such a skill should behave like a skill the client installs itself. On a store-mode vault it does not yet do so, in three ways:
 
 1. **A new, moved or deleted skill arrives late.** In store mode a governed write gets no derived receipt, so the background pass never folds the context catalogue. The catalogue moves only when a recall schedules a whole-vault fold in a background slot that drops jobs when busy. That recall is answered before the fold lands, so the change shows on a later recall at the earliest. The existing scenarios "An edited skill reaches the next turn" and "A new skill is listed without an install" do not hold in store mode.
-2. **Some skills arrive as a name only.** The shipped bound is 3,500 characters. A catalogue that uses up that allowance lists the remaining skills by name.
+2. **Some skills arrive as a name only.** The shipped bound for full lines is 3,500 characters. Skills left over can appear by name within a separate allowance.
 3. **Two words for one thing.** Writers meet "procedure" and "skill" for a method that agents follow.
 
 ## What Changes
 
 - **A skill write reaches the next recall in store mode.** After a store commit, the derivation step folds that commit's `SKILL.md` paths into the context catalogue: a write, both ends of a move, and a delete. It runs where the commit's other derived rows are written, so governed writes and watcher imports both get it. A failed fold is retried by the store thread. No recall request folds the catalogue.
-- **The shipped catalogue bound rises to 8,000**, the top of its range. More full skill lines can fit, with their names, summaries and refs. The catalogue considers skills before collections and lists items by name when a full line does not fit.
+- **The shipped catalogue bound rises to 8,000**, the top of its range. More full skill lines can fit, with their names, summaries and refs. The catalogue considers skills before collections. It keeps the separate allowance for names and counts items that also exceed that allowance.
 - **One word for an agent method, with its guard.** The `procedure` note type's guidance (registry data) tells a writer to keep a method that agents follow as a skill. The scaffold teaches that an agent writes, changes, moves or deletes a skill only when the person asks for it in their own turn, because a skill is followed without an approval step. Approval keeps its name and mechanics for procedures.
 
 No model call, ranker or threshold is added. A per-turn block that points at skills by search missed its bar when measured (design, D4).

@@ -55,7 +55,7 @@ Rejected:
 
 ### D2. The shipped catalogue bound is the top of its range
 
-The default `skills_max_chars` rises from 3,500 to 8,000. The allowance counts the full rendered line for each item, including its name, summary and ref. Longer names and refs take more of the allowance. Skills use the available space before collections. Items that do not fit still appear by name.
+The default `skills_max_chars` rises from 3,500 to 8,000. The allowance counts the full rendered line for each item, including its name, summary and ref. Longer names and refs take more of the allowance. The catalogue considers skills before collections. A separate allowance limits the name-only list. The response counts items whose names also do not fit.
 
 The catalogue is served on a conversation's first recall. On the MCP door a client that holds the generation gets `unchanged` after a compaction, so the catalogue is not served again. That is a parity gap with native skills, which a client lists again after a compaction. This change does not close it (deferred).
 

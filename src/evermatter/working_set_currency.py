@@ -153,12 +153,14 @@ def _target_fragment(
 
 def annotate(
     items: Sequence[LaneItem], *, status_basis: lifecycle_statuses.Basis | None = None,
-    visible: Callable[[str], bool] | None = None,
-) -> tuple[LaneItem, ...]:
+    visible: Callable[[str], bool] | None = None, pairs: bool = False,
+) -> tuple[LaneItem, ...] | tuple[tuple[LaneItem, ...], tuple[tuple[str, str, str], ...]]:
     """Mark as superseded each unit a same-page `supersedes` relation names.
 
     Units only; pages, records and pointers pass through untouched. Local
     anchors use selected units; qualified names require current resident evidence.
+    With `pairs`, it returns the annotated items and, beside them, each resolved
+    `(path, successor ref, predecessor ref)` among `items`, in the order found.
     """
     from . import find, freshness, unit_edges
     from .vault_store import mode
@@ -196,6 +198,7 @@ def annotate(
     stored = (unit_edges.current_supersessions(root, by_page, relation_registry.load_registry(root))
               if root is not None and by_page and mode.store_mode_for_reads(root) else {})
     superseded: set[int] = set()
+    found: dict[tuple[str, str, str], None] = {}
     for path, indices in by_page.items():
         # Role copies share an exact identity; they are not ambiguous authored anchors.
         unit_indices: dict[str, list[int]] = {}
@@ -205,6 +208,8 @@ def annotate(
         for source, target in stored.get(path, ()):
             if source in unit_indices:
                 superseded.update(unit_indices.get(target, ()))
+                if target in unit_indices and target != source:
+                    found[path, source, target] = None
         references = tuple(unit_indices)
         if not references:
             continue
@@ -227,6 +232,7 @@ def annotate(
                 resolved = structure.resolve_fragment(fragment)
                 if resolved.index is not None and (target := references[resolved.index]) != items[index].ref:
                     superseded.update(unit_indices[target])
+                    found[path, items[index].ref, target] = None
     annotated = tuple(
         replace(item, lifecycle=SUPERSEDED)
         if index in superseded
@@ -237,7 +243,7 @@ def annotate(
     )
     if checkpoint is not None and not freshness.recall_checkpoint_is_current(status_basis.root, "vault", checkpoint):
         raise CurrencyUnavailable("current page resolution changed")
-    return annotated
+    return (annotated, tuple(found)) if pairs else annotated
 
 
 def state(item: LaneItem, *, today: date | None = None, status_basis: lifecycle_statuses.Basis | None = None) -> tuple[bool, str | None]:

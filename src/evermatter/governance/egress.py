@@ -5127,6 +5127,10 @@ def guard_working_set(
                 from .. import positions
 
                 guarded["positions"] = positions.guard_block(vault_root, caller, guarded["positions"])
+            if "standing_rules" in guarded:
+                from .. import standing_rules
+
+                guarded["standing_rules"] = standing_rules.guard_block(vault_root, caller, guarded["standing_rules"])
             guarded["budget"]["used_chars"] = context_views.packet_chars(
                 map_block, slice_block, guarded.get("task_context"), guarded.get("next_action"),
             )
@@ -7672,9 +7676,13 @@ def _postfilter(
         cleaned.pop("evidence_version", None)
     if command_name == "activate_context" and isinstance(cleaned, dict):
         if "agenda" in cleaned:
-            # Moved first here so that the `positions` move below leaves it second: the day's commitments are read
-            # right after the person's own stance, ahead of every other block.
+            # Moved first here so that the moves below leave it third: the day's commitments are read right after the
+            # person's own positions and the rules in force, ahead of every other block.
             cleaned = {"agenda": cleaned.pop("agenda"), **cleaned}
+        if "standing_rules" in cleaned:
+            # Read before the leads, as `positions` is, and right after it: a rule that settles the turn must be read
+            # before the leads that would reopen it.
+            cleaned = {"standing_rules": cleaned.pop("standing_rules"), **cleaned}
         if "positions" in cleaned:
             # The block leads the response. Real-model replays of two incident conversations, on a leading yes/no
             # question that presupposes a default cause: mid-packet, the block was passed over, and last it opened

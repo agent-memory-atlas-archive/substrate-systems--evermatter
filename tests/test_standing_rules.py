@@ -1,0 +1,376 @@
+"""The rules in force on the pages a turn reached reach the agent, with the rule each one replaced and every state visible."""
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+from test_activate_context_maps import _activate
+from test_context_catalogue import _built, _page
+from test_context_views import OWNER
+from test_governance_egress import _external
+from test_working_set_withheld_twins import _withhold
+
+from evermatter import (
+    activation_conventions,
+    lexstore,
+    recall_summary,
+    request_budget,
+    served_context,
+    session_units,
+    standing_rules,
+    unit_corrections,
+    working_set,
+    working_set_currency,
+)
+from evermatter._hooks import evermatter_retrieve_nudge as hook
+from evermatter.governance import egress, principal
+
+TURN = "Which glaze firing schedule suits the kiln this week?"
+EARLIER = "The kiln fires glaze loads on weekdays only"
+LATER = "The kiln fires glaze loads on any day with a sitter present."
+UNDATED = "Bisque loads candle overnight"
+# One page the turn reaches directly: a dated rule, the rule that replaced it, and an undated compact rule.
+SCHEDULE = (
+    "Glaze firing schedule for the kiln.\n\n"
+    f"- [constraint] {EARLIER} (2026-03-01) ^weekdays\n\n"
+    f"- [decision] {UNDATED}\n\n"
+    f"## Constraint\n- id: weekends\n- relations: supersedes: [[#weekdays]]\n\n{LATER}\n"
+)
+
+
+def _schedule(vault: Path, body: str = SCHEDULE) -> str:
+    return _page(vault, "glaze-firing-schedule", body=body)
+
+
+def _ready(vault: Path) -> None:
+    _built(vault).close()
+    lexstore.ensure_fresh(vault)
+
+
+def _recall_over_mcp(monkeypatch: pytest.MonkeyPatch, turn: str = TURN, caller: Any = None) -> dict[str, Any]:
+    """`activate_context` through the built MCP server's handler, with its default compact reply."""
+    from evermatter import server as server_module
+
+    monkeypatch.setattr(server_module, "load_dotenv", lambda *a, **k: None)
+    for name in ("EVERMATTER_DISABLE_EMBEDDINGS", "EVERMATTER_DISABLE_RELEVANCE_CHECK", "EVERMATTER_DISABLE_FILE_WATCHER"):
+        monkeypatch.setenv(name, "1")
+    mcp = server_module.build_server(require_auth=False)
+    with principal.request_scope(caller or principal.owner_principal(surface="mcp")):
+        result = asyncio.run(mcp.call_tool("activate_context", {"turn": turn}, run_middleware=False))
+    payload = result.structured_content
+    if isinstance(payload, dict):
+        return payload.get("result", payload) if set(payload) == {"result"} else payload
+    return json.loads(result.content[0].text)
+
+
+@pytest.fixture
+def maps(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
+    monkeypatch.setenv("EVERMATTER_ACTIVATION_PACKET", "maps")
+    return monkeypatch
+
+
+def _after_compile(monkeypatch: pytest.MonkeyPatch, change) -> None:
+    """Run `change` once the block is compiled and before terminal egress decides it, as a policy edit could."""
+    compile_block = standing_rules.compile_block
+
+    def compile_then_change(*args, **kwargs):
+        block = compile_block(*args, **kwargs)
+        change()
+        return block
+
+    monkeypatch.setattr(standing_rules, "compile_block", compile_then_change)
+
+
+# --------------------------------------------------------------------------- #
+# The default compact reply
+# --------------------------------------------------------------------------- #
+
+
+def test_a_settling_rule_reaches_the_agent_with_the_rule_it_replaced(vault: Path, maps: pytest.MonkeyPatch) -> None:
+    """The agent re-asked a question a page had settled: no recall block carried the page's decision lines."""
+    page = _schedule(vault)
+    _ready(vault)
+
+    reply = _recall_over_mcp(maps)
+
+    block = reply["standing_rules"]
+    assert next(iter(block)) == "about"
+    assert block["about"] == standing_rules.ABOUT
+    assert (block["state"], block["supersession"]) == ("ready", "checked")
+    first, undated = block["items"]
+    assert first == {
+        "text": LATER, "ref": f"{first['ref'].partition('#')[0]}#weekends", "title": "glaze-firing-schedule",
+        "page_ref": page, "shares_turn_terms": True,
+        "replaced": {"text": EARLIER, "date": "2026-03-01", "ref": f"{first['ref'].partition('#')[0]}#weekdays"},
+    }
+    assert first["ref"].endswith("/glaze-firing-schedule.md#weekends")
+    # A compact unit with no authored date carries no `date`, not the page's.
+    assert undated["text"] == UNDATED
+    assert "date" not in undated
+    assert undated["replaced"] is None
+
+
+def test_a_deadline_that_cuts_task_discovery_still_serves_the_slices_rule(vault: Path, maps: pytest.MonkeyPatch) -> None:
+    """A slow turn lost the task context to the deadline, and with it every recorded decision of the page it reached."""
+    _schedule(vault)
+    _ready(vault)
+    exhausted = working_set.budget_exhausted
+    maps.setattr(
+        working_set, "budget_exhausted",
+        lambda stage, *a, **k: stage == "working_set.task_context" or exhausted(stage, *a, **k),
+    )
+
+    reply = _recall_over_mcp(maps)
+
+    # Discovery found the deadline spent and served no task lead.
+    assert reply["task_context"]["candidates"] == []
+    assert reply["standing_rules"]["state"] == "ready"
+    assert [item["text"] for item in reply["standing_rules"]["items"]] == [LATER, UNDATED]
+
+
+def test_an_empty_turn_still_carries_an_empty_block(vault: Path, maps: pytest.MonkeyPatch) -> None:
+    """The session fetch has no turn and no lead: the block says so rather than leaving the client to guess."""
+    _schedule(vault)
+    _ready(vault)
+
+    reply = _recall_over_mcp(maps, turn="")
+
+    assert reply["standing_rules"] == {
+        "state": "empty", "supersession": "unchecked", "items": [], "overflow_refs": [], "omitted": 0,
+    }
+
+
+def test_currency_that_cannot_be_read_is_an_unavailable_block_the_limits_name(vault: Path, maps: pytest.MonkeyPatch) -> None:
+    """A connector client dropped an unavailable block, so "could not check" read the same as "no rule"."""
+    _schedule(vault)
+    _ready(vault)
+
+    def write_landed(*args, **kwargs):
+        raise working_set_currency.CurrencyUnavailable("a write landed while the units were read")
+
+    maps.setattr(working_set_currency, "annotate", write_landed)
+
+    reply = _recall_over_mcp(maps)
+
+    block = reply["standing_rules"]
+    assert (block["state"], block["reason"], block["items"]) == ("unavailable", "currency", [])
+    # The framing tells the agent that rules may exist that are not shown.
+    assert block["about"] == standing_rules.ABOUT
+    assert "partial or unavailable, say that rules may exist that are not shown" in block["about"]
+    assert any("rules in force" in line for line in reply["limits"]), reply["limits"]
+
+
+def test_a_fault_in_the_block_leaves_the_slice_and_the_recall_unchanged(vault: Path, maps: pytest.MonkeyPatch) -> None:
+    _schedule(vault)
+    _ready(vault)
+    served = _recall_over_mcp(maps)
+
+    def fault(*args, **kwargs):
+        raise RuntimeError("injected")
+
+    maps.setattr(standing_rules, "_compile", fault)
+    faulted = _recall_over_mcp(maps)
+
+    assert (faulted["standing_rules"]["state"], faulted["standing_rules"]["reason"]) == ("unavailable", "failed")
+    assert faulted["standing_rules"]["items"] == []
+    assert faulted["abstained"] is False
+    assert faulted["turn_slice"] == served["turn_slice"]
+
+
+def test_load_that_leaves_replacement_unproven_does_not_hide_the_rule(vault: Path, maps: pytest.MonkeyPatch) -> None:
+    """The bounded cross-page walk ran out under load; raising there would have served no rule at all."""
+    _schedule(vault)
+    _ready(vault)
+    maps.setattr(unit_corrections, "replaced_units", lambda *a, **k: None)
+
+    block = _recall_over_mcp(maps)["standing_rules"]
+
+    assert (block["state"], block["supersession"], block["reason"]) == ("ready", "unchecked", "replacement_unproven")
+    assert [item["text"] for item in block["items"]] == [LATER, UNDATED]
+
+
+def test_a_turned_off_slice_is_named_as_turned_off_not_unreadable(vault: Path, maps: pytest.MonkeyPatch) -> None:
+    _schedule(vault)
+    _ready(vault)
+    maps.setenv("EVERMATTER_ACTIVATION_TURN_SLICE", "off")
+
+    reply = _recall_over_mcp(maps)
+
+    block = reply["standing_rules"]
+    assert (block["state"], block["reason"]) == ("unavailable", "slice_off")
+    assert recall_summary._LIMIT_RULES_OFF in reply["limits"]  # noqa: SLF001
+    assert not any("rules in force" in line and "could not" in line for line in reply["limits"])
+
+
+def test_a_unit_that_is_both_a_position_and_a_rule_is_framed_once_as_a_position(vault: Path, maps: pytest.MonkeyPatch) -> None:
+    mine = "I prefer a slow glaze cool after every firing."
+    _schedule(vault, SCHEDULE + f"\n## Decision\n- category: preference\n- id: mine\n\n{mine}\n")
+    _ready(vault)
+    # `positions` reads the task context's reach, which a loaded runner's 6 s budget can cut before it serves the page.
+    maps.setattr(request_budget, "ACTIVATION_DOOR_BUDGET_SECONDS", 120)
+
+    full = _activate(vault, turn=TURN, max_chars=8000)
+    reply = _recall_over_mcp(maps)
+
+    # Its kind is `decision`, which is standing; its category is `preference`, which is a position.
+    assert mine in [item["text"] for item in full["positions"]["items"]]
+    assert mine not in json.dumps(reply["standing_rules"])
+
+
+def test_a_restricted_caller_sees_its_rule_as_unchecked_with_the_rule_it_replaced(vault: Path, maps: pytest.MonkeyPatch) -> None:
+    """A guest's recall cannot walk replacements across pages it may not see; the block must say so, not look checked."""
+    page = _schedule(vault)
+    _withhold(vault, page, ceiling=egress.LEVEL_EXCERPT)
+    _ready(vault)
+
+    block = _recall_over_mcp(maps, caller=_external())["standing_rules"]
+
+    # The excerpt bound holds the rule and the rule it replaced, so the guard passes with both.
+    assert (block["state"], block["supersession"]) == ("ready", "unchecked")
+    assert block["items"][0]["text"] == LATER
+    assert block["items"][0]["replaced"]["text"] == EARLIER
+
+
+# --------------------------------------------------------------------------- #
+# Page text bounds and the terminal guard
+# --------------------------------------------------------------------------- #
+
+
+def test_a_predecessor_beyond_its_pages_text_bound_is_left_out_and_the_rule_kept(vault: Path, maps: pytest.MonkeyPatch) -> None:
+    long_earlier = "The kiln fires glaze loads on weekdays only, after the shelf check. " * 8
+    page = _schedule(vault, SCHEDULE.replace(EARLIER, long_earlier.strip()))
+    _withhold(vault, page, ceiling=egress.LEVEL_EXCERPT)
+    _ready(vault)
+
+    block = _activate(vault, _external(), turn=TURN, max_chars=8000)["standing_rules"]
+
+    assert len(long_earlier) + len(LATER) > egress.PAGE_EXCERPT_MAX > len(LATER)
+    assert block["state"] == "ready"
+    assert block["items"][0]["text"] == LATER
+    assert block["items"][0]["replaced"] is None
+    assert long_earlier.strip() not in json.dumps(block)
+
+
+def test_a_page_hidden_between_compile_and_the_guard_names_nothing_of_it(vault: Path, maps: pytest.MonkeyPatch) -> None:
+    page = _schedule(vault)
+    _withhold(vault, page, ceiling=egress.LEVEL_FULL)
+    _ready(vault)
+    _after_compile(maps, lambda: _withhold(vault, page, ceiling=0))
+
+    block = _activate(vault, _external(), turn=TURN, max_chars=8000)["standing_rules"]
+
+    # A guard failure keeps the framing and what was checked, so the agent still says what may be missing.
+    assert block == {
+        "about": standing_rules.ABOUT, "state": "unavailable", "supersession": "unchecked", "reason": "guard",
+        "items": [], "overflow_refs": [], "omitted": 0,
+    }
+    assert "glaze-firing-schedule" not in json.dumps(block)
+
+
+@pytest.mark.parametrize(
+    ("rule", "earlier"),
+    [
+        # No bound at compile, then an excerpt bound the rule alone exceeds.
+        pytest.param("The kiln fires glaze loads on any day with a sitter present. " * 12, EARLIER, id="rule-exceeds"),
+        # The rule alone still fits the new bound; the rule and the rule it replaced do not.
+        pytest.param(
+            "The kiln fires glaze loads on any day with a sitter present. " * 6,
+            "The kiln fires glaze loads on weekdays only, after the shelf check. " * 5, id="predecessor-no-longer-fits",
+        ),
+    ],
+)
+def test_a_page_bound_tightened_after_compile_fails_the_guard(
+    vault: Path, maps: pytest.MonkeyPatch, rule: str, earlier: str,
+) -> None:
+    page = _schedule(vault, SCHEDULE.replace(LATER, rule.strip()).replace(EARLIER, earlier.strip()))
+    _withhold(vault, page, ceiling=egress.LEVEL_FULL)
+    _ready(vault)
+    _after_compile(maps, lambda: _withhold(vault, page, ceiling=egress.LEVEL_EXCERPT))
+
+    block = _activate(vault, _external(), turn=TURN, max_chars=8000)["standing_rules"]
+
+    assert len(rule.strip()) + len(earlier.strip()) > egress.PAGE_EXCERPT_MAX
+    assert (block["state"], block["reason"], block["items"]) == ("unavailable", "guard", [])
+    assert rule.strip() not in json.dumps(block)
+
+
+def test_an_answering_relation_is_not_a_replacement(vault: Path, maps: pytest.MonkeyPatch) -> None:
+    answer = "Glaze loads fire at cone 6 from now on."
+    _schedule(vault, (
+        "Glaze firing schedule for the kiln.\n\n## Question\n- id: which-cone\n\nWhich cone suits glaze loads?\n\n"
+        f"## Decision\n- id: cone-six\n- relations: answers: [[#which-cone]]\n\n{answer}\n"
+    ))
+    _ready(vault)
+
+    block = _activate(vault, turn=TURN, max_chars=8000)["standing_rules"]
+
+    [item] = block["items"]
+    assert (item["text"], item["replaced"]) == (answer, None)
+
+
+# --------------------------------------------------------------------------- #
+# Placement, record and hook
+# --------------------------------------------------------------------------- #
+
+
+def test_the_block_follows_positions_and_its_refs_are_recorded_without_text(vault: Path, maps: pytest.MonkeyPatch) -> None:
+    _schedule(vault, SCHEDULE + "\n- [preference] I prefer a slow cool for celadon glaze (2026-03-02) ^slow-cool\n")
+    _ready(vault)
+
+    packet = _activate(vault, turn=TURN, max_chars=8000)
+    with principal.request_scope(OWNER):
+        record = served_context.read(vault, served_context_id=packet["served_context_id"])["record"]
+
+    assert list(packet)[:2] == ["positions", "standing_rules"]
+    first = packet["standing_rules"]["items"][0]
+    assert record["standing_rules"] == {
+        "state": "ready", "supersession": "checked",
+        "refs": [item["ref"] for item in packet["standing_rules"]["items"]],
+        "replaced_refs": [first["replaced"]["ref"]], "overflow_refs": [],
+    }
+    assert LATER not in json.dumps(record)
+
+
+def test_the_hook_renders_the_rules_after_positions_and_says_when_they_are_not_the_whole() -> None:
+    item = {
+        "text": LATER, "ref": "exomem://vault/log.md#weekends", "title": "Kiln log", "page_ref": "log.md",
+        "shares_turn_terms": True, "replaced": {"text": EARLIER, "date": "2026-03-01", "ref": "exomem://vault/log.md#weekdays"},
+    }
+    ready = {
+        "about": standing_rules.ABOUT, "state": "ready", "supersession": "unchecked", "items": [item],
+        "overflow_refs": ["exomem://vault/log.md#more"], "omitted": 2,
+    }
+    turned_off = {
+        "about": standing_rules.ABOUT, "state": "unavailable", "supersession": "unchecked", "reason": "slice_off",
+        "items": [], "overflow_refs": [], "omitted": 0,
+    }
+
+    assert hook._format_standing_rules_block(ready).splitlines() == [
+        f"- rules in force (supersession unchecked): {standing_rules.ABOUT}",
+        *standing_rules.item_line(item).splitlines(),
+        standing_rules.overflow_line(ready["overflow_refs"], 2),
+    ]
+    assert hook._format_standing_rules_block(turned_off) == (
+        "- rules in force unavailable (slice_off): rules may exist that are not shown; search before you treat one as absent"
+    )
+    assert hook._format_standing_rules_block({**turned_off, "state": "empty", "reason": None}) == ""
+    assert hook._STANDING_RULES_MAX_CHARS == activation_conventions.BUDGET_BOUNDS["standing_rules_max_chars"][1]
+
+
+def test_admit_returns_its_pairs_only_to_a_caller_that_asks(vault: Path) -> None:
+    """Other callers of `admit` keep their two-value answer; the pairs it resolves are opt-in."""
+    page = _schedule(vault)
+    _ready(vault)
+    from evermatter import context_views
+
+    with principal.request_scope(OWNER):
+        caller = context_views.CallerView.current(vault, principal=OWNER)
+        plain = session_units.admit(vault, caller, {page}, lambda _page: True)
+        detailed = session_units.admit(vault, caller, {page}, lambda _page: True, with_pairs=True)
+
+    assert isinstance(plain, tuple) and len(plain) == 2
+    assert [(path, successor.rpartition("#")[2], earlier.rpartition("#")[2]) for path, successor, earlier in detailed.pairs] == [
+        (page, "weekends", "weekdays"),
+    ]

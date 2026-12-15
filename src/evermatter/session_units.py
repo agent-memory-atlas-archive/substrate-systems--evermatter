@@ -53,16 +53,38 @@ class Current:
     boundaries: list[date] = field(default_factory=list)
 
 
+#: The states of `Admitted.replacements`: the walk retired this caller's cross-page replaced units, the caller's
+#: access does not allow the walk, or the walk could not prove its coverage.
+REPLACEMENTS_CHECKED = "checked"
+REPLACEMENTS_UNCHECKED = "unchecked"
+REPLACEMENTS_UNPROVEN = "unproven"
+
+
+@dataclass(frozen=True, slots=True)
+class Admitted:
+    """`admit`'s answer for a caller that asks how far replacement was checked or for the same-page pairs."""
+
+    items: tuple[working_set.LaneItem, ...]
+    basis: lifecycle_statuses.Basis
+    replacements: str
+    #: Each `(path, successor ref, predecessor ref)` that a same-page `supersedes` relation names among `items`.
+    pairs: tuple[tuple[str, str, str], ...] = ()
+
+
 def admit(
     root: Path, caller: Any, paths: Iterable[str], accepts: Callable[[Any], bool],
     units: Callable[[Any], bool] | None = None,
-    *, release_groups: Mapping[str, str] | None = None,
-) -> tuple[tuple[working_set.LaneItem, ...], lifecycle_statuses.Basis]:
+    *, release_groups: Mapping[str, str] | None = None, keep_unproven: bool = False, with_pairs: bool = False,
+) -> tuple[tuple[working_set.LaneItem, ...], lifecycle_statuses.Basis] | Admitted:
     """The units that pass unit admission, from the pages `accepts` takes and, when given, the units `units` takes.
 
     A hidden unit changes nothing downstream: it is not counted, hashed or ordered. An index narrows `paths`
     to marked, admitted pages, so activation never walks the corpus. A block can keep its existing prose
     admission groups while sharing one currency lookup for their units.
+
+    By default an unproven cross-page replacement walk raises `CurrencyUnavailable`. `keep_unproven` returns the
+    units unretired instead, marked `unproven`; `with_pairs` adds the same-page pairs that `annotate` resolved.
+    Either choice returns an `Admitted`.
     """
     candidates: dict[str, list[working_set.LaneItem]] = {}
     guards = {}
@@ -113,21 +135,32 @@ def admit(
         admitted.extend(item for item, verdict in zip(group_items, verdicts, strict=True) if verdict == egress.UNIT_KEPT)
     vault.recheck_path_guards(root, (guards[path] for path in {item.path for item in admitted}))
     basis = lifecycle_statuses.Basis(root)
-    current = working_set_currency.annotate(admitted, status_basis=basis, visible=caller.visible)
+    current, pairs = working_set_currency.annotate(admitted, status_basis=basis, visible=caller.visible, pairs=True)
+    detailed = keep_unproven or with_pairs
+
+    def answer(items: tuple[working_set.LaneItem, ...], replacements: str) -> Any:
+        if not detailed:
+            return items, basis
+        return Admitted(items, basis, replacements, pairs if with_pairs else ())
+
+    if not check_replacements:
+        return answer(current, REPLACEMENTS_UNCHECKED)
     if not node_keys:
-        return current, basis
+        return answer(current, REPLACEMENTS_CHECKED)
     predecessors = {
         node_keys[item.path, item.ref]: (item.path, source_hashes[item.path]) for item in current
         if (ordering := basis.ordering(item.lifecycle, path=item.path)) is not None and ordering.live
     }
     replaced = unit_corrections.replaced_units(root, predecessors)
     if replaced is None:
+        if keep_unproven:
+            return answer(current, REPLACEMENTS_UNPROVEN)
         raise working_set_currency.CurrencyUnavailable("current replacement coverage is unavailable")
-    return tuple(
+    return answer(tuple(
         replace(item, lifecycle=working_set_currency.SUPERSEDED)
         if node_keys[item.path, item.ref] in replaced else item
         for item in current
-    ), basis
+    ), REPLACEMENTS_CHECKED)
 
 
 def identity(admitted: Iterable[working_set.LaneItem]) -> list[tuple]:

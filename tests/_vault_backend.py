@@ -32,6 +32,29 @@ def vault_backend(request, monkeypatch):
         _BACKEND.reset(token)
 
 
+@pytest.fixture
+def store_backend(tmp_path, monkeypatch, coordinator_url):  # noqa: F811
+    """`engage()` puts one test's vault on the canonical store without running the whole module twice.
+
+    `vault_backend` runs every test of a module on both backends. A module that mixes cells that hold one member,
+    which a file-mode vault serves, with cells that hold several, which only the store may serve, asks for this
+    fixture in the second kind. A test that serves a file-mode cell first and moves it onto the store later engages
+    only at the move, because the store's lease settings change how the first cell writes.
+    """
+    tokens = []
+
+    def engage():
+        tokens.append(_BACKEND.set("store"))
+        for key, value in _lease_environment(tmp_path, coordinator_url).items():
+            monkeypatch.setenv(key, value)
+
+    try:
+        yield engage
+    finally:
+        for token in reversed(tokens):
+            _BACKEND.reset(token)
+
+
 def prepare_vault(root):
     """Activate twin privacy fixtures through production row builders, not production cutover.
 

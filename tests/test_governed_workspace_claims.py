@@ -9,6 +9,7 @@ cell bearer, because either would otherwise act as the workspace owner.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import time
@@ -17,10 +18,13 @@ import uuid
 import httpx
 import jwt
 import pytest
+from _vault_backend import coordinator_url as coordinator_url
+from _vault_backend import prepare_vault
+from _vault_backend import store_backend as store_backend
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from evermatter import cloud_origin, server
+from evermatter import cloud_origin, find, server
 
 CELL_ID = "cellabcdefgh2345"
 RESOURCE = "https://cloud.example/mcp/v1"
@@ -193,8 +197,9 @@ def _post(app, headers, body=BODY):
     return asyncio.run(scenario())
 
 
-@pytest.fixture
-def cell_app(vault, gateway_key, monkeypatch):
+@contextlib.contextmanager
+def _serving(monkeypatch):
+    """The cell's HTTP app over the vault as it stands now, stopped on exit."""
     monkeypatch.setenv("EVERMATTER_LEXICAL_BACKEND", "python")
     monkeypatch.setattr(server, "load_dotenv", lambda *args, **kwargs: None)
     mcp = server.build_server(require_auth=True)
@@ -203,6 +208,36 @@ def cell_app(vault, gateway_key, monkeypatch):
         yield app
     finally:
         mcp._evermatter_local_runtime_activation._shutdown.set()
+
+
+@pytest.fixture
+def cell_app(vault, gateway_key, monkeypatch):
+    """A cell on a file-mode vault: it serves one member, which is all a file-mode vault may serve."""
+    with _serving(monkeypatch) as app:
+        yield app
+
+
+@pytest.fixture
+def store_cell(vault, gateway_key, monkeypatch, store_backend):  # noqa: F811
+    """`open()` serves the vault from the canonical store, as a cell that holds several members must.
+
+    A file-mode vault ranks a member's keywords over pages that the member's scopes deny, so a cell seats a second
+    member only on the store, and only when it reads member claims. The vault moves onto the store when the cell
+    opens it, so the caller plants every page and policy file first and calls `open()` last; a file written to disk
+    after that is an outside edit that the store does not serve.
+    """
+    stack = contextlib.ExitStack()
+
+    def open():  # noqa: A001 - reads as the act it names
+        store_backend()
+        monkeypatch.setenv(cloud_origin.WORKSPACE_CLAIMS_ENV, "1")
+        prepare_vault(vault)
+        find.evict_resolver_caches(vault)
+        find.recall_resolver_snapshot(vault)  # Maintenance warms the resolver before an interactive read, as for a live cell.
+        return stack.enter_context(_serving(monkeypatch))
+
+    with stack:
+        yield open
 
 
 @pytest.fixture

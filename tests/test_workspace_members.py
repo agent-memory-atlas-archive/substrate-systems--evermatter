@@ -19,6 +19,8 @@ import httpx
 import jwt
 import pytest
 from _public_call import public_call
+from _vault_backend import coordinator_url as coordinator_url
+from _vault_backend import store_backend as store_backend
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from test_governed_workspace_claims import (  # noqa: F401 - the fixtures that these tests build on, with their claims
@@ -30,11 +32,21 @@ from test_governed_workspace_claims import (  # noqa: F401 - the fixtures that t
     cell_app,
     gateway_key,
 )
+from test_governed_workspace_claims import store_cell as store_cell
 
-from evermatter import cloud_origin, command_surface, state_paths, upload_tokens, writer_lease
+from evermatter import (
+    cloud_origin,
+    command_surface,
+    state_migration,
+    state_paths,
+    upload_tokens,
+    writer_lease,
+)
+from evermatter.collection_store import connection
 from evermatter.governance import policy, workspace_members
 from evermatter.governance import principal as principal_module
 from evermatter.state_record_file import write_atomic
+from evermatter.vault_store import mode
 
 ROOT = Path(__file__).resolve().parents[1]
 TENANT = "6f1c1b7e-2a4b-4c55-9d8e-0a1b2c3d4e5f"
@@ -108,7 +120,11 @@ def _outcome(response):
 
 
 def _govern(vault, *, open_scope=False):
-    """A residual scope that denies by default; `open_scope` adds a scope that does not."""
+    """A residual scope that denies by default; `open_scope` adds a scope that does not.
+
+    The policy files stay on disk beside a vault on the canonical store: the store does not own them, and the
+    policy reads them from there.
+    """
     scopes = vault / "Knowledge Base/_Governance/scopes"
     scopes.mkdir(parents=True, exist_ok=True)
     (scopes / "residual.yaml").write_text(
@@ -155,15 +171,16 @@ def resolved(monkeypatch):
 
 
 @pytest.fixture
-def shared(vault, switched, membership_key, gateway):
-    """A switched cell that holds a default-closed policy and revision 5 with three members."""
+def shared(vault, store_cell, membership_key, gateway):
+    """A cell on the canonical store that holds a default-closed policy and revision 5 with three members."""
     _govern(vault)
+    app = store_cell()
 
     async def scenario(client):
         return await _deliver(client, gateway, _revision(membership_key, 5))
 
-    assert _run(switched, scenario).status_code == 200
-    return switched
+    assert _run(app, scenario).status_code == 200
+    return app
 
 
 # ---------------------------------------------------------------- applying a revision
@@ -304,15 +321,34 @@ def test_a_switched_cell_with_an_open_policy_refuses_a_second_member(
     assert (refused.status_code, refused.json()["code"]) == (409, "MEMBERSHIP_SECOND_MEMBER_REFUSED")
 
 
-def test_a_switched_cell_with_a_default_closed_policy_accepts_a_second_member(vault, switched, membership_key, gateway):
+def test_a_switched_cell_with_a_default_closed_policy_accepts_a_second_member(vault, store_cell, membership_key, gateway):
     _govern(vault)
+    app = store_cell()
 
     async def scenario(client):
         return await _deliver(client, gateway, _revision(membership_key, 1))
 
-    accepted = _run(switched, scenario)
+    accepted = _run(app, scenario)
 
     assert accepted.status_code == 200 and accepted.json()["revision"] == 1
+
+
+def test_a_switched_cell_on_a_file_mode_vault_refuses_a_second_member_under_a_default_closed_policy(
+    vault, switched, membership_key, gateway
+):
+    """Catches a cell that seats a second member on a file-mode vault: file mode ranks the member's keywords over
+    pages that its scopes deny, so the order of the hits it may read tells it that hidden pages exist. Everything but
+    the vault's backend is as in the test above, where the same revision applies on the store."""
+    _govern(vault)
+
+    async def scenario(client):
+        return await _deliver(client, gateway, _revision(membership_key, 1)), await _held(client, gateway)
+
+    refused, held = _run(switched, scenario)
+
+    assert (refused.status_code, refused.json().get("code")) == (409, "MEMBERSHIP_SECOND_MEMBER_REFUSED")
+    assert "canonical store" in refused.json()["reason"]
+    assert held.status_code == 404
 
 
 def test_a_cell_without_the_revision_key_applies_nothing(unswitched, gateway, monkeypatch):
@@ -469,6 +505,43 @@ def test_a_shared_workspace_on_a_cell_that_lost_its_switch_serves_no_content(sha
     failed, text = _outcome(_run(shared, scenario))
 
     assert failed and cloud_origin.WORKSPACE_CLAIMS_ENV in text
+
+
+def _roll_back(vault):
+    """The records that a store-mode rollback leaves: the store's mode row says file and the manifest drops the id.
+
+    Rollback commits the row first and drops the id after, so both are written in that order; the cell that holds
+    the revision keeps running over a vault that is no longer on the store.
+    """
+    with connection.open_writer(connection.store_path(vault), lease_check=lambda: True) as handle:
+        with handle.transaction() as tx:
+            tx.execute("UPDATE store_mode SET mode = ?, revision = revision + 1 WHERE id = 1", (mode.FILE_MODE,))
+    state_migration.record_vault_store_compatibility(vault, authority_check=lambda: True, active=False)
+    mode.forget_read_mode(vault)
+    assert mode.state(vault) == mode.FILE_MODE
+
+
+def test_a_shared_workspace_whose_vault_returns_to_file_mode_serves_no_member(shared, vault, gateway, resolved):
+    """Catches a shared workspace that keeps serving its members after a rollback to file mode: the revision still
+    lists three members and the policy still denies by default, so only the vault's backend tells the cell that
+    it would now rank each member's keywords over pages that the member's scopes deny."""
+    ask = {"operation": {"kind": "instructions", "profile": "compact"}}
+
+    async def scenario(client):
+        before = await _mcp(client, gateway, ALICE, 5, "bootstrap", ask)
+        served = len(resolved)
+        _roll_back(vault)
+        return before, served, await _mcp(client, gateway, ALICE, 5, "bootstrap", ask), await _mcp(
+            client, gateway, ALICE, 5, "search_memory", {"query": "berth"}, request_id=2)
+
+    before, served, after, search = _run(shared, scenario)
+
+    assert served and not _outcome(before)[0]  # the control: on the store the same request is served
+    refusals = resolved[served:]
+    assert refusals and {getattr(each, "code", "served a principal") for each in refusals} == {"WORKSPACE_STORE_REQUIRED"}
+    for answer in (after, search):
+        failed, text = _outcome(answer)
+        assert failed and "not on the canonical store" in text and "evermatter store-mode migrate" in text, text
 
 
 def test_a_workspace_with_one_member_serves_the_bare_bearer_as_before(unswitched, membership_key, gateway):

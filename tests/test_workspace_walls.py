@@ -33,9 +33,11 @@ from test_workspace_members import (
     _revision,
     _run,
 )
+from test_workspace_members import coordinator_url as coordinator_url
 from test_workspace_members import gateway as gateway
 from test_workspace_members import membership_key as membership_key
-from test_workspace_members import switched as switched
+from test_workspace_members import store_backend as store_backend
+from test_workspace_members import store_cell as store_cell
 from test_workspace_members import unswitched as unswitched
 
 from evermatter.governance import matter_bindings, policy
@@ -100,15 +102,17 @@ def _wall(vault):
 
 
 @pytest.fixture
-def walled(vault, switched, membership_key, gateway):
-    """A switched cell at revision 5 with three members, two walled matters and one page in each and outside both."""
+def walled(vault, store_cell, membership_key, gateway):
+    """A cell on the canonical store at revision 5 with three members, two walled matters and one page in each and
+    outside both."""
     _wall(vault)
+    app = store_cell()
 
     async def scenario(client):
         return await _deliver(client, gateway, _revision(membership_key, 5))
 
-    assert _run(switched, scenario).status_code == 200
-    return switched
+    assert _run(app, scenario).status_code == 200
+    return app
 
 
 def _in(context, grant=DIRECT_GRANT):

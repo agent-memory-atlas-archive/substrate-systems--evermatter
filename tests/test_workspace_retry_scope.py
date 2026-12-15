@@ -22,8 +22,11 @@ from test_workspace_members import (
     _outcome,
     _run,
 )
+from test_workspace_members import coordinator_url as coordinator_url  # noqa: F401
 from test_workspace_members import gateway as gateway  # noqa: F401
 from test_workspace_members import membership_key as membership_key  # noqa: F401
+from test_workspace_members import store_backend as store_backend  # noqa: F401
+from test_workspace_members import store_cell as store_cell  # noqa: F401
 from test_workspace_members import switched as switched  # noqa: F401
 from test_workspace_members import unswitched as unswitched  # noqa: F401
 

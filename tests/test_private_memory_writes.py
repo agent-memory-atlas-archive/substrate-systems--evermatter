@@ -1,6 +1,6 @@
 """A workspace member's capture with no shared target is private memory that no other member can see, count or collide with.
 
-Every scenario runs through the real MCP door on a switched cell with one owner and two members, in file mode.
+Every scenario runs through the real MCP door on a cell with one owner and two members, on the canonical store.
 """
 
 from __future__ import annotations
@@ -8,7 +8,6 @@ from __future__ import annotations
 import json
 
 import pytest
-from test_governed_workspace_claims import cell_app as cell_app  # noqa: F401
 from test_governed_workspace_claims import gateway_key as gateway_key  # noqa: F401
 from test_private_memory import (
     NOTES,
@@ -29,12 +28,12 @@ from test_workspace_members import (
     _revision,
     _run,
 )
+from test_workspace_members import coordinator_url as coordinator_url  # noqa: F401
 from test_workspace_members import gateway as gateway  # noqa: F401
 from test_workspace_members import membership_key as membership_key  # noqa: F401
-from test_workspace_members import switched as switched  # noqa: F401
-from test_workspace_members import unswitched as unswitched  # noqa: F401
-from test_workspace_walls import MATTER_A, MATTER_B, _in, _select
-from test_workspace_walls import walled as walled  # noqa: F401
+from test_workspace_members import store_backend as store_backend  # noqa: F401
+from test_workspace_members import store_cell as store_cell  # noqa: F401
+from test_workspace_walls import MATTER_A, MATTER_B, _in, _select, _wall
 
 from evermatter import activation_manifest
 from evermatter.governance import principal as principal_module
@@ -43,19 +42,20 @@ SHARED_SOURCE = "Knowledge Base/Sources/Shared harbour survey.md"
 
 
 @pytest.fixture
-def cell(vault, switched, membership_key, gateway):  # noqa: F811
-    """A switched cell at revision 5 whose members read the shared notes, with the activation manifest that a vault's
-    first write installs."""
+def cell(vault, store_cell, membership_key, gateway):
+    """A cell on the canonical store at revision 5 whose members read the shared notes, with the activation manifest
+    that a vault's first write installs."""
     _grant_members(vault)
     with principal_module.library_scope():
         activation_manifest.ensure_manifest(vault)
     _plant(vault, SHARED_PAGE, "The lantern note is shared with everyone.")
+    app = store_cell()
 
     async def scenario(client):
         return await _deliver(client, gateway, _revision(membership_key, 5))
 
-    assert _run(switched, scenario).status_code == 200
-    return switched
+    assert _run(app, scenario).status_code == 200
+    return app
 
 
 def _note(title, body):
@@ -204,11 +204,18 @@ async def _save_cited_note(client, gateway):
 
 
 @pytest.fixture
-def walled_cell(vault, walled):  # noqa: F811
+def walled_cell(vault, store_cell, membership_key, gateway):
     """Two walled matters, Alice and Bob reading them as the wall fixture grants, and the activation manifest."""
+    _wall(vault)
     with principal_module.library_scope():
         activation_manifest.ensure_manifest(vault)
-    return walled
+    app = store_cell()
+
+    async def scenario(client):
+        return await _deliver(client, gateway, _revision(membership_key, 5))
+
+    assert _run(app, scenario).status_code == 200
+    return app
 
 
 async def _titles(client, gateway, actor, query, **claims):

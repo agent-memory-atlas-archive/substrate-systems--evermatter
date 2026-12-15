@@ -15,7 +15,6 @@ from types import SimpleNamespace
 import pytest
 from test_context_catalogue import _built, _seed
 from test_context_views import _ask
-from test_governed_workspace_claims import cell_app as cell_app
 from test_governed_workspace_claims import gateway_key as gateway_key
 from test_workspace_members import (
     ALICE,
@@ -34,10 +33,11 @@ from test_workspace_members import (
     _revision,
     _run,
 )
+from test_workspace_members import coordinator_url as coordinator_url
 from test_workspace_members import gateway as gateway
 from test_workspace_members import membership_key as membership_key
-from test_workspace_members import switched as switched
-from test_workspace_members import unswitched as unswitched
+from test_workspace_members import store_backend as store_backend
+from test_workspace_members import store_cell as store_cell
 from test_write_intake import (
     _command,
     _hold_and_queue,
@@ -74,11 +74,12 @@ def _owner_in(context):
 
 
 def test_the_owner_loses_global_observation_once_a_second_member_joins_a_vault_without_a_connector_ceiling(
-    vault, switched, membership_key, gateway
+    vault, store_cell, membership_key, gateway
 ):
     """Catches the no-ceiling shortcut: with no connector configuration `unrestricted` said yes to every caller, so a
     member of a shared workspace could save entity types against global usage, hidden contributors included."""
     _govern(vault)
+    app = store_cell()
     save = {"subject": "entity-types", "operation": "save-entity-types", "proposal": entity_types.empty_proposal(),
             "why": "Keep the core types only."}
 
@@ -91,23 +92,24 @@ def test_the_owner_loses_global_observation_once_a_second_member_joins_a_vault_w
                             request_id=2)
         return alone, shared
 
-    alone, shared = _run(switched, scenario)
+    alone, shared = _run(app, scenario)
 
     assert '"audience_restricted"' not in _outcome(alone)[1]
     assert '"audience_restricted"' in _outcome(shared)[1]
 
 
-def test_a_policy_opened_after_a_second_member_joined_serves_no_member(vault, switched, membership_key, gateway):
+def test_a_policy_opened_after_a_second_member_joined_serves_no_member(vault, store_cell, membership_key, gateway):
     """Catches the empty-policy shortcuts: a scope without default_deny added after the members joined would let each
     of them read what the open policy releases to everyone."""
     _govern(vault)
+    app = store_cell()
 
     async def scenario(client):
         await _deliver(client, gateway, _revision(membership_key, 5))
         _govern(vault, open_scope=True)
         return await _mcp(client, gateway, ALICE, 5, "bootstrap", {"operation": {"kind": "instructions", "profile": "compact"}})
 
-    failed, text = _outcome(_run(switched, scenario))
+    failed, text = _outcome(_run(app, scenario))
 
     assert failed and "no longer default-closed" in text
 

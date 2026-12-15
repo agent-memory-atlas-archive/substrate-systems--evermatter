@@ -31,8 +31,11 @@ from test_workspace_members import (
     _revision,
     _run,
 )
+from test_workspace_members import coordinator_url as coordinator_url  # noqa: F401
 from test_workspace_members import gateway as gateway  # noqa: F401
 from test_workspace_members import membership_key as membership_key  # noqa: F401
+from test_workspace_members import store_backend as store_backend  # noqa: F401
+from test_workspace_members import store_cell as store_cell  # noqa: F401
 from test_workspace_members import switched as switched  # noqa: F401
 from test_workspace_members import unswitched as unswitched  # noqa: F401
 from test_workspace_walls import MATTER_A, _in, _select
@@ -70,7 +73,7 @@ def _titles(answer):
 
 @pytest.mark.parametrize("signed", [False, True], ids=["bare bearer", "signed owner"])
 def test_a_personal_workspaces_first_save_lands_in_the_shared_tree_and_serves_a_member_who_joins(
-        vault, unswitched, membership_key, gateway, monkeypatch, signed):  # noqa: F811
+        vault, unswitched, store_cell, membership_key, gateway, monkeypatch, signed):  # noqa: F811
     """Catches a one-member workspace that stops serving its owner as before. The signed owner treated as a restricted
     member cannot install the activation manifest, so the first save is refused. A cell that demands claims of the
     bare bearer once it holds a revision refuses the bearer's first save. The note must stay ordinary shared material
@@ -96,13 +99,15 @@ def test_a_personal_workspaces_first_save_lands_in_the_shared_tree_and_serves_a_
     if not signed:
         return  # A second member needs a cell that reads member claims.
     _grant_members(vault)
+    # A second member needs the canonical store, so the vault moves onto it, with the first save, before the member joins.
+    joined = store_cell()
 
     async def after_joining(client):
         assert (await _deliver(client, gateway, _revision(membership_key, 2, JOINED))).status_code == 200
         return await _find(client, gateway, ALICE, 2, "dock sketch berth")
 
     # The first save is one shared item: the member who joins reads it where the owner left it.
-    assert _run(unswitched, after_joining) == ["Dock sketch"]
+    assert _run(joined, after_joining) == ["Dock sketch"]
 
 
 def test_one_shared_item_serves_every_member_and_each_edit_of_it_reaches_all_of_them(cell, gateway, vault):  # noqa: F811

@@ -10,6 +10,7 @@ import sqlite3
 
 import pytest
 from _public_call import public_call
+from _vault_backend import write_page
 from test_governed_workspace_claims import TOKEN
 from test_governed_workspace_claims import cell_app as cell_app  # noqa: F401
 from test_governed_workspace_claims import gateway_key as gateway_key
@@ -26,8 +27,11 @@ from test_workspace_members import (
     _revision,
     _run,
 )
+from test_workspace_members import coordinator_url as coordinator_url  # noqa: F401
 from test_workspace_members import gateway as gateway  # noqa: F401
 from test_workspace_members import membership_key as membership_key  # noqa: F401
+from test_workspace_members import store_backend as store_backend  # noqa: F401
+from test_workspace_members import store_cell as store_cell  # noqa: F401
 from test_workspace_members import switched as switched  # noqa: F401
 from test_workspace_members import unswitched as unswitched  # noqa: F401
 
@@ -46,9 +50,13 @@ def _audience(actor):
 
 
 def _plant(vault, path, text):
+    """Plant one note; on a vault that already serves from the canonical store, commit it there too, because a file
+    written beside the store is an outside edit that the store does not serve."""
     page = vault / path
     page.parent.mkdir(parents=True, exist_ok=True)
-    page.write_text(f"---\ntype: note\n---\n{text}\n", encoding="utf-8")
+    body = f"---\ntype: note\n---\n{text}\n"
+    page.write_text(body, encoding="utf-8")
+    write_page(vault, path, body.encode())
 
 
 def _grant_members(vault):
@@ -64,18 +72,19 @@ def _grant_members(vault):
 
 
 @pytest.fixture
-def planted(vault, switched, membership_key, gateway):
-    """A switched cell at revision 5, a shared page, and one private page for each of Alice and Bob."""
+def planted(vault, store_cell, membership_key, gateway):
+    """A cell on the canonical store at revision 5, a shared page, and one private page for each of Alice and Bob."""
     _grant_members(vault)
     _plant(vault, ALICE_PAGE, "The harbour plan keeps one quiet berth.")
     _plant(vault, BOB_PAGE, "The quarry plan keeps one loud blast.")
     _plant(vault, SHARED_PAGE, "The lantern note is shared with everyone.")
+    app = store_cell()
 
     async def scenario(client):
         return await _deliver(client, gateway, _revision(membership_key, 5))
 
-    assert _run(switched, scenario).status_code == 200
-    return switched
+    assert _run(app, scenario).status_code == 200
+    return app
 
 
 async def _find(client, gateway, actor, revision, query):

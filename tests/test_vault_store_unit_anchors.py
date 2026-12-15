@@ -1954,32 +1954,6 @@ def test_a_move_into_a_profile_commits_only_the_lines_its_preview_showed(served,
     assert result["unit_ref"] == preview["unit_ref"]
 
 
-@pytest.mark.parametrize("label", ["", "|the co-op rule"], ids=["unlabelled", "authored-label"])
-def test_a_profile_referrer_reviews_a_plain_retarget(served, writer, label):  # noqa: F811
-    _games_pages(writer, rule_on_profile=False)
-    original = f"See [[Games log#^coop{label}]]."
-    source = stored_body(served, _RULES_PAGE) + f"\n{original}\n".encode()
-    write.commit(writer, write.StoreChange(
-        write.Origin.GOVERNED, "Save a profile link.", puts=(write.PagePut(_RULES_PAGE, source),),
-    ))
-    move = {"operation": "move", "unit_ref": context_refs.vault_ref(_GAMES_LOG) + "#coop",
-            "reason": "Keep the rule with other notes."}
-    with principal.library_scope():
-        if not label:
-            with pytest.raises(semantic_writes.SemanticWriteError, match="PROFILE_PREVIEW_REQUIRED"):
-                commands.op_observe_memory(served, BETA, **move)
-            assert stored_body(served, _RULES_PAGE) == source
-            preview = commands.op_observe_memory(served, BETA, validate_only=True, **move)
-            [referrer] = [row for row in preview["pages"] if row["path"] == _RULES_PAGE]
-            assert referrer["removed"] == [original]
-            move["transition_token"] = preview["transition_token"]
-        commands.op_observe_memory(served, BETA, **move)
-    [link] = vault_files.find_body_wikilinks(stored_body(served, _RULES_PAGE).decode())
-    path, anchor = vault_files.split_wikilink_target(link.group())
-    assert path.rsplit("/", 1)[-1] == "Beta" and anchor == "#^coop"
-    assert link.group().endswith(f"{label}]]")
-
-
 def test_profile_embed_preview_binds_the_authenticated_owner_client(served, writer):  # noqa: F811
     _games_pages(writer, rule_on_profile=False)
     owner = principal.owner_principal(surface="mcp")
@@ -2228,6 +2202,40 @@ def test_public_mcp_moves_a_unit_out_of_a_profile_through_the_step_its_refusal_n
     assert unit_anchors.lookup(stored, unit["unit_ref"]).parent_path == _GAMES_LOG
 
 
+def test_public_move_does_not_disclose_a_withheld_referrers_profile_type(stored, monkeypatch):  # noqa: F811
+    from test_consolidated_tools import _build, _tool
+    from test_governance_egress import write_rule, write_scope
+
+    with connection.open_writer(connection.store_path(stored), lease_check=lambda: True) as handle:
+        writer = CollectionWriter(stored, handle)
+        _games_pages(writer, rule_on_profile=False)
+        source = stored_body(stored, _RULES_PAGE) + b"\nSee [[Games log#^coop]].\n"
+        write.commit(writer, write.StoreChange(
+            write.Origin.GOVERNED, "Save a profile link.", puts=(write.PagePut(_RULES_PAGE, source),),
+        ))
+        assert projector.Projector(stored, run=lambda work: work(writer)).run_pass().projected
+    write_scope(stored, paths=_RULES_PAGE.removeprefix("Knowledge Base/"))
+    write_rule(stored, audience="owner", ceiling=egress.LEVEL_NONE)
+    monkeypatch.setenv("EVERMATTER_VAULT_PATH", str(stored))
+    mcp = _build(monkeypatch)
+    with principal.request_scope(principal.owner_principal(surface="mcp")):
+        [unit] = _tool(mcp, "read_page", {"page": _GAMES_LOG, "part": "units"})["units"]
+        request = {"operation": "observations.move", "arguments": {
+            "path": BETA, "unit_ref": unit["unit_ref"], "reason": "Move the rule to its new note.",
+        }}
+        preview = _tool(mcp, "inspect_memory", request)
+        assert preview["pages_complete"] is False
+        assert _RULES_PAGE not in json.dumps(preview)
+        assert "This changes a profile page" not in json.dumps(preview)
+        assert stored_body(stored, _RULES_PAGE) == source
+        moved = _tool(mcp, "manage_memory", request)
+    assert "error" not in moved, moved
+    assert _RULES_PAGE not in json.dumps(moved)
+    [link] = vault_files.find_body_wikilinks(stored_body(stored, _RULES_PAGE).decode())
+    path, anchor = vault_files.split_wikilink_target(link.group())
+    assert path.rsplit("/", 1)[-1] == "Beta" and anchor == "#^coop"
+
+
 @pytest.mark.parametrize("primary", [None, "source", "destination"],
                          ids=["scrubbed-line", "source-revoked", "destination-revoked"])
 def test_public_embed_preview_releases_only_admitted_changes(stored, monkeypatch, primary):  # noqa: F811
@@ -2277,6 +2285,22 @@ def test_public_embed_preview_releases_only_admitted_changes(stored, monkeypatch
         assert "When `pages_complete` is false, say that some changes are missing" in preview["semantic"]["next_action"]
         assert "transition_token" not in preview["semantic"]
         assert preview["transition_token"]
+
+
+def test_relocation_preview_keeps_the_whole_markdown_line_with_a_unicode_separator():
+    path = "Knowledge Base/Notes/Route.md"
+    before = "Bring a light.\u2028See [[Old#^route]]."
+    after = "Bring a light.\u2028See [[New#^route]]."
+
+    referrer, complete = unit_moves.changed_lines([(path, before + "\r\n", after + "\r\n")], referrers=(path,))
+    assert complete and referrer == [{"path": path, "removed": [before], "added": [after]}]
+
+    anchored = before + " ^route"
+    embed = "![[Route#^route]]"
+    same_page, complete = unit_moves.changed_lines(
+        [(path, before, anchored + "\n\n" + embed + "\n")], same_page_append_at=len(anchored),
+    )
+    assert complete and same_page == [{"path": path, "removed": [before], "added": [anchored, "", embed]}]
 
 
 def test_relocation_diff_omits_only_unprovable_rows(monkeypatch):

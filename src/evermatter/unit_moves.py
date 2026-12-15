@@ -131,19 +131,18 @@ def _render_moved_unit(
         for start, stop, replacement in sorted(edits, reverse=True):
             text = text[:start] + replacement + text[stop:]
         names.update(blocks)
-    text, _, _ = _rewrite(text, names, destination, anchor=anchor, blocks=blocks, local_home=home)
+    text, _ = _rewrite(text, names, destination, anchor=anchor, blocks=blocks, local_home=home)
     return text, anchor, names, blocks
 
 
 def _rewrite(
     text: str, names: dict[str, str], destination: str, *, anchor: str, blocks: dict[str, str],
     targets: Collection[str] = (), local_home: str | None = None,
-) -> tuple[str, bool, bool]:
+) -> tuple[str, bool]:
     complete = True
-    retargets_unlabelled_link = False
 
     def replacement(raw: str, embed: bool) -> tuple[str, str] | None:
-        nonlocal complete, retargets_unlabelled_link
+        nonlocal complete
         address, fragment = epistemic_graph._split_target_fragment(raw)
         if raw not in targets and (local_home is None or address or not fragment):
             return None
@@ -156,14 +155,11 @@ def _rewrite(
                     complete = False
                     return None
                 moved_name = physical
-            elif not raw.partition("|")[2].strip():
-                # The displayed label can follow an earlier home through a unit alias.
-                retargets_unlabelled_link = True
             return destination, "^" + moved_name
         return None if local_home is None else (local_home, fragment)
 
     rewritten = rewrite_selected_links(text, replacement)
-    return rewritten, complete, retargets_unlabelled_link
+    return rewritten, complete
 
 
 def rewrite_selected_links(text: str, target: Callable[[str, bool], tuple[str, str] | None]) -> str:
@@ -193,6 +189,11 @@ _PREVIEW_OUTPUT_CHARS = 64 * 1024
 _REFERRER_BATCH_BYTES = 2 * 1024 * 1024
 
 
+def _preview_lines(text: str) -> list[str]:
+    # CommonMark keeps characters such as U+2028 inside a physical Markdown line.
+    return vault.markdown_lf(text).removesuffix("\n").split("\n") if text else []
+
+
 def _primary_line_change(before: list[str], after: list[str]) -> tuple[list[str], list[str]] | None:
     start = end = 0
     shared = min(len(before), len(after))
@@ -210,8 +211,8 @@ def _same_page_embed_line_change(
     before: str, after: str, old_lines: list[str], new_lines: list[str], append_at: int,
 ) -> tuple[list[str], list[str]] | None:
     # Split complete line lists so the newline that ends an unterminated line adds no blank line.
-    old_end = len(before.rstrip("\r\n").splitlines())
-    new_end = len(after[:append_at].splitlines())
+    old_end = len(_preview_lines(before.rstrip("\r\n")))
+    new_end = len(_preview_lines(after[:append_at]))
     anchor = _primary_line_change(old_lines[:old_end], new_lines[:new_end])
     tail = _primary_line_change(old_lines[old_end:], new_lines[new_end:])
     if anchor is None or tail is None:
@@ -237,7 +238,7 @@ def changed_lines(
         if provenance.has_reserved_opener(before) or provenance.has_reserved_opener(after):
             complete = False
             continue
-        old_lines, new_lines = before.splitlines(), after.splitlines()
+        old_lines, new_lines = _preview_lines(before), _preview_lines(after)
         if path in referrers:
             # Referrer rewrites replace link targets in place. A changed line count invalidates that proof.
             if len(old_lines) != len(new_lines):
@@ -386,8 +387,8 @@ def move(
         _guard_nested_observation_span(actual_body, unit)
         home_body = _remove_unit(actual_body, unit.span.start_offset, unit.span.end_offset)
         rewrite = partial(_rewrite, names=names, destination=destination, anchor=anchor, blocks=blocks)
-        home_body, home_complete, _ = rewrite(home_body, targets=referrers.pop(home, set()))
-        target_body, destination_complete, _ = rewrite(target.body, targets=referrers.pop(destination, set()))
+        home_body, home_complete = rewrite(home_body, targets=referrers.pop(home, set()))
+        target_body, destination_complete = rewrite(target.body, targets=referrers.pop(destination, set()))
         target_body = (
             _add_compact(target_body, rendered) if unit.form == "compact"
             else _append_visible_record(target_body, rendered)
@@ -402,7 +403,6 @@ def move(
         if result_unit is None or result_unit.form != unit.form or result_unit.kind != unit.kind:
             raise OpError("INVALID_SEMANTIC_UNIT", "the destination does not recognize the moved unit")
         planned = [vault.PlannedWrite(root / destination, new_destination, guard=destination_guard)]
-        profile_pages = [destination]
         preview_edits = {}
         preview_remaining = _PREVIEW_INPUT_CHARS
         all_preview_edits = True
@@ -420,7 +420,7 @@ def move(
                 try:
                     raw, guard = vault.read_guarded_text(root, root / referrer)
                     original_body = vault.parse_frontmatter(raw)[1]
-                    rewritten_body, complete, retargeted = rewrite(original_body, targets=targets)
+                    rewritten_body, complete = rewrite(original_body, targets=targets)
                     rewritten = raw[:len(raw) - len(original_body)] + rewritten_body
                     if rewritten == raw:
                         left.append(referrer)
@@ -432,8 +432,6 @@ def move(
                 if not complete:
                     left.append(referrer)
                 planned.append(change)
-                if retargeted:
-                    profile_pages.append(referrer)
                 if validate_only:
                     size = len(raw) + len(rewritten)
                     if size <= preview_remaining:
@@ -478,7 +476,8 @@ def move(
         root, path=home, after_source=new_home, operation="edit",
         expected_before_hash=located.guard.expected_content_hash, relationship_plan=plan,
         transition_token=transition_token, validate_only=validate_only, profile_step=profile_preview_step("move"),
-        profile_pages=tuple(profile_pages),
+        # Referrer types can be hidden from the mover. The required proof depends on the named endpoints.
+        profile_pages=(destination,),
     )
     unchanged = [path for path in left if path in visible]
     if validate_only:

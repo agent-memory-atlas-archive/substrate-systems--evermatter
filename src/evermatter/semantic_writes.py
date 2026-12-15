@@ -2304,7 +2304,7 @@ def preflight_existing(
     per-stage spans, or omit it and nothing about the behaviour or the
     returned payload changes. `accepted_relation` is internal: only the relation
     queue's accept step sets it, never a wire parameter. `profile_pages` names the pages of
-    `relationship_plan` whose authored lines can change, which the profile guard checks as it checks `path`.
+    `relationship_plan` that gain relocated content, which the profile guard checks as it checks `path`.
     """
     status_basis = status_basis or lifecycle_statuses.Basis(vault_root)
     with (
@@ -2556,7 +2556,7 @@ def _preflight_existing(
             )
     with mutation_timing_span(timings, "preflight.contracts"):
         if not validate_only:
-            # The planner names pages with authored changes. Retargeting an unlabelled link can change its displayed text.
+            # The planner names the primary pages that gain relocated content.
             require_profile_preview(
                 root, before.page_type, after.page_type, *planned_types, previewed=transition_token is not None,
                 step=profile_step or _PREFLIGHT_STEPS.get(operation, "edit"),

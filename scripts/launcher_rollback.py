@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import json
 import os
 import shutil
 import stat
@@ -69,9 +70,13 @@ def entries(root: Path):
 def capacity(root: Path, runtime: Path) -> tuple[int, int]:
     block = os.statvfs(runtime).f_frsize
     blocks, count = 1, 1
-    for _, info in entries(root):
+    for path, info in entries(root):
         require(stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode),
                 "special file in the launcher")
+        if path.name == "direct_url.json" and path.parent.name.endswith(".dist-info"):
+            # PEP 660 import hooks can point outside the copy without changing sys.path.
+            origin = json.loads(path.read_bytes())
+            require(not origin.get("dir_info", {}).get("editable"), "editable package in the launcher")
         blocks += 1 + (info.st_size + block - 1) // block
         count += 1
     return blocks, count
@@ -112,11 +117,14 @@ def digest(root: Path, *, sync: bool = False) -> str:
 
 
 def snapshot(root: Path, image: Path) -> str:
-    with tempfile.TemporaryDirectory(dir=image.parent) as first, tempfile.TemporaryDirectory(dir=image.parent) as second:
+    # A writable environment can have a read-only parent or share st_dev across bind mounts.
+    with tempfile.TemporaryDirectory(dir=root.parent) as first, tempfile.TemporaryDirectory(dir=image.parent.parent) as second:
         exchange(Path(first), Path(second))
     size = capacity(root, image.parent)
     check_space(image.parent, size, 2)
     subprocess.run(["cp", "-a", "--reflink=auto", "--", root, image], check=True)
+    # Run site initialization in the copy. A wheel can add external import roots through .pth.
+    subprocess.run([image / "bin/python", "-I", "-B", "-S", __file__, "imports"], check=True)
     check_space(image.parent, size, 1)
     original = digest(root)
     require(digest(image, sync=True) == original, "launcher changed during the copy")
@@ -143,15 +151,21 @@ def recover(root: Path, image: Path, proof: str, *, restore: bool) -> str:
 
 
 def main() -> None:
-    action, python, backup, *args = sys.argv[1:]
+    if sys.argv[1:] == ["imports"]:
+        import site
+
+        base = set(sys.path)
+        site.main()
+        for path in set(sys.path) - base:
+            require(Path(path).resolve().is_relative_to(Path(sys.prefix).resolve()), "external package path in the launcher")
+        return
+    action, python, backup, record_name, reserve_name, *args = sys.argv[1:]
     root = Path(python).parents[1]
     image = Path(backup)
+    record = image.parent / record_name
     if action == "clear":
         # A stray directory with the same name is never part of this transition.
-        record = image.parent / "unattended-rollback.txt"
-        header = record.read_text().splitlines()[1]
-        require(header.startswith("# launcher-image: "), "unrecognized launcher copy")
-        first, second, _ = header.removeprefix("# launcher-image: ").split()
+        first, second, _ = args[0].split()
         require({str(root.lstat().st_ino), str(image.lstat().st_ino)} == {first, second},
                 "unrecognized launcher copy")
         check_mounts(image.resolve(strict=True))
@@ -159,8 +173,7 @@ def main() -> None:
         return
     if action == "publish":
         runtime = Path(args[0])
-        record = image.parent / "unattended-rollback.txt"
-        proof = record.read_text().splitlines()[1].removeprefix("# launcher-image: ")
+        proof = args[1]
         require(recover(root, image, proof, restore=False) == "ready", "launcher changed before stop")
         require(digest(root) == proof.split()[2], "launcher changed before stop")
         with record.open("rb") as stream:
@@ -173,7 +186,7 @@ def main() -> None:
     if action == "prepare":
         require(Path(python).parent == root / "bin", "expected the managed launcher in bin")
         check_layout(root, image.parent, list(map(Path, args)))
-        for name in (image.name, "launcher-recovery-space", "unattended-rollback.txt"):
+        for name in (image.name, reserve_name, record_name):
             destination = image.parent.parent / name
             require(not any(Path(p).resolve().is_relative_to(destination) for p in args),
                     "managed data inside the reserved recovery paths")

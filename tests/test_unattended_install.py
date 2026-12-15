@@ -244,6 +244,13 @@ def systemd_run(args):
 
 def launcher_or_active(which, args):
     state = load()
+    if args[:3] == ["-I", "-B", "-S"] and args[-1:] == ["imports"]:
+        return 0  # The shell fixture has no site directory. The wheel test runs the real interpreter.
+    if which == "launcher" and CONFIG.get("broken_launcher") and args[:1] == ["-c"]:
+        if "cold_start_window" in args[1] or "PROFILES" in args[1]:
+            raise ModuleNotFoundError("exomem")
+    if CONFIG.get("install_signals_the_run") and state["refreshed"] and (ROOT.parent / "managed/launcher-recovery-space/blocks").exists():
+        raise OSError(28, os.strerror(28))
     if args[1:2] == ["phase"] and args[0].endswith("service-transition-receipt.py"):
         phase = args[args.index("--phase") + 1]
         if phase == CONFIG.get("kill_before_receipt_phase"):

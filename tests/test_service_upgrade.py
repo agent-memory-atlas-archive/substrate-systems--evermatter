@@ -1112,7 +1112,24 @@ def test_mirror_install_uses_the_hashed_export_instead_of_direct_downloads(tmp_p
     )
 
 
-@pytest.mark.skipif(sys.platform != "linux", reason="the managed service runs on Linux")
+def test_rollback_refuses_a_wheel_that_imports_from_outside_the_copy(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "dependency.py").write_text("value = 1")
+    wheel = _wheel(tmp_path / "exomem-9.9.9-py3-none-any.whl", files={"external.pth": os.fsencode(source) + b"\n"})
+    python = tmp_path / "launcher/bin/python"
+    scratch = tmp_path / "runtime/scratch"
+    scratch.mkdir(parents=True)
+    subprocess.run(["uv", "venv", "--python", sys.executable, python.parents[1]], check=True)
+    subprocess.run(["uv", "pip", "install", "--offline", "--python", python, wheel], check=True)
+    subprocess.run([python, "-I", "-B", "-c", "import dependency"], check=True)
+    result = subprocess.run(
+        [sys.executable, "-I", "-S", ROOT / "scripts/launcher_rollback.py", "prepare", python,
+         scratch / "image", "record", "reserve"], capture_output=True, text=True,
+    )
+    assert result.returncode and "external package path" in result.stderr
+
+
 def test_rollback_restores_the_installed_set_after_its_mirror_disappears(tmp_path: Path) -> None:
     """A same-version replacement survives a pin-based reinstall even when the freeze matches."""
     mirror = tmp_path / "mirror"
@@ -1159,7 +1176,10 @@ def test_rollback_restores_the_installed_set_after_its_mirror_disappears(tmp_pat
     # Interrupt the run between directory exchange and the receipt. Resume must never swap back.
     rollback('unattended_image restore "$RUNTIME_DIR" "$UNATT_IMAGE"')
     assert rollback('unattended_image check "$RUNTIME_DIR" "$UNATT_IMAGE"').strip() == "restored"
+    # Even initializing the forward cache now fails.
+    (tmp_path / "cache").touch()
     rollback("unattended_install_rollback")
+    (tmp_path / "cache").unlink()
     assert run("uv", "pip", "freeze", "--python", launcher) == original
     assert build.read_bytes() == b"original" and not extra.exists()
 

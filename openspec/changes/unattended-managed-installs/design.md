@@ -119,7 +119,7 @@ A freeze loses the wheel source. Even an exact pin from the original index can s
 
 1. Check that the launcher has a dedicated virtual environment and a stable base interpreter.
 2. Exclude the worker, vault, state, service configuration and runtime from that directory.
-3. Prove atomic directory exchange on the same filesystem with two disposable directories.
+3. Exchange disposable directories in the launcher parent and runtime to prove the actual rename boundary.
 4. Check free blocks and inodes before copying. Allocate a private recovery reserve before the stop.
 5. Copy the environment into private scratch. Use copy-on-write where available and independent copies otherwise.
 6. Compare the original and copied trees by relative path, type, permissions, link target and file content.
@@ -130,15 +130,17 @@ A freeze loses the wheel source. Even an exact pin from the original index can s
 
 Keep the existing forward dry run. The new preflight makes no package download or full profile install. Its only large write is the copy. Count the launcher's entries and round each file up to filesystem blocks, including independent copies of hard links. Allow for directory entries and filesystem metadata. Require room for the copy, the recovery reserve and another launcher of headroom for ongoing writes. Recheck that headroom after copying and clean up incomplete copies on failure.
 
-The dry run proves resolution only. A larger incoming profile can exhaust disk space after the stop. Treat that as a failed forward install. Protect recovery independently of the size of the incoming profile. Preallocate space for the receipt and report in the private runtime, including spare directory entries for temporary files. Release it before recording a forward success or starting offline rollback. On explicit resume release it before the first runtime write. Recreate it before retrying a forward install. If that fails, restore offline. The exchange needs no second copy. Test a larger profile failing with a full volume. The old launcher must still start and the failure must remain visible.
+The dry run proves resolution only. A larger incoming profile can exhaust disk space after the stop. Treat that as a failed forward install. Protect recovery independently of the size of the incoming profile. Preallocate space for the receipt and report in the private runtime, including spare directory entries for temporary files. Release it before recording a forward success, starting offline rollback or writing the failure record on a signal. On explicit resume release it before the first runtime write. Recreate it before retrying a forward install. If that fails, restore offline. The exchange needs no second copy. Test a larger profile failing with a full volume. The old launcher must still start and the failure must remain visible.
 
 This reserve protects the recovery writes on the runtime volume. It cannot cover arbitrary concurrent writes, other volumes or a service that requires extra space to start. D8 reports a failed restart.
 
-Preserve internal links and the base interpreter binding. Refuse unsupported external package links, special files and nested mounts. Never share writable file inodes with the launcher or uv. Keep the copy until the transition closes. Insufficient space, unsupported layouts and failed checks leave the service running. The cost is a sequential read and up to one extra environment on disk during a refresh.
+Preserve internal links and the base interpreter binding. Refuse editable installs, external import paths and package links, special files and nested mounts. Never share writable file inodes with the launcher or uv. Keep the copy until the transition closes. Insufficient space, unsupported layouts and failed checks leave the service running. The operator must replace unsupported packages before retrying. This prevents a false restoration when the original source disappears. A refresh needs up to one extra environment on disk.
+
+Copy and verify both trees before reserving the worker. During the reservation, read both trees again before publication. This catches changes during the backup and quiet checks. The reservation lasts longer for large launchers.
 
 After a failed install, verify the saved identity and digest. Exchange the stopped launcher with the copy in one Linux rename operation. The original path keeps its interpreter, entry points and absolute references. Flush both parent directories after the exchange, including on resume. Verify the restored tree, complete freeze and version before recording rollback and starting the service.
 
-Use the same recovery in the script and in the operator's explicit resume. If an interruption left the saved directory at the launcher path, finish verification there. Never exchange it back or retry the forward install over that copy. Keep the unit stopped and report any failed verification. Older transitions with only a freeze retain their existing offline recovery.
+Use the same recovery in the script and in the operator's explicit resume. Read resume settings from the active worker because an interrupted install can leave the launcher without its package. Verify the restored tree and package set even when a receipt already records the rollback and the unit remains stopped. If an interruption left the saved directory at the launcher path, finish verification there. Never exchange it back or retry the forward install over that copy. Keep the unit stopped and report any failed verification. Older transitions with only a freeze retain their existing offline recovery.
 
 Update the failed-refresh requirement, task 4.4 and the managed upgrade runbook together. Direct the operator to explicit resume for a private copy. Reserve offline uv commands for older freeze-only transitions.
 

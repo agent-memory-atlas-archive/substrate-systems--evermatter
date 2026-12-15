@@ -305,7 +305,9 @@ exits 1.
 6. The launcher can install the serving release and its profile dependencies (`uv pip install --dry-run`).
 7. The script saves a private copy of the launcher in the managed runtime. It verifies
    the files, interpreter, version and package list offline. The launcher needs a dedicated
-   virtual environment on the runtime filesystem. Allow space for a full copy and ongoing writes.
+   virtual environment on the runtime filesystem and a writable parent directory.
+   Install wheels that keep their code inside that environment. Editable packages and external
+   import paths prevent the refresh. Allow space for a full copy and ongoing writes.
    The script checks space before copying and reserves room for recovery records before shutdown.
    If a check fails, the unit keeps running.
 8. A new vault backup completes with no findings. The script uses the active worker's
@@ -347,7 +349,8 @@ A failed reinstall leaves the unit stopped.
 
 Keep both `launcher-rollback` and `unattended-rollback.txt` in the private runtime until
 recovery finishes. The resume command below verifies the saved copy and completes an
-interrupted exchange at the original launcher path. If recovery reports a changed copy,
+interrupted exchange at the original launcher path. Before restarting a stopped rollback,
+the script checks the restored files and package list again. If recovery reports a changed copy,
 restore the original copy and record before you resume. The package index and shared cache
 can change without affecting this restore.
 

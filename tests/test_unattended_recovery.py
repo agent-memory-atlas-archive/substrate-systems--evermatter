@@ -76,7 +76,7 @@ def test_resume_rolls_back_from_the_proven_cache_when_its_environment_changes(tm
 
     assert world.run("--refresh-launcher", env={"UV_CACHE_DIR": str(original_cache)}).returncode != 0
     assert world.stopped()
-    world.set(rollback_install_fails=False)
+    world.set(rollback_install_fails=False, broken_launcher=True)
 
     resumed = world.run(
         "--refresh-launcher", "--resume-stopped-transition", env={"UV_CACHE_DIR": str(tmp_path / "another cache")},
@@ -113,6 +113,13 @@ def test_resume_starts_a_proven_offline_rollback_without_reinstalling(tmp_path: 
     assert world.lines("systemctl --user start") == start_calls and world.lines("uv pip install") == install_calls
 
     world.set(cgroup_not_empty=False)
+    if phase == "installed":
+        extra = tmp_path / "launcher/bin/forward-extra"
+        extra.touch()
+        assert world.run(*resume).returncode != 0
+        assert world.stopped() and world.receipt() == receipt
+        assert world.lines("systemctl --user start") == start_calls
+        extra.unlink()
     resumed = world.run(*resume)
 
     assert resumed.returncode != 0
@@ -375,6 +382,7 @@ def test_a_run_ended_by_a_signal_reports_the_stop_even_when_the_command_in_fligh
     report = world.report()
     assert report["outcome"] == "failed" and report["step"] == "launcher_install"
     assert report["unit_state"] == "stopped" and "SIGTERM" in report["detail"]
+    assert not (world.runtime / "launcher-recovery-space").exists()
     assert RESUME_COMMAND in report["next_step"]
     assert world.receipt()["phase"] == "failed"
 

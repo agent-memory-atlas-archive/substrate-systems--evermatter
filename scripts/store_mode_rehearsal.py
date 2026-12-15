@@ -23,7 +23,7 @@ root and two case files, and runs the product code (never a prototype) through t
 The run reaches the service through the owner's local stdio door, so it has no service port: the
 remote door has no owner identity without an OAuth login.
 
-``accept`` is the acceptance run of tasks 7.6, 7.7 and 5.7 on a copy of a vault that is already
+``accept`` is the acceptance run of tasks 7.6 and 5.7 on a copy of a vault that is already
 in store mode. It starts from the product backup's state stage of that vault (``--state-from``),
 restored from a snapshot, never from a live state root. It times the owner's reads in store mode
 and, after ``store-mode rollback --apply --export-to``, in file mode; times a governed recovery of
@@ -76,6 +76,7 @@ import secrets
 import shutil
 import signal
 import socket
+import statistics
 import subprocess
 import sys
 import time
@@ -108,9 +109,6 @@ LEASE_REPLICA_ID = "rehearsal-service"
 #: test lease, which one operation on a real vault under load outlasts. A copy, because this
 #: process builds the run's environment before it may import product code (see "Isolation").
 LEASE_TTL = 30.0
-#: The lease the offline adoption retries on when the default term fenced it; the coordinator
-#: grants at most an hour.
-ADOPT_RETRY_LEASE_SECONDS = 1800.0
 
 
 class Refusal(Exception):
@@ -617,10 +615,9 @@ class Rig:
         timeout: float = 900.0,
         *,
         operator: bool = False,
-        env_extra: Mapping[str, str] | None = None,
     ) -> Any:
         """Run ``program`` in an interpreter set up as the served process is; return its JSON."""
-        env = {**self.env, **(env_extra or {})}
+        env = dict(self.env)
         if operator:
             env["EVERMATTER_LEASE_COORDINATOR_OPERATOR_TOKEN"] = self.settings.operator_token
         done = subprocess.run(
@@ -2142,7 +2139,7 @@ class Rehearsal:
 
 # --- The acceptance run -----------------------------------------------------------------------
 #
-# OpenSpec make-vault-store-canonical, tasks 7.6, 7.7 and 5.7, in one run on a copy of a vault
+# OpenSpec make-vault-store-canonical, tasks 7.6 and 5.7, in one run on a copy of a vault
 # that is already in store mode. The copy's state comes from the product backup's state stage,
 # never from a live state root: in store mode the store is canonical and the Markdown lags it.
 #
@@ -2151,9 +2148,9 @@ class Rehearsal:
 # 3. With `--embeddings`, serve until the vector drain has caught up: the stage holds no vectors.
 # 4. Store mode: read timings (task 7.6).
 # 5. `store-mode rollback --apply --export-to`: the file-mode baseline and 5.7's rollback.
-# 6. File mode: the same read timings, then a governed recovery window (task 7.7's comparison).
+# 6. File mode: the same read timings, then a governed recovery window (task 7.6's comparison).
 # 7. `store-mode migrate --apply`: 5.7's re-migration; relationships compared with step 2.
-# 8. Store mode: a governed recovery window (task 7.7).
+# 8. Store mode: a governed recovery window (task 7.6).
 
 #: The product backup's state stage holds no state manifest: the manifest belongs to one state
 #: root, and the stage is copied to another. The run writes it with the product's offline adoption
@@ -2356,21 +2353,14 @@ VECTOR_POLL_SECONDS = 5.0
 RECONCILE_SECONDS = 1800.0
 
 
-def percentile(values: Sequence[float], share: float) -> float | None:
-    """The value at ``share`` of the sorted values, nearest rank; None for no values."""
-    ordered = sorted(values)
-    if not ordered:
-        return None
-    return ordered[min(len(ordered) - 1, max(0, round(share * (len(ordered) - 1))))]
-
-
 def spread(values: Sequence[float]) -> dict[str, Any]:
-    """A sample's median and spread, in the sample's own unit."""
+    """The median and inclusive deciles in the sample's own unit."""
+    deciles = statistics.quantiles(values, n=10, method="inclusive") if len(values) > 1 else values
     return {
         "n": len(values),
-        "median": percentile(values, 0.5),
-        "p10": percentile(values, 0.1),
-        "p90": percentile(values, 0.9),
+        "median": statistics.median(values) if values else None,
+        "p10": deciles[0] if deciles else None,
+        "p90": deciles[-1] if deciles else None,
         "min": min(values, default=None),
         "max": max(values, default=None),
     }
@@ -2383,13 +2373,15 @@ READ_CELLS = ("first_request", "first_search", "first_read", "later_search", "la
 
 def timing_cells(starts: Sequence[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     """Each read cell's spread over every start of one mode, in milliseconds."""
-    calls = [call for start in starts for call in start["calls"]]
+    calls = [call for start in starts for call in start["calls"] if call["code"] is None]
 
     def ms(tool: str, later: bool) -> list[float]:
         return [c["ms"] for c in calls if c["tool"] == tool and (c["repeat"] > 0) == later]
 
     return {
-        "first_request": spread([start["calls"][0]["ms"] for start in starts if start["calls"]]),
+        "first_request": spread([
+            start["calls"][0]["ms"] for start in starts if start["calls"] and start["calls"][0]["code"] is None
+        ]),
         "first_search": spread(ms("search_memory", False)),
         "first_read": spread(ms("read_page", False)),
         "later_search": spread(ms("search_memory", True)),
@@ -2409,7 +2401,7 @@ def compare_reads(
             "store_median_ms": first,
             "file_median_ms": second,
             "store_minus_file_ms": round(first - second, 1) if known else None,
-            "no_slower": known and first <= second * (1 + tolerance),
+            "no_slower": first <= second * (1 + tolerance) if known else None,
         }
     return compared
 
@@ -2517,7 +2509,7 @@ async def call_for(client: Any, name: str, arguments: dict[str, Any], seconds: f
 
 
 class Acceptance(Rehearsal):
-    """The acceptance run of tasks 7.6, 7.7 and 5.7 on a copy of a vault in store mode."""
+    """The acceptance run of tasks 7.6 and 5.7 on a copy of a vault in store mode."""
 
     def __init__(self, args: argparse.Namespace, rig: Rig, isolation: dict[str, Any]) -> None:
         self.args = args
@@ -2607,42 +2599,23 @@ class Acceptance(Rehearsal):
         # The door's served process leaves its writer lease to expire, and the offline route refuses
         # with the owner command line's code until then; wait as `loop._owner_cli` does.
         term = float(self.rig.env.get("EVERMATTER_WRITER_LEASE_TTL") or loop._LEASE_TTL)
+        deadline = time.monotonic() + term * 3 + 10
         waits = 0
-
-        def offline(lease_seconds: float | None) -> Any:
-            nonlocal waits
-            deadline = time.monotonic() + term * 3 + 10
-            while True:
-                try:
-                    return self.rig.child(
-                        _ADOPT_LOCAL_CHILD,
-                        {"why": "adopt a vault copy's store under a new coordinator"},
-                        self.args.long_step_seconds,
-                        operator=True,
-                        env_extra=None
-                        if lease_seconds is None
-                        else {"EVERMATTER_WRITER_LEASE_TTL": str(lease_seconds)},
-                    )
-                except RuntimeError as refused:
-                    if "COLLECTION_STORE_SERVICE_ACTIVE" not in str(refused):
-                        raise
-                    if time.monotonic() > deadline:
-                        raise
-                    waits += 1
-                    time.sleep(1.0)
-
         found["route"] = "offline route, called directly"
-        try:
-            found["offline_route"] = offline(None)
-        except RuntimeError as refused:
-            if "WRITER_FENCED" not in str(refused):
-                raise
-            # The offline owner step renews no lease while it works, so on a large store one step
-            # can outlast the default term. The run keeps that refusal and retries once on a longer
-            # lease: the adoption only sets the run up, and is not what the run accepts.
-            found["fenced_at_default_term"] = str(refused)[:600]
-            found["retry_lease_seconds"] = ADOPT_RETRY_LEASE_SECONDS
-            found["offline_route"] = offline(ADOPT_RETRY_LEASE_SECONDS)
+        while True:
+            try:
+                found["offline_route"] = self.rig.child(
+                    _ADOPT_LOCAL_CHILD,
+                    {"why": "adopt a vault copy's store under a new coordinator"},
+                    self.args.long_step_seconds,
+                    operator=True,
+                )
+                break
+            except RuntimeError as refused:
+                if "COLLECTION_STORE_SERVICE_ACTIVE" not in str(refused) or time.monotonic() > deadline:
+                    raise
+                waits += 1
+                time.sleep(1.0)
         found["lease_waits"] = waits
         return found
 
@@ -2894,7 +2867,7 @@ class Acceptance(Rehearsal):
             "searches": sum(call["tool"] == "search_memory" for s in starts for call in s["calls"]),
         }
 
-    # -- The governed recovery window (task 7.7) -------------------------------------------------
+    # -- The governed recovery window (task 7.6) -------------------------------------------------
 
     async def serves(self, client: Any, page: dict[str, Any]) -> dict[str, Any]:
         """Whether recall serves the page: a page read gives it back and a search finds it."""
@@ -3160,6 +3133,7 @@ class Acceptance(Rehearsal):
         with self.step("store mode: read timings", fatal=True) as entry:
             store_reads = self.report["reads_store"] = await self.read_timings("store-reads")
             entry["detail"] = store_reads["cells"]
+            entry["ok"] = store_reads["refused"] == 0
         with self.step("rollback --dry-run") as entry:
             entry["detail"] = rig.store_json("rollback", "--dry-run")
         with self.step("rollback --apply --export-to", fatal=True) as entry:
@@ -3169,6 +3143,7 @@ class Acceptance(Rehearsal):
         with self.step("file mode: read timings", fatal=True) as entry:
             file_reads = self.report["reads_file"] = await self.read_timings("file-reads")
             entry["detail"] = file_reads["cells"]
+            entry["ok"] = file_reads["refused"] == 0
         self.report["reads_compared"] = compare_reads(
             store_reads["cells"], file_reads["cells"], args.tolerance
         )
@@ -3245,37 +3220,43 @@ class Acceptance(Rehearsal):
         window = store.get("served_after_seconds")
         relationships = self.report.get("relationships_compared") or {}
         rollback = self.report.get("rollback") or {}
+        differences = rollback.get("files_differing")
+        slower = [cell for cell, c in compared.items() if c["no_slower"] is False]
+        measured = all(compared.get(cell, {}).get("no_slower") is not None for cell in READ_CELLS)
+        measured = measured and all(
+            self.report.get(key, {}).get("refused") == 0 for key in ("reads_store", "reads_file")
+        )
         totals = {
             "steps": len(self.steps),
             "steps_failed": len(failed),
             "failed_steps": failed,
-            "reads_no_slower": bool(compared) and all(c["no_slower"] for c in compared.values()),
-            "read_cells_slower": [cell for cell, c in compared.items() if not c["no_slower"]],
+            "reads_no_slower": not slower if measured else None,
+            "read_cells_slower": slower,
             "restriction_planted": (self.report.get("restriction") or {}).get("planted"),
             "store_window_seconds": window,
             "store_vector_lag_seconds": lag,
-            "store_window_needed_reconcile": "reconcile" in store,
+            "store_window_needed_reconcile": "reconcile" in store if "served_after_seconds" in store else None,
             "file_window_seconds": files.get("served_after_seconds"),
-            "file_window_needed_reconcile": "reconcile" in files,
+            "file_window_needed_reconcile": "reconcile" in files if "served_after_seconds" in files else None,
             "relationships": relationships.get("relationships"),
             "unresolved_targets": relationships.get("unresolved_targets"),
             "relationships_survived": relationships.get("survived"),
-            "rollback_files_differing": len(rollback.get("files_differing") or []),
+            "rollback_files_differing": len(differences) if differences is not None else None,
         }
-        # Task 7.7's bar: the window may not outlast the drain's own lag for the page by more than
-        # the poll that observes it. Without vectors the drain has nothing to wait for.
+        # Both polls add uncertainty. A run without a vector measurement cannot prove the window.
         slack = VECTOR_POLL_SECONDS + POLL_SECONDS
-        totals["window_within_vector_lag"] = window is not None and (
-            window <= (lag if lag is not None else 0.0) + slack
-        )
+        within = None if lag is None else window is not None and window <= lag + slack
+        totals["window_within_vector_lag"] = within
+        reads_and_recovery = (totals["reads_no_slower"], within)
         totals["verdict"] = {
-            "7.6": "pass" if totals["reads_no_slower"] else "fail",
-            "7.7": "pass" if totals["window_within_vector_lag"] else "fail",
-            "5.7": "fail"
-            if totals["rollback_files_differing"]
+            "7.6": "fail" if False in reads_and_recovery else "incomplete" if None in reads_and_recovery else "pass",
+            "5.7": "incomplete"
+            if differences is None or not relationships
+            else "fail"
+            if differences
             else "pass"
             if totals["relationships_survived"]
-            else "not shown: no unresolved target"
+            else "incomplete (no unresolved target)"
             if relationships.get("survived_without_unresolved")
             else "fail",
         }
@@ -3290,40 +3271,50 @@ def slim_answer(answer: Any) -> str:
 def accept_summary_markdown(report: dict[str, Any], totals: dict[str, Any]) -> str:
     """The summary: counts and verdicts first, then the measured cells, which stay private."""
     verdict = totals["verdict"]
+
+    def shown(value: Any, suffix: str = "") -> str:
+        return "unmeasured" if value is None else f"{value}{suffix}"
+
     lines = [
         "# Store-mode acceptance run",
         "",
         "## Verdicts and counts",
         "",
-        f"- 7.6 reads no slower in store mode: {verdict['7.6']}",
-        f"- 7.7 recovery window within the vector drain's lag: {verdict['7.7']}",
-        f"- 5.7 relationships survive rollback and re-migration: {verdict['5.7']}",
-        f"- Steps run: {totals['steps']}; failed: {totals['steps_failed']}",
-        f"- Relationships compared: {totals['relationships']}; unresolved targets: "
-        f"{totals['unresolved_targets']}",
-        f"- Stored pages whose file differs after the rollback: {totals['rollback_files_differing']}",
-        f"- Restricted page planted by the run: {totals['restriction_planted']}",
-        f"- Vectors on: {report['options']['embeddings']}",
+        f"- 7.6 reads and recovery — {verdict['7.6']}",
+        f"- 5.7 relationships after rollback and re-migration — {verdict['5.7']}",
+        f"- {totals['steps_failed']} failed steps out of {totals['steps']}",
+        f"- Relationships compared — {shown(totals['relationships'])}",
+        f"- Unresolved targets — {shown(totals['unresolved_targets'])}",
+        f"- Files differing after rollback — {shown(totals['rollback_files_differing'])}",
+        f"- Restricted page added by the run — {shown(totals['restriction_planted'])}",
+        f"- Vectors enabled — {report['options']['embeddings']}",
         "",
         "## Measurements (private evidence)",
         "",
         *_table(
             ("cell", "store median ms", "file median ms", "store minus file ms", "no slower"),
             [
-                (cell, c["store_median_ms"], c["file_median_ms"], c["store_minus_file_ms"], c["no_slower"])
+                (cell, shown(c["store_median_ms"]), shown(c["file_median_ms"]),
+                 shown(c["store_minus_file_ms"]), shown(c["no_slower"]))
                 for cell, c in (report.get("reads_compared") or {}).items()
             ],
         ),
         "",
-        f"- Warm-up seconds, store mode: {(report.get('reads_store') or {}).get('warm_seconds')}",
-        f"- Warm-up seconds, file mode: {(report.get('reads_file') or {}).get('warm_seconds')}",
-        f"- Store-mode recovery: back after {totals['store_window_seconds']} s; the drain's lag "
-        f"{totals['store_vector_lag_seconds']} s; reconcile needed: "
-        f"{totals['store_window_needed_reconcile']}",
-        f"- File-mode recovery: back after {totals['file_window_seconds']} s; reconcile needed: "
-        f"{totals['file_window_needed_reconcile']}; back after the reconcile: "
-        f"{(report.get('recovery_file') or {}).get('after_reconcile')}",
+        f"- Reads no slower — {shown(totals['reads_no_slower'])}",
+        f"- Recovery within the vector drain's lag — {shown(totals['window_within_vector_lag'])}",
+        f"- Vector drain lag — {shown(totals['store_vector_lag_seconds'], ' s')}",
     ]
+    for mode in ("store", "file"):
+        reads = report.get(f"reads_{mode}") or {}
+        lines.extend([
+            f"- {mode.title()} mode warm-up per start in seconds — {shown(reads.get('warm_seconds'))}",
+            f"- {mode.title()} mode refused reads — {shown(reads.get('refused'))}",
+            f"- {mode.title()} mode recovery — {shown(totals[f'{mode}_window_seconds'], ' s')}",
+            f"- {mode.title()} mode needed reconcile — {shown(totals[f'{mode}_window_needed_reconcile'])}",
+        ])
+        after = (report.get(f"recovery_{mode}") or {}).get("after_reconcile")
+        if after is not None:
+            lines.append(f"- {mode.title()} mode after reconcile — {after}")
     for name in ("store_vectors", "store_vectors_again"):
         caught = report.get(name)
         if caught:
@@ -3623,7 +3614,7 @@ def run_command(args: argparse.Namespace) -> int:
 
 
 def accept_command(args: argparse.Namespace) -> int:
-    """The acceptance run of tasks 7.6, 7.7 and 5.7; exit 0 only when all three pass."""
+    """The acceptance run of tasks 7.6 and 5.7; exit 0 only when both pass and no step failed."""
     if args.embeddings and not args.model_cache:
         raise SystemExit("--embeddings serves the model from a cache: add --model-cache")
     layout = Layout(
@@ -3661,7 +3652,7 @@ def accept_command(args: argparse.Namespace) -> int:
             accept_summary_markdown(run.report, totals), encoding="utf-8"
         )
     print(json.dumps({"verdict": totals["verdict"], "failed_steps": totals["failed_steps"]}))
-    return 0 if set(totals["verdict"].values()) == {"pass"} else 1
+    return 0 if not totals["failed_steps"] and set(totals["verdict"].values()) == {"pass"} else 1
 
 
 def prepare_command(args: argparse.Namespace) -> int:
@@ -3832,7 +3823,7 @@ def build_parser() -> argparse.ArgumentParser:
     accept.add_argument(
         "--embeddings",
         action="store_true",
-        help="serve with vectors on; the stage holds none, so the drain embeds every page first",
+        help="measure the recovery window with vectors enabled. Without this, acceptance is incomplete",
     )
     accept.add_argument("--model-cache", metavar="DIR", help="HF_HOME that holds the served model")
     accept.add_argument("--cpu-threads", type=at_least(1), default=None, help="the model's threads")

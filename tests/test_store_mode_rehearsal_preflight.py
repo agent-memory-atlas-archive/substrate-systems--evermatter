@@ -252,6 +252,18 @@ def test_a_stderr_line_ahead_of_a_refusal_does_not_hide_its_code(layout, setting
 # --- Comparing answers ------------------------------------------------------------------------
 
 
+def test_a_fast_refusal_cannot_count_as_the_first_read_after_warmup():
+    """The only first request was refused. A fast error must not beat a successful search."""
+    calls = [
+        {"tool": "search_memory", "repeat": 0, "ms": 1, "code": "unavailable"},
+        {"tool": "read_page", "repeat": 0, "ms": 25, "code": None},
+    ]
+    cells = rehearsal.timing_cells([{"calls": calls}])
+    assert cells["first_request"]["n"] == 0
+    assert cells["first_search"]["median"] is None
+    assert cells["first_read"]["median"] == 25
+
+
 def test_a_canary_difference_counts_every_field_and_leads_with_the_notice():
     """Defect: one inserted hit shifted every later hit, and the six-field cap hid the notice that said why."""
     hit = {"id": "a", "path": "a.md", "ref": "r", "title": "A", "type": "note", "updated": "1"}

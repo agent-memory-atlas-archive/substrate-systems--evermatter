@@ -23,6 +23,7 @@ The crash windows are file mode's, with the commit where the rename was:
 from __future__ import annotations
 
 import logging
+import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
@@ -169,8 +170,54 @@ def _finish(operation: Any, report: Any, warnings: list[str]) -> dict:
     return index
 
 
+def settle_embedded_recoveries(root: Path, stop: threading.Event) -> None:
+    """Follow the vector drain, including its idle turns after a restart or a busy boundary.
+
+    The staged markers survive a stop between publishing the vectors and finishing the receipt.
+    A stamp only selects work. The store thread must still prove placement and every derivative.
+    """
+    from .. import embeddings
+    from ..governance import lifecycle
+    from . import batch, projector
+
+    def settle_one(path: Path, marker: dict[str, Any]) -> None:
+        def finish(_writer: Any) -> None:
+            operation = lifecycle.pending_recovery(root, path, marker)
+            if operation is None:
+                return
+            paths = [item.source_path for item in operation.manifest]
+            report = batch.row_report("upsert", paths, root=root)
+            lifecycle.finish_recovery(operation, index_report=report.as_dict())
+
+        projector.store_thread_runner(root, operation="governed_settle")(finish)
+
+    for path, marker in lifecycle.staged_recoveries(root):
+        if stop.is_set():
+            return
+        manifest = marker.get("manifest")
+        if not isinstance(manifest, list):
+            continue
+        pages = {
+            item["source_path"]: item.get("content_hash")
+            for item in manifest
+            if isinstance(item, dict) and isinstance(item.get("source_path"), str)
+            and item["source_path"].lower().endswith(".md")
+        }
+        if not pages:
+            continue
+        stamps = embeddings.get_embedding_index(root).store_stamps(pages)
+        if all(
+            (stamp := stamps.get(rel)) is not None and not stamp.owed and stamp.bytes_hash == digest
+            for rel, digest in pages.items()
+        ):
+            try:
+                settle_one(path, marker)
+            except (projector.BoundaryBusy, projector.StoreNotServed):
+                return  # The marker stays staged for the next turn.
+
+
 def _not_exact(operation: Any) -> str:
-    """The warning of a transition whose content stays tombstoned until reconcile."""
+    """The warning of a transition whose content must stay hidden for now."""
     from ..governance import lifecycle
 
     return (

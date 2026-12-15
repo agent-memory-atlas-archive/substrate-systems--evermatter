@@ -193,7 +193,7 @@ def start(root: Path) -> SemanticDrain | StoreVectorDrain | None:
 
 def _store_vector_turn(root: Path, stop: threading.Event, *, pages: int | None = None) -> tuple[bool, bool, float]:
     """One bounded store-mode vector turn, for either policy: (progressed, more work waiting, seconds to the next)."""
-    from .vault_store import vectors
+    from .vault_store import governed, vectors
 
     try:
         report = vectors.drain(root, stop=stop, pages=vectors.PAGES_PER_TURN if pages is None else pages)
@@ -201,6 +201,11 @@ def _store_vector_turn(root: Path, stop: threading.Event, *, pages: int | None =
         return False, False, IDLE_POLL_SECONDS
     if report.blocked is not None:
         return False, False, IDLE_POLL_SECONDS  # the backend is off or cannot load: the work waits
+    if not stop.is_set() and (report.embedded or not report.more):
+        try:
+            governed.settle_embedded_recoveries(root, stop)
+        except Exception:  # noqa: BLE001 - marker damage must not stall unrelated vector work
+            log.debug("a recovery stays staged for the next turn or owner reconcile", exc_info=True)
     return report.progressed, report.more, MIN_WAKE_SECONDS if report.more else IDLE_POLL_SECONDS
 
 
@@ -529,8 +534,7 @@ class SemanticDrain:
     def _store_turn(self, *, pages: int | None = None) -> tuple[bool, float]:
         """A store-mode vault's turn. Its changes are the store's audit rows, not receipts.
 
-        The drain bounds its own turn, so this runs it inline: a page's bytes come from the store,
-        and nothing here reads or waits on a file.
+        Pages come from the store. Once vectors land, staged recoveries can settle on the store thread.
         """
         progressed, _more, interval = _store_vector_turn(self.root, self._stop, pages=pages)
         return progressed, interval

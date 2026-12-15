@@ -58,8 +58,8 @@ TRASH_NOT_EXACT = (
     "content remains tombstoned until reconcile"
 )
 RECOVERY_NOT_EXACT = (
-    "recovery staged but governed derived state is not exact; "
-    "content remains tombstoned until reconcile"
+    "Recovery is staged. The content stays hidden until its indexes are ready. "
+    "If it stays hidden after indexing, run reconcile."
 )
 
 
@@ -1546,7 +1546,8 @@ def _iter_tombstones(vault_root: Path) -> list[tuple[Path, dict[str, Any]]]:
     return out
 
 
-def _iter_recovery_markers(vault_root: Path) -> list[tuple[Path, dict[str, Any]]]:
+def staged_recoveries(vault_root: Path) -> list[tuple[Path, dict[str, Any]]]:
+    """Unverified candidates only. A writer must verify the marker and intent before acting."""
     root = _validated_operational_directory(
         vault_root, _recovery_root(vault_root), create=False
     )
@@ -2464,6 +2465,37 @@ def _has_lifecycle_record(records: list[dict[str, Any]], operation: LifecycleOpe
     )
 
 
+def pending_recovery(vault_root: Path, path: Path, marker: Mapping[str, Any]) -> LifecycleOperation | None:
+    """Reopen only a staged, unfinished recovery under the writer's mutation guard.
+
+    The vector worker saw the marker before it took the guard. An owner may since have reconciled
+    the operation. Leave interrupted receipt writes and ambiguous evidence to owner reconcile.
+    """
+    if _read_json(vault_root, path) != marker:
+        return None
+    records = _records(vault_root)
+    if not _marker_shape_valid(marker, frozenset({"recovery"}), records):
+        return None
+    event_id = marker["event_id"]
+    if path != _recovery_root(vault_root) / f"{event_id}.json" or _has_terminal(records, event_id):
+        return None
+    operation = _operation_from_marker(vault_root, path, marker)
+    if operation is None or operation.tombstone_path is None or _has_lifecycle_record(records, operation):
+        return None
+    guard = _read_json(vault_root, operation.tombstone_path)
+    if guard is None or not _marker_shape_valid(guard, frozenset({"deletion", "recovery_guard"}), records):
+        return None
+    if guard["operation"] == "deletion":
+        expected = _tombstone_root(vault_root) / f"{guard['event_id']}.json"
+        if (operation.tombstone_path != expected or guard["state"] != "committed"
+                or not _has_terminal(records, guard["event_id"], "committed")):
+            return None
+    elif (guard["event_id"] != event_id
+          or operation.tombstone_path != _tombstone_root(vault_root) / f"recovery-{event_id}.json"):
+        return None
+    return operation
+
+
 def reconcile(vault_root: Path, *, dry_run: bool = False) -> dict[str, Any]:
     """Reconcile markers independently of unresolved critical intents."""
     repairs: list[dict[str, Any]] = []
@@ -2499,7 +2531,7 @@ def reconcile(vault_root: Path, *, dry_run: bool = False) -> dict[str, Any]:
                     _marker_payload(operation, state="committed"),
                 )
 
-    recovery_markers = _iter_recovery_markers(vault_root)
+    recovery_markers = staged_recoveries(vault_root)
     if recovery_markers:
         for path, marker in recovery_markers:
             if not _marker_shape_valid(marker, frozenset({"recovery"}), records):

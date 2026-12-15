@@ -63,6 +63,7 @@ from evermatter import (
     scene_frames,
     schema,
     semantic_contract,
+    semantic_drain,
     server_runtime,
     service_standby,
     warmup,
@@ -3523,6 +3524,38 @@ def test_a_governed_trash_and_its_recovery_settle_exactly_behind_a_derivation_ba
     assert trash_states == ["committed"]
     assert "pending" not in [marker["state"] for marker in tombstones(stored)]
     assert call(stored, "read_memory", path=BETA)["path"] == BETA
+
+
+def test_a_recovered_page_returns_when_the_vector_drain_catches_up(stored, service, monkeypatch):
+    """The vectors came back but the recovery stayed staged until the owner ran reconcile."""
+    from test_vault_store_embeddings import catch_up, install_encoder
+
+    from evermatter.governance import receipts
+
+    encoder = install_encoder(monkeypatch)
+    govern(stored, BETA)
+    derived(stored)
+    catch_up(stored)
+    call(stored, "manage_memory_file", operation="delete", path=BETA, confirm=True, force_orphan=True)
+    [item] = tombstones(stored)[0]["manifest"]
+    catch_up(stored)
+    call(stored, "manage_memory_file", operation="recover", trash_path=item["trash_path"])
+    assert lifecycle.is_tombstoned(stored, BETA)
+
+    encoder.refuse = "tide table"
+    assert catch_up(stored).owed
+    assert lifecycle.is_tombstoned(stored, BETA)
+    encoder.refuse = None
+    worker = semantic_drain.StoreVectorDrain(stored).start()
+    try:
+        deadline = time.monotonic() + 30
+        while lifecycle.is_tombstoned(stored, BETA):
+            assert time.monotonic() < deadline, "the page stayed hidden after embedding"
+            time.sleep(0.05)
+    finally:
+        worker.stop()
+    assert call(stored, "read_memory", path=BETA)["path"] == BETA
+    assert len([r for r in receipts.event_records(stored) if r["event_type"] == "recovery"]) == 1
 
 
 def test_a_drain_that_keeps_failing_is_retried_no_sooner_than_its_retry_delay(

@@ -22,6 +22,7 @@ import threading
 import time
 from collections import Counter, OrderedDict
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -49,6 +50,7 @@ from . import (
 from .collection_store import ownership
 from .governance import connector_boundary, egress, lifecycle, principal, scrubber
 from .governance import policy as policy_module
+from .vault_store import read as store_read
 from .working_set_runtime import READY
 
 IDENTIFIER = "io.modelcontextprotocol/skills"
@@ -139,7 +141,9 @@ def uri(name: str, path: str = vault_skills.SKILL_FILE) -> str:
     return f"{SCHEME}{name}/{quote(path, safe='/')}"
 
 
-def _offered(root: Path, who: principal.RequestPrincipal) -> tuple[_Offer, context_views.CallerView] | None:
+def _offered(
+    root: Path, who: principal.RequestPrincipal, *, catch_up: bool = False,
+) -> tuple[_Offer, context_views.CallerView] | None:
     """The skills this caller is offered and the caller's view, or None when the extension serves it none.
 
     A caller from whom egress could withhold anything, or whose connector has a ceiling, is served none: its bytes
@@ -147,32 +151,35 @@ def _offered(root: Path, who: principal.RequestPrincipal) -> tuple[_Offer, conte
     own filter does not decide this, because a bound store gives the owner's view one too. None is also answered
     while the catalogue is not ready, and when `EVERMATTER_ACTIVATION_SKILLS=off`.
 
-    The offer is computed once per token: the catalogue's own token and pending paths, which move on every page edit,
-    the governance policy and tombstones that decide each skill's release, and whether the view filters. A list, a get
-    and each read reuse it, and each skill's manifest built under it, for at most `RELIST_SECONDS`.
+    The offer is computed once per token: the catalogue's token and pending paths, the governance policy and
+    tombstones that decide each skill's release, and whether the view filters. A list, a get and each read reuse it,
+    and each skill's manifest built under it, for at most `RELIST_SECONDS`.
     """
     if not vault_skills.enabled() or not connector_boundary.unrestricted(root, who):
         return None
     if egress.caller_restricted(root, principal=who):
         return None
-    view = context_views.CallerView.current(root)
-    state, catalogue, _stale = context_catalogue.ensure(root)
-    if state != READY or catalogue is None:
-        return None
-    key = (str(root), who.audience_id, view.purpose)
-    try:
-        pending = catalogue.pending()
-        token = (
-            catalogue.token(), tuple(sorted(pending)), policy_module.load(root).fingerprint,
-            lifecycle.tombstone_snapshot(root).fingerprint, view.visible is None,
-        )
-        with _LOCK:
-            held = _OFFERS.get(key)
-        if held is not None and held.token == token and _now() - held.listed_at < RELIST_SECONDS:
-            return held, view
-        entries = skills_context.live_skills(view, catalogue, set(pending))
-    finally:
-        catalogue.close()
+    # A store write acknowledges before derivation. Wait at a list's read door, before checking the offer token.
+    snapshot = store_read.request_snapshot(root, catch_up=True, holder="skills/list") if catch_up else nullcontext()
+    with snapshot:
+        view = context_views.CallerView.current(root)
+        state, catalogue, _stale = context_catalogue.ensure(root)
+        if state != READY or catalogue is None:
+            return None
+        key = (str(root), who.audience_id, view.purpose)
+        try:
+            pending = catalogue.pending()
+            token = (
+                catalogue.token(), tuple(sorted(pending)), policy_module.load(root).fingerprint,
+                lifecycle.tombstone_snapshot(root).fingerprint, view.visible is None,
+            )
+            with _LOCK:
+                held = _OFFERS.get(key)
+            if held is not None and held.token == token and _now() - held.listed_at < RELIST_SECONDS:
+                return held, view
+            entries = skills_context.live_skills(view, catalogue, set(pending))
+        finally:
+            catalogue.close()
     # A name outside the Agent Skills format is refused by the client; a name two skills share names no one of them.
     named = [entry for entry in entries if vault_skills.name_fits_format(entry.skill)]
     shared = {name for name, count in Counter(entry.skill for entry in named).items() if count > 1}
@@ -447,7 +454,7 @@ def list_skills(root: Path, who: principal.RequestPrincipal, cursor: str | None)
     """One page of the caller's skills, by name; empty for a caller the extension does not serve."""
     after = _after(cursor)
     with principal.request_scope(who):
-        offered = _offered(root, who)
+        offered = _offered(root, who, catch_up=True)
         offer = None if offered is None else offered[0]
         names = [name for name in sorted(offer.skills) if name > after] if offer is not None else []
         page = names[:PAGE_SIZE]

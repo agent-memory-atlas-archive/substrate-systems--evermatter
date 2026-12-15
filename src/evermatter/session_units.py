@@ -18,10 +18,12 @@ from . import (
     currency_boundary,
     epistemic_graph,
     lifecycle_statuses,
+    relation_registry,
     semantic_contract,
     semantic_index,
     semantic_units,
     unit_corrections,
+    unit_edges,
     vault,
     working_set,
     working_set_currency,
@@ -67,7 +69,8 @@ class Admitted:
     items: tuple[working_set.LaneItem, ...]
     basis: lifecycle_statuses.Basis
     replacements: str
-    #: Each `(path, successor ref, predecessor ref)` that a same-page `supersedes` relation names among `items`.
+    #: Each `(path, successor ref, predecessor ref)` that a same-page `supersedes` relation names; the successor may
+    #: be a unit the caller did not ask for, so it need not be among `items`.
     pairs: tuple[tuple[str, str, str], ...] = ()
 
 
@@ -84,8 +87,8 @@ def admit(
 
     By default an unproven cross-page replacement walk raises `CurrencyUnavailable`. `keep_unproven` returns the
     units unretired instead, marked `unproven`; `with_pairs` adds the same-page pairs that `annotate` resolved.
-    Either choice returns an `Admitted`. A unit that `units` leaves out still takes part in currency, so a
-    successor of another kind retires the unit it replaced; it is never returned.
+    Either choice returns an `Admitted`. A unit that `units` leaves out takes part in currency only when it names
+    a `supersedes` relation, so a successor of another kind retires the unit it replaced; it is never returned.
     """
     candidates: dict[str, list[working_set.LaneItem]] = {}
     guards = {}
@@ -111,14 +114,26 @@ def admit(
                if page.definitions_unavailable else page.document)
         for path, page in admitted_pages.items() if stored[path]
     })
+    # A store-mode successor may hold its `supersedes` relation only as a stored edge; one keyed query reads them.
+    stored_successors = {
+        (path, source) for path, found in unit_edges.current_supersessions(
+            root, admitted_pages, relation_registry.load_registry(root),
+        ).items() for source, _target in found
+    } if units is not None and admitted_pages else set()
     for path, page in admitted_pages.items():
         document = documents.get(path, page.document)
         for unit in document.units:
             if not unit.unit_ref or document.has_errors_in(unit):
                 continue
-            # Every unit of the page enters currency: a successor of another kind still retires what it replaced.
+            provenance = currency_boundary.unit_provenance(
+                unit, registry=page.definitions.snapshots["relations"].typed if page.definitions is not None else None,
+            )
             if units is None or units(unit):
                 wanted.add((path, unit.unit_ref))
+            elif not provenance.get("supersedes_targets") and (path, unit.unit_ref) not in stored_successors:
+                # An unwanted unit enters currency only as a successor: one of another kind still retires what it
+                # replaced, and the page's other units cost nothing.
+                continue
             if check_replacements and (path, unit.unit_ref) in wanted:
                 occurrence = semantic_units.occurrence_key(unit.form, unit.span, unit.source_hash)
                 node_keys[path, unit.unit_ref] = epistemic_graph.unit_node_key(path, occurrence, unit.form)
@@ -129,9 +144,7 @@ def admit(
                 text=working_set.bounded_text(unit.content), lifecycle=page.status or "",
                 # The unit's own authored date, read as the working set's unit lane reads it.
                 updated=unit.as_of or working_set_currency.own_time(unit.context), anchor=path,
-                provenance=currency_boundary.unit_provenance(
-                    unit, registry=page.definitions.snapshots["relations"].typed if page.definitions is not None else None,
-                ),
+                provenance=provenance,
             ))
     admitted = []
     for group_items in candidates.values():

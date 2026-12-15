@@ -31,7 +31,7 @@ Every served maps response SHALL carry a `standing_rules` block after `positions
 - **THEN** no unit of that page appears in the block and the block does not name the page
 
 ### Requirement: The Standing Rules Block Reports Every State
-The block SHALL report `ready`, `empty`, `partial` or `unavailable`. It SHALL report `unavailable` with reason `budget`, `currency`, `failed`, `guard`, `slice_off` or `slice_unavailable`, and `partial` with reason `truncated` beyond its row cap. With replacement coverage unproven it SHALL stay `ready` with `supersession: unchecked` and reason `replacement_unproven`. A fault SHALL NOT change the slice or abstain the recall.
+The block SHALL report `ready`, `empty`, `partial` or `unavailable`. It SHALL report `unavailable` with reason `budget`, `currency`, `disabled`, `failed`, `guard`, `slice_off` or `slice_unavailable`, and `partial` with reason `truncated` beyond its row cap. With replacement coverage unproven it SHALL stay `ready` with `supersession: unchecked` and reason `replacement_unproven`. A fault SHALL NOT change the slice or abstain the recall.
 
 #### Scenario: An empty turn still carries the block
 - **WHEN** a maps response has no turn slice lead, as the empty-turn session fetch does

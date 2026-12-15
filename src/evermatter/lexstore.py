@@ -7069,7 +7069,7 @@ def holds_content_identities(
     """
     if not expected:
         return {}
-    if not _catalog_usable() or not lexical_path(vault_root).exists():
+    if not _catalog_usable():
         return dict.fromkeys(expected, False)
     return get_store(vault_root).holds_content_identities(expected)
 
@@ -14654,16 +14654,12 @@ class LexicalStore:
 
         eligibility = ", ".join(f"p.{column}" for column in (*_ELIGIBILITY_COLUMNS, "content_hash"))
         title_projection = "(SELECT stemmed FROM title_fts WHERE rowid = p.rowid)" if fts5_available() else "NULL"
-        try:
-            conn = self._connect()
-        except sqlite3.Error as error:
-            self._note_query_failure(error, "lexical identity probe declined (%s)")
-            return answers
-        key_projection = (
-            f"(SELECT json_array(path_key, stem_key, title_key) FROM {lexical_source(conn, 'wikilink_keys')} "
-            "WHERE path = p.path)"
-        )
-        try:
+
+        def compare(conn: sqlite3.Connection) -> dict[str, bool]:
+            key_projection = (
+                f"(SELECT json_array(path_key, stem_key, title_key) FROM {lexical_source(conn, 'wikilink_keys')} "
+                "WHERE path = p.path)"
+            )
             if not self._schema_is_current(conn):
                 return answers
             type_basis = catalogue_type_basis(self.vault_root)
@@ -14720,11 +14716,17 @@ class LexicalStore:
                         continue
                 answers[rel] = True
             return answers
+
+        try:
+            if self._reads_store():
+                with self._store_connection() as conn:
+                    return answers if conn is None else compare(conn)
+            # A file-mode admission may hold a snapshot from before the publication.
+            with contextlib.closing(self._connect()) as conn:
+                return compare(conn)
         except sqlite3.Error as error:
             self._note_query_failure(error, "lexical identity probe declined (%s)")
             return dict.fromkeys(expected, False)
-        finally:
-            conn.close()
 
     def page_content_hashes(self, rel_paths: list[str]) -> dict[str, str | None]:
         """Stored `pages.content_hash` per path; None when there is no row.

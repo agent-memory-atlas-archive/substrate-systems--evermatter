@@ -295,36 +295,39 @@ def _vault_rel_paths(vault_root: Path, paths: Iterable[Path]) -> list[str]:
 def holds_content_identities(
     vault_root: Path, expected: dict[str, str | None]
 ) -> dict[str, bool]:
-    """Whether the identity sidecar holds each path at exactly that identity.
+    """Whether the active identity index holds each path at exactly that identity.
 
     ``expected`` maps a vault-relative Markdown identity to the sha256 of the
-    canonical bytes it must be indexed at, or ``None`` for proven absence. The
-    sidecar already stores that digest per row (`source_hash`), so this is one
-    read-only query and no corpus walk. An absent or incompatible sidecar
-    answers ``False`` for everything, which keeps pending custody in place
-    rather than clearing it on state nothing can prove.
+    canonical bytes it must be indexed at, or ``None`` for proven absence.
+    Both the store and the file-mode sidecar keep that digest in `source_hash`.
     """
     if not expected:
         return {}
-    answers = dict.fromkeys(expected, False)
-    index = ReferenceIndex(Path(vault_root))
-    conn = index._current_readonly_connection()
-    if conn is None:
-        return answers
-    try:
+
+    def compare(conn: sqlite3.Connection) -> dict[str, bool]:
+        answers = {}
+        identities = _identities(conn)
         for rel, digest in expected.items():
             row = conn.execute(
-                "SELECT source_hash FROM identities WHERE path = ?", (rel,)
+                f"SELECT source_hash FROM {identities} WHERE path = ?", (rel,)  # noqa: S608
             ).fetchone()
             if digest is None:
                 answers[rel] = row is None
             else:
                 answers[rel] = row is not None and str(row[0]) == digest
+        return answers
+
+    try:
+        held = _from_store_identities(vault_root, compare)
+        if held is not None:
+            return held
+        conn = ReferenceIndex(Path(vault_root))._current_readonly_connection()
+        if conn is None:
+            return dict.fromkeys(expected, False)
+        with contextlib.closing(conn):
+            return compare(conn)
     except sqlite3.Error:
         return dict.fromkeys(expected, False)
-    finally:
-        conn.close()
-    return answers
 
 
 #: How many paths one identity lookup binds at a time. SQLite's compiled-in

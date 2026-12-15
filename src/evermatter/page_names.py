@@ -128,6 +128,19 @@ class PageTitlesWarming(find.RetrievalIndexWarming):
         super().__init__(site="page_names", retry_after_ms=_TITLES_WARMING_RETRY_MS)
 
 
+class PageLookupDeadline(find.RetrievalIndexWarming):
+    """A read can exhaust its allowance on a path before it consults the title index."""
+
+    fixed_terminal = True
+    MESSAGE = "The page lookup ran out of time."
+    REMEDIATION = "Retry the same read shortly."
+
+    def __init__(self) -> None:
+        super().__init__(
+            site="page_names", status="temporarily_unavailable", retry_after_ms=_TITLES_WARMING_RETRY_MS
+        )
+
+
 def resolve_reference(root: Path, value: str, *, serve_stale: bool = False) -> str:
     """Resolve a path or memory ref to the page a caller may see, as every page parameter did.
 

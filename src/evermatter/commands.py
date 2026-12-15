@@ -9383,10 +9383,8 @@ _READ_PAGE_LOOKUP_STAGE = "read_memory.page_lookup"
 def _resolve_read_page(vault_root: Path, value: str) -> str:
     """The path of the page a read names, looked up within the request's deadline.
 
-    Under a request budget the lookup runs with a read checkpoint bound, so its checkpoints and lock
-    waits stop a delivery reserve before the call's deadline; the read then refuses with the retryable
-    `PageTitlesWarming`, as it does when the title index is not ready. Without a budget it resolves
-    exactly as `page_names.resolve_page` does.
+    A budgeted lookup stops its lock waits in time to deliver a retryable refusal. Without a
+    budget it resolves exactly as `page_names.resolve_page` does.
     """
     budget = request_budget_module.current()
     if budget is None:
@@ -9400,7 +9398,7 @@ def _resolve_read_page(vault_root: Path, value: str) -> str:
     except request_budget_module.ReadBudgetExhausted:
         # A BaseException: uncaught, the MCP middleware re-raises it for a call that bound no checkpoint.
         budget.note_truncated(_READ_PAGE_LOOKUP_STAGE)
-        raise page_names_module.PageTitlesWarming() from None
+        raise page_names_module.PageLookupDeadline() from None
 
 
 def read_memory_stored(

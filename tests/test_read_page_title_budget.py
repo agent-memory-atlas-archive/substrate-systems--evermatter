@@ -117,9 +117,11 @@ def test_a_title_read_whose_deadline_passes_in_the_lookup_refuses_and_names_the_
     re-raises for a call that bound no checkpoint, so the read failed with no answer to retry."""
     with (
         under_budget(request_budget.DELIVERY_RESERVE_SECONDS) as budget,
-        pytest.raises(page_names.PageTitlesWarming),
+        pytest.raises(page_names.PageLookupDeadline) as refused,
     ):
         commands.op_read_memory(stored, path="Alpha")
 
+    assert refused.value.details["status"] == "temporarily_unavailable"
+    assert refused.value.details["retry_after_ms"] > 0
     assert "read_memory.page_lookup" in budget.truncated
     assert builds == []

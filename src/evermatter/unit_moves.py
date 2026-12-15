@@ -311,6 +311,8 @@ def move(
     preflight = semantic_writes.preflight_existing(
         root, path=home, after_source=new_home, operation="edit",
         expected_before_hash=located.guard.expected_content_hash, relationship_plan=plan,
+        # This call takes no preview, so a profile page names the edit_memory preview instead.
+        profile_step="observe_other",
     )
     preflight = replace(preflight, store_expectations=expect, anchor_landings=landings)
     committed = semantic_writes.commit_existing(root, preflight=preflight, history_reason=reason)

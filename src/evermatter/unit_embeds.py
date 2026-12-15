@@ -132,6 +132,8 @@ def embed(
     preflight = semantic_writes.preflight_existing(
         root, path=destination.rel_path, after_source=after, operation="edit",
         expected_before_hash=destination.raw_hash, relationship_plan=plan,
+        # This call takes no preview, so a profile page names the edit_memory preview instead.
+        profile_step="observe_other",
     )
     expectations = {destination.rel_path: Expect(revision=destination_meta.revision, sha256=destination_meta.sha256)}
     if home_meta is not None:

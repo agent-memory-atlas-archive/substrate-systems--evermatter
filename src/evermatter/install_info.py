@@ -14,6 +14,7 @@ import os
 import stat
 import subprocess
 import sys
+import tomllib
 from importlib.metadata import Distribution, PackageNotFoundError, distribution
 from pathlib import Path
 from typing import Any, Literal
@@ -377,7 +378,81 @@ def _resolves(uv: str, lock: Path) -> bool:
     return _uv(uv, "install", "--dry-run", "--no-deps", "--require-hashes", "--requirements", str(lock)).returncode == 0
 
 
+def _pin(package: dict[str, Any]) -> str:
+    return f"{package['name']}=={package['version']}"
+
+
+def _artifacts(package: dict[str, Any]) -> list[dict[str, Any]]:
+    return package.get("wheels", []) + ([package["sdist"]] if "sdist" in package else [])
+
+
+def _release_pins(frozen: set[str]) -> dict[str, dict[str, Any]]:
+    # A launcher can change profile or have received an ordinary package update since installation.
+    pins = {}
+    for entry in installed_distribution().files or ():
+        if entry.name.startswith("pylock.") and entry.suffix == ".toml":
+            with entry.locate().open("rb") as source:
+                for package in tomllib.load(source)["packages"]:
+                    pin = _pin(package)
+                    if pin in frozen:
+                        pins.setdefault(pin, package)
+    return pins
+
+
+def _compile_rollback(requirements: set[str], offline: bool) -> str:
+    result = subprocess.run(
+        ["uv", "pip", "compile", "-", "--python", sys.executable, "--no-deps", "--no-header",
+         "--format", "pylock.toml", *(["--offline"] if offline else [])],
+        input="\n".join(sorted(requirements)) + "\n", capture_output=True, check=True, text=True,
+    )
+    return result.stdout
+
+
+def _matches_release(lock: str, pins: dict[str, dict[str, Any]]) -> bool:
+    # A configured mirror may be incomplete or carry a different build under the same version.
+    packages = {_pin(p): p for p in tomllib.loads(lock)["packages"]}
+    for pin, original in pins.items():
+        trusted = {a["hashes"]["sha256"] for a in _artifacts(original)}
+        files = _artifacts(packages.get(pin, {}))
+        if not files or any(a.get("hashes", {}).get("sha256") not in trusted for a in files):
+            return False
+    return True
+
+
+def _locked_package(package: dict[str, Any]) -> str:
+    # uv cannot combine a pylock with a second requirements file. Keep its registry artifact fields.
+    def artifact(file: dict[str, Any]) -> str:
+        url, digest = json.dumps(file["url"]), json.dumps(file["hashes"]["sha256"])
+        return f"{{ url = {url}, hashes = {{ sha256 = {digest} }} }}"
+
+    rows = ["", "[[packages]]"]
+    for field in ("name", "version", "index"):
+        rows.append(f"{field} = {json.dumps(package[field])}")
+    if "sdist" in package:
+        rows.append("sdist = " + artifact(package["sdist"]))
+    rows.append("wheels = [" + ", ".join(map(artifact, package.get("wheels", []))) + "]")
+    return "\n".join(rows) + "\n"
+
+
+def rollback_lock(frozen: set[str], offline: bool) -> str:
+    pins = _release_pins(frozen)
+    if pins and _reads_beyond_pypi("uv"):
+        try:
+            candidate = _compile_rollback(frozen, offline)
+        except subprocess.CalledProcessError:
+            pass
+        else:
+            if _matches_release(candidate, pins):
+                return candidate
+    # The release itself is outside its dependency locks. Resolve it and any local changes together.
+    extras = _compile_rollback(frozen - pins.keys(), offline)
+    return extras + "".join(_locked_package(package) for package in pins.values())
+
+
 if __name__ == "__main__":
     # Run the operator's probe in the target interpreter, which can predate lock support.
     # The caller names the uv it installs with, when that is not the one on PATH.
-    print(release_lock(sys.argv[1], *sys.argv[2:3]) or "")
+    if sys.argv[1] == "--rollback":
+        print(rollback_lock(set(sys.stdin.read().splitlines()), "--offline" in sys.argv))
+    else:
+        print(release_lock(sys.argv[1], *sys.argv[2:3]) or "")

@@ -90,7 +90,7 @@ So the stop runs only when every check below passes. The requirement "An unatten
 5. The unit's main PID is the only listener on the service port.
 6. No full lexical repair is running.
 7. A dry-run install of the serving release into the launcher resolves (`uv pip install --dry-run`).
-8. The rollback install works offline. The script copies the installed launcher's own release lock before stopping the unit. It installs the lock in an empty environment and freezes the remaining packages separately. A launcher without a lock uses the entire frozen set. The rebuilt package list must match the launcher's original list. A cache miss triggers one online refill with the configured sources and a new offline proof. The script keeps the lock and its digest alongside the rollback set for resume. A failed proof leaves the unit running.
+8. The rollback install works offline. The script locks the installed versions before the stop. It takes matching artifact hashes from the installed release and resolves other pins through the configured package sources. A mirror can supply matching files. The script keeps the complete lock and its digest alongside the freeze for resume. A cache miss triggers one online refill and a fresh offline proof. Both proof and rollback must reproduce the original package list. A failed proof leaves the unit running.
 9. The backup of D4 succeeds and verifies.
 10. Ingress is quiet: consecutive status reads over a bounded window show active 0 and queued 0. Otherwise the run stops nothing.
 

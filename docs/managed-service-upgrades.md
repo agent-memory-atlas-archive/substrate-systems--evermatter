@@ -303,12 +303,11 @@ exits 1.
 4. The unit's main process is the only listener on its port.
 5. No full lexical repair is running.
 6. The launcher can install the serving release and its profile dependencies (`uv pip install --dry-run`).
-7. The script rebuilds the launcher offline in a temporary environment and compares the
-   installed packages with the original set. It uses the launcher's own dependency lock,
-   then installs any remaining packages at their frozen versions. A launcher without a lock
-   uses its entire frozen set. If the cache lacks a package, the script refills it once
-   online and repeats the offline check in a fresh environment. A failed check leaves the
-   unit running.
+7. The script records the installed package versions in a rollback lock. It checks matching
+   packages against the release's hashes and resolves other packages through the configured
+   sources. It rebuilds the launcher offline in an empty environment and compares the full
+   package list. A cache miss triggers one online refill and a fresh offline check.
+   A failed check leaves the unit running.
 8. A new vault backup completes with no findings. The script uses the active worker's
    interpreter and reads `EVERMATTER_VAULT_PATH` and `EVERMATTER_STATE_ROOT` from `service.env`.
    It also reads `EVERMATTER_VAULT_BACKUP_CONFIG` there and falls back to the invoking
@@ -349,10 +348,10 @@ A failed reinstall leaves the unit stopped.
 To restore the launcher by hand, use its runtime directory. Set `UV_CACHE_DIR` to the
 path on the second line of `unattended-rollback.txt` if present.
 
-1. If the third line names a lock, verify its SHA-256 digest against the saved `pylock.rollback.<extension>` file.
-2. For a TOML lock, run `uv pip install --offline --python <launcher-python> -r pylock.rollback.toml`.
-3. For a text lock, run `uv pip install --offline --require-hashes --python <launcher-python> -r pylock.rollback.txt`.
-4. Run `uv pip install --offline --no-deps --python <launcher-python> -r unattended-rollback.txt` to restore the remaining packages.
+1. If the third line names a lock, verify its SHA-256 digest against `pylock.rollback.toml`.
+2. For a saved lock, run `uv pip install --offline --exact --require-hashes --python <launcher-python> -r pylock.rollback.toml`.
+3. For an older record without a lock, run `uv pip install --offline --python <launcher-python> -r unattended-rollback.txt`.
+4. Compare `uv pip freeze --python <launcher-python>` with the package list in `unattended-rollback.txt`.
 
 The launcher now holds the recorded release. A failed start or check
 stops the proved replacement through protected grace. The report says `stopped` after

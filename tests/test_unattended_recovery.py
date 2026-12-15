@@ -26,25 +26,24 @@ from test_unattended_install import (
 from evermatter import doctor as doctor_module
 
 
-@pytest.mark.parametrize("extension", ["toml", "txt"])
-def test_rollback_uses_the_old_lock_even_after_an_interrupted_install(tmp_path: Path, extension: str) -> None:
-    """A failed refresh can replace the launcher lock. A frozen version alone loses the artifact source."""
+def test_a_mixed_rollback_does_not_start_the_unit(tmp_path: Path) -> None:
+    """The version matches but a dependency from the failed install remains in the launcher."""
     require_posix_executable_scripts()
-    lock = tmp_path / f"pylock.standard.{extension}"
-    lock.write_text("old lock")
-    world = _world(
-        tmp_path, launcher_release_lock=str(lock), install_fails=True, cache_pruned=True,
-        rollback_install_fails=True,
-    )
-    assert world.run("--refresh-launcher").returncode != 0 and world.stopped()
-    lock.write_text("replacement lock")
-    world.set(rollback_install_fails=False)
-    result = world.run("--refresh-launcher", "--resume-stopped-transition")
+    world = _world(tmp_path, install_fails=True, retain_extra=True)
+    assert world.run("--refresh-launcher").returncode != 0
+    assert world.stopped() and world.state()["starts"] == 0
+    assert world.report()["step"] == "launcher_install_rollback"
 
-    assert result.returncode != 0
-    report = world.report()
-    assert report["step"] == "launcher_install" and report["restored_version"] == LAUNCHER_VERSION
-    assert world.state()["service"]["state"] == "active"
+
+def test_resume_cannot_use_another_lock_after_an_interrupted_install(tmp_path: Path) -> None:
+    require_posix_executable_scripts()
+    world = _world(tmp_path, install_fails=True, rollback_install_fails=True)
+    assert world.run("--refresh-launcher").returncode != 0 and world.stopped()
+    (world.runtime / "pylock.rollback.toml").write_text("replacement lock")
+    world.set(rollback_install_fails=False)
+    assert world.run("--refresh-launcher", "--resume-stopped-transition").returncode != 0
+    assert world.stopped() and world.state()["starts"] == 0
+    assert "saved launcher lock" in world.report()["detail"]
 
 
 def test_a_failed_launcher_install_is_rolled_back_offline_and_the_old_launcher_serves(tmp_path: Path) -> None:

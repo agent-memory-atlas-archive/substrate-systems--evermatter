@@ -182,6 +182,8 @@ def uv(args):
             print(python.with_name("packages").read_text(), end="")
         else:
             print(f"exomem=={state['launcher_version']}\nanyio==4.0")
+            if state.get("forward_extra"):
+                print("new-dependency==1.0")
         return 0
     if args[:1] == ["venv"]:
         target = Path(args[-1])
@@ -207,37 +209,28 @@ def uv(args):
         if "--offline" not in args:
             state["cache_refilled"] = True
             save(state)
-        if "--requirements" in args:
-            lock = Path(args[args.index("--requirements") + 1])
-            if lock.read_text() != "old lock" or (lock.suffix == ".txt" and "--require-hashes" not in args):
+        lock = Path(args[args.index("-r") + 1])
+        frozen = lock.read_text().splitlines()
+        if lock.suffix == ".toml":
+            if "--require-hashes" not in args or frozen.pop(0) != "proved package sources":
                 return 1
-            if restore:
-                state["old_lock_restored"] = True
-                save(state)
-            else:
-                Path(python).with_name("packages").write_text("anyio==4.0\n")
-            return 0
-        frozen = Path(args[args.index("-r") + 1]).read_text().splitlines()
-        if CONFIG.get("launcher_release_lock") and ("anyio==4.0" in frozen or "--no-deps" not in args):
-            return 1
         if restore:
             trace("rollback cache " + os.environ.get("UV_CACHE_DIR", ""))
-            if CONFIG.get("rollback_install_fails") or (
-                CONFIG.get("launcher_release_lock") and not state.get("old_lock_restored")
-            ):
+            if CONFIG.get("rollback_install_fails"):
                 return 1
             state["launcher_version"] = next(line for line in frozen if line.startswith("exomem==")).split("==")[1]
+            state["forward_extra"] = CONFIG.get("retain_extra") or (state.get("forward_extra") and "--exact" not in args)
             save(state)
         else:
-            with Path(python).with_name("packages").open("a") as out:
-                for line in frozen:
-                    print(line, file=out)
+            Path(python).with_name("packages").write_text("\n".join(frozen) + "\n")
         return 0
     if "--no-deps" in args and python != CONFIG["launcher_python"]:
         return 0  # The release alone, into a scratch venv that reads its lock.
     if "--requirements" in args:
         return 0 if args[args.index("--requirements") + 1] == CONFIG["release_lock"] else 1
     if CONFIG.get("install_fails"):
+        state["forward_extra"] = True
+        save(state)
         return 1
     if CONFIG.get("install_signals_the_run"):
         # The run is this command's parent. The install itself then succeeds and exits 0.
@@ -288,6 +281,10 @@ def launcher_or_active(which, args):
                 os.kill(os.getppid(), signal.SIGKILL)
             return result.returncode
     if args[:1] == ["-I"] and args[1].endswith("install_info.py"):
+        if "--rollback" in args:
+            print("proved package sources")
+            print(sys.stdin.read(), end="")
+            return 0
         # The serving worker can carry another lock than the artifact a refresh installs.
         print(CONFIG.get(f"{which}_release_lock", CONFIG.get("release_lock", "")))
         return 0
@@ -643,7 +640,6 @@ def _world(tmp_path: Path, *, backup_configured: bool = True, **options: object)
         "protected_stop": True,
         "cold_start_floor": 3,
         "launcher_python": str(launcher),
-        "launcher_release_lock": "",
         "launcher_version": LAUNCHER_VERSION,
         "active_version": SERVING_VERSION,
         "status": status,

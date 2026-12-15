@@ -160,7 +160,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 # fewer words, so memory_settings grew 23 B and the total and its ceiling hold.
 # Domain packs share the read and write tools; `media.attach_readings` joined the write door's enum on 2026-12-13
 # (keep-originals-exact-to-the-agent), 18 B. The read door's `media.audio` operation, a recording's sound measured
-# over a range with an excerpt link (serve-media-moments), adds its share. The total rounds the merged wire,
+# over a range with an excerpt link (serve-media-moments), adds 14 B. The total rounds the merged wire,
 # 39,717 bytes, up to 10.
 TOTAL_BUDGET = 39_720
 

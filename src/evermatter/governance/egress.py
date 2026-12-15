@@ -7670,6 +7670,12 @@ def _postfilter(
     if result is None:
         return None
     inventory_projection = result if command_name == "inspect_captured_sources" and isinstance(result, dict) else None
+    move_preview_pages = (
+        result.get("pages")
+        if command_name == "observe_memory" and isinstance(result, Mapping)
+        and result.get("operation") == "move" and result.get("pages_complete") is True
+        else None
+    )
     capture_attempt = command_name in {"reserve_source_capture", "settle_source_capture", "erase_captured_source"} or (command_name == "capture_source" and (request_kwargs or {}).get("capture_reservation") is not None)
     if inventory_projection is not None or capture_attempt or command_name == "inspect_capture_erasure_policy":
         from ..source_capture import require_authority
@@ -7817,6 +7823,10 @@ def _postfilter(
     from .. import origin_bindings
 
     cleaned = origin_bindings.release_origin_response(vault_root, cleaned)
+    # Terminal release can remove a diff row or scrub a line after the move has counted its pages.
+    if (move_preview_pages is not None and isinstance(cleaned, dict)
+            and cleaned.get("pages_complete") is True and cleaned.get("pages") != move_preview_pages):
+        cleaned["pages_complete"] = False
     if title_projection is not None:
         from ..collection_store import title_lookup
 

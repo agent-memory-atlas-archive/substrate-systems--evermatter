@@ -2046,13 +2046,26 @@ def test_a_relation_that_anchors_a_profile_line_commits_without_a_preview(served
     assert b"Light the lamp. ^" in stored_body(served, _RULES_PAGE)
 
 
-def test_public_mcp_moves_a_unit_out_of_a_profile_through_the_step_its_refusal_names(stored, monkeypatch):  # noqa: F811
+@pytest.mark.parametrize("withhold_referrer", [False, True], ids=["all-visible", "withheld-referrer"])
+def test_public_mcp_moves_a_unit_out_of_a_profile_through_the_step_its_refusal_names(
+    stored, monkeypatch, withhold_referrer,  # noqa: F811
+):
     from test_consolidated_tools import _build, _tool
+    from test_governance_egress import write_rule, write_scope
 
+    unchanged = "Knowledge Base/Sources/Trail notes.md"
+    unchanged_body = b"# Trail notes\n\nSee [[Games#^coop]].\n"
     with connection.open_writer(connection.store_path(stored), lease_check=lambda: True) as handle:
         writer = CollectionWriter(stored, handle)
         _games_pages(writer, rule_on_profile=True)
+        write.commit(writer, write.StoreChange(
+            write.Origin.GOVERNED, "Save an original referrer.", puts=(write.PagePut(unchanged, unchanged_body),),
+        ))
         assert projector.Projector(stored, run=lambda work: work(writer)).run_pass().projected
+    if withhold_referrer:
+        write_scope(stored, paths=ALPHA.removeprefix("Knowledge Base/"))
+        write_rule(stored, audience="owner", ceiling=0)
+    before = {path: stored_body(stored, path) for path in (_RULES_PAGE, _GAMES_LOG, ALPHA, unchanged)}
     monkeypatch.setenv("EVERMATTER_VAULT_PATH", str(stored))
     mcp = _build(monkeypatch)
     with principal.request_scope(principal.owner_principal(surface="mcp")):
@@ -2061,6 +2074,12 @@ def test_public_mcp_moves_a_unit_out_of_a_profile_through_the_step_its_refusal_n
                 "arguments": {"path": _GAMES_LOG, "unit_ref": unit["unit_ref"], "reason": "Keep rules in the log."}}
         refused = _tool(mcp, "manage_memory", call)
         preview = _tool(mcp, "inspect_memory", call)
+        assert preview["mutated"] is False
+        assert {path: stored_body(stored, path) for path in before} == before
+        shown = {_RULES_PAGE, _GAMES_LOG} if withhold_referrer else {_RULES_PAGE, _GAMES_LOG, ALPHA}
+        assert {page["path"] for page in preview["pages"]} == shown
+        assert preview["unchanged_referrers"] == [unchanged]
+        assert preview["pages_complete"] is (not withhold_referrer)
         token = preview["transition_token"]
         moved = _tool(mcp, "manage_memory", {**call, "arguments": {**call["arguments"], "transition_token": token}})
         [landed] = _tool(mcp, "read_page", {"page": _GAMES_LOG, "part": "units"})["units"]
@@ -2068,5 +2087,12 @@ def test_public_mcp_moves_a_unit_out_of_a_profile_through_the_step_its_refusal_n
     # The preview came from the read door, so its next step names the door that commits.
     assert "manage_memory" in preview["semantic"]["next_action"], preview
     assert "error" not in moved, moved
+    if withhold_referrer:
+        assert "Alpha" not in json.dumps(preview)
+        assert "Alpha" not in json.dumps(moved)
+    links = vault_files.find_body_wikilinks(stored_body(stored, ALPHA).decode())
+    targets = [vault_files.split_wikilink_target(link.group()) for link in links]
+    assert targets and all(page.rsplit("/", 1)[-1] == "Games log" and anchor == "#^coop" for page, anchor in targets)
+    assert stored_body(stored, unchanged) == unchanged_body
     assert moved["unit_ref"] == landed["unit_ref"]
     assert unit_anchors.lookup(stored, unit["unit_ref"]).parent_path == _GAMES_LOG

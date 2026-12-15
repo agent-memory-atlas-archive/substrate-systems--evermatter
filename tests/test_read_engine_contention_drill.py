@@ -91,6 +91,9 @@ INDEX_OPERATIONS = (
 WITHHELD_EVERY = 10
 TOMBSTONED = (10, 20, 30)
 UPLOAD_THREADS = 2
+#: How the probe reads page signatures in an arm: `rows` calls the product's cursor read, `aggregate` reads the same
+#: rows in one sqlite step. The drill alternates it by pair (A B B A A), so each variant sees both engine orders.
+SIGNATURE_READ_ENV = "EVERMATTER_DRILL_SIGNATURE_READ"
 LOG = logging.getLogger("read_engine_drill")
 
 
@@ -547,6 +550,14 @@ class AdmissionProbe:
         self.waits = defaultdict(lambda: {
             "entries": 0, "deadlines": 0, "wait_ms": 0.0, "wait_cpu_ms": 0.0, "hold_ms": 0.0, "hold_cpu_ms": 0.0,
         })
+        #: Wall and thread CPU of the published-verdict path by (stage, whether inside a build, function); nested spans
+        #: are inside their callers' figures (`_published_plan` holds `_generation_signatures` holds `_page_signatures`).
+        self.spans = defaultdict(lambda: {"calls": 0, "wall_ms": 0.0, "cpu_ms": 0.0, "rows": 0})
+        #: Each `_page_signatures` call by stage: wall, thread CPU and rows returned.
+        self.signature_calls = defaultdict(list)
+        self.signature_read = os.environ.get(SIGNATURE_READ_ENV, "rows")
+        #: The `aggregate` variant's first call compares its dict with the product read's on the same connection.
+        self.signature_check = None
         self.restore = []
 
     def _call(self):
@@ -626,7 +637,11 @@ class AdmissionProbe:
         released_cut = lexstore._released_cut
 
         def _released_cut(*args, **kwargs):
-            cut = released_cut(*args, **kwargs)
+            started, cpu = time.perf_counter(), time.thread_time()
+            try:
+                cut = released_cut(*args, **kwargs)
+            finally:
+                record_span("_released_cut", started, cpu)
             row = probe._call()
             if row is not None:
                 row["cut"] = row.get("cut", False) or cut is not None
@@ -653,7 +668,11 @@ class AdmissionProbe:
         published_plan = store._published_plan
 
         def _published_plan(self, *args, **kwargs):
-            plan = published_plan(self, *args, **kwargs)
+            started, cpu = time.perf_counter(), time.thread_time()
+            try:
+                plan = published_plan(self, *args, **kwargs)
+            finally:
+                record_span("_published_plan", started, cpu)
             row = probe._call()
             if row is not None:
                 row["published_plan"] = True
@@ -664,10 +683,12 @@ class AdmissionProbe:
 
         def _publish_verdicts(self, *args, **kwargs):
             probe.local.publishing = True
+            started, cpu = time.perf_counter(), time.thread_time()
             try:
                 return publish_verdicts(self, *args, **kwargs)
             finally:
                 probe.local.publishing = False
+                record_span("_publish_verdicts", started, cpu)
 
         def filling(name, original):
             def filled(self, *args, **kwargs):
@@ -764,6 +785,85 @@ class AdmissionProbe:
 
             return __call__
 
+        def record_span(name, started, cpu, rows=None):
+            wall, used = (time.perf_counter() - started) * 1000, (time.thread_time() - cpu) * 1000
+            stage, inside = getattr(THREAD, "stage", "background"), probe._call() is not None
+            count(name, wall, used)
+            with probe.lock:
+                entry = probe.spans[(stage, inside, name)]
+                entry["calls"] += 1
+                entry["wall_ms"] += wall
+                entry["cpu_ms"] += used
+                if rows is not None:
+                    entry["rows"] += rows
+                    probe.signature_calls[stage].append(
+                        {"inside_build": inside, "wall_ms": wall, "cpu_ms": used, "rows": rows}
+                    )
+            if rows is not None:
+                row = probe._call()
+                if row is not None:
+                    row["_page_signatures_rows"] = row.get("_page_signatures_rows", 0) + rows
+
+        def spanned(name, original):
+            def timed(*args, **kwargs):
+                started, cpu = time.perf_counter(), time.thread_time()
+                try:
+                    return original(*args, **kwargs)
+                finally:
+                    record_span(name, started, cpu)
+
+            return timed
+
+        rows_read = store.__dict__["_page_signatures"].__func__
+
+        def aggregate_read(conn, col):
+            # One sqlite step returns every row, so the GIL is released and reacquired once rather than once per row.
+            (payload,) = conn.execute(
+                "SELECT json_group_array(json_array(path, content_hash, mtime_ns)) "
+                f"FROM {lexstore.lexical_source(conn, 'pages')} WHERE {col} = 1 AND content_hash IS NOT NULL"
+            ).fetchone()
+            return {sys.intern(path): (digest, mtime_ns) for path, digest, mtime_ns in json.loads(payload)}
+
+        def check_aggregate(conn, col):
+            # Outside the timing. Two product reads bracket the aggregate one: equal brackets mean no write landed
+            # between the reads, so the aggregate dict must equal them.
+            attempts = 0
+            while True:
+                attempts += 1
+                before, aggregated, after = rows_read(conn, col), aggregate_read(conn, col), rows_read(conn, col)
+                if before == after or attempts == 5:
+                    break
+            return {
+                "equal": aggregated == before if before == after else None, "attempts": attempts,
+                "rows": len(before), "aggregate_rows": len(aggregated), "col": col,
+                "in_transaction": conn.in_transaction,
+            }
+
+        def _page_signatures(conn, col):
+            if probe.signature_read == "aggregate":
+                with probe.lock:
+                    first, probe.signature_check = probe.signature_check is None, probe.signature_check or {}
+                if first:
+                    check = check_aggregate(conn, col)
+                    with probe.lock:
+                        probe.signature_check = check
+                read = aggregate_read
+            else:
+                read = rows_read
+            started, cpu = time.perf_counter(), time.thread_time()
+            signatures = None
+            try:
+                signatures = read(conn, col)
+                return signatures
+            finally:
+                record_span("_page_signatures", started, cpu, rows=len(signatures) if signatures is not None else 0)
+
+        from evermatter.vault_store import read as store_read
+
+        self._patch(store, "_page_signatures", staticmethod(_page_signatures))
+        self._patch(store, "_generation_signatures", spanned("_generation_signatures", store._generation_signatures))
+        self._patch(store, "_page_unchanged_since", spanned("_page_unchanged_since", store._page_unchanged_since))
+        self._patch(store_read, "serves_many", spanned("serves_many", store_read.serves_many))
         self._patch(store, "_request_admitted_paths", request_admitted_paths)
         self._patch(store, "_published_plan", _published_plan)
         self._patch(store, "_publish_verdicts", _publish_verdicts)
@@ -786,6 +886,7 @@ class AdmissionProbe:
         """The builds by caller, each figure per build, and the row fills and fill waits by stage."""
         with self.lock:
             calls, fills, waits = list(self.calls), dict(self.fills), dict(self.waits)
+            spans, signature_calls = dict(self.spans), {stage: list(rows) for stage, rows in self.signature_calls.items()}
         by_caller = {}
         for stage in sorted({row["stage"] for row in calls}):
             rows = [row for row in calls if row["stage"] == stage]
@@ -820,6 +921,13 @@ class AdmissionProbe:
                 "recall_rows_cpu_ms_per_build": per_build("_snapshot_recall_rows_cpu_ms"),
                 "fill_wait_ms_per_build": per_build("fill_wait_ms"),
                 "fill_wait_cpu_ms_per_build": per_build("fill_wait_cpu_ms"),
+                **{
+                    f"{name}_{figure}_per_build": per_build(f"{name}{suffix}")
+                    for name in ("_published_plan", "_generation_signatures", "_page_signatures", "_publish_verdicts",
+                                 "serves_many", "_page_unchanged_since", "_released_cut")
+                    for figure, suffix in (("calls", ""), ("ms", "_ms"), ("cpu_ms", "_cpu_ms"))
+                },
+                "_page_signatures_rows_per_build": per_build("_page_signatures_rows"),
             }
         return {
             "by_caller": by_caller,
@@ -832,7 +940,15 @@ class AdmissionProbe:
                 {"stage": stage, "inside_build": inside, "holder": holder, **figures}
                 for (stage, inside, holder), figures in sorted(waits.items(), key=lambda item: repr(item[0]))
             ],
-            "note": "thread CPU is the calling thread's; a decision the store thread answers shows as wall only",
+            "signature_read": self.signature_read,
+            "signature_check": self.signature_check,
+            "spans": [
+                {"stage": stage, "inside_build": inside, "function": name, **figures}
+                for (stage, inside, name), figures in sorted(spans.items(), key=lambda item: repr(item[0]))
+            ],
+            "page_signature_calls": signature_calls,
+            "note": "thread CPU is the calling thread's; a decision the store thread answers shows as wall only; "
+                    "spans nest: _published_plan holds _generation_signatures, which holds _page_signatures",
         }
 
 
@@ -1050,6 +1166,8 @@ def run_arm(root, output, kind, seconds, pages):
         "embeddings": "off" if os.environ.get("EVERMATTER_DISABLE_EMBEDDINGS") else "on",
     }
     Path(output).write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    # After the report is written, so the artifact keeps the comparison that failed the arm.
+    assert (probe.signature_check or {}).get("equal") is not False, probe.signature_check
 
 
 # --------------------------------------------------------------------------------------------------------------- #
@@ -1170,13 +1288,16 @@ def test_read_engine_contention_drill(stored, tmp_path, monkeypatch, coordinator
             # The recording is a warm run of the python engine, on a copy of its own and never measured. Its window
             # is as long as a measured arm's, so the saves and uploads walk the vault through the same sizes and a
             # query whose row limit grows with the corpus asks nothing the tape lacks.
-            recording = arm("record", "record", {"EVERMATTER_READ_ENGINE": "python", "EVERMATTER_READ_ORACLE_RECORD": str(tape)}, SECONDS)
+            recording = arm("record", "record", {"EVERMATTER_READ_ENGINE": "python", "EVERMATTER_READ_ORACLE_RECORD": str(tape),
+                                                 SIGNATURE_READ_ENV: "rows"}, SECONDS)
         # A recording that captured nothing leaves the oracle nothing to replay: the measured arms would compare
         # python with python, so they do not run, and the verdict reports the run INVALID with its reasons.
         for repeat in range(REPEATS if "oracle" not in ENGINES or tape_totals(recording)["recorded"] else 0):
             # A/B on even repeats and B/A on odd ones, so a slow runner minute reaches both engines alike.
             for engine in (ENGINES if repeat % 2 == 0 else ENGINES[::-1]):
-                env = {"EVERMATTER_READ_ENGINE": engine}
+                # Pairs alternate A B B A A, so each signature-read variant runs both engine orders.
+                env = {"EVERMATTER_READ_ENGINE": engine,
+                       SIGNATURE_READ_ENV: "aggregate" if (repeat + 1) // 2 % 2 else "rows"}
                 if engine == "oracle":
                     env["EVERMATTER_READ_ORACLE_REPLAY"] = str(tape)
                 arms[(repeat, engine)] = arm(f"{repeat}/{engine}", "measure", env, SECONDS)

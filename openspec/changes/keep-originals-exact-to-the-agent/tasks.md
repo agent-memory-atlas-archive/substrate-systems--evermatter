@@ -12,7 +12,7 @@ Split reason: the checker must deploy before any minter emits a key; nothing her
 - [x] 1.4 Record each `tools/list` against the verified client binding; add features and the stale-list message to `read_instructions`.
 - [x] 1.5 Send `Repr-Digest` on whole-original downloads. The same helper serves derivatives in task 2.1; lineage moved to task 2.3.
 - [x] 1.6 Update the scaffold media skill, fixtures and the user note.
-- [x] 1.7 Real-model check on generated images: an agent reads small text by tiles, stops when the conversation budget is reported, and relays a stale-connector outcome.
+- [ ] 1.7 Real-model check on generated images: an agent reads small text by tiles, stops when the conversation budget is reported, and relays a stale-connector outcome.
 
 Proof: a generated large image of incompressible noise and a flat one, tiled through the MCP client on both paths, reassemble pixel-equal to their upright decode, and the noise grid's worst-case bound exceeds the per-call limit so the reply names the whole-original link.
 

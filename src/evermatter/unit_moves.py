@@ -197,6 +197,28 @@ def changed_lines(pages: Iterable[tuple[str, str, str]]) -> list[dict]:
     return shown
 
 
+def relocation_preview(
+    reply: dict, preflight: semantic_writes.ExistingPreflight, shown: Iterable[tuple[str, str, str]], *,
+    complete: bool = True,
+) -> dict:
+    """An embed's or a move's preview reply: the lines it would write, and the token that commits exactly them.
+
+    `complete` is False when a page the caller cannot see is written too, so `pages` never reads as the whole change.
+    """
+    semantic = preflight.as_dict()
+    # A relocation commits with `transition_token`, never with `review`, so its profile step names that argument.
+    if "next_action" in semantic:
+        semantic["next_action"] = semantic["next_action"].replace(
+            semantic_writes.PROFILE_PREVIEW_NEXT_ACTION,
+            semantic_writes.profile_preview_next_action("`transition_token` set to this preview's `transition_token`"),
+        )
+        semantic.pop("review_token", None)
+    return {
+        **reply, "mutated": False, "pages": changed_lines(shown), "pages_complete": complete,
+        "transition_token": preflight.transition_token, "semantic": semantic,
+    }
+
+
 def _revision(
     snapshot: read.StoreSnapshot, path: str, digest: str, wanted: int | None = None,
 ) -> Expect:
@@ -284,6 +306,7 @@ def move(
             raise OpError("INVALID_SEMANTIC_UNIT", "the destination does not recognize the moved unit")
         planned = [vault.PlannedWrite(root / destination, new_destination, guard=destination_guard)]
         shown = [(home, located.raw, new_home), (destination, target.raw_text, new_destination)]
+        complete_view = True
         expect = {
             home: _revision(snapshot, home, located.guard.expected_content_hash),
             destination: destination_expect,
@@ -311,6 +334,8 @@ def move(
             planned.append(change)
             if view.visible is None or view.visible(referrer):
                 shown.append((referrer, raw, rewritten))
+            else:
+                complete_view = False
             expect[referrer] = _revision(snapshot, referrer, guard.expected_content_hash)
 
         previous = None
@@ -340,16 +365,19 @@ def move(
         root, path=home, after_source=new_home, operation="edit",
         expected_before_hash=located.guard.expected_content_hash, relationship_plan=plan,
         transition_token=transition_token, validate_only=validate_only, profile_step=profile_preview_step("move"),
+        # Only the destination gains a line; a referrer's rewritten link changes no line's meaning.
+        profile_pages=(destination,),
     )
+    unchanged = [path for path in left if view.visible is None or view.visible(path)]
     if validate_only:
-        return {
-            "operation": "move", "path": destination, "unit_ref": current_ref, "mutated": False,
-            "pages": changed_lines(shown), "semantic": preflight.as_dict(),
-        }
+        return relocation_preview(
+            {"operation": "move", "path": destination, "unit_ref": current_ref, "unchanged_referrers": unchanged},
+            preflight, shown, complete=complete_view,
+        )
     preflight = replace(preflight, store_expectations=expect, anchor_landings=landings)
     committed = semantic_writes.commit_existing(root, preflight=preflight, history_reason=reason)
     return {
         "operation": "move", "path": destination, "unit_ref": current_ref, "mutated": committed.mutated,
-        "unchanged_referrers": [path for path in left if view.visible is None or view.visible(path)],
+        "unchanged_referrers": unchanged,
         "semantic": committed.as_dict(),
     }

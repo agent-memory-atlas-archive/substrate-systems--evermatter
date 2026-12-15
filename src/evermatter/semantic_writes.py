@@ -1940,12 +1940,16 @@ def _existing_applicability(
 
 PROFILE_PREVIEW_REQUIRED = "PROFILE_PREVIEW_REQUIRED"
 # The proof shows the preview happened, not that the owner agreed, so the preview says when its proof may be used.
-PROFILE_PREVIEW_NEXT_ACTION = (
-    "This changes a profile page. Show the owner the resulting lines. Send the same call with `review` set to this "
-    "preview's `review_token` only after the owner confirms these exact lines, or when the owner's latest message "
-    "asked for this profile change. A preference the owner only states is not that request: use it in your answer "
-    "and offer the line."
-)
+def profile_preview_next_action(proof: str = "`review` set to this preview's `review_token`") -> str:
+    """What a profile preview tells the agent; `proof` names the argument its commit takes."""
+    return (
+        f"This changes a profile page. Show the owner the resulting lines. Send the same call with {proof} only after "
+        "the owner confirms these exact lines, or when the owner's latest message asked for this profile change. A "
+        "preference the owner only states is not that request: use it in your answer and offer the line."
+    )
+
+
+PROFILE_PREVIEW_NEXT_ACTION = profile_preview_next_action()
 
 
 def creation_review(draft_id: str | None, draft_hash: str | None, draft_token: str) -> str:
@@ -2054,11 +2058,19 @@ _PROFILE_PREVIEW_STEPS = {
         'preview this exact observation first (operation="validate"), show the owner the resulting lines, '
         "then send the same call with `transition_token` set to the preview's `transition_token`."
     ),
-    # A supersede, an assess, an embed or a move previews with `validate_only`; `operation="validate"` would preview
-    # another change.
-    ("grouped", "observe_validate_only"): (
+    # A supersede or an assess previews with `validate_only`; `operation="validate"` would preview another change.
+    ("grouped", "observe_claim"): (
         "preview this exact observation first (validate_only=true), show the owner the resulting lines, "
         "then send the same call with `transition_token` set to the preview's `transition_token`."
+    ),
+    ("grouped", "relocate"): (
+        "preview this exact call first (validate_only=true), show the owner the lines in its `pages`, then send the "
+        "same call with `transition_token` set to the preview's `transition_token`."
+    ),
+    # The read door previews an embed or a move under the same operation name that the write door commits.
+    ("public", "relocate"): (
+        "preview it first by sending the same operation and arguments to inspect_memory, show the owner the lines in "
+        "its `pages`, then send this call again with `transition_token` set to the preview's `transition_token`."
     ),
     # An insert or a remove has no preview of its own.
     ("grouped", "observe_other"): (
@@ -2265,13 +2277,15 @@ def preflight_existing(
     retire_units: tuple[str, ...] = (),
     accepted_relation: tuple[str, str] | None = None,
     profile_step: str | None = None,
+    profile_pages: tuple[str, ...] = (),
 ) -> ExistingPreflight:
     """Evaluate an existing-page transition without mutating any shared state.
 
     `timings` is a pure instrument: pass a `MutationTimings` to collect
     per-stage spans, or omit it and nothing about the behaviour or the
     returned payload changes. `accepted_relation` is internal: only the relation
-    queue's accept step sets it, never a wire parameter.
+    queue's accept step sets it, never a wire parameter. `profile_pages` names the pages of
+    `relationship_plan` that gain a line, which the profile guard checks as it checks `path`.
     """
     status_basis = status_basis or lifecycle_statuses.Basis(vault_root)
     with (
@@ -2296,6 +2310,7 @@ def preflight_existing(
             retire_units=retire_units,
             accepted_relation=accepted_relation,
             profile_step=profile_step,
+            profile_pages=profile_pages,
         )
     if validate_only and preflight.contract_result.should_block and semantic_contract.spells_unlinked_reason():
         # A typed tool's preview refuses what its commit refuses, naming the tool's own retry arguments, so it never
@@ -2335,6 +2350,7 @@ def _preflight_existing(
     retire_units: tuple[str, ...] = (),
     accepted_relation: tuple[str, str] | None = None,
     profile_step: str | None = None,
+    profile_pages: tuple[str, ...] = (),
 ) -> ExistingPreflight:
     status_basis = status_basis or lifecycle_statuses.Basis(vault_root)
     relation_disposition = relation_review.normalize_relation_disposition(relation_disposition)
@@ -2506,7 +2522,8 @@ def _preflight_existing(
         if relationship_plan is not None and relationship_plan.writes:
             for rel, proposed in pages.items():
                 prior = before_corpus.pages.get(rel)
-                planned_types += (proposed.page_type, prior.page_type if prior is not None else None)
+                if rel in profile_pages:
+                    planned_types += (proposed.page_type, prior.page_type if prior is not None else None)
                 unit_names.append((rel, prior.document if prior is not None else None, proposed.document))
                 if prior is not None:
                     unit_references.require_kept(
@@ -2520,7 +2537,8 @@ def _preflight_existing(
             )
     with mutation_timing_span(timings, "preflight.contracts"):
         if not validate_only:
-            # A relocation writes other pages beside `path`; a profile among them changes only from a preview too.
+            # A planned page that gains a line, such as a move's destination, is guarded as `path` is. An anchor or a
+            # link rewrite changes no line's meaning, so a page that only gains those is not in `profile_pages`.
             require_profile_preview(
                 root, before.page_type, after.page_type, *planned_types, previewed=transition_token is not None,
                 step=profile_step or _PREFLIGHT_STEPS.get(operation, "edit"),

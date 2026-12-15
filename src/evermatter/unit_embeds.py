@@ -133,8 +133,10 @@ def embed(
     target = vault._wikilink_path_key(home)
     embed_text = f"![[{target}#^{block}]]"
     after = text.rstrip("\r\n") + newline * 2 + embed_text + newline
+    # The home's written bytes are in the key, so a preview's token commits only the anchor that preview showed.
+    written = vault.content_hash(updated) if writes else ""
     plan = StoredPlan(
-        hashlib.sha256(f"{unit_ref}\0{home}\0{guard.expected_content_hash}\0{block}".encode()).hexdigest(),
+        hashlib.sha256(f"{unit_ref}\0{home}\0{guard.expected_content_hash}\0{block}\0{written}".encode()).hexdigest(),
         writes=writes, guards=(guard,), target_paths=(home,),
     )
     preflight = semantic_writes.preflight_existing(
@@ -143,16 +145,15 @@ def embed(
         transition_token=transition_token, validate_only=validate_only, profile_step=profile_preview_step("embed"),
     )
     if validate_only:
-        from .unit_moves import changed_lines
+        from .unit_moves import relocation_preview
 
         shown = [(destination.rel_path, destination.raw_text, after)]
         if writes:
             shown.append((home, raw, updated))
-        return {
-            "operation": "embed", "path": destination.rel_path, "mutated": False, "embed": embed_text,
+        return relocation_preview({
+            "operation": "embed", "path": destination.rel_path, "embed": embed_text,
             "unit_ref": semantic_units._anchored_unit_ref(state.document.parent_ref, anchor),
-            "pages": changed_lines(shown), "semantic": preflight.as_dict(),
-        }
+        }, preflight, shown)
     expectations = {destination.rel_path: Expect(revision=destination_meta.revision, sha256=destination_meta.sha256)}
     if home_meta is not None:
         expectations[home] = Expect(revision=home_meta.revision, sha256=guard.expected_content_hash)

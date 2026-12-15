@@ -95,8 +95,10 @@ def profile_preview_step(op: str) -> str:
 
     `semantic_writes.require_profile_preview` names it in its refusal.
     """
-    if op in _CLAIM_OPERATIONS or op in _RELOCATION_OPERATIONS:
-        return "observe_validate_only"
+    if op in _RELOCATION_OPERATIONS:
+        return "relocate"
+    if op in _CLAIM_OPERATIONS:
+        return "observe_claim"
     return "observe" if op in _VALIDATE_PREVIEWED else "observe_other"
 
 

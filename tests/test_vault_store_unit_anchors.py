@@ -1937,9 +1937,7 @@ def test_a_move_into_a_profile_commits_only_the_lines_its_preview_showed(served,
         assert stored_body(served, _GAMES_PROFILE) == before
         added = {page["path"]: page["added"] for page in preview["pages"]}
         assert any("Tactical cooperative play only." in line for line in added[_GAMES_PROFILE])
-        result = commands.op_observe_memory(
-            served, _GAMES_PROFILE, **move, transition_token=preview["semantic"]["transition_token"],
-        )
+        result = commands.op_observe_memory(served, _GAMES_PROFILE, **move, transition_token=preview["transition_token"])
     assert b"Tactical cooperative play only." in stored_body(served, _GAMES_PROFILE)
     assert b"Tactical cooperative play only." not in stored_body(served, _GAMES_LOG)
     assert result["unit_ref"] == preview["unit_ref"]
@@ -1957,13 +1955,9 @@ def test_a_move_out_of_a_profile_keeps_the_unit_and_refuses_a_preview_its_pages_
             write.PagePut(ALPHA, b"# Alpha\n\nPlay [[Games#^coop|the co-op rule]] and [[Games log#^coop]].\n"),
         )))
         with pytest.raises(Exception, match="LIFECYCLE_TRANSITION_MISMATCH"):
-            commands.op_observe_memory(
-                served, _GAMES_LOG, **move, transition_token=preview["semantic"]["transition_token"],
-            )
+            commands.op_observe_memory(served, _GAMES_LOG, **move, transition_token=preview["transition_token"])
         preview = commands.op_observe_memory(served, _GAMES_LOG, **move, validate_only=True)
-        commands.op_observe_memory(
-            served, _GAMES_LOG, **move, transition_token=preview["semantic"]["transition_token"],
-        )
+        commands.op_observe_memory(served, _GAMES_LOG, **move, transition_token=preview["transition_token"])
         moved = commands.read_memory_stored(served, _GAMES_PROFILE, unit_ref=old)
     assert b"Tactical cooperative play only." in stored_body(served, _GAMES_LOG)
     assert b"Tactical cooperative play only." not in stored_body(served, _GAMES_PROFILE)
@@ -1979,7 +1973,53 @@ def test_an_embed_into_a_profile_follows_the_step_its_refusal_names(served, writ
             commands.op_observe_memory(served, _GAMES_PROFILE, **embed)
         assert "validate_only=true" in str(refused.value)
         preview = commands.op_observe_memory(served, _GAMES_PROFILE, **embed, validate_only=True)
-        commands.op_observe_memory(
-            served, _GAMES_PROFILE, **embed, transition_token=preview["semantic"]["transition_token"],
-        )
+        commands.op_observe_memory(served, _GAMES_PROFILE, **embed, transition_token=preview["transition_token"])
     assert preview["embed"].encode() in stored_body(served, _GAMES_PROFILE)
+
+
+def test_a_relation_that_anchors_a_profile_line_commits_without_a_preview(served, writer):  # noqa: F811
+    """Defect: the profile guard read every page a write plans, so a relation whose target needs an anchor on a
+    profile was refused and sent to a preview that cannot write the anchor."""
+    _games_pages(writer, rule_on_profile=True)
+    insight = "Knowledge Base/Notes/Observations/Lamp report.md"
+    write.commit(writer, write.StoreChange(write.Origin.GOVERNED, "Add an unanchored rule and a report.", puts=(
+        write.PagePut(_GAMES_PROFILE, stored_body(served, _GAMES_PROFILE) + b"\n- [rule] Light the lamp.\n"),
+        write.PagePut(insight, (
+            b"---\ntitle: Lamp report\ntype: insight\nstatus: active\n"
+            b"exomem_id: 00000000-0000-4000-8000-000000000072\n---\n\n# Lamp report\n\n- [rule] Check the wick.\n"
+        )),
+    )))
+    with principal.library_scope():
+        units = semantic_index.selected_parent_index_state(served, _GAMES_PROFILE).document.units
+        [lamp] = [unit for unit in units if unit.anchor is None]
+        commands.op_observe_memory(
+            served, insight, operation="add", category="rule", content="Keep the lamp lit at dusk.",
+            relations=[{"kind": "supports", "target": f"[[Games#{lamp.unit_ref.partition('#')[2]}]]"}],
+            reason="Link it.", relation_disposition="reviewed_none", relation_review_reason="A report kept on its own.",
+        )
+    assert b"Keep the lamp lit at dusk." in stored_body(served, insight)
+    assert b"Light the lamp. ^" in stored_body(served, _GAMES_PROFILE)
+
+
+def test_public_mcp_moves_a_unit_out_of_a_profile_through_the_step_its_refusal_names(stored, monkeypatch):  # noqa: F811
+    from test_consolidated_tools import _build, _tool
+
+    with connection.open_writer(connection.store_path(stored), lease_check=lambda: True) as handle:
+        writer = CollectionWriter(stored, handle)
+        _games_pages(writer, rule_on_profile=True)
+        assert projector.Projector(stored, run=lambda work: work(writer)).run_pass().projected
+    monkeypatch.setenv("EVERMATTER_VAULT_PATH", str(stored))
+    mcp = _build(monkeypatch)
+    with principal.request_scope(principal.owner_principal(surface="mcp")):
+        [unit] = _tool(mcp, "read_page", {"page": _GAMES_PROFILE, "part": "units"})["units"]
+        call = {"operation": "observations.move",
+                "arguments": {"path": _GAMES_LOG, "unit_ref": unit["unit_ref"], "reason": "Keep rules in the log."}}
+        refused = _tool(mcp, "manage_memory", call)
+        preview = _tool(mcp, "inspect_memory", call)
+        token = preview["transition_token"]
+        moved = _tool(mcp, "manage_memory", {**call, "arguments": {**call["arguments"], "transition_token": token}})
+        [landed] = _tool(mcp, "read_page", {"page": _GAMES_LOG, "part": "units"})["units"]
+    assert refused["error"]["code"] == "PROFILE_PREVIEW_REQUIRED" and "inspect_memory" in str(refused), refused
+    assert "error" not in moved, moved
+    assert moved["unit_ref"] == landed["unit_ref"]
+    assert unit_anchors.lookup(stored, unit["unit_ref"]).parent_path == _GAMES_LOG

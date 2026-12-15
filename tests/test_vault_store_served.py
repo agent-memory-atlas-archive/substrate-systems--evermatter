@@ -3526,7 +3526,8 @@ def test_a_governed_trash_and_its_recovery_settle_exactly_behind_a_derivation_ba
     assert call(stored, "read_memory", path=BETA)["path"] == BETA
 
 
-def test_a_recovered_page_returns_when_the_vector_drain_catches_up(stored, service, monkeypatch):
+@pytest.mark.parametrize("pending", [False, True], ids=["committed_deletion", "pending_deletion"])
+def test_a_recovered_page_returns_when_the_vector_drain_catches_up(stored, service, monkeypatch, pending):
     """The vectors came back but the recovery stayed staged until the owner ran reconcile."""
     from test_vault_store_embeddings import catch_up, install_encoder
 
@@ -3536,7 +3537,11 @@ def test_a_recovered_page_returns_when_the_vector_drain_catches_up(stored, servi
     govern(stored, BETA)
     derived(stored)
     catch_up(stored)
+    if pending:
+        # Interrupt settlement after placement, before the deletion record.
+        monkeypatch.setattr(lifecycle, "finish_deletion", lambda *args, **kwargs: False)
     call(stored, "manage_memory_file", operation="delete", path=BETA, confirm=True, force_orphan=True)
+    assert tombstones(stored)[0]["state"] == ("pending" if pending else "committed")
     [item] = tombstones(stored)[0]["manifest"]
     catch_up(stored)
     call(stored, "manage_memory_file", operation="recover", trash_path=item["trash_path"])

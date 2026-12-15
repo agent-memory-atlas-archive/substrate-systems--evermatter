@@ -79,6 +79,7 @@ import socket
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -836,11 +837,20 @@ def kill_failure_lines(trial: dict[str, Any], trigger_error: str | None) -> list
     return lines
 
 
+def write_output(path: Path, text: str) -> None:
+    """Replace a directory entry without following a pre-existing output or staging link."""
+    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as output:
+        temporary = Path(output.name)
+        try:
+            output.write(text)
+            output.close()
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
 def write_report(out: Path, report: dict[str, Any]) -> None:
-    """Write ``report.json`` to a temporary file renamed over it, so a stopped run leaves a whole file."""
-    temporary = out / "report.json.tmp"
-    temporary.write_text(json.dumps(report, indent=1, default=str), encoding="utf-8")
-    os.replace(temporary, out / "report.json")
+    write_output(out / "report.json", json.dumps(report, indent=1, default=str))
 
 
 def refusal_message(data: Any) -> str | None:
@@ -1119,7 +1129,9 @@ async def await_lanes_warm(client: Any, cases: Sequence[Any], bound: float) -> d
             # The tool takes the flag only inside `options`, beside the case's own options (its mode).
             options = {**(case.arguments.get("options") or {}), "include_timings": True}
             data = await call(client, case.tool, {**case.arguments, "options": options})
-            lanes = ((data or {}).get("warming") or {}).get("components") if isinstance(data, dict) else None
+            if not isinstance(data, dict) or refusal_code(data) or not isinstance(data.get("hits"), list):
+                raise RuntimeError(f"Search warm-up did not return results for {case.id}.")
+            lanes = (data.get("warming") or {}).get("components")
             if lanes:
                 warming.append({"case": case.id, "lanes": sorted(lanes)})
         if not warming:
@@ -2249,7 +2261,18 @@ with closing(sqlite3.connect(f"file:{connection.store_path(vault)}?mode=ro", uri
     units = conn.execute("SELECT id, parent_path, parent_ref, anchor FROM store_unit_ids ORDER BY id").fetchall()
 with library_scope():
     report = audit.audit(vault, categories=[audit.RELATIONSHIP_ORPHAN])
-orphans = sorted({(entry.path, (entry.meta or {}).get("anchor")) for entry in report.findings}, key=repr)
+# The audit also reports duplicate block names under this category. Only an endpoint of a
+# live edge can witness survival of an unresolved target.
+unit_targets = {row[3] for row in live if row[3] is not None}
+page_targets = {(row[4], row[5]) for row in live if row[4] is not None}
+orphans = set()
+for entry in report.findings:
+    meta = entry.meta or {}
+    if meta.get("unit_id") in unit_targets:
+        orphans.add((entry.path, meta["unit_id"], meta["anchor"]))
+    elif "page_ref" in meta and (entry.path, meta["page_ref"]) in page_targets:
+        orphans.add((entry.path, None, meta["page_ref"]))
+orphans = sorted(orphans, key=repr)
 print(json.dumps({"relationships": live, "retired": retired, "units": units, "orphans": orphans}))
 """
 
@@ -2373,14 +2396,14 @@ READ_CELLS = ("first_request", "first_search", "first_read", "later_search", "la
 
 def timing_cells(starts: Sequence[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     """Each read cell's spread over every start of one mode, in milliseconds."""
-    calls = [call for start in starts for call in start["calls"] if call["code"] is None]
+    calls = [call for start in starts for call in start["calls"] if call["usable"]]
 
     def ms(tool: str, later: bool) -> list[float]:
         return [c["ms"] for c in calls if c["tool"] == tool and (c["repeat"] > 0) == later]
 
     return {
         "first_request": spread([
-            start["calls"][0]["ms"] for start in starts if start["calls"] and start["calls"][0]["code"] is None
+            start["calls"][0]["ms"] for start in starts if start["calls"] and start["calls"][0]["usable"]
         ]),
         "first_search": spread(ms("search_memory", False)),
         "first_read": spread(ms("read_page", False)),
@@ -2430,6 +2453,7 @@ def compare_relationships(before: dict[str, Any], after: dict[str, Any]) -> dict
             "relationships_new",
             "relationships_changed",
             "unit_ids_lost",
+            "unit_ids_changed",
             "unresolved_lost",
             "unresolved_new",
         )
@@ -2454,19 +2478,89 @@ def find_key(answer: Any, key: str) -> Any:
     return None
 
 
+def search_arguments(page: dict[str, Any], limit: int) -> dict[str, Any]:
+    # Two pages can share a title. Ask for paths and lane readiness on both sides.
+    return {"query": page["query"], "limit": limit, "detail": "full", "options": {"include_timings": True}}
+
+
+def read_returns(answer: Any, page: dict[str, Any]) -> bool:
+    return (
+        isinstance(answer, dict) and refusal_code(answer) is None
+        and answer.get("path") == page["path"] and isinstance(answer.get("body"), str)
+        and bool(answer["body"].strip())
+    )
+
+
 def search_finds(answer: Any, page: dict[str, Any]) -> bool:
-    """Whether a search answer's hits hold ``page``: by path, by its id in the hit's ref, or by
-    its title when the page has no id. A default-detail hit carries a ref and a title, no path."""
-    hits = answer.get("hits") if isinstance(answer, dict) else None
+    """Only a ready answer that names the sampled page can count toward parity."""
+    if not isinstance(answer, dict) or refusal_code(answer) or (answer.get("warming") or {}).get("components"):
+        return False
+    hits = answer.get("hits")
     for hit in hits or []:
         if not isinstance(hit, dict):
             continue
         ref = str(hit.get("ref") or "")
         if hit.get("path") == page["path"] or (page.get("id") and ref.endswith(f"memory/{page['id']}")):
             return True
-        if not page.get("id") and hit.get("title") == page["query"]:
-            return True
     return False
+
+
+_RECOVERY_PROOF_CHILD = """
+import json, sys
+from pathlib import Path
+from evermatter.governance import lifecycle, receipts
+from evermatter.governance.principal import library_scope
+
+marker = json.load(sys.stdin)
+with library_scope():
+    records = receipts.event_records(Path(sys.argv[1]))
+
+
+def proves(intent, kind, outcome):
+    if not intent or intent.get("phase") != "intent":
+        return False
+    events = [r for r in records if r.get("causation_id") == intent["event_id"]]
+    return (
+        any(r["event_type"] == kind and r.get("manifest_digest") == intent["prepared"]
+            and r.get("exact_state_digest") == intent["target"]
+            and [r["event_id"]] == intent["affected_ids"] for r in events)
+        and any(r["event_type"] == "critical" and r["phase"] == "committed"
+                and r.get("outcome") == outcome for r in events)
+    )
+
+
+def verified():
+    if not lifecycle._marker_shape_valid(marker, frozenset({"deletion"}), records):
+        return False
+    deleted = next(r for r in records if r["event_id"] == marker["event_id"])
+    if not proves(deleted, "deletion", "deleted"):
+        return False
+    # Recovery has its own manifest. The placements bind both operations to the same bytes and paths.
+    items = tuple(lifecycle.ManifestItem(**item) for item in marker["manifest"])
+    prior, target = (lifecycle._digest(lifecycle._placement_descriptor(items, "recovery_" + phase))
+                     for phase in ("prior", "target"))
+    return any(
+        r.get("operation") == "governed_recovery" and r["instance_id"] == deleted["instance_id"]
+        and r["seq"] > deleted["seq"] and r.get("prior") == prior and r.get("target") == target
+        and proves(r, "recovery", "recovered") for r in records
+    )
+
+
+print(json.dumps(verified()))
+"""
+
+
+def deletion_marker(vault: Path, source: str, trash: str) -> dict[str, Any] | None:
+    for marker in (vault / TOMBSTONES).glob("*.json"):
+        data = json.loads(marker.read_text(encoding="utf-8"))
+        if (
+            data.get("operation") == "deletion" and data.get("state") == "committed"
+            and data.get("source_root") == source and data.get("trash_root") == trash
+            and any(item.get("source_path") == source and item.get("trash_path") == trash
+                    for item in data.get("manifest", []))
+        ):
+            return data
+    return None
 
 
 def tombstone_states(vault: Path, path: str | None = None) -> dict[str, int]:
@@ -2541,6 +2635,8 @@ class Acceptance(Rehearsal):
         """Wait until recall answers and no lane reports itself warming, as each phase starts."""
         recall = await await_warm(client, self.args.warm_bound)
         lanes = await await_lanes_warm(client, [WarmCase()], self.args.warm_bound)
+        if lanes["still_warming"]:
+            raise TimeoutError("Search lanes did not finish warming before the measurement")
         return {"recall_seconds": recall, "lanes_seconds": lanes["seconds"], **lanes}
 
     # -- The starting point ----------------------------------------------------------------------
@@ -2824,15 +2920,14 @@ class Acceptance(Rehearsal):
                 for repeat in range(self.args.repeats + 1):
                     for case in self.read_cases:
                         for tool, arguments in (
-                            ("search_memory", {"query": case["query"], "limit": 10}),
+                            ("search_memory", search_arguments(case, 10)),
                             ("read_page", {"page": case["path"]}),
                         ):
                             started = time.perf_counter()
                             data = await call(client, tool, arguments)
                             ms = round((time.perf_counter() - started) * 1000, 1)
-                            found = None
-                            if tool == "search_memory":
-                                found = search_finds(data, case)
+                            found = search_finds(data, case) if tool == "search_memory" else None
+                            usable = found if tool == "search_memory" else read_returns(data, case)
                             calls.append(
                                 {
                                     "repeat": repeat,
@@ -2841,6 +2936,7 @@ class Acceptance(Rehearsal):
                                     "ms": ms,
                                     "code": refusal_code(data),
                                     "found": found,
+                                    "usable": usable,
                                 }
                             )
                 stop = await served.stop()
@@ -2861,6 +2957,7 @@ class Acceptance(Rehearsal):
                 for start in starts
             ],
             "refused": sum(call["code"] is not None for s in starts for call in s["calls"]),
+            "unusable": sum(not call["usable"] for s in starts for call in s["calls"]),
             "searches_that_found_their_page": sum(
                 bool(call["found"]) for s in starts for call in s["calls"]
             ),
@@ -2872,9 +2969,9 @@ class Acceptance(Rehearsal):
     async def serves(self, client: Any, page: dict[str, Any]) -> dict[str, Any]:
         """Whether recall serves the page: a page read gives it back and a search finds it."""
         read = await call(client, "read_page", {"page": page["path"]})
-        search = await call(client, "search_memory", {"query": page["query"], "limit": 20})
+        search = await call(client, "search_memory", search_arguments(page, 20))
         return {
-            "read": refusal_code(read) is None and bool(read),
+            "read": read_returns(read, page),
             "read_code": refusal_code(read),
             "search": search_finds(search, page),
             "search_code": refusal_code(search),
@@ -2974,11 +3071,15 @@ class Acceptance(Rehearsal):
             found["after_trash"] = await self.serves(client, page)
             found["markers_after_trash"] = tombstone_states(vault, page["path"])
             if any(state.endswith(":pending") for state in found["markers_after_trash"]):
-                # The window is for a page trashed a while ago, whose deletion has settled. A
-                # recovery while the deletion is still pending strands its own marker: the
-                # reconcile then aborts the deletion, as the page is back, and the page stays out.
+                # Both windows start at a settled deletion, as for a page trashed some time ago.
                 found["settle"] = await self.door_reconcile(client)
                 found["markers_after_settle"] = tombstone_states(vault, page["path"])
+            marker = deletion_marker(vault, page["path"], trash_path)
+            found["governed"] = False
+            if (not marker or not found["before"]["read"] or not found["before"]["search"]
+                    or found["after_trash"]["read"] or found["after_trash"]["search"]):
+                found["stop"] = await served.stop()
+                return found
             if store_mode and self.args.embeddings:
                 # A page trashed a while ago, as an owner's is: the drain has followed the trash.
                 found["drain_lag_after_trash_seconds"] = await self.drain_follows(
@@ -3016,6 +3117,10 @@ class Acceptance(Rehearsal):
                 found["reconcile"] = await self.door_reconcile(client)
                 found["after_reconcile"] = await self.serves(client, page)
                 found["markers_after_reconcile"] = tombstone_states(vault, page["path"])
+            if not refusal_code(recovered) and (served_after is not None or not store_mode):
+                found["governed"] = await asyncio.to_thread(
+                    self.rig.child, _RECOVERY_PROOF_CHILD, marker, self.args.long_step_seconds
+                )
             found["stop"] = await served.stop()
         return found
 
@@ -3133,7 +3238,7 @@ class Acceptance(Rehearsal):
         with self.step("store mode: read timings", fatal=True) as entry:
             store_reads = self.report["reads_store"] = await self.read_timings("store-reads")
             entry["detail"] = store_reads["cells"]
-            entry["ok"] = store_reads["refused"] == 0
+            entry["ok"] = store_reads["unusable"] == 0
         with self.step("rollback --dry-run") as entry:
             entry["detail"] = rig.store_json("rollback", "--dry-run")
         with self.step("rollback --apply --export-to", fatal=True) as entry:
@@ -3143,7 +3248,7 @@ class Acceptance(Rehearsal):
         with self.step("file mode: read timings", fatal=True) as entry:
             file_reads = self.report["reads_file"] = await self.read_timings("file-reads")
             entry["detail"] = file_reads["cells"]
-            entry["ok"] = file_reads["refused"] == 0
+            entry["ok"] = file_reads["unusable"] == 0
         self.report["reads_compared"] = compare_reads(
             store_reads["cells"], file_reads["cells"], args.tolerance
         )
@@ -3174,9 +3279,11 @@ class Acceptance(Rehearsal):
             entry["detail"] = window
             # File mode is the reference: a page back only after the owner's reconcile is its
             # window as it stands, recorded as such, and not a failed step.
-            entry["ok"] = window.get("served_after_seconds") is not None or bool(
-                (window.get("after_reconcile") or {}).get("read")
-                and (window.get("after_reconcile") or {}).get("search")
+            entry["ok"] = window.get("governed") is True and (
+                window.get("served_after_seconds") is not None or bool(
+                    (window.get("after_reconcile") or {}).get("read")
+                    and (window.get("after_reconcile") or {}).get("search")
+                )
             )
         with self.step("store-mode migrate after the rollback", fatal=True) as entry:
             self.report["migrate"] = entry["detail"] = self.migrate()
@@ -3209,7 +3316,7 @@ class Acceptance(Rehearsal):
         with self.step("store mode: governed recovery window") as entry:
             window = self.report["recovery_store"] = await self.recovery_window("store-recovery", True)
             entry["detail"] = window
-            entry["ok"] = window.get("served_after_seconds") is not None
+            entry["ok"] = window.get("governed") is True and window.get("served_after_seconds") is not None
 
     def conclude(self) -> dict[str, Any]:
         """Each task's verdict, computed from the report and never typed in."""
@@ -3224,7 +3331,7 @@ class Acceptance(Rehearsal):
         slower = [cell for cell, c in compared.items() if c["no_slower"] is False]
         measured = all(compared.get(cell, {}).get("no_slower") is not None for cell in READ_CELLS)
         measured = measured and all(
-            self.report.get(key, {}).get("refused") == 0 for key in ("reads_store", "reads_file")
+            self.report.get(key, {}).get("unusable") == 0 for key in ("reads_store", "reads_file")
         )
         totals = {
             "steps": len(self.steps),
@@ -3247,7 +3354,7 @@ class Acceptance(Rehearsal):
         slack = VECTOR_POLL_SECONDS + POLL_SECONDS
         within = None if lag is None else window is not None and window <= lag + slack
         totals["window_within_vector_lag"] = within
-        reads_and_recovery = (totals["reads_no_slower"], within)
+        reads_and_recovery = (totals["reads_no_slower"], within, store.get("governed"), files.get("governed"))
         totals["verdict"] = {
             "7.6": "fail" if False in reads_and_recovery else "incomplete" if None in reads_and_recovery else "pass",
             "5.7": "incomplete"
@@ -3308,7 +3415,8 @@ def accept_summary_markdown(report: dict[str, Any], totals: dict[str, Any]) -> s
         reads = report.get(f"reads_{mode}") or {}
         lines.extend([
             f"- {mode.title()} mode warm-up per start in seconds — {shown(reads.get('warm_seconds'))}",
-            f"- {mode.title()} mode refused reads — {shown(reads.get('refused'))}",
+            f"- {mode.title()} mode unusable replies — {shown(reads.get('unusable'))}",
+            f"- {mode.title()} mode refusals — {shown(reads.get('refused'))}",
             f"- {mode.title()} mode recovery — {shown(totals[f'{mode}_window_seconds'], ' s')}",
             f"- {mode.title()} mode needed reconcile — {shown(totals[f'{mode}_window_needed_reconcile'])}",
         ])
@@ -3551,8 +3659,8 @@ def synthesise(args: argparse.Namespace) -> int:
         " ".join((*rng.sample(topics[a], 1), *rng.sample(topics[b], 1)))
         for a, b in (rng.sample(range(len(topics)), 2) for _ in range(10))
     ]
-    (layout.out / "canary-cases.json").write_text(json.dumps(cases, indent=1), encoding="utf-8")
-    (layout.out / "queries.txt").write_text("\n".join(queries) + "\n", encoding="utf-8")
+    write_output(layout.out / "canary-cases.json", json.dumps(cases, indent=1))
+    write_output(layout.out / "queries.txt", "\n".join(queries) + "\n")
     print(f"wrote {len(rels)} pages, {len(cases)} canary cases, {len(queries)} queries")
     return 0
 
@@ -3606,9 +3714,7 @@ def run_command(args: argparse.Namespace) -> int:
         totals = rehearsal.conclude()
         rehearsal.report["totals"] = totals
         write_report(layout.out, rehearsal.report)
-        (layout.out / "summary.md").write_text(
-            summary_markdown(rehearsal.report, totals), encoding="utf-8"
-        )
+        write_output(layout.out / "summary.md", summary_markdown(rehearsal.report, totals))
     print(json.dumps(totals))
     return 0 if totals["verdict"] == "clean" else 1
 
@@ -3625,8 +3731,13 @@ def accept_command(args: argparse.Namespace) -> int:
     if args.model_cache:
         read["model cache"] = _resolved(args.model_cache)
     refuse_overlaps({**layout.writes(), **read}, never)
+    # Copying the backup into one of its own descendants would recurse until the disk fills.
+    refuse_overlaps(layout.writes(), list(read.values()))
     if not read["state stage"].is_dir():
         raise Refusal("--state-from is not a directory: pass the product backup's state stage.")
+    for directory, folders, names in os.walk(read["state stage"]):
+        if any(Path(directory, name).is_symlink() for name in (*folders, *names)):
+            raise Refusal("The restored state stage contains a link. Use a self-contained backup.")
     vectors = Vectors(read["model cache"], args.cpu_threads) if args.embeddings else None
     settings = Settings(
         args.coordinator_port or free_port(), secrets.token_hex(16), secrets.token_hex(16)
@@ -3648,9 +3759,7 @@ def accept_command(args: argparse.Namespace) -> int:
         totals = run.conclude()
         run.report["totals"] = totals
         write_report(layout.out, run.report)
-        (layout.out / "summary.md").write_text(
-            accept_summary_markdown(run.report, totals), encoding="utf-8"
-        )
+        write_output(layout.out / "summary.md", accept_summary_markdown(run.report, totals))
     print(json.dumps({"verdict": totals["verdict"], "failed_steps": totals["failed_steps"]}))
     return 0 if not totals["failed_steps"] and set(totals["verdict"].values()) == {"pass"} else 1
 

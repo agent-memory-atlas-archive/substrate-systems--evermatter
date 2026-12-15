@@ -26,6 +26,7 @@ import logging
 import threading
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -170,60 +171,78 @@ def _finish(operation: Any, report: Any, warnings: list[str]) -> dict:
     return index
 
 
-def settle_embedded_recoveries(root: Path, stop: threading.Event) -> None:
-    """Follow the vector drain, including its idle turns after a restart or a busy boundary.
+def _page(manifest: Any) -> str | None:
+    """A single page has bounded revalidation under the writer. Folders still need reconcile."""
+    if len(manifest) != 1:
+        return None
+    item = manifest[0]
+    rel = item.get("source_path") if isinstance(item, dict) else getattr(item, "source_path", None)
+    return rel if isinstance(rel, str) and rel.lower().endswith(".md") else None
 
-    The staged markers survive a stop between publishing the vectors and finishing the receipt.
-    A stamp only selects work. The store thread must still prove placement and every derivative.
+
+def recovery_turns(root: Path, stop: threading.Event, limit: int) -> Iterator[bool]:
+    """Take a bounded slice after embedding or at idle. Yield whether the sweep has more work.
+
+    Both drain policies keep their own cursor. Scan a staged marker once per sweep, including
+    after a restart. Validate the receipts together outside the writer and publish one at a time.
     """
     from .. import embeddings
     from ..governance import lifecycle
     from . import batch, projector
 
-    def settle_one(path: Path, marker: dict[str, Any]) -> None:
+    def settle(pending: lifecycle.PendingRecovery) -> None:
         def finish(_writer: Any) -> None:
-            operation = lifecycle.pending_recovery(root, path, marker)
-            if operation is None:
+            if stop.is_set() or not pending.unchanged():
                 return
-            paths = [item.source_path for item in operation.manifest]
-            report = batch.row_report("upsert", paths, root=root)
+            operation = pending.operation
+            report = batch.row_report("upsert", [operation.manifest[0].source_path], root=root)
             lifecycle.finish_recovery(operation, index_report=report.as_dict())
 
         projector.store_thread_runner(root, operation="governed_settle")(finish)
 
-    for path, marker in lifecycle.staged_recoveries(root):
-        if stop.is_set():
-            return
-        manifest = marker.get("manifest")
-        if not isinstance(manifest, list):
-            continue
-        pages = {
-            item["source_path"]: item.get("content_hash")
-            for item in manifest
-            if isinstance(item, dict) and isinstance(item.get("source_path"), str)
-            and item["source_path"].lower().endswith(".md")
-        }
-        if not pages:
-            continue
-        stamps = embeddings.get_embedding_index(root).store_stamps(pages)
-        if all(
-            (stamp := stamps.get(rel)) is not None and not stamp.owed and stamp.bytes_hash == digest
-            for rel, digest in pages.items()
-        ):
-            try:
-                settle_one(path, marker)
-            except (projector.BoundaryBusy, projector.StoreNotServed):
-                return  # The marker stays staged for the next turn.
+    while not stop.is_set():
+        markers = lifecycle.recovery_candidates(root)
+        while not stop.is_set():
+            candidates = list(islice(markers, limit))
+            pages = [
+                (path, marker, rel)
+                for path, marker in candidates
+                if isinstance(marker.get("manifest"), list)
+                and (rel := _page(marker["manifest"])) is not None
+            ]
+            if pages:
+                stamps = embeddings.get_embedding_index(root).store_stamps({rel for _, _, rel in pages})
+                ready = [
+                    (path, marker) for path, marker, rel in pages
+                    if (stamp := stamps.get(rel)) is not None and not stamp.owed
+                    and stamp.bytes_hash == marker["manifest"][0].get("content_hash")
+                ]
+                # Release the verified history before yielding across drain turns.
+                for pending in list(lifecycle.pending_recoveries(root, ready)):
+                    if stop.is_set():
+                        return
+                    try:
+                        settle(pending)
+                    except (projector.BoundaryBusy, projector.StoreNotServed):
+                        break  # The marker stays staged for the next sweep.
+                    yield True
+            if len(candidates) < limit:
+                break
+            yield True
+        yield False
 
 
 def _not_exact(operation: Any) -> str:
     """The warning of a transition whose content must stay hidden for now."""
     from ..governance import lifecycle
 
+    if operation.operation != "recovery":
+        return lifecycle.TRASH_NOT_EXACT
+    if _page(operation.manifest) is None:
+        return lifecycle.RECOVERY_NOT_EXACT
     return (
-        lifecycle.RECOVERY_NOT_EXACT
-        if operation.operation == "recovery"
-        else lifecycle.TRASH_NOT_EXACT
+        "Recovery is staged. The content stays hidden until its indexes are ready. "
+        "If it stays hidden after indexing, run reconcile."
     )
 
 

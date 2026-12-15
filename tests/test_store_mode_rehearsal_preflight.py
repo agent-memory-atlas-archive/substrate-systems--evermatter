@@ -252,11 +252,42 @@ def test_a_stderr_line_ahead_of_a_refusal_does_not_hide_its_code(layout, setting
 # --- Comparing answers ------------------------------------------------------------------------
 
 
+def test_the_backup_stage_cannot_contain_the_working_copy(layout, live, tmp_path):
+    from argparse import Namespace
+
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    args = Namespace(
+        vault=layout.vault, scratch=stage / "scratch", out=layout.out, never=[live],
+        state_from=stage, model_cache=None, embeddings=False,
+    )
+    with pytest.raises(rehearsal.Refusal, match="scratch root"):
+        rehearsal.accept_command(args)
+    assert not list(stage.iterdir())
+
+
+def test_a_report_cannot_overwrite_a_protected_file_through_an_old_link(layout, live, linux_only):
+    layout.out.mkdir()
+    protected = live / "original.md"
+    protected.write_text("unchanged")
+    report = layout.out / "summary.md"
+    report.symlink_to(protected)
+    rehearsal.write_output(report, "result")
+    assert report.read_text() == "result" and protected.read_text() == "unchanged"
+
+
+def test_a_fast_search_that_missed_the_page_cannot_pass_parity():
+    page = {"path": "target.md"}
+    assert not rehearsal.search_finds({"hits": [{"path": "another.md"}]}, page)
+    assert not rehearsal.search_finds({"hits": [page], "warming": {"components": ["lexical"]}}, page)
+    assert rehearsal.search_finds({"hits": [page]}, page)
+
+
 def test_a_fast_refusal_cannot_count_as_the_first_read_after_warmup():
     """The only first request was refused. A fast error must not beat a successful search."""
     calls = [
-        {"tool": "search_memory", "repeat": 0, "ms": 1, "code": "unavailable"},
-        {"tool": "read_page", "repeat": 0, "ms": 25, "code": None},
+        {"tool": "search_memory", "repeat": 0, "ms": 1, "code": "unavailable", "usable": False},
+        {"tool": "read_page", "repeat": 0, "ms": 25, "code": None, "usable": True},
     ]
     cells = rehearsal.timing_cells([{"calls": calls}])
     assert cells["first_request"]["n"] == 0

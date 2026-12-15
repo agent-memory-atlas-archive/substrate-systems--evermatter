@@ -305,9 +305,10 @@ def test_a_move_stays_in_the_movers_namespace_and_answers_another_members_path_a
         f"{NOTES}/_Private/{ALICE}/Patterns/Quay plan.md"]
 
 
-def test_a_collection_in_private_memory_is_refused_by_name_while_a_shared_one_follows_the_write_rule(cell, gateway, vault):  # noqa: F811
-    """Catches a private collection whose audit entry reaches the shared activity log: every member reads that log,
-    so Bob would learn the collection's private path and title from it."""
+def test_a_file_collection_in_private_memory_is_refused_by_name_while_a_shared_one_follows_the_write_rule(cell, gateway, vault):  # noqa: F811
+    """Catches a private file collection whose audit entry reaches the shared activity log: every member reads that log,
+    so Bob would learn the collection's private path and title from it. A collection in the store writes no such entry,
+    and `test_private_collections` proves it."""
     from lifecycle_fixtures import records_manifest
 
     manifest = records_manifest(join=False)

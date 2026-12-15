@@ -2519,8 +2519,12 @@ class CollectionWriter:
             if replay is not None:
                 return replay
             if automatic:
+                target = collections._reference_key(self.root, str(manifest_path))
+                if target is not None:
+                    # Before the count: the count of a namespace that this caller may not write would report it.
+                    self._require_create_target(target)
                 # Under the mutation lock, so two concurrent creates cannot both pass the count.
-                automatic_collection.require_daily_room(self.root, self.connection)
+                automatic_collection.require_daily_room(self.root, self.connection, target)
             manifest, manifest_text, declared, supplied = self._prepare_create(
                 manifest_path, manifest_text, scaffold, "create"
             )

@@ -85,21 +85,35 @@ def sql_key(column: str) -> str:
     return f"CASE WHEN instr({lowered}, '/{SEGMENT.lower()}/') > 0 AND {shape} THEN {key} END"
 
 
+#: The store tables that hold a path in a namespace, with the column that holds it. A collection holds its namespace
+#: through its manifest, whether or not its pages are projected yet.
+PATH_COLUMNS = (("store_pages", "path"), ("store_binaries", "path"), ("collections", "manifest_path"))
+
+
+def _sources(conn) -> list[tuple[str, str]]:
+    """`PATH_COLUMNS` as a read of `conn` takes them: the page table through its trusted view, the others as they are."""
+    from . import trusted_views
+
+    return [(trusted_views.source(conn, table) if table == "store_pages" else table, column)
+            for table, column in PATH_COLUMNS]
+
+
 #: The partial expression indexes that serve a key probe without reading a row that no namespace holds. A store of a
 #: workspace with no private memory holds no entry. Idempotent, like the store's other index-only statements.
 INDEXES = tuple(
-    f"CREATE INDEX IF NOT EXISTS {table}_by_namespace ON {table}({sql_key('path')}) WHERE {sql_key('path')} IS NOT NULL"
-    for table in ("store_pages", "store_binaries")
+    f"CREATE INDEX IF NOT EXISTS {table}_by_namespace ON {table}({sql_key(column)}) WHERE {sql_key(column)} IS NOT NULL"
+    for table, column in PATH_COLUMNS
 )
 
 
-def foreign_key_exists(conn, source: str, own: Iterable[str]) -> bool:
+def foreign_key_exists(conn, source: str, own: Iterable[str], column: str = "path") -> bool:
     """Whether `source`, a store table or its trusted view, holds a path in a namespace that no key of `own` reads.
 
     One probe on the partial index for each gap between the own keys, exclusive of them: below the smallest, between
     two, above the largest. A key's rows come out of the index in key order, so a probe reads at most one row.
+    `column` names the path column, which is the one that `INDEXES` indexes for the table.
     """
-    expression = sql_key("path")
+    expression = sql_key(column)
     keys = sorted(own)
     if not keys:
         return conn.execute(f"SELECT 1 FROM {source} WHERE {expression} IS NOT NULL LIMIT 1").fetchone() is not None
@@ -120,14 +134,11 @@ def foreign_namespace_exists(root, own: Iterable[str]) -> bool:
     """
     from ..collection_store.connection import CollectionStoreError
     from ..vault_store import read as store_read
-    from . import trusted_views
 
     try:
         with store_read.snapshot(root) as snap:
             conn = snap.connection
-            # Only the page table needs its trusted view; the binary table is read as it is.
-            return any(foreign_key_exists(conn, source, own)
-                       for source in (trusted_views.source(conn, "store_pages"), "store_binaries"))
+            return any(foreign_key_exists(conn, source, own, column) for source, column in _sources(conn))
     except CollectionStoreError as error:
         if error.code not in (store_read.NOT_ACTIVE, "COLLECTION_STORE_ABSENT"):
             return True
@@ -180,18 +191,17 @@ def held_by(root, actor: str) -> list[str]:
     """
     from ..collection_store.connection import CollectionStoreError
     from ..vault_store import read as store_read
-    from . import trusted_views
 
     try:
         with store_read.snapshot(root) as snap:
             conn = snap.connection
-            expression = sql_key("path")
             # `actor~` .. `actor~` + the last code point spans every matter key of the actor, in key order.
             return sorted({
                 path
-                for source in (trusted_views.source(conn, "store_pages"), "store_binaries")
+                for source, column in _sources(conn)
                 for (path,) in conn.execute(
-                    f"SELECT path FROM {source} WHERE {expression} = ? OR ({expression} >= ? AND {expression} < ?)",
+                    f"SELECT {column} FROM {source} WHERE {sql_key(column)} = ? "
+                    f"OR ({sql_key(column)} >= ? AND {sql_key(column)} < ?)",
                     (actor, f"{actor}{_MATTER_SEPARATOR}", f"{actor}{_MATTER_SEPARATOR}\U0010ffff"))
             })
     except CollectionStoreError as error:

@@ -36,6 +36,7 @@ import yaml
 from . import kbdir, memory_refs, vault
 from . import structured_collections as collections
 from .collection_store import import_time
+from .governance import private_namespace
 
 #: Most item fields of an automatic collection that no saved import fills: a minimal schema, since a speculative field
 #: costs every later row. A field that a saved import fills holds the file's real values, so it does not count.
@@ -383,7 +384,7 @@ def file_created_ids(vault_root: Path) -> tuple[frozenset[str], bool] | None:
     return frozenset(event["collection_id"] for event in creates), complete
 
 
-def require_daily_room(vault_root: Path, connection: Any = None) -> None:
+def require_daily_room(vault_root: Path, connection: Any = None, manifest_path: str | None = None) -> None:
     """Refuse the creation that would be the `MAX_PER_WINDOW`-th plus one in `WINDOW`.
 
     Each storage mode counts its own create record. A store vault counts the collections' create
@@ -392,24 +393,31 @@ def require_daily_room(vault_root: Path, connection: Any = None) -> None:
     archive only when it was rotated inside the window. `committed_at` and the line's instant share one
     form, so the text comparison orders by time. A vault whose store came after file collections counts
     both, so `connection` is the store's when it has one. The caller holds the mutation lock.
+
+    A private namespace counts its own creates alone, and the shared vault counts the creates that no namespace
+    holds, so a member's count and the refusal that reports it never carry another member's private create.
+    `manifest_path` is where the collection will live.
     """
     since = dt.datetime.now(dt.UTC) - WINDOW
     cutoff = since.strftime(_STAMP)
+    key = None if manifest_path is None else private_namespace.key_of(manifest_path)
     created = 0
     if connection is not None:
         (created,) = connection.execute(
             "SELECT COUNT(*) FROM collections c JOIN txns t ON t.txn_id = c.created_txn "
-            f"WHERE t.committed_at >= ? AND {RECEIPT_IS_AUTOMATIC}",  # noqa: S608 - a module constant, no input
-            (cutoff,),
+            f"WHERE t.committed_at >= ? AND {RECEIPT_IS_AUTOMATIC} AND {private_namespace.sql_key('c.manifest_path')} IS ?",  # noqa: S608 - module constants, no input
+            (cutoff, key),
         ).fetchone()
-    try:
-        created += sum(1 for event in _file_creates(vault_root, since=since)[0] if event["at"] >= cutoff)
-    except (vault.PathGuardError, OSError, ValueError):
-        _refuse("daily", "the activity log could not be read to count the automatic creations in the last 24 hours")
+    if key is None:  # The activity log names no namespace, and only a shared create writes to it.
+        try:
+            created += sum(1 for event in _file_creates(vault_root, since=since)[0] if event["at"] >= cutoff)
+        except (vault.PathGuardError, OSError, ValueError):
+            _refuse("daily", "the activity log could not be read to count the automatic creations in the last 24 hours")
     if created >= MAX_PER_WINDOW:
         _refuse(
             "daily",
-            f"this vault created {created} collections automatically in the last 24 hours, the most allowed",
+            f"{'this vault' if key is None else 'your private memory'} created {created} collections automatically "
+            f"in the last 24 hours, the most allowed",
             created=created,
             maximum=MAX_PER_WINDOW,
         )

@@ -16,7 +16,8 @@ _MAX_RENDERS = 4096
 _RENDERS: dict[bytes, tuple[str, str]] = {}
 _LOCK = threading.Lock()
 # Preparation and both publication checks share a quarter of the one-second save target.
-_VERIFY_SECONDS = 0.1
+# Preparation and both publication checks share this slice of the save budget.
+_VERIFY_SECONDS = 0.25
 _READERS = threading.BoundedSemaphore(2)
 
 

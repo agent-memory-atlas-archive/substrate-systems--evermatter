@@ -210,36 +210,71 @@ def test_a_box_link_deadline_releases_capacity(served, monkeypatch, expired):
     assert _fetch(client, entry["box_link"]).status_code == 200
 
 
-def test_a_box_link_holds_capacity_until_delivery_is_interrupted(served, vault):
-    from starlette.requests import ClientDisconnect
+@pytest.mark.parametrize("disconnect", [False, True], ids=["complete", "disconnect"])
+def test_a_box_link_holds_capacity_under_transport_backpressure(served, vault, disconnect):
+    from uvicorn import Config
+    from uvicorn.protocols.http.h11_impl import H11Protocol
+    from uvicorn.server import ServerState
 
     from evermatter import server_transfer
 
     mcp, client = served
-    _, _, entry = _region_view(mcp, client)
+    _, _, entry = _tile_view(mcp, client)
     grant = parse_qs(urlsplit(entry["box_link"]).query)["grant"][0]
+    expected = _fetch(client, entry["box_link"]).content
     slots = artifact_recovery._SLOTS
 
-    async def interrupted():
-        async def receive():
-            return {"type": "http.disconnect"}
+    async def deliver():
+        paused, finished = asyncio.Event(), asyncio.Event()
+        wire = bytearray()
 
-        async def send(message):
-            if message["type"] == "http.response.body":
-                available = slots.acquire(blocking=False)
-                if available:
-                    slots.release()
-                assert not available
-                raise ClientDisconnect
+        async def app(scope, receive, send):
+            try:
+                await server_transfer._OriginalDownloadResponse(vault, grant)(scope, receive, send)
+            finally:
+                finished.set()
 
-        await server_transfer._OriginalDownloadResponse(vault, grant)(
-            {"type": "http", "method": "GET", "headers": [], "extensions": {}}, receive, send,
-        )
+        protocol = H11Protocol(Config(app, interface="asgi3", access_log=False), ServerState(), {})
+
+        class Transport(asyncio.Transport):
+            closed = False
+
+            def write(self, data):
+                wire.extend(data)
+                if data.startswith(PNG_SIGNATURE):
+                    # The first PNG bytes are already queued when the server learns the client is slow.
+                    protocol.pause_writing()
+                    paused.set()
+
+            def is_closing(self):
+                return self.closed
+
+            def close(self):
+                self.closed = True
+
+            def resume_reading(self):
+                pass
+
+        transport = Transport()
+        protocol.connection_made(transport)
+        protocol.data_received(b"GET /download HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n")
+        await asyncio.wait_for(paused.wait(), timeout=8)
+        available = slots.acquire(blocking=False)
+        if available:
+            slots.release()
+        assert not available
+        first = wire.split(b"\r\n\r\n", 1)[1]
+        assert 0 < len(first) < len(expected) and expected.startswith(first)
+        if disconnect:
+            protocol.connection_lost(None)
+        else:
+            protocol.resume_writing()
+        await asyncio.wait_for(finished.wait(), timeout=8)
+        assert wire.split(b"\r\n\r\n", 1)[1] == (first if disconnect else expected)
 
     assert slots.acquire(blocking=False)
     try:
-        with pytest.raises(ClientDisconnect):
-            asyncio.run(interrupted())
+        asyncio.run(deliver())
         assert slots.acquire(blocking=False)
         slots.release()
     finally:
@@ -247,27 +282,46 @@ def test_a_box_link_holds_capacity_until_delivery_is_interrupted(served, vault):
 
 
 @pytest.mark.parametrize("revoked", [True, False], ids=["revoked", "disk-full"])
-def test_a_box_link_refuses_when_restore_is_unavailable(served, monkeypatch, revoked):
-    from evermatter import disk_report, media_store
-    from evermatter.governance import egress
+def test_a_box_link_refuses_when_restore_is_unavailable(served, vault, monkeypatch, revoked):
+    from dataclasses import replace
+
+    from evermatter import disk_report, media_store, media_worker
+    from evermatter.governance import egress, principal
 
     mcp, client = served
     _, path, entry = _region_view(mcp, client)
     allowed = egress.release_allows_download
+    descriptor, who, _, derivative = artifact_recovery.pixel_claim(vault, _full_grant(entry["box_link"]))
+    if not revoked:
+        who = replace(who, audience_id=principal.normalize_audience(subject="reader", issuer="test"))
+    grant, _ = upload_tokens.mint_artifact(
+        artifact_recovery.signing_root(), who, descriptor, deployment=artifact_recovery.deployment(vault),
+        delivery=upload_tokens.ARTIFACT_HTTPS, derivative=derivative,
+    )
 
     def restore(*_args, **_kwargs):
         assert not revoked, "a revoked link reached the media store"
-        raise disk_report.SpaceRefusal(None, free=3, floor=10, size=6, needed=6, reserved=0, hydration=True)
+        raise disk_report.SpaceRefusal(vault, free=3000, floor=10000, size=600, needed=600, reserved=0, hydration=True)
 
     monkeypatch.setattr(egress, "release_allows_download", lambda root, selected, **kwargs: (
         (not revoked or path != selected) and allowed(root, selected, **kwargs)
     ))
     monkeypatch.setattr(media_store, "open_original", restore)
-    response = _fetch(client, entry["box_link"])
+    monkeypatch.setattr(disk_report, "refusal_facts", lambda _vault: pytest.fail("download probed coverage"))
+    with media_worker._supervising(vault):
+        response = client.get("/download", params={"grant": grant})
+        eviction = media_worker._eviction_request(vault)
+        if eviction is not None:
+            media_worker._settle_eviction(vault, eviction, reached=True)
 
     assert response.status_code == (404 if revoked else 503)
     assert response.json()["code"] == ("ORIGINAL_UNAVAILABLE" if revoked else "MEDIA_SPACE_BUSY")
-    assert response.json()["reason"]
+    if revoked:
+        assert eviction is None
+    else:
+        assert "ask the vault's owner to free disk space" in response.json()["reason"]
+        assert "retry-after" not in response.headers
+        assert eviction is not None and eviction.free_target == 10600
 
 
 def _tampered_box(grant: str) -> str:

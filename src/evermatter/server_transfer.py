@@ -33,6 +33,7 @@ from starlette.responses import (
     JSONResponse,
     PlainTextResponse,
     Response,
+    StreamingResponse,
 )
 
 from . import (
@@ -1209,6 +1210,7 @@ def _derivative_headers(descriptor: dict, part, decoder: str, rotation: int, dig
         # Codec names and reasons are ASCII today; a header must never fail on one that is not.
         **{key: value.encode("ascii", "replace").decode("ascii") for key, value in identity.items()},
         "content-disposition": "inline; filename*=utf-8''" + quote(name, safe=""),
+        "content-length": str(len(part.data)),
         "repr-digest": repr_digest(digest),
     }
 
@@ -1219,7 +1221,7 @@ async def _send_derivative(vault_root: Path, capability: str, found: tuple, scop
     Nothing is filed and the original's bytes never leave. A busy download slot or decode slot answers 503 with
     `Retry-After`; a box that cannot be cut answers 422; every other refusal is the whole-file route's 404.
     """
-    from . import disk_report, image_lineage, image_view, media_restore, media_store, request_budget
+    from . import image_lineage, image_view, media_restore, media_store, request_budget
 
     descriptor, who, _, derivative = found
     delivery_deadline = artifact_recovery.request_deadline()
@@ -1259,9 +1261,15 @@ async def _send_derivative(vault_root: Path, capability: str, found: tuple, scop
             image_lineage.rendered(vault_root, descriptor["path"], descriptor["sha256"], derivative, part, decoder,
                                    digest=digest)
             rotation = derivative.get("rotation") or 0
-            response = Response(part.data, media_type="image/png",
-                                headers=_derivative_headers(descriptor, part, decoder, rotation, digest))
-            # The response retains the PNG until the transport accepts it. Keep the download slot for that lifetime.
+
+            async def chunks():
+                # The transport checks backpressure before each send, including the empty end of the stream.
+                size = _HeldFileResponse.chunk_size
+                for start in range(0, len(part.data), size):
+                    yield part.data[start:start + size]
+
+            response = StreamingResponse(chunks(), media_type="image/png",
+                                         headers=_derivative_headers(descriptor, part, decoder, rotation, digest))
             started = True
             with anyio.fail_after(max(0.0, delivery_deadline - time.monotonic())):
                 await response(scope, receive, send)
@@ -1293,9 +1301,13 @@ async def _send_derivative(vault_root: Path, capability: str, found: tuple, scop
     except disk_report.SpaceRefusal as error:
         if started:
             raise
-        with principal_module.request_scope(who):
-            answer = error.renewed().as_public_dict()
-        response = JSONResponse({"code": answer["code"], "reason": answer["message"]},
+
+        def explain_disk_refusal(refusal: disk_report.SpaceRefusal) -> disk_report.SpaceRefusal:
+            with principal_module.request_scope(who):
+                return refusal.renewed().explain(defer_coverage=True)
+
+        answer = await run_in_threadpool(explain_disk_refusal, error)
+        response = JSONResponse({"code": answer.code, "reason": answer.message},
                                 status_code=503, headers=_RECOVERY_HEADERS)
     await response(scope, receive, send)
 

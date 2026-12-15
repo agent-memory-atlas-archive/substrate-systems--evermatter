@@ -30,6 +30,7 @@ import logging
 import math
 import os
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
@@ -91,9 +92,19 @@ INDEX_OPERATIONS = (
 WITHHELD_EVERY = 10
 TOMBSTONED = (10, 20, 30)
 UPLOAD_THREADS = 2
-#: How the probe reads page signatures in an arm: `rows` calls the product's cursor read, `aggregate` reads the same
-#: rows in one sqlite step. The drill alternates it by pair (A B B A A), so each variant sees both engine orders.
+#: How the probe reads page signatures in an arm: `aggregate` (the default) reads every row in one sqlite step,
+#: `rows` calls the product's per-row cursor read, which convoys on the GIL under a busy thread.
 SIGNATURE_READ_ENV = "EVERMATTER_DRILL_SIGNATURE_READ"
+#: The arm's label when the drill profiles it; unset leaves the arm unprofiled.
+PROFILE_ENV = "EVERMATTER_DRILL_PROFILE"
+#: Where a profiled arm writes its py-spy recordings, and the py-spy binary; without the binary only the in-process
+#: sampler runs.
+PROFILE_DIR_ENV = "EVERMATTER_DRILL_PROFILE_DIR"
+PYSPY_ENV = "EVERMATTER_DRILL_PYSPY"
+#: Profiled pairs: the other pairs stay unprofiled, so the stage figures of those arms carry no sampling cost.
+PROFILED_REPEATS = (1, 3)
+#: The in-process sampler's period, in seconds.
+SAMPLE_SECONDS = 0.005
 LOG = logging.getLogger("read_engine_drill")
 
 
@@ -539,7 +550,7 @@ class AdmissionProbe:
     thread: a decision that the collection store answers on its own thread shows as the caller's wall, not its CPU.
     """
 
-    def __init__(self):
+    def __init__(self, check_signatures=False):
         self.lock = threading.Lock()
         self.local = threading.local()
         #: One row per admitted-set build, in the order they finished.
@@ -555,8 +566,10 @@ class AdmissionProbe:
         self.spans = defaultdict(lambda: {"calls": 0, "wall_ms": 0.0, "cpu_ms": 0.0, "rows": 0})
         #: Each `_page_signatures` call by stage: wall, thread CPU and rows returned.
         self.signature_calls = defaultdict(list)
-        self.signature_read = os.environ.get(SIGNATURE_READ_ENV, "rows")
-        #: The `aggregate` variant's first call compares its dict with the product read's on the same connection.
+        self.signature_read = os.environ.get(SIGNATURE_READ_ENV, "aggregate")
+        #: The `aggregate` variant's first call compares its dict with the product read's on the same connection. It
+        #: costs two per-row reads inside one request, so only the unmeasured record arm runs it.
+        self.check_signatures = check_signatures
         self.signature_check = None
         self.restore = []
 
@@ -840,7 +853,7 @@ class AdmissionProbe:
             }
 
         def _page_signatures(conn, col):
-            if probe.signature_read == "aggregate":
+            if probe.signature_read == "aggregate" and probe.check_signatures:
                 with probe.lock:
                     first, probe.signature_check = probe.signature_check is None, probe.signature_check or {}
                 if first:
@@ -952,6 +965,134 @@ class AdmissionProbe:
         }
 
 
+class WaitProfile:
+    """Where the owner activation thread spends its wall in a profiled arm, running or waiting.
+
+    py-spy, a child of the arm, records the GIL holder (`--gil`) and every thread whether it runs or waits
+    (`--idle`), both without pausing the process; on the owner thread a frame's idle samples less its GIL samples are
+    its waits. An in-process sampler reads the owner thread's frames and its CPU clock every 5 ms, so each frame also
+    carries thread CPU against wall. The sampler holds the GIL while it reads, so its samples land at GIL handoffs;
+    py-spy's do not. The interval before each sample is charged to the frame that sample finds.
+    """
+
+    TOP = 40
+
+    def __init__(self, label):
+        self.label = label
+        self.directory = Path(os.environ.get(PROFILE_DIR_ENV) or Path(os.environ.get("TMPDIR", "/tmp")) / "drill-profiles")
+        self.spy = os.environ.get(PYSPY_ENV)
+        self.processes = {}
+        self.py_spy = {"binary": bool(self.spy and Path(self.spy).exists())}
+        self.halt = threading.Event()
+        self.owner = None
+        self.sampler = None
+        self.summary = {"samples": 0, "wall_ms": 0.0, "cpu_ms": 0.0, "max_gap_ms": 0.0}
+        #: By the innermost frame, by the innermost product frame, and by the eight innermost frames.
+        self.tables = {name: defaultdict(lambda: {"samples": 0, "wall_ms": 0.0, "cpu_ms": 0.0})
+                       for name in ("leaf", "product", "stack")}
+
+    @staticmethod
+    def _allow_tracing():
+        # Yama's ptrace_scope 1, the hosted runner's default, lets only an ancestor read a process. The arm names any
+        # process as its tracer, so py-spy, its child, can read it without privileges.
+        import ctypes
+
+        return ctypes.CDLL(None, use_errno=True).prctl(0x59616D61, ctypes.c_ulong(-1), 0, 0, 0)
+
+    def start(self, owner):
+        self.owner = owner
+        self.directory.mkdir(parents=True, exist_ok=True)
+        if self.py_spy["binary"]:
+            self.py_spy["prctl"] = self._allow_tracing()
+            for mode in ("gil", "idle"):
+                output = self.directory / f"{self.label}-{mode}.txt"
+                log = (self.directory / f"{self.label}-{mode}.log").open("w", encoding="utf-8")
+                process = subprocess.Popen(
+                    [self.spy, "record", "--pid", str(os.getpid()), f"--{mode}", "--threads", "--nonblocking",
+                     "--rate", "100", "--format", "raw", "--output", str(output)],
+                    stdout=log, stderr=subprocess.STDOUT,
+                )
+                self.processes[mode] = (process, output, log)
+        self.sampler = threading.Thread(target=self._sample, name="drill-sampler", daemon=True)
+        self.sampler.start()
+
+    @staticmethod
+    def _where(frame):
+        code = frame.f_code
+        path = code.co_filename
+        name = "evermatter/" + path.rsplit("/evermatter/", 1)[1] if "/evermatter/" in path else path.rsplit("/", 1)[-1]
+        return f"{code.co_qualname} ({name}:{frame.f_lineno})", "/evermatter/" in path
+
+    def _sample(self):
+        ident = self.owner.ident
+        clock = time.pthread_getcpuclockid(ident)
+        last_wall, last_cpu = time.perf_counter(), time.clock_gettime(clock)
+        while not self.halt.wait(SAMPLE_SECONDS) and self.owner.is_alive():
+            frame = sys._current_frames().get(ident)
+            try:
+                cpu = time.clock_gettime(clock)
+            except OSError:
+                break
+            wall = time.perf_counter()
+            if frame is None:
+                break
+            stack, product = [], None
+            while frame is not None and len(stack) < 8:
+                where, ours = self._where(frame)
+                stack.append(where)
+                if ours and product is None:
+                    product = where
+                frame = frame.f_back
+            wall_ms, cpu_ms = (wall - last_wall) * 1000, (cpu - last_cpu) * 1000
+            last_wall, last_cpu = wall, cpu
+            self.summary["samples"] += 1
+            self.summary["wall_ms"] += wall_ms
+            self.summary["cpu_ms"] += cpu_ms
+            self.summary["max_gap_ms"] = max(self.summary["max_gap_ms"], wall_ms)
+            for name, key in (("leaf", stack[0]), ("product", product or "(no product frame)"),
+                              ("stack", ";".join(reversed(stack)))):
+                entry = self.tables[name][key]
+                entry["samples"] += 1
+                entry["wall_ms"] += wall_ms
+                entry["cpu_ms"] += cpu_ms
+
+    def finish(self):
+        self.halt.set()
+        if self.sampler is not None:
+            self.sampler.join(timeout=10)
+        for mode, (process, output, log) in self.processes.items():
+            # py-spy writes its recording when interrupted, as on Ctrl-C.
+            process.send_signal(signal.SIGINT)
+            try:
+                returncode = process.wait(timeout=120)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                returncode = "killed"
+            log.close()
+            tail = Path(log.name).read_text(encoding="utf-8", errors="replace")[-600:]
+            self.py_spy[mode] = {"returncode": returncode, "output": output.name,
+                                 "bytes": output.stat().st_size if output.exists() else None, "log_tail": tail}
+
+    def report(self):
+        total = self.summary["wall_ms"] or None
+        return {
+            "label": self.label,
+            "owner": {"name": self.owner.name, "ident": self.owner.ident, "native_id": self.owner.native_id}
+            if self.owner else None,
+            "py_spy": self.py_spy,
+            "sampler": {**self.summary, "period_ms": SAMPLE_SECONDS * 1000},
+            **{
+                name: [
+                    {"where": key, **figures, "wall_share": figures["wall_ms"] / total if total else None}
+                    for key, figures in sorted(table.items(), key=lambda item: -item[1]["wall_ms"])[: self.TOP]
+                ]
+                for name, table in self.tables.items()
+            },
+            "note": "owner thread only; wall and cpu are the intervals charged to each frame; cpu is the owner "
+                    "thread's CPU clock. py-spy's recordings carry every thread, named, in collapsed-stack form",
+        }
+
+
 def request_budget_exhausted():
     from evermatter import request_budget
 
@@ -972,7 +1113,8 @@ def run_arm(root, output, kind, seconds, pages):
     from evermatter.vault_store import projector
 
     timings = Timings()
-    probe = AdmissionProbe()
+    probe = AdmissionProbe(check_signatures=kind == "record")
+    profile = WaitProfile(os.environ[PROFILE_ENV]) if os.environ.get(PROFILE_ENV) else None
     real_engine_for = read_engine.engine_for
     withheld = withheld_paths(pages)
     tombstoned = {linked_page(number, pages=pages)[0] for number in TOMBSTONED}
@@ -1106,18 +1248,21 @@ def run_arm(root, output, kind, seconds, pages):
             probe.install()
             cpu_before, began = time.process_time(), time.perf_counter()
             threads = [
-                threading.Thread(target=foreground, args=(stage, function), daemon=True)
+                threading.Thread(target=foreground, args=(stage, function), name=stage, daemon=True)
                 for stage, function in (
                     ("activation/owner", lambda: activation(root, False)),
                     ("activation/restricted", lambda: activation(root, True)),
                     ("find", lambda: keyword_find(root)),
                     ("save", save_once),
                 )
-            ] + [threading.Thread(target=upload, args=(n,), daemon=True) for n in range(UPLOAD_THREADS)] + [
-                threading.Thread(target=target, daemon=True) for target in (drain, warm_pass, busy, sample_rss)
+            ] + [threading.Thread(target=upload, args=(n,), name=f"upload-{n}", daemon=True) for n in range(UPLOAD_THREADS)] + [
+                threading.Thread(target=target, name=target.__name__, daemon=True)
+                for target in (drain, warm_pass, busy, sample_rss)
             ]
             for thread in threads:
                 thread.start()
+            if profile is not None:
+                profile.start(threads[0])
             time.sleep(seconds)
             stop.set()
             for thread in threads:
@@ -1125,6 +1270,8 @@ def run_arm(root, output, kind, seconds, pages):
             wall = time.perf_counter() - began
             cpu = time.process_time() - cpu_before
         finally:
+            if profile is not None:
+                profile.finish()
             probe.uninstall()
             read_engine.engine_for = real_engine_for
             for name, original in originals.items():
@@ -1156,6 +1303,8 @@ def run_arm(root, output, kind, seconds, pages):
         },
         # Which route each build took, what it decided live and receipted, and its row fills and fill waits.
         "admission_probe": probe.report(),
+        # Where the owner activation thread ran and waited, in the profiled pairs only.
+        "wait_profile": profile.report() if profile is not None else None,
         "peak_rss_mb": peak["mb"],
         "python_cpu_ms_per_request": cpu * 1000 / requests if requests else None,
         "second_decision_rejections": None,
@@ -1288,16 +1437,15 @@ def test_read_engine_contention_drill(stored, tmp_path, monkeypatch, coordinator
             # The recording is a warm run of the python engine, on a copy of its own and never measured. Its window
             # is as long as a measured arm's, so the saves and uploads walk the vault through the same sizes and a
             # query whose row limit grows with the corpus asks nothing the tape lacks.
-            recording = arm("record", "record", {"EVERMATTER_READ_ENGINE": "python", "EVERMATTER_READ_ORACLE_RECORD": str(tape),
-                                                 SIGNATURE_READ_ENV: "rows"}, SECONDS)
+            recording = arm("record", "record", {"EVERMATTER_READ_ENGINE": "python", "EVERMATTER_READ_ORACLE_RECORD": str(tape)}, SECONDS)
         # A recording that captured nothing leaves the oracle nothing to replay: the measured arms would compare
         # python with python, so they do not run, and the verdict reports the run INVALID with its reasons.
         for repeat in range(REPEATS if "oracle" not in ENGINES or tape_totals(recording)["recorded"] else 0):
             # A/B on even repeats and B/A on odd ones, so a slow runner minute reaches both engines alike.
             for engine in (ENGINES if repeat % 2 == 0 else ENGINES[::-1]):
-                # Pairs alternate A B B A A, so each signature-read variant runs both engine orders.
-                env = {"EVERMATTER_READ_ENGINE": engine,
-                       SIGNATURE_READ_ENV: "aggregate" if (repeat + 1) // 2 % 2 else "rows"}
+                env = {"EVERMATTER_READ_ENGINE": engine}
+                if repeat in PROFILED_REPEATS:
+                    env[PROFILE_ENV] = f"{repeat}-{engine}"
                 if engine == "oracle":
                     env["EVERMATTER_READ_ORACLE_REPLAY"] = str(tape)
                 arms[(repeat, engine)] = arm(f"{repeat}/{engine}", "measure", env, SECONDS)

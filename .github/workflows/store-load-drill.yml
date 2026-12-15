@@ -350,9 +350,14 @@ jobs:
         with:
           enable-cache: true
           prune-cache: true
+      - name: Install py-spy
+        # The profiled pairs attach it to each arm to find where the owner activation waits.
+        run: python3 -m venv "$RUNNER_TEMP/py-spy" && "$RUNNER_TEMP/py-spy/bin/pip" install --quiet py-spy==0.4.4
       - name: Run the paired engines
         timeout-minutes: 330
         env:
+          EVERMATTER_DRILL_PYSPY: ${{ runner.temp }}/py-spy/bin/py-spy
+          EVERMATTER_DRILL_PROFILE_DIR: ${{ runner.temp }}/drill-profiles
           # No model loads on a hosted runner, so the lanes that need one stay off: the drill measures the lexical
           # index stages, and the seam tests cover the vector and CLIP seams.
           EVERMATTER_DISABLE_CLIP: "1"
@@ -385,6 +390,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: read-engine-contention-drill
-          path: ${{ runner.temp }}/read-engine-contention-drill.json
+          path: |
+            ${{ runner.temp }}/read-engine-contention-drill.json
+            ${{ runner.temp }}/drill-profiles/
           if-no-files-found: warn
           retention-days: 7

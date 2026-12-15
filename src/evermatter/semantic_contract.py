@@ -2832,7 +2832,8 @@ def _store_resident_entry(
         return entry
     disk = _disk_page_census(root)
     if disk is None:
-        log.info("semantic corpus advance declined reason=%s", "census_unsafe")
+        # DEBUG, as the census logs its cause: a tree that holds an alias declines every lookup until it goes.
+        log.debug("semantic corpus advance declined reason=%s", "census_unsafe")
         return None
     if disk != frozenset(item for item in entry[0] if item[1] == "f"):
         entry = _advance_unowned_files(root, cache_key, entry, disk, registry, language)
@@ -4069,9 +4070,9 @@ def _identity_guarded_delta_source(root: Path, rel_path: str) -> str | None:
             and access.access_tier(root, rel_path) == access.TIER_READ_WRITE
         )
         code = (
-            "ACTIVATION_MANIFEST_PAGE_UNREADABLE"
+            activation_manifest.MANIFEST_PAGE_UNREADABLE
             if governed_writable
-            else "IDENTITY_CENSUS_PAGE_UNREADABLE"
+            else activation_manifest.CENSUS_PAGE_UNREADABLE
         )
         raise activation_manifest.ActivationManifestError(
             code,
@@ -5474,6 +5475,7 @@ def build_corpus_context_with_census(
     enriches the pages it may see and keeps nothing.
     """
     from .governance import egress
+    from .governance.principal import effective_principal
 
     root = Path(vault_root)
     basis = status_basis or lifecycle_statuses.Basis(root)
@@ -5532,7 +5534,16 @@ def build_corpus_context_with_census(
         )
 
     with egress.disclosure_boundary(root, "semantic_corpus_admission", sink=True):
-        visible = egress.restricted_release_filter(root)
+        # `restricted_release_filter` hands a bound store's owner a filter too, to keep collection views
+        # current, which costs a store-thread write minutes and also withheld tombstoned pages and views whose
+        # bytes are not the current render. The owner gets the corpus that file mode gives, built off the
+        # store thread. The explicit principal keeps a caller that no surface bound restricted:
+        # `caller_restricted(root)` reads that caller as unrestricted wherever no connector boundary is armed.
+        visible = (
+            egress.restricted_release_filter(root)
+            if egress.caller_restricted(root, principal=effective_principal())
+            else None
+        )
         restricted = visible is not None or writer_visibility is not None
         report["restricted"] = int(restricted)
         memo = prepared = None
@@ -5587,14 +5598,15 @@ def build_corpus_context_with_census(
         if cache is not None:
             # Which saves still decide collection views again, and why, as the desktop reads it.
             log.info(
-                "semantic corpus admission views_decided=%d kept_hits=%d last_drop=%s kept_key=%s",
-                cache.view_decisions - decided[0], cache.view_hits - decided[1], cache.last_drop, cache.kept_key_digest,
+                "semantic corpus admission views_decided=%d kept_hits=%d last_drop=%s last_whole_drop=%s kept_key=%s",
+                cache.view_decisions - decided[0], cache.view_hits - decided[1], cache.last_drop,
+                cache.last_whole_drop, cache.kept_key_digest,
             )
         withheld = frozenset() if admitted is None else frozenset(context.pages) - admitted
         report["withheld"] = len(withheld)
         report["admit_ms"] = (time.perf_counter() - admit_started) * 1000.0
-        # A kind or label save keeps most pages' parse. A bound store filters the owner too, so the
-        # test is whether this caller sees every page; any other caller re-parses its own.
+        # A kind or label save keeps most pages' parse. A page this caller is withheld, or a writer
+        # whose links resolve over fewer pages, re-parses its own.
         reuse = (
             _HeadingReuse.between(stale, definitions, selection)
             if stale is not None and not withheld and writer_visibility is None
@@ -5699,6 +5711,7 @@ def build_corpus_context_with_census(
                 writer_visibility=view,
                 resolver_source=context,
                 activation_census=context.activation_census,
+                withheld=withheld,
             )
             if patched is not None:
                 return patched
@@ -6340,7 +6353,7 @@ def _read_loose_page(root: Path, rel_path: str, disk_path: Path) -> str | None:
             and access.access_tier(root, rel_path) == access.TIER_READ_WRITE
         ):
             raise activation_manifest.ActivationManifestError(
-                "ACTIVATION_MANIFEST_PAGE_UNREADABLE",
+                activation_manifest.MANIFEST_PAGE_UNREADABLE,
                 f"could not read governed semantic page {disk_path}: {error}",
             ) from error
         return None
@@ -6352,8 +6365,9 @@ def _read_corpus_source(root: Path, path: Path) -> str:
     return vault.read_guarded_text(root, path)[0]
 
 
-#: The codes of a refusal that names a Markdown page the census cannot read as UTF-8 text.
-UNREADABLE_PAGE_CODES = frozenset({"ACTIVATION_MANIFEST_PAGE_UNREADABLE", "IDENTITY_CENSUS_PAGE_UNREADABLE"})
+UNREADABLE_PAGE_CODES = frozenset(
+    {activation_manifest.MANIFEST_PAGE_UNREADABLE, activation_manifest.CENSUS_PAGE_UNREADABLE}
+)
 
 
 def _unreadable_identity_page(
@@ -6361,10 +6375,10 @@ def _unreadable_identity_page(
 ) -> activation_manifest.ActivationManifestError:
     """The refusal for a page that the identity census admits and cannot read."""
     code = (
-        "ACTIVATION_MANIFEST_PAGE_UNREADABLE"
+        activation_manifest.MANIFEST_PAGE_UNREADABLE
         if activation.is_managed_governed_path(root, path)
         and access.access_tier(root, rel) == access.TIER_READ_WRITE
-        else "IDENTITY_CENSUS_PAGE_UNREADABLE"
+        else activation_manifest.CENSUS_PAGE_UNREADABLE
     )
     return activation_manifest.ActivationManifestError(
         code,
@@ -6697,29 +6711,38 @@ def _context_with_page_delta(
     resolver_source: SemanticCorpusContext | None = None,
     activation_census: activation_manifest.ActivationCensus | None = None,
     prior_claims: Any = None,
+    withheld: frozenset[str] = frozenset(),
 ) -> SemanticCorpusContext | None:
     """The corpus of `pages` from `base` by re-deriving only what `delta` reaches.
 
     `delta` lists the paths whose state was added, replaced or removed.
     `resolver_source` is a context that already holds the resolver of `pages`;
     without it the resolver is patched from `base`. `prior_claims`, when given,
-    are the claims the links of `pages` resolve prior paths by. Returns None, and
-    the caller derives the whole corpus, whenever locality is not provable.
+    are the claims the links of `pages` resolve prior paths by. `withheld` names the
+    paths that `pages` holds as raw states, which a restricted caller's build keeps
+    for pages it may not see. Returns None, and the caller derives the whole corpus,
+    whenever locality is not provable; the reason goes to the debug log.
     """
     old = base.pages
     delta = tuple(path for path in delta if old.get(path) is not pages.get(path))
     if len(delta) > _PAGE_DELTA_LIMIT:
+        log.debug("page delta declined: %d changed pages exceed the limit", len(delta))
         return None
     if (registry.core_version, registry.extension_hash) != (
         base.registry.core_version, base.registry.extension_hash,
     ):
+        log.debug("page delta declined: the registry differs from the base's")
         return None
     for path in delta:
         before, after = old.get(path), pages.get(path)
-        if before is not None and after is not None and (
+        # A withheld page's raw state carries the structural parse's registry hashes, never the selection's that
+        # its enriched state has. The delta re-derives the page and every fact that targets it with `registry`
+        # below, so the hash difference cannot make a stale fact survive.
+        if path not in withheld and before is not None and after is not None and (
             before.relation_registry_hash != after.relation_registry_hash
             or before.language_registry_hash != after.language_registry_hash
         ):
+            log.debug("page delta declined: a changed page was parsed under other registries")
             return None
 
     ordered = pages if all(path in old for path in delta) and all(
@@ -6821,6 +6844,7 @@ def _context_with_page_delta(
                 affected.add(page.path)
                 stale_authors.add(page.path)
     if len(affected) > max(_PAGE_DELTA_LIMIT, len(pages) // 2):
+        log.debug("page delta declined: %d re-derived pages exceed the limit", len(affected))
         return None
     candidate_facts = _derive_relation_facts(
         base.vault_root,

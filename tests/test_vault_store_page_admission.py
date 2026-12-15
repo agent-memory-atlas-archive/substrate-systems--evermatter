@@ -407,12 +407,14 @@ def test_normalized_subject_has_a_versioned_stable_format(tmp_path):
                      "project": "Coast", "projects": ["Harbour"], "tags": ["Sea"], "classes": ["Internal"]},
     )
     assert page_admission.FACTS_VERSION == 4
-    assert asdict(membership.markdown_subject(page)) == {
+    # The stored facts hold no sensitivity classes: those are derived lineage, which a reader adds.
+    assert page_admission.stored_subject(page) == {
         "path": "Knowledge Base/Notes/Example.md",
         "refs": ("exomem://memory/12345678-1234-4abc-8def-123456789abc",),
         "projects": ("coast", "harbour"), "tags": ("sea",), "types": ("note",), "classes": ("internal",),
         "frontmatter_valid": True, "identity_valid": True,
     }
+    assert asdict(membership.markdown_subject(page))["sensitivity"] is None
 
 
 @pytest.mark.parametrize("header", ["updated: 2026-02-30", "items: ["], ids=["constructor", "syntax"])

@@ -47,7 +47,15 @@ from typing import (
     get_args,
 )
 
-from pydantic import ConfigDict, Field, StrictInt, StringConstraints, WithJsonSchema
+from pydantic import (
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    StrictInt,
+    StringConstraints,
+    WithJsonSchema,
+)
+from pydantic_core import PydanticCustomError
 from typing_extensions import TypedDict
 
 from . import activation_conventions as activation_conventions_module
@@ -12361,6 +12369,24 @@ def _media_remediation(code: str) -> str:
     return "Inspect the media artifact and retry processing."
 
 
+def _tile_pairs(value: Any) -> Any:
+    """The read's own refusal for a malformed `tile`, so the type check names the accepted form.
+
+    A bare type error ("Input should be a valid list") does not say what a tile pair is or where the grid
+    comes from; the image read's own rule does, and it is the one rule for both.
+    """
+    from . import image_view
+
+    try:
+        image_view.resolve_tiles(value)
+    except image_view.ImageViewError as error:
+        raise PydanticCustomError("tile_pairs", "{reason}", {"reason": error.reason}) from None
+    return value
+
+
+_TilePairs = Annotated[list[list[int]] | None, BeforeValidator(_tile_pairs)]
+
+
 def op_read_media(
     vault_root: Path,
     path: str | None = None,
@@ -12372,7 +12398,7 @@ def op_read_media(
     max_side: int | Literal["original"] | None = None,
     region: list[float] | None = None,
     rotate: Literal[90, 180, 270] | None = None,
-    tile: list[list[int]] | None = None,
+    tile: _TilePairs = None,
     tile_side: int | None = None,
     at_sec: float | None = None,
 ) -> fastmcp_types.ToolResult:
@@ -12535,9 +12561,11 @@ def _show_images(
     except artifact_recovery.RecoveryUnavailable as error:
         # The custody refusal stays content-free: missing, changed and withheld look the same.
         raise ValueError(f"ORIGINAL_UNAVAILABLE: {selected[0] if len(selected) == 1 else 'an image'} cannot be shown; check the path, or retry if the server was busy") from error
-    shown = result.images
     pages: dict[str, media_readings.PageReadings | None] = {}
-    images = [_shown_image_entry(vault_root, item, pages) for item in shown]
+    result, images = _fit_reply_text(
+        result, [_shown_image_entry(vault_root, item, pages) for item in result.images], image_view.limits().call_bytes,
+    )
+    shown = result.images
     cause = "ran out of request time" if result.not_shown_reason == "time" else "did not fit in this call"
     # A tile call names one image; the time can run out before its first tile, so name it from the request.
     shown_path = shown[0].path if shown else selected[0]
@@ -12551,9 +12579,7 @@ def _show_images(
     meta = {
         "outcome": outcome,
         "images": images,
-        "note": "Models may shrink a large image again; for exact detail, show tiles of its tile_grid, which are "
-        "the original's pixels at full scale. The stored original is unchanged; for the file itself, use "
-        "transfer_artifact operation=download.",
+        "note": image_view.delivery_note(image_view.limits(), shown_path if len(selected) == 1 else "<path>"),
     }
     if region is not None:
         meta["region"] = list(region)
@@ -12573,9 +12599,10 @@ def _show_images(
     if result.grid_bound is not None and result.call_bytes is not None and result.grid_bound > result.call_bytes:
         # Tiling a whole original this large takes several calls of the conversation's budget: the file is the
         # delivery for a whole original.
-        link = _original_link(vault_root, shown_path)
+        link = image_view.original_link(vault_root, shown_path)
         meta["whole_original"] = image_view.whole_original_warning(
-            shown_path, "the whole original", result.grid_bound, result.call_bytes, link=link is not None,
+            shown_path, "the whole original", result.grid_bound, result.call_bytes,
+            link=None if link is None else "original_link",
         )
         if link is not None:
             meta["original_link"] = link
@@ -12584,6 +12611,43 @@ def _show_images(
         + [fastmcp_types.Image(data=item.data, format=item.part.format).to_image_content() for item in shown],
         structured_content=meta,
     )
+
+
+def _fit_reply_text(result, images: list[dict], call_bytes: int):
+    """Leave out the last images until the readings the entries carry, sent twice, fit with the images in the call's bytes.
+
+    The call fills its bytes with images alone, and `call_bytes` already leaves the room that the reply's fixed text
+    needs. But each image entry also repeats the readings that overlap it, and the reply sends its text as content and
+    as structured content. A page with many readings would otherwise push a call that was full of images past the
+    client's ceiling and drop its connection. One image always stays.
+    """
+    from . import image_view
+
+    kept = len(images)
+    wire = [image_view.wire_bytes(item.data) for item in result.images]
+    # The structured copy is the readings' JSON; the text block holds that JSON as a string, which the wire escapes again.
+    text = [
+        len((once := json.dumps(entry.get("readings", []), ensure_ascii=False)).encode())
+        + len(json.dumps(once, ensure_ascii=False).encode())
+        for entry in images
+    ]
+    while kept > 1 and sum(wire[:kept]) + sum(text[:kept]) > call_bytes:
+        kept -= 1
+    if kept == len(images):
+        return result, images
+    left = result.images[kept:]
+    if left[0].part.tile is not None:
+        skipped = tuple(
+            image_view.SkippedTile(item.part.tile, item.part.box, image_view.wire_bytes(item.data), True) for item in left
+        )
+        return replace(
+            result, images=result.images[:kept], tiles_not_shown=skipped + result.tiles_not_shown,
+            not_shown_reason=result.not_shown_reason or "size",
+        ), images[:kept]
+    return replace(
+        result, images=result.images[:kept], not_shown=[item.path for item in left] + result.not_shown,
+        not_shown_reason=result.not_shown_reason or "size",
+    ), images[:kept]
 
 
 def _shown_image_entry(vault_root: Path, item, pages: dict[str, media_readings.PageReadings | None]) -> dict:
@@ -12619,7 +12683,7 @@ def _shown_image_entry(vault_root: Path, item, pages: dict[str, media_readings.P
     if part.shrunk:
         # The client's per-image limit cut the view below the size asked for: link the original.
         entry["shrunk_to_fit"] = True
-        link = _original_link(vault_root, item.path)
+        link = image_view.original_link(vault_root, item.path)
         if link is not None:
             entry["original_link"] = link
     entry.update(_shown_readings(vault_root, item, pages))
@@ -12661,17 +12725,6 @@ def _tile_left_out(item) -> dict:
     entry = {"tile": list(item.tile), "source_box": list(item.box)}
     entry["measured_wire_bytes" if item.measured else "bound_wire_bytes"] = item.wire_bytes
     return entry
-
-
-def _original_link(vault_root: Path, path: str) -> str | None:
-    """The original's short HTTPS download link, or None when none can be minted."""
-    from . import artifact_recovery
-
-    try:
-        https = artifact_recovery.prepare(vault_root, path).get("deliveries", {}).get("https")
-    except ValueError:  # Includes RecoveryUnavailable: a refused or unsigned original gets no link.
-        https = None
-    return https["url"] if https else None
 
 
 def _review_question_submission(path: Any, query: Any, family: Any) -> bool:

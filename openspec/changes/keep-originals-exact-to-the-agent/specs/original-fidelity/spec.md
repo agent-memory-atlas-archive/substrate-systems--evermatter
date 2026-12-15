@@ -170,7 +170,7 @@ Every image reply SHALL say that tiles are exact, lossless PNG. It SHALL say tha
 
 ### Requirement: Derivatives never replace originals
 
-Saving a derivative SHALL create a new filing that lists its original in `sources:` through the `derived_from` relation, and SHALL NOT change the original's binding.
+Saving a derivative SHALL create a new filing without changing the original's binding. The filing SHALL cite the original in `sources:` through the `derived_from` relation only after binding its path, hash and companion under the saving caller's full download authority. The citation SHALL be independent of the private render verdict.
 
 #### Scenario: A derivative is saved
 
@@ -184,7 +184,37 @@ The server SHALL record a lossless derivative as `verified` only for a caller wh
 #### Scenario: A caller who cannot read the original
 
 - **WHEN** a caller who may not read an original saves a derivative claiming it
-- **THEN** the lineage is `declared` and the reply does not say whether the pixels match
+- **THEN** the lineage is `declared`, no edge is added and the reply does not say whether the pixels match
+
+#### Scenario: An agent keeps the exact PNG of a region
+
+- **WHEN** an agent sends the exact PNG with the view's `derivative` argument and the server verifies its render against the readable original
+- **THEN** the new Source lists the original in `sources:` and the private receipt records `verified` with the decoder identity
+
+#### Scenario: The attachment differs from the rendered PNG
+
+- **WHEN** the attachment differs from the exact render, the proof is unavailable or verification runs out of time
+- **THEN** the Source keeps the attached bytes unchanged and records `declared` without disclosing the reason
+
+#### Scenario: An existing file has another recipe
+
+- **WHEN** an agent files an existing PNG under a new recipe and retries that request
+- **THEN** the first save creates a separate filing and the retry reuses that filing without changing its committed verdict
+
+#### Scenario: The caller loses access to the parent
+
+- **WHEN** the caller retries the save and reads the new page after losing access to its parent
+- **THEN** the reply confirms the save and neither result exposes the withheld link, recipe, verdict or decoder
+
+#### Scenario: The reader can see the parent page but cannot download its original
+
+- **WHEN** the reader opens two filings citing the same bound parent, one verified and one declared
+- **THEN** the parent citations are identical and neither page nor a replay discloses a render verdict
+
+#### Scenario: The client changes processes
+
+- **WHEN** a client sends the exact PNG to a process that has no proof of its render
+- **THEN** the server keeps the uploaded bytes and records `declared` privately
 
 ### Requirement: Discovery tells the truth
 

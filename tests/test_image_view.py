@@ -8,6 +8,7 @@ import hashlib
 import io
 import json
 import tempfile
+import time
 from fractions import Fraction
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -80,6 +81,58 @@ def _call(mcp, operation: dict):
 
     with request_scope(owner_principal(surface="mcp")):
         return asyncio.run(mcp.call_tool(*public_call("read_media", {"operation": operation}), run_middleware=True))
+
+
+@pytest.mark.usefixtures("owner_scope")
+def test_identical_crops_keep_two_recipes_and_a_retry_keeps_the_first_filing(
+    vault, source_schema, tmp_path, monkeypatch,
+):
+    """Two boxes of a flat image encode to the same PNG. A file-only lookup loses the second citation."""
+    from PIL import Image
+
+    from evermatter import client_artifacts, preserve, source_imports, transcript_links
+    from evermatter import vault as pages
+
+    original = io.BytesIO()
+    Image.new("RGB", (80, 40), "blue").save(original, "PNG")
+    original.seek(0)
+    parent = preserve.preserve(
+        vault, scope="Test", category="photo", filename="panel.png", content_stream=original, text="Two panels.",
+    )
+
+    def save(left):
+        shown = commands.op_read_media(
+            vault, media="image", path=parent.path, max_side="original", region=[left, 0, 0.5, 1],
+        )
+        [view] = shown.structured_content["images"]
+        data = base64.b64decode(shown.content[1].data)
+        path = tmp_path / "panel.png"
+        path.write_bytes(data)
+        monkeypatch.setattr(client_artifacts, "stage_artifact", lambda *a, **kw: client_artifacts.StagedArtifact(
+            "panel", path, len(data), hashlib.sha256(data).hexdigest(), "image/png", "panel.png",
+        ))
+        result = commands.op_capture_source(
+            vault, source_schema, title="Panel", source_kind="session", derivative=view["derivative"],
+            files=[{"download_url": "https://example.invalid/panel", "file_id": "panel"}],
+        )
+        [stored] = result["files"]
+        assert stored["outcome"] != "failed", stored
+        assert (vault / stored["stored_path"]).read_bytes() == data
+        assert "verdict" not in json.dumps(result)
+        return stored
+
+    first, second, again = save(0), save(0.5), save(0)
+    assert first["hash"] == second["hash"]
+    assert first["page"] != second["page"] and again["page"] == first["page"]
+    assert (vault / parent.path).read_bytes() == original.getvalue()
+    receipts = [json.loads(p.read_bytes()) for p in source_imports.receipt_root(vault).glob("*.json")]
+    assert {r["page"] for r in receipts} == {first["page"], second["page"]}
+    for receipt in receipts:
+        claim = receipt["derivative"]
+        assert claim["verdict"] == "verified" and claim["decoder"]
+        fields = pages.parse_frontmatter((vault / receipt["page"]).read_text())[0]
+        assert fields["sources"] == [transcript_links.link_to(parent.sidecar_path)]
+        assert "derivative" not in fields
 
 
 def test_agent_sees_a_preserved_photo_upright_and_downscaled(served, vault):
@@ -603,6 +656,7 @@ def test_a_view_over_the_clients_image_limit_is_shrunk_and_links_the_original(se
     assert shown["shrunk_to_fit"] is True and max(shown["shown_pixels"]) < 600
     assert len(result.content[1].data) <= limit
     assert shown["original_link"].startswith("https://archive.example/download?grant=")
+    assert shown["original_link_expires_at"] > time.time()
 
 
 def test_a_view_longer_than_the_clients_pixel_limit_is_shrunk_and_links_the_original(served, monkeypatch):
@@ -1166,7 +1220,9 @@ def test_an_original_scale_refusal_past_one_call_offers_the_link_a_tile_reply_of
 
     assert refused["code"] == "IMAGE_NEEDS_TILES"
     assert "https://archive.example/download?grant=" in refused["message"]
+    assert "expires" in refused["message"]
     assert reply.structured_content["original_link"].startswith("https://archive.example/download?grant=")
+    assert reply.structured_content["original_link_expires_at"] > time.time()
     # No row measures this client: the reply may not promise the model sees the PNG as sent.
     note = reply.structured_content["note"]
     assert "lossless PNG" in note and "may re-encode" in note and "download_files(pages=" in note

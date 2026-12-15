@@ -515,6 +515,25 @@ def _region_decode_ceiling() -> int:
     return Image.MAX_IMAGE_PIXELS or _BUDGET_BYTES // _PIXEL_BYTES
 
 
+def _cut_over(decode: tuple[int, int], region: Region | None, most: int | None) -> bool:
+    """Whether cutting `region` (None for the whole image) out of a decode of this size outgrows the budget.
+
+    A region or a tile is cut out of the decoded pixels before anything else copies them, so the decode may be
+    larger than a whole view could hold, up to Pillow's own bound on one decode (no warning below it). The cut is
+    counted from the region's fractions, which turning leaves alone; `most` caps it where the caller knows a
+    smaller cut, such as one tile.
+    """
+    width, height = decode
+    decoded = width * height
+    fractions = (1.0, 1.0) if region is None else (region.width, region.height)
+    # Whether the decode turns or not, the region spans these fractions of one side each: count the larger.
+    cut = max(math.ceil(fractions[0] * a + 1) * math.ceil(fractions[1] * b + 1)
+              for a, b in ((width, height), (height, width)))
+    if most is not None:
+        cut = min(cut, decoded, most)
+    return decoded > _region_decode_ceiling() or _view_bytes(decoded, cut) > _BUDGET_BYTES
+
+
 # What turns a stored image upright, by EXIF orientation: the table Pillow's `exif_transpose` uses.
 _UPRIGHT = {
     2: "FLIP_LEFT_RIGHT", 3: "ROTATE_180", 4: "FLIP_TOP_BOTTOM", 5: "TRANSPOSE",
@@ -862,20 +881,10 @@ def _render(
         if scaled and region is None:
             over = decoded > MAX_DECODE_PIXELS
         else:
-            # A region or a tile is cut out of the decoded pixels before anything else copies them, so the decode
-            # may be larger than a whole view could hold, up to Pillow's own bound on one decode (no warning below
-            # it). The cut is counted from the region's fractions, which turning leaves alone; at the original
-            # scale it is at most one tile, because a larger view is refused before any pixel loads.
-            ceiling = _region_decode_ceiling()
-            width, height = opened.size
-            fractions = (1.0, 1.0) if region is None else (region.width, region.height)
-            # Whether the decode turns or not, the region spans these fractions of one side each: count the larger.
-            cut = max(math.ceil(fractions[0] * a + 1) * math.ceil(fractions[1] * b + 1)
-                      for a, b in ((width, height), (height, width)))
-            if not scaled:
-                cut = min(cut, decoded, request.tile_side ** 2)
-            over = decoded > ceiling or _view_bytes(decoded, cut) > _BUDGET_BYTES
-            smaller_helps = smaller_helps or decoded <= ceiling  # a smaller region fits what whole could not
+            # At the original scale the cut is at most one tile, because a larger view is refused before any
+            # pixel loads.
+            over = _cut_over(opened.size, region, None if scaled else request.tile_side ** 2)
+            smaller_helps = smaller_helps or decoded <= _region_decode_ceiling()  # a smaller region fits
         if over:
             raise _TooLarge(smaller_helps=smaller_helps)
         orientation = opened.getexif().get(_ORIENTATION)
@@ -1085,15 +1094,17 @@ def tile_call(path: str, tiles: Sequence[tuple[int, int]], side: int, rotate: in
     return _call_text("read_media", arguments)
 
 
-def original_link(vault_root: Path, path: str) -> str | None:
-    """The original's short HTTPS download link, or None when none can be minted."""
+def original_link(vault_root: Path, path: str) -> dict | None:
+    """Keep the original_link URL and its expiry together, including on a shrunk view."""
     from . import artifact_recovery
 
     try:
         https = artifact_recovery.prepare(vault_root, path).get("deliveries", {}).get("https")
     except ValueError:  # Includes RecoveryUnavailable: a refused or unsigned original gets no link.
         https = None
-    return https["url"] if https else None
+    if not https:
+        return None
+    return {"original_link": https["url"], "original_link_expires_at": https["expires_at"]}
 
 
 def whole_original_warning(path: str, subject: str, bound: int, call_bytes: int, *, link: str | None) -> str:
@@ -1138,7 +1149,10 @@ def _tiles_instead(
         # The same warning, and the same link, a tile reply carries: tiling all of it spends several calls of the
         # conversation. The link is minted only here, as the tile reply mints it only past one call.
         subject = path if box == (0, 0, *grid.image) else "this view"
-        link = None if vault_root is None else original_link(vault_root, path)
+        delivery = None if vault_root is None else original_link(vault_root, path)
+        link = None if delivery is None else (
+            f"{delivery['original_link']} (expires at Unix time {delivery['original_link_expires_at']})"
+        )
         rest = f" {whole_original_warning(path, subject, bound, request.call_bytes, link=link)} Or ask for a max_side in pixels"
     else:
         rest = f" Or ask for a max_side in pixels, or download the original with {_download_call(path)}"
@@ -1673,3 +1687,26 @@ def show(
                 rendered.grid,
             )
     return Shown(shown, [])
+
+
+def box_derivative(image: ShownImage, region: Region | None) -> dict | None:
+    """The grant keys of a link to an exact PNG of what one view shows, at scale 1 and turned as it was turned.
+
+    None for a view of the whole image, whose link is the original's own, and for a box that the fetch could not
+    cut within the memory budget, so no reply offers a link that is sure to fail. `region` is the call's.
+    """
+    part = image.part
+    if part.tile is not None:
+        derivative: dict = {"tile": {"side": image.grid.side, "col": part.tile[0], "row": part.tile[1]}}
+        cut, most = None, image.grid.side ** 2
+    elif region is not None:
+        derivative = {"region": [region.x, region.y, region.width, region.height]}
+        cut, most = region, None
+    else:
+        return None
+    # The fetch decodes at the original scale, whose size is the upright size in either orientation.
+    if _cut_over(image.original_pixels, cut, most):
+        return None
+    if image.rotation:
+        derivative["rotation"] = image.rotation
+    return derivative

@@ -10358,6 +10358,10 @@ def validate_fetched_source_admission(arguments: Mapping[str, Any]) -> None:
     if custody_only is not None and type(custody_only) is not bool:
         raise ValueError("INVALID_CUSTODY_ONLY: custody_only must be true or false")
     _validate_capture_file_digest(arguments["files"], arguments.get("expected_sha256"))
+    if arguments.get("derivative") is not None:
+        from . import image_lineage
+
+        image_lineage.validate(arguments)
 
 
 #: The stand-in the `upload` declaration validates against; the save's own checks see a declared file.
@@ -10438,6 +10442,7 @@ def op_capture_source(
     sensitivity: list[str] | None = None,
     link: dict[str, Any] | None = None,
     discussion: str | None = None,
+    derivative: dict | None = None,
     transcriptions: _OptionalClientTranscriptions = (),  # noqa: B006 - read-only
     upload: dict | None = None,
     fetch_link: bool = False,
@@ -10478,6 +10483,7 @@ def op_capture_source(
             description is kept as inert text.
         discussion: With files, the vault path of the Evidence page that keeps the post's comments, as `evermatter save`
             files it. The Source records it as its `discussion` pointer.
+        derivative: With one attached image, copy the derivative from a read_media region or tile.
         transcriptions: With files, {file_id, text} for a file whose text you already hold.
         upload: Keep one file on your disk in one call: {path[, filename]}, path absolute. The reply's send line
             moves it once; the file is saved with these arguments as it arrives. Excludes files, content,
@@ -10486,6 +10492,10 @@ def op_capture_source(
     """
     from . import link_record, source_imports
 
+    if derivative is not None:
+        from . import image_lineage
+
+        derivative = image_lineage.validate(locals())
     if fetch_link:
         from . import link_acquisition
 
@@ -10659,6 +10669,7 @@ def op_capture_source(
             "custody_only": custody_only, "sensitivity": sensitivity,
             **({"link": link} if link else {}),
             **({"discussion": discussion_page} if discussion_page else {}),
+            **({"derivative": derivative} if derivative is not None else {}),
         }
         if metadata_only:
             captured = client_artifacts.capture_source_correction(
@@ -12459,8 +12470,19 @@ def _show_images(
         # The custody refusal stays content-free: missing, changed and withheld look the same.
         raise ValueError(f"ORIGINAL_UNAVAILABLE: {selected[0] if len(selected) == 1 else 'an image'} cannot be shown; check the path, or retry if the server was busy") from error
     pages: dict[str, media_readings.PageReadings | None] = {}
+    images = [_shown_image_entry(vault_root, item, pages) for item in result.images]
+    if region is not None or tile is not None:
+        from . import image_lineage
+
+        crop = image_view.resolve_region(region)
+        for item, entry in zip(result.images, images, strict=True):
+            recipe = image_view.box_derivative(item, crop)
+            if recipe is not None:
+                entry["derivative"] = image_lineage.rendered(
+                    vault_root, item.path, item.original_sha256, recipe, item.part, item.decoder,
+                )
     result, images = _fit_reply_text(
-        result, [_shown_image_entry(vault_root, item, pages) for item in result.images], image_view.limits().call_bytes,
+        result, images, image_view.limits().call_bytes,
     )
     shown = result.images
     if result.not_shown_reason == "time":
@@ -12507,7 +12529,7 @@ def _show_images(
             link=None if link is None else "original_link",
         )
         if link is not None:
-            meta["original_link"] = link
+            meta.update(link)
     return fastmcp_types.ToolResult(
         content=[fastmcp_types.TextContent(type="text", text=json.dumps(meta, ensure_ascii=False))]
         + [fastmcp_types.Image(data=item.data, format=item.part.format).to_image_content() for item in shown],
@@ -12528,9 +12550,11 @@ def _fit_reply_text(result, images: list[dict], call_bytes: int):
     used = 0
     for kept, (item, entry) in enumerate(zip(result.images, images, strict=True)):
         used += image_view.wire_bytes(item.data)
-        if readings := entry.get("readings"):
-            # The text block escapes the structured readings again. Empty lists fit in the fixed text allowance.
-            once = json.dumps(readings, ensure_ascii=False)
+        # A long path in a repeated recipe or a signed URL can cost more than a small tile.
+        for value in (entry.get("readings"), entry.get("derivative"), entry.get("box_link")):
+            if not value:
+                continue
+            once = json.dumps(value, ensure_ascii=False)
             used += len(once.encode()) + len(json.dumps(once, ensure_ascii=False).encode())
         if kept and used > call_bytes:
             break
@@ -12587,7 +12611,7 @@ def _shown_image_entry(vault_root: Path, item, pages: dict[str, media_readings.P
         entry["shrunk_to_fit"] = True
         link = image_view.original_link(vault_root, item.path)
         if link is not None:
-            entry["original_link"] = link
+            entry.update(link)
     entry.update(_shown_readings(vault_root, item, pages))
     return entry
 

@@ -388,6 +388,18 @@ def _derivative(payload: dict, *, delivery: str) -> dict | None:
     return derivative
 
 
+def image_recipe(value: dict) -> dict | None:
+    """Validate exactly one image box with the download protocol's own normalizers."""
+    if "tile" not in value and "region" not in value:
+        return None
+    if not value.keys() <= DERIVATIVE_KEYS.keys():
+        return None
+    try:
+        return _derivative(value, delivery=ARTIFACT_HTTPS)
+    except OverflowError:  # A JSON integer can exceed the range of a pixel fraction.
+        return None
+
+
 def _artifact_signature(signing_root: str, delivery: str, exp: int, claim: str) -> str:
     # Keeps its bytes: stored or signed data derives from it, so the rename never changes it.
     message = f"exomem.artifact-recovery/v4\0{delivery}\0{exp}\0{claim}"

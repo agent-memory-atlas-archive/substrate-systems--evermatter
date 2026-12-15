@@ -22,7 +22,12 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
-from test_collection_store_service import call, service  # noqa: F401 - the served vault fixture
+from test_collection_store_s1_gate import _until
+from test_collection_store_service import (  # noqa: F401 - the served vault fixture
+    call,
+    published,
+    service,
+)
 
 from evermatter import client_artifacts, connected_sources, envelope, prominence
 from evermatter.cli_ops import OpError
@@ -185,6 +190,7 @@ def test_a_first_refresh_creates_the_collection_and_a_second_finds_nothing_new(s
 
     assert (first["outcome"], first["message"]) == (
         "refreshed", "The new ListenBrainz items are saved; their import added 2 rows."), first
+    assert first["saved_to_vault"] is True
     rows = plays(service.root, first["collection"])
     assert [(at, msid, mbid) for at, msid, _artist, mbid in rows] == [
         ("2025-12-06T05:46:40Z", "m0", "rec-m0"), ("2025-12-06T05:47:40Z", "m1", "rec-m1")]
@@ -195,6 +201,7 @@ def test_a_first_refresh_creates_the_collection_and_a_second_finds_nothing_new(s
     again = refresh(service.root, provider="listenbrainz")
 
     assert again["outcome"] == "up_to_date" and len(evidence(service.root)) == 1
+    assert again["saved_to_vault"] is False
 
 
 def test_listens_that_share_a_second_across_pages_are_all_imported(service, origin, silent):
@@ -233,6 +240,15 @@ def test_a_late_listen_inside_the_overlap_is_imported(service, origin, silent):
     assert "offline" in {msid for _at, msid, _artist, _mbid in plays(service.root, created["collection"])}
 
 
+def existing_plays(root, path, front):
+    from evermatter import automatic_collection
+
+    call(root, "record_memory", action="create", manifest_path=path,
+         manifest_text=automatic_collection.manifest_text(front), why="the person's own plays")
+    # A pending create is absent from discovery until the store publishes it.
+    _until(lambda: published(root), seconds=60)
+
+
 def test_an_existing_collection_with_the_template_title_is_adopted(service, origin, silent):
     row = connected_sources.provider("listenbrainz", "source")
     from evermatter import automatic_collection
@@ -241,8 +257,7 @@ def test_an_existing_collection_with_the_template_title_is_adopted(service, orig
         row.collection_title, automatic_collection.memory_refs.new_id(), "sqlite",
         row.item_schema["natural_key"], dict(row.item_schema["fields"]))
     path = automatic_collection.manifest_path("Music Plays")
-    call(service.root, "record_memory", action="create", manifest_path=path,
-         manifest_text=automatic_collection.manifest_text(front), why="the person's own plays")
+    existing_plays(service.root, path, front)
     origin.listens = [listen(T0, "m0")]
 
     reply = refresh(service.root, provider="listenbrainz", account=ACCOUNT)
@@ -258,8 +273,7 @@ def test_a_collection_that_lacks_a_mapped_field_is_not_adopted(service, origin, 
     front = automatic_collection._minimal_front(
         "Music Plays", automatic_collection.memory_refs.new_id(), "sqlite", ["listened_at", "recording_msid"],
         {"listened_at": "datetime", "recording_msid": "string", "artist": "string", "track": "string"})
-    call(service.root, "record_memory", action="create", manifest_path=path,
-         manifest_text=automatic_collection.manifest_text(front), why="the person's own plays")
+    existing_plays(service.root, path, front)
     origin.listens = [listen(T0, "m0")]
 
     error = refused(refresh, service.root, provider="listenbrainz", account=ACCOUNT)
@@ -299,8 +313,7 @@ def test_a_collection_keyed_otherwise_is_not_adopted(service, origin, silent):
     front = automatic_collection._minimal_front(
         "Music Plays", automatic_collection.memory_refs.new_id(), "sqlite", ["recording_msid"],
         {name: {k: v for k, v in spec.items() if k != "required"} for name, spec in row.item_schema["fields"].items()})
-    call(service.root, "record_memory", action="create", manifest_path=path,
-         manifest_text=automatic_collection.manifest_text(front), why="the person's own plays")
+    existing_plays(service.root, path, front)
     origin.listens = [listen(T0 + n, "same-recording") for n in range(3)]
 
     error = refused(refresh, service.root, provider="listenbrainz", account=ACCOUNT)
@@ -342,8 +355,9 @@ def test_new_items_past_the_collection_ceiling_are_refused_whole(service, origin
 
 
 def test_a_different_account_is_refused_and_nothing_is_fetched(service, origin, silent):
-    origin.listens = [listen(T0, "m0")]
-    refresh(service.root, provider="listenbrainz", account=ACCOUNT)
+    # Even an empty account saves its connection, which the next refresh must respect.
+    first = refresh(service.root, provider="listenbrainz", account=ACCOUNT)
+    assert first["outcome"] == "up_to_date" and first["saved_to_vault"] is True
     asked = len(origin.requests)
 
     error = refused(refresh, service.root, provider="listenbrainz", account="someone-else")
@@ -386,6 +400,7 @@ def test_a_rate_limit_before_any_page_saves_nothing_and_says_when_to_retry(servi
     reply = refresh(service.root, provider="listenbrainz")
 
     assert (reply["outcome"], reply["retry_after_seconds"], reply["more_available"]) == ("retry_later", 9, True)
+    assert reply["saved_to_vault"] is False
     assert len(evidence(service.root)) == 1
 
 

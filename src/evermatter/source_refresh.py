@@ -28,6 +28,7 @@ from . import (
     connected_sources,
     provider_request,
     request_budget,
+    structured_collections,
     vault,
 )
 from . import client_artifacts as artifacts
@@ -92,10 +93,38 @@ def _served(vault_root: Path, work: Callable[[], Any]) -> Any:
     return runtime.read_served(vault_root, work, queue=True)
 
 
-def _inventory(vault_root: Path) -> list[Mapping[str, Any]]:
-    from .record_memory import record_memory
+def _lookup(vault_root: Path, row: connected_sources.Provider) -> tuple[_Connected | None, list[Mapping[str, Any]]]:
+    """Find a saved connection or visible collections with the template title, without a census of their rows."""
+    from . import record_governance
+    from .collection_store import ownership, preview
 
-    return list(_served(vault_root, lambda: record_memory(vault_root, "inspect")).get("collections") or ())
+    proof = ownership.current(vault_root)
+    entries = {entry["manifest_path"]: entry["collection_id"] for entry in proof.entries
+               if entry["collection_id"] in proof.admitted and entry.get("semantic_profile") == "records"}
+    if len(entries) > structured_collections._MAX_DISCOVERY_CANDIDATES:
+        raise _refuse("COLLECTION_DISCOVERY_LIMIT", "Too many collection manifests to inspect.",
+                      "Reduce the number of collections before refreshing.")
+    # Ownership alone grants no read. Check the paths, then release the current declarations in one batch.
+    paths = record_governance.released_manifest_paths(vault_root, sorted(entries))
+    ids = [entries[path] for path in paths]
+    manifests = preview.export_manifests(vault_root, proof, ids, limit=structured_collections._MAX_MANIFEST_BYTES)
+    titled = []
+    for cid in ids:
+        manifest, text = manifests[cid]
+        if manifest.title == row.collection_title:
+            titled.append({"title": manifest.title, "collection_id": cid, "manifest_path": manifest.path,
+                           "storage_strategy": manifest.storage.strategy})
+        if manifest.storage.strategy != structured_collections.SQLITE_STORAGE:
+            continue
+        front = vault.parse_frontmatter(text, strict=True)[0]
+        spec = (front.get(automatic_collection.IMPORTS_KEY) or {}).get(row.key)
+        connection = spec.get("connection") if isinstance(spec, Mapping) else None
+        if isinstance(connection, Mapping) and connection.get("provider") == row.key:
+            return _Connected(cid, manifest.path, connection["account"]), []
+    for title, path, cid in record_governance.visible_file_collections(vault_root, proof, semantic_profile="records"):
+        if title == row.collection_title:
+            titled.append({"title": title, "collection_id": cid, "manifest_path": path})
+    return None, titled
 
 
 def _saved(vault_root: Path, collection: str) -> tuple[Mapping[str, Any], str]:
@@ -105,28 +134,13 @@ def _saved(vault_root: Path, collection: str) -> tuple[Mapping[str, Any], str]:
     return vault.parse_frontmatter(text, strict=True)[0], text
 
 
-def _connected(vault_root: Path, row: connected_sources.Provider,
-               inventory: Sequence[Mapping[str, Any]]) -> _Connected | None:
-    """The store collection whose saved import for this provider names a connection, or None."""
-    for entry in inventory:
-        if entry.get("storage_strategy") != "sqlite":
-            continue
-        front, _text = _saved(vault_root, entry["collection_id"])
-        spec = (front.get(automatic_collection.IMPORTS_KEY) or {}).get(row.key)
-        connection = spec.get("connection") if isinstance(spec, Mapping) else None
-        if isinstance(connection, Mapping) and connection.get("provider") == row.key:
-            return _Connected(entry["collection_id"], entry["manifest_path"], connection["account"])
-    return None
-
-
-def _candidate(row: connected_sources.Provider, inventory: Sequence[Mapping[str, Any]]) -> Mapping[str, Any] | None:
+def _candidate(row: connected_sources.Provider, titled: Sequence[Mapping[str, Any]]) -> Mapping[str, Any] | None:
     """The collection a first refresh adopts: the one titled as the row's template, else None to create it.
 
     The call takes no collection argument: the dispatcher would prove ownership of a named collection before the
     call, and the create this call can make would then change what it proved.
     """
-    titled = [entry for entry in inventory if entry.get("title") == row.collection_title]
-    if titled and any(entry.get("storage_strategy") != "sqlite" for entry in titled):
+    if any(entry.get("storage_strategy") != structured_collections.SQLITE_STORAGE for entry in titled):
         # The importer serves only store collections, so a file collection under this title cannot be refreshed.
         raise _refuse("CONNECTED_SOURCE_NEEDS_STORE",
                       f"The {row.collection_title} collection keeps its rows as files, so {row.label} cannot refresh "
@@ -560,8 +574,7 @@ def refresh(vault_root: Path, connection: Any) -> dict[str, Any]:
 
 
 def _refresh(vault_root: Path, row: connected_sources.Provider, connection: Mapping[str, Any]) -> dict[str, Any]:
-    inventory = _inventory(vault_root)
-    connected = _connected(vault_root, row, inventory)
+    connected, titled = _served(vault_root, lambda: _lookup(vault_root, row))
     first = connected is None
     account = connection.get("account")
     if connected is not None:
@@ -576,7 +589,7 @@ def _refresh(vault_root: Path, row: connected_sources.Provider, connection: Mapp
         if account is None:
             raise _refuse("CONNECTED_SOURCE_ACCOUNT_NEEDED", f"{row.label} is not connected yet.",
                           f"Ask the person for their {row.account} and send it as connection.account.")
-        target = _candidate(row, inventory)
+        target = _candidate(row, titled)
     newest = _newest(vault_root, target["collection_id"], row) if target is not None else None
     lower = None if newest is None else (newest - row.overlap_seconds) * row.cursor.per_second
     fetched = _fetch(row, account, lower)
@@ -589,7 +602,8 @@ def _refresh(vault_root: Path, row: connected_sources.Provider, connection: Mapp
                                    "items": len(fetched.items), "stopped": fetched.stopped}
     if not fetched.items and fetched.stopped == "rate_limited":
         # Nothing was fetched, so nothing is known about what is new.
-        return {"outcome": RETRY_LATER, "message": f"{row.label} asked to wait {fetched.wait_seconds} seconds; "
+        return {"outcome": RETRY_LATER, "saved_to_vault": False,
+                "message": f"{row.label} asked to wait {fetched.wait_seconds} seconds; "
                 "nothing was fetched or saved.", "account": account, "more_available": True,
                 "retry_after_seconds": fetched.wait_seconds, "diagnostics": diagnostics}
     document = _document(row, fetched.items)
@@ -602,7 +616,7 @@ def _refresh(vault_root: Path, row: connected_sources.Provider, connection: Mapp
         sentence = (f"Connected {row.label}; it has no items to save yet." if first and not fetched.items
                     else f"Nothing new from {row.label} since the last refresh." if fetched.stopped not in _STOPPED_SHORT
                     else f"Nothing new in the part of {row.label} fetched so far.")
-        return _reply(UP_TO_DATE, sentence, connected, fetched, diagnostics)
+        return _reply(UP_TO_DATE, sentence, connected, fetched, diagnostics, saved_to_vault=first)
     from .collection_store import writer
 
     room = writer.ITEMS_MODE_MAX_ROWS - (_count(vault_root, connected.collection_id) if target is not None else 0)
@@ -639,7 +653,7 @@ def _refresh(vault_root: Path, row: connected_sources.Provider, connection: Mapp
 
 
 def _reply(outcome: str, sentence: str, connected: _Connected, fetched: _Fetched, diagnostics: dict[str, Any],
-           continuation: str | None = None, more: bool = False) -> dict[str, Any]:
+           *, continuation: str | None = None, more: bool = False, saved_to_vault: bool = True) -> dict[str, Any]:
     more = more or fetched.stopped in _STOPPED_SHORT
     if fetched.stopped == "rate_limited":
         sentence += f" The provider asked to wait {fetched.wait_seconds} seconds before the rest."
@@ -655,7 +669,7 @@ def _reply(outcome: str, sentence: str, connected: _Connected, fetched: _Fetched
         sentence += " Only the newest page was fetched; earlier history is not fetched by a refresh."
     return {
         "outcome": outcome, "message": sentence, "collection": connected.manifest_path,
-        "account": connected.account, "more_available": more,
+        "account": connected.account, "more_available": more, "saved_to_vault": saved_to_vault,
         **({"retry_after_seconds": fetched.wait_seconds} if fetched.wait_seconds else {}),
         **({"import": {"continuation": continuation}} if continuation else {}),
         "diagnostics": diagnostics,

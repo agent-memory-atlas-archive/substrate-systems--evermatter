@@ -371,7 +371,10 @@ def test_the_hook_stamps_exactly_the_write_selectors_of_the_surface() -> None:
 
 
 def _hook_sees_a_write(tool: str, arguments: dict) -> bool:
-    return capture_hook._successful_kb_write({"name": f"mcp__exomem__{tool}", "input": arguments})
+    # A refresh needs the confirmation from its result as well as a matching selector.
+    return capture_hook._successful_kb_write({
+        "name": f"mcp__exomem__{tool}", "input": arguments, "saved_to_vault": True,
+    })
 
 
 def test_the_hook_counts_every_capture_write_and_no_read_of_the_surface() -> None:

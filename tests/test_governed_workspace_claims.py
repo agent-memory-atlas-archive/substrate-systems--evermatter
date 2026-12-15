@@ -19,7 +19,7 @@ import httpx
 import jwt
 import pytest
 from _vault_backend import coordinator_url as coordinator_url
-from _vault_backend import prepare_vault
+from _vault_backend import prepare_vault, serving_store
 from _vault_backend import store_backend as store_backend
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -224,14 +224,19 @@ def store_cell(vault, gateway_key, monkeypatch, store_backend):  # noqa: F811
     A file-mode vault ranks a member's keywords over pages that the member's scopes deny, so a cell seats a second
     member only on the store, and only when it reads member claims. The vault moves onto the store when the cell
     opens it, so the caller plants every page and policy file first and calls `open()` last; a file written to disk
-    after that is an outside edit that the store does not serve.
+    after that is an outside edit that the store does not serve. A cell whose tests write through the product opens
+    with `writes=True`, which also runs the store thread that such a write needs: that costs the real migration of
+    the vault, so a cell that only reads keeps the staged store.
     """
     stack = contextlib.ExitStack()
 
-    def open():  # noqa: A001 - reads as the act it names
+    def open(*, writes=False):  # noqa: A001 - reads as the act it names
         store_backend()
         monkeypatch.setenv(cloud_origin.WORKSPACE_CLAIMS_ENV, "1")
-        prepare_vault(vault)
+        if writes:
+            stack.enter_context(serving_store(vault, monkeypatch))
+        else:
+            prepare_vault(vault)
         find.evict_resolver_caches(vault)
         find.recall_resolver_snapshot(vault)  # Maintenance warms the resolver before an interactive read, as for a live cell.
         return stack.enter_context(_serving(monkeypatch))

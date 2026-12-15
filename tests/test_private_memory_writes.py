@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 
 import pytest
+from _vault_backend import page_bytes, page_exists, page_paths, put_page
 from test_governed_workspace_claims import gateway_key as gateway_key  # noqa: F401
 from test_private_memory import (
     NOTES,
@@ -49,7 +50,7 @@ def cell(vault, store_cell, membership_key, gateway):
     with principal_module.library_scope():
         activation_manifest.ensure_manifest(vault)
     _plant(vault, SHARED_PAGE, "The lantern note is shared with everyone.")
-    app = store_cell()
+    app = store_cell(writes=True)
 
     async def scenario(client):
         return await _deliver(client, gateway, _revision(membership_key, 5))
@@ -72,7 +73,7 @@ def _edit(page):
 
 
 def _private_pages(vault, actor):
-    return sorted(path.relative_to(vault).as_posix() for path in (vault / NOTES / "_Private" / actor).rglob("*.md"))
+    return page_paths(vault, f"{NOTES}/_Private/{actor}/")
 
 
 def test_a_members_capture_with_no_target_lands_in_that_members_namespace_and_nobody_else_sees_it(cell, gateway, vault):  # noqa: F811
@@ -110,7 +111,7 @@ def test_another_member_reads_a_private_page_by_its_exact_path_as_it_reads_an_ab
 
     present_read, absent_read, present_edit, absent_edit = (_outcome(item) for item in _run(cell, scenario))
 
-    assert (vault / path).exists()
+    assert page_exists(vault, path)
     assert present_read[1].replace("Dock", "Quay") == absent_read[1]
     assert present_edit[1].replace("Dock", "Quay") == absent_edit[1]
 
@@ -149,28 +150,34 @@ def test_a_members_save_collides_with_no_other_members_private_titles_or_sources
                  ("example.org/harbour", "example.org/quay")) == shape(saved["url control"])
     # Each name is the plain one: no number says that another member holds the name.
     assert _private_pages(vault, BOB) == [f"{NOTES}/_Private/{BOB}/Insights/Plan.md", f"{NOTES}/_Private/{BOB}/Insights/Quay.md"]
-    sources = sorted(path.name for path in (vault / "Knowledge Base/Sources/_Private" / BOB).rglob("*.md"))
+    sources = sorted(path.rsplit("/", 1)[1] for path in page_paths(vault, f"Knowledge Base/Sources/_Private/{BOB}/"))
     assert [name.split("-", 3)[3] for name in sources] == ["harbour-survey.md", "quay-survey.md"]
 
 
-def _shared_source(vault):
-    page = vault / SHARED_SOURCE
-    page.parent.mkdir(parents=True, exist_ok=True)
-    page.write_text("---\ntype: source\ntitle: Shared harbour survey\nsource_type: article\n---\nThe survey counts twelve berths.\n", encoding="utf-8")
+@pytest.fixture
+def shared_source(vault):
+    """The shared source that the cell's pages cite. A test lists it before `cell`, which moves the vault onto the store and
+    serves it, because a page planted after that is a store commit that the projector writes out later, and that moves its mtime."""
+    put_page(vault, SHARED_SOURCE, b"---\ntype: source\ntitle: Shared harbour survey\nsource_type: article\n---\nThe survey counts twelve berths.\n")
 
 
 def _shared_tree(vault):
     """Every page and file that a member can reach outside a private namespace, as the bytes it holds. The governance
     and workflow records of the write itself are not reachable by a member, so they stay out."""
     unreachable = ("/_Private/", "/_Governance/", "/_Schema/")
-    return {path.relative_to(vault).as_posix(): path.read_bytes() for path in (vault / "Knowledge Base").rglob("*")
-            if path.is_file() and not any(part in path.as_posix() for part in unreachable)}
+    pages = {path: page_bytes(vault, path) for path in page_paths(vault, "Knowledge Base/")
+             if not any(part in f"/{path}" for part in unreachable)}
+    # A page that the store holds is read from the store, whatever file the projector has written for it by now; the
+    # files that remain are what the store does not own.
+    files = {path.relative_to(vault).as_posix(): path.read_bytes() for path in (vault / "Knowledge Base").rglob("*")
+             if path.is_file() and not any(part in path.as_posix() for part in unreachable)
+             and path.relative_to(vault).as_posix() not in pages}
+    return files | pages
 
 
-def test_a_private_note_that_cites_and_links_shared_pages_changes_nothing_another_member_sees(cell, gateway, vault):  # noqa: F811
+def test_a_private_note_that_cites_and_links_shared_pages_changes_nothing_another_member_sees(shared_source, cell, gateway, vault):  # noqa: F811
     """Catches an effect of a private write that lands in a shared page: the cited source would list Alice's note in
     its `ingested_into`, and the indexes and the log would count and name it, so Bob would see that it exists."""
-    _shared_source(vault)
 
     async def bob_sees(client):
         return (_outcome(await _mcp(client, gateway, BOB, 5, "read_page", {"page": SHARED_SOURCE})),
@@ -209,7 +216,7 @@ def walled_cell(vault, store_cell, membership_key, gateway):
     _wall(vault)
     with principal_module.library_scope():
         activation_manifest.ensure_manifest(vault)
-    app = store_cell()
+    app = store_cell(writes=True)
 
     async def scenario(client):
         return await _deliver(client, gateway, _revision(membership_key, 5))
@@ -238,8 +245,8 @@ def test_a_capture_in_a_matter_context_is_kept_for_that_matter_alone(walled_cell
 
     saved, in_a_hits, in_b_hits = _run(walled_cell, scenario)
 
-    (page,) = (path for path in (vault / NOTES / "_Private").rglob("Alpha berth*.md"))
-    assert page.relative_to(vault / NOTES / "_Private").parts[0] == f"{ALICE}~{MATTER_A.lower()}", saved
+    (page,) = (path for path in page_paths(vault, f"{NOTES}/_Private/") if path.rsplit("/", 1)[1].startswith("Alpha berth"))
+    assert page.removeprefix(f"{NOTES}/_Private/").split("/")[0] == f"{ALICE}~{MATTER_A.lower()}", saved
     assert "Alpha berth" in in_a_hits
     assert "Alpha berth" not in in_b_hits
 
@@ -257,12 +264,12 @@ def test_a_shared_page_is_written_by_the_owner_and_by_a_member_whose_rule_says_w
 
     async def scenario(client):
         refused = _outcome(await _mcp(client, gateway, BOB, 5, "edit_note", _edit_shared(SHARED_PAGE)))
-        unchanged = (vault / SHARED_PAGE).read_text(encoding="utf-8")
+        unchanged = page_bytes(vault, SHARED_PAGE).decode("utf-8")
         by_alice = _outcome(await _mcp(client, gateway, ALICE, 5, "edit_note", _edit_shared(SHARED_PAGE)))
-        edited = (vault / SHARED_PAGE).read_text(encoding="utf-8")
-        (vault / SHARED_PAGE).write_text(unchanged, encoding="utf-8")
+        edited = page_bytes(vault, SHARED_PAGE).decode("utf-8")
+        put_page(vault, SHARED_PAGE, unchanged.encode("utf-8"))
         by_owner = _outcome(await _mcp(client, gateway, OWNER, 5, "edit_note", _edit_shared(SHARED_PAGE)))
-        owned = (vault / SHARED_PAGE).read_text(encoding="utf-8")
+        owned = page_bytes(vault, SHARED_PAGE).decode("utf-8")
         return refused, unchanged, by_alice, edited, by_owner, owned
 
     refused, unchanged, by_alice, edited, by_owner, owned = _run(cell, scenario)

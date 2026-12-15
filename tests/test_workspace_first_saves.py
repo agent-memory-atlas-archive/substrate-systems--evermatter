@@ -12,6 +12,7 @@ import json
 
 import pytest
 from _public_call import public_call
+from _vault_backend import page_bytes, page_paths
 from test_governed_workspace_claims import TOKEN
 from test_governed_workspace_claims import cell_app as cell_app  # noqa: F401
 from test_governed_workspace_claims import gateway_key as gateway_key  # noqa: F401
@@ -138,7 +139,7 @@ def test_one_shared_item_serves_every_member_and_each_edit_of_it_reaches_all_of_
     assert len(set(after)) == 1 and "shared with the crew" in after[0][1]
     assert found_before == found_after == [["Bob shared lantern"]] * 3
     assert not _private_pages(vault, ALICE)
-    assert [path.name for path in vault.rglob("Bob shared lantern*")] == ["Bob shared lantern.md"]
+    assert [path.rsplit("/", 1)[1] for path in page_paths(vault, "") if "Bob shared lantern" in path] == ["Bob shared lantern.md"]
 
 
 def test_a_context_bound_to_one_matter_may_not_write_the_other_matters_pages(walled_cell, gateway, vault):  # noqa: F811
@@ -147,7 +148,7 @@ def test_a_context_bound_to_one_matter_may_not_write_the_other_matters_pages(wal
     The refusal must read as the one for a page that does not exist."""
     rule = vault / f"Knowledge Base/_Governance/rules/{ALICE}.yaml"
     rule.write_text(rule.read_text(encoding="utf-8") + "options:\n  write: true\n", encoding="utf-8")
-    bravo_before = (vault / BRAVO_PAGE).read_bytes()
+    bravo_before = page_bytes(vault, BRAVO_PAGE)
 
     async def edit(client, page, request_id):
         return _outcome(await _mcp(client, gateway, ALICE, 5, "edit_note", {"note": page, **PLAN_EDIT},
@@ -159,8 +160,8 @@ def test_a_context_bound_to_one_matter_may_not_write_the_other_matters_pages(wal
 
     own, other, absent = _run(walled_cell, scenario)
 
-    assert not own[0] and "dock plan" in (vault / ALPHA_PAGE).read_text(encoding="utf-8")
-    assert "WRITE_REFUSED" in other[1] and (vault / BRAVO_PAGE).read_bytes() == bravo_before
+    assert not own[0] and "dock plan" in page_bytes(vault, ALPHA_PAGE).decode("utf-8")
+    assert "WRITE_REFUSED" in other[1] and page_bytes(vault, BRAVO_PAGE) == bravo_before
     assert other == absent
 
 

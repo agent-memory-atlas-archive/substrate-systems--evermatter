@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import json
 
+import pytest
+from _vault_backend import page_bytes, page_paths
 from test_governed_workspace_claims import cell_app as cell_app  # noqa: F401
 from test_governed_workspace_claims import gateway_key as gateway_key  # noqa: F401
-from test_private_memory import NOTES, _find, _plant, _read
-from test_private_memory import planted as planted  # noqa: F401
+from test_private_memory import NOTES, _find, _read, open_planted
 from test_workspace_members import ALICE, BOB, OWNER, STRANGER, _mcp, _outcome, _run
 from test_workspace_members import coordinator_url as coordinator_url  # noqa: F401
 from test_workspace_members import gateway as gateway  # noqa: F401
@@ -28,23 +29,28 @@ async def _govern(client, gateway, actor, **arguments):
     """One governance call as `actor` at revision 5: the whole reply text, and its body (an error, or the result)."""
     _, text = _outcome(await _mcp(client, gateway, actor, 5, "govern_memory", {"operation": "private_memory", **arguments}))
     reply = json.loads(text)
-    return text, reply.get("error") or reply["diagnostics"]
+    body = reply.get("error") or reply["diagnostics"]
+    # A write that the store thread served nests its result in `leaf_result`, beside the derivation state.
+    return text, body.get("leaf_result", body)
 
 
 def _files(vault, key):
-    folder = vault / NOTES / "_Private" / key
-    return sorted(path.name for path in folder.rglob("*") if path.is_file()) if folder.exists() else []
+    return [path.rsplit("/", 1)[1] for path in page_paths(vault, f"{NOTES}/_Private/{key}/")]
 
 
-def test_an_administrator_reassigns_or_deletes_a_removed_members_memory_and_no_one_else_reads_it_move(vault, planted, gateway):  # noqa: F811
+@pytest.fixture
+def served(vault, store_cell, membership_key, gateway):
+    """`planted`, with the pages of a removed member and of a member that never joined, on a store that a thread serves."""
+    return open_planted(vault, store_cell, membership_key, gateway, writes=True, extra=(
+        (FERRY, "The ferry timetable lists one dawn crossing."),
+        (FERRY_IN_MATTER, "The ferry matter lists one dawn deposit."),
+        (SALT, "The salt route crosses one dry lake.")))
+
+
+def test_an_administrator_reassigns_or_deletes_a_removed_members_memory_and_no_one_else_reads_it_move(vault, served, gateway):  # noqa: F811
     """Catches an operation that exposes the memory on the way: a preview that names a page leaks a title, a move that
     logs its path puts the page into the activity log that every member reads, and a reassignment that skips the removed
     member's matter namespace or hands the pages to the administrator leaves them readable by the wrong person."""
-    for path, text in ((FERRY, "The ferry timetable lists one dawn crossing."),
-                       (FERRY_IN_MATTER, "The ferry matter lists one dawn deposit."),
-                       (SALT, "The salt route crosses one dry lake.")):
-        _plant(vault, path, text)
-
     async def scenario(client):
         steps = {}
         steps["member"] = await _govern(client, gateway, ALICE, private_action="preview", member=STRANGER)
@@ -59,7 +65,7 @@ def test_an_administrator_reassigns_or_deletes_a_removed_members_memory_and_no_o
         steps["deleted"] = [await _find(client, gateway, actor, 5, "salt route dry lake") for actor in (ALICE, BOB, OWNER)]
         return steps
 
-    steps = _run(planted, scenario)
+    steps = _run(served, scenario)
 
     assert steps["member"][1]["code"] == "PRIVATE_MEMORY_ADMINISTRATOR_REQUIRED"
     assert steps["current"][1]["code"] == "PRIVATE_MEMORY_MEMBER_CURRENT"
@@ -70,5 +76,5 @@ def test_an_administrator_reassigns_or_deletes_a_removed_members_memory_and_no_o
     assert steps["alice reads"].startswith("The ferry timetable lists one dawn crossing.")
     assert steps["delete"][1]["status"] == "complete" and steps["deleted"] == [[], [], []]
     assert _files(vault, STRANGER) == [] and _files(vault, f"{STRANGER}~{MATTER}") == [] and _files(vault, LEFT) == []
-    shared = "\n".join((vault / "Knowledge Base" / name).read_text(encoding="utf-8") for name in ("log.md", "index.md"))
+    shared = "\n".join(page_bytes(vault, f"Knowledge Base/{name}").decode("utf-8") for name in ("log.md", "index.md"))
     assert [word for word in ("_Private", "Ferry", "Salt route", STRANGER, LEFT) if word in shared] == []

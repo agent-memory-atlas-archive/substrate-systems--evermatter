@@ -10,7 +10,7 @@ import sqlite3
 
 import pytest
 from _public_call import public_call
-from _vault_backend import write_page
+from _vault_backend import put_page
 from test_governed_workspace_claims import TOKEN
 from test_governed_workspace_claims import cell_app as cell_app  # noqa: F401
 from test_governed_workspace_claims import gateway_key as gateway_key
@@ -50,13 +50,7 @@ def _audience(actor):
 
 
 def _plant(vault, path, text):
-    """Plant one note; on a vault that already serves from the canonical store, commit it there too, because a file
-    written beside the store is an outside edit that the store does not serve."""
-    page = vault / path
-    page.parent.mkdir(parents=True, exist_ok=True)
-    body = f"---\ntype: note\n---\n{text}\n"
-    page.write_text(body, encoding="utf-8")
-    write_page(vault, path, body.encode())
+    put_page(vault, path, f"---\ntype: note\n---\n{text}\n".encode())
 
 
 def _grant_members(vault):
@@ -71,20 +65,28 @@ def _grant_members(vault):
     assert not policy.load(vault).blocked
 
 
-@pytest.fixture
-def planted(vault, store_cell, membership_key, gateway):
-    """A cell on the canonical store at revision 5, a shared page, and one private page for each of Alice and Bob."""
+def open_planted(vault, store_cell, membership_key, gateway, extra=(), *, writes=False):
+    """A cell on the canonical store at revision 5, a shared page, one private page for each of Alice and Bob, and the
+    `extra` pages. A cell that writes serves its store from a thread that owns the writer, so every page is planted first."""
     _grant_members(vault)
     _plant(vault, ALICE_PAGE, "The harbour plan keeps one quiet berth.")
     _plant(vault, BOB_PAGE, "The quarry plan keeps one loud blast.")
     _plant(vault, SHARED_PAGE, "The lantern note is shared with everyone.")
-    app = store_cell()
+    for path, text in extra:
+        _plant(vault, path, text)
+    app = store_cell(writes=writes)
 
     async def scenario(client):
         return await _deliver(client, gateway, _revision(membership_key, 5))
 
     assert _run(app, scenario).status_code == 200
     return app
+
+
+@pytest.fixture
+def planted(vault, store_cell, membership_key, gateway):
+    """A cell on the canonical store at revision 5, a shared page, and one private page for each of Alice and Bob."""
+    return open_planted(vault, store_cell, membership_key, gateway)
 
 
 async def _find(client, gateway, actor, revision, query):

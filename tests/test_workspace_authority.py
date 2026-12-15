@@ -79,7 +79,7 @@ def test_the_owner_loses_global_observation_once_a_second_member_joins_a_vault_w
     """Catches the no-ceiling shortcut: with no connector configuration `unrestricted` said yes to every caller, so a
     member of a shared workspace could save entity types against global usage, hidden contributors included."""
     _govern(vault)
-    app = store_cell()
+    app = store_cell(writes=True)
     save = {"subject": "entity-types", "operation": "save-entity-types", "proposal": entity_types.empty_proposal(),
             "why": "Keep the core types only."}
 

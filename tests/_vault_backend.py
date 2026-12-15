@@ -1,20 +1,30 @@
 """Run release-boundary fixtures against files and real canonical store rows."""
 
 import tempfile
+import time
 from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 
 import pytest
 from conftest import initialize_vault_state_offline
+from test_managed_collections_migration import OPERATOR_SECRET
 from test_managed_collections_migration import coordinator_url as coordinator_url
-from test_vault_store_migration import _lease_environment
+from test_vault_store_migration import OPERATOR, RELEASED, _lease_environment, build_indexes
 
-from evermatter import epistemic_graph, lexstore, memory_refs, state_migration
-from evermatter.collection_store import connection, preview
+from evermatter import epistemic_graph, lexstore, memory_refs, state_migration, writer_lease
+from evermatter.collection_store import capability, connection, preview, runtime
 from evermatter.collection_store.writer import CollectionWriter
 from evermatter.governance.principal import library_scope
-from evermatter.vault_store import migrate, mode, read, rederive, write
+from evermatter.vault_store import (
+    default_migration,
+    migrate,
+    mode,
+    projector,
+    read,
+    rederive,
+    write,
+)
 
 _BACKEND = ContextVar("test_vault_backend", default="file")
 
@@ -90,6 +100,42 @@ def prepare_vault(root):
     state_migration.record_vault_store_compatibility(root, authority_check=lambda: True, active=True)
 
 
+@contextmanager
+def serving_store(root, monkeypatch):
+    """Move the vault onto the store by the real migration and run the store thread over it, as a service does.
+
+    A write through the product needs a store thread and a coordinator that enrolled the store, which only the real
+    migration leaves: `prepare_vault` stages rows that the store thread's snapshot check rejects. A Cloud cell
+    refuses the migration command, so the cell flag is off for the migration and back on while the vault is served.
+    The fixture owns the thread across a test's requests, so the app's lifespan end must not stop it.
+    """
+    monkeypatch.setattr(capability, "RELEASED", RELEASED)
+    with monkeypatch.context() as migration, library_scope():
+        migration.delenv("EVERMATTER_CLOUD_CELL")
+        migration.setenv(OPERATOR, OPERATOR_SECRET)
+        build_indexes(root)
+        default_migration.migrate_new_vault(root, why="shared workspace fixture")
+    monkeypatch.setattr(writer_lease, "stop_server_lifecycle", lambda: None)
+    manager = writer_lease.start_server_lifecycle()
+    server = projection = None
+    try:
+        deadline = time.monotonic() + 60
+        while (server := runtime._SERVERS.get(root.resolve())) is None or server.runtime is None:
+            assert time.monotonic() < deadline, "the store thread did not open the store"
+            time.sleep(0.05)
+        # The projector writes each committed page to its file, which the product's reads and moves go by.
+        projection = projector.Projector(root)
+        projection.start()
+        yield
+    finally:
+        if projection is not None:
+            projection.stop()
+        manager.close()
+        if server is not None:
+            server.thread.join(10)
+        writer_lease._MANAGERS.pop(manager.config, None)
+
+
 def initialize_backend(root):
     if _BACKEND.get() == "store" and not mode.store_mode_for_reads(root):
         root.mkdir(parents=True, exist_ok=True)
@@ -111,12 +157,19 @@ def backend_writer(root):
 
 
 def write_page(root, rel, body):
-    """Commit a fixture edit to the canonical backend when it already serves this vault."""
-    if mode.store_mode_for_reads(root):
-        with backend_writer(root):
-            write.commit(preview.bound_writer(root), write.StoreChange(
-                write.Origin.GOVERNED, "privacy fixture edit", puts=(write.PagePut(rel, body),),
-            ))
+    """Commit a fixture edit to the canonical backend when it already serves this vault.
+
+    While a store thread serves the vault it holds the one writer, so the edit goes through the thread's own door.
+    """
+    if not mode.store_mode_for_reads(root):
+        return
+    change = write.StoreChange(write.Origin.GOVERNED, "privacy fixture edit", puts=(write.PagePut(rel, body),))
+    server = runtime._SERVERS.get(Path(root).resolve())
+    if server is not None and server.runtime is not None:
+        projector.store_thread_runner(root)(lambda writer: write.commit(writer, change))
+        return
+    with backend_writer(root):
+        write.commit(preview.bound_writer(root), change)
 
 
 def delete_page(root, rel):
@@ -133,3 +186,28 @@ def page_bytes(root, rel):
         with read.snapshot(root) as view:
             return view.page(rel).body
     return (root / rel).read_bytes()
+
+
+def page_paths(root, prefix):
+    """The pages under `prefix`, from the backend that serves the vault: a page the product wrote to the store has no file."""
+    if mode.store_mode_for_reads(root):
+        with read.snapshot(root) as view:
+            return sorted(meta.path for meta in view.pages(prefix))
+    return sorted(path.relative_to(root).as_posix() for path in (root / prefix).rglob("*.md"))
+
+
+def page_exists(root, rel):
+    """Whether the page is there, in the backend that serves the vault."""
+    if mode.store_mode_for_reads(root):
+        with read.snapshot(root) as view:
+            return view.page_meta(rel) is not None
+    return (root / rel).is_file()
+
+
+def put_page(root, rel, body):
+    """Plant or change one page where the vault keeps its pages: the store once it serves them, a file before."""
+    if mode.store_mode_for_reads(root):
+        write_page(root, rel, body)
+        return
+    (root / rel).parent.mkdir(parents=True, exist_ok=True)
+    (root / rel).write_bytes(body)

@@ -55,7 +55,7 @@ Rejected:
 
 ### D2. The shipped catalogue bound is the top of its range
 
-The default `skills_max_chars` rises from 3,500 to 8,000. A catalogue line is the name, the summary and the ref. With a full 200-character summary a line costs 267 to 281 characters, so 8,000 holds about 28 such skills. Shorter summaries fit more skills. Items that do not fit are still named, as today. Skills stay before collections, and whole items still fit or move to names.
+The default `skills_max_chars` rises from 3,500 to 8,000. The allowance counts the full rendered line for each item, including its name, summary and ref. Longer names and refs take more of the allowance. Skills use the available space before collections. Items that do not fit still appear by name.
 
 The catalogue is served on a conversation's first recall. On the MCP door a client that holds the generation gets `unchanged` after a compaction, so the catalogue is not served again. That is a parity gap with native skills, which a client lists again after a compaction. This change does not close it (deferred).
 

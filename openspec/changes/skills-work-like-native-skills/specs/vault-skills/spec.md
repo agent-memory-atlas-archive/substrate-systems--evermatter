@@ -11,10 +11,10 @@ State SHALL be `ready` for at least one item, `empty` for none, `unchanged` when
 - **WHEN** a vault's activation-conventions override sets `budgets.skills_max_chars` and `budgets.skill_summary_max_chars`
 - **THEN** the catalogue fits within that size and cuts each summary at that length, and a vault with no override keeps 8000 and 200
 
-#### Scenario: A vault's skills are all listed under the shipped bound
+#### Scenario: Skills that fit the shipped bound appear before collections
 
-- **WHEN** a vault with no override holds 25 visible, live skills, each with a 200-character summary, and two collections
-- **THEN** the catalogue lists all 25 skills with their summaries before any collection
+- **WHEN** a vault with no override holds visible, live skills and collections, and the complete skill lines fit within 8,000 characters
+- **THEN** the catalogue lists every skill with its summary before using any remaining allowance for collections
 
 #### Scenario: An invalid bound keeps the shipped value
 

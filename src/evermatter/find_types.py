@@ -421,6 +421,21 @@ def _format_timestamp(seconds: float) -> str:
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
 
 
+def parse_timestamp(text: object) -> int | None:
+    """The seconds a `_format_timestamp` value names, or None for any other value. Its inverse, kept beside it."""
+    if not isinstance(text, str):
+        return None
+    parts = text.split(":")
+    if len(parts) not in (2, 3) or not all(part.isascii() and part.isdigit() for part in parts):
+        return None
+    if any(int(part) >= 60 for part in parts[1:]):
+        return None
+    total = 0
+    for part in parts:
+        total = total * 60 + int(part)
+    return total
+
+
 #: What a page can lend to another page's hit: its text (excerpt, matched passage and part, transcript
 #: time) or its scene frame. Each `Hit` field that can be lent names its role in its field metadata.
 LENT_TEXT = "text"

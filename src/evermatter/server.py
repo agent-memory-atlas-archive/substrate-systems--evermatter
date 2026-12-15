@@ -1227,7 +1227,7 @@ SOURCE_REPOSITORY_URL = "https://github.com/substrate-systems/evermatter"
 #: one channel that can ask it to activate context without a user reminder.
 #: Kept short, because some clients cut server instructions off.
 SERVER_INSTRUCTIONS = (
-    "This server is the user's long-term memory; connecting grants no recall or saving. Before you "
+    "This server is the user's memory and knowledge; connecting grants no recall or saving. Before you "
     "answer about the user's life or work, or write anything in their name, call recall_context with their "
     "request as turn, once "
     "per new subject, with relevant excerpts in `conversation`; skip it if a hook injected this turn's "

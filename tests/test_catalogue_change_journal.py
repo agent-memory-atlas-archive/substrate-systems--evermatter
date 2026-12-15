@@ -200,6 +200,8 @@ def test_a_catalogue_read_keeps_every_value_of_its_rows_exact(tmp_path: Path) ->
         ],
     )
     conn.executemany("INSERT INTO fts(rowid, stemmed) VALUES(?, ?)", [(big, "harbor"), (2, "tide"), (3, "gauge reef")])
+    # Each page insert drew a random revision for its path; these replace them with known ones.
+    conn.execute("DELETE FROM unit_revisions")
     conn.executemany(
         "INSERT INTO unit_revisions(parent_path, revision) VALUES(?, ?)", [(quoted, 'r"1\\'), ("orphan ✓.md", "r2")]
     )

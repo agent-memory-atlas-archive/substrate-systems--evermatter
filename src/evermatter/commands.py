@@ -47,7 +47,15 @@ from typing import (
     get_args,
 )
 
-from pydantic import ConfigDict, Field, StrictInt, StringConstraints, WithJsonSchema
+from pydantic import (
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    StrictInt,
+    StringConstraints,
+    WithJsonSchema,
+)
+from pydantic_core import PydanticCustomError
 from typing_extensions import TypedDict
 
 from . import activation_conventions as activation_conventions_module
@@ -7388,6 +7396,21 @@ def op_get_video_frames(
         video of unknown duration); IMAGE_MAX_SIDE_INVALID (bad max_side);
         FRAME_TOO_LARGE (one frame exceeds the call's byte limit).
     """
+    return _video_frames_result(vault_root, path, max_frames=max_frames, start_sec=start_sec, end_sec=end_sec,
+                                max_side=max_side)
+
+
+def _video_frames_result(
+    vault_root: Path,
+    path: str,
+    *,
+    max_frames: int | None,
+    start_sec: float | None,
+    end_sec: float | None,
+    max_side: int | Literal["original"] | None,
+    at_sec: float | None = None,
+) -> fastmcp_types.ToolResult:
+    """The video read's tool result: one metadata block, then one JPEG block per frame in time order."""
     # Local reads gate before extraction. Cloud's preparation handshake supplies
     # the exact retained source proof before the worker decodes anything.
     if not cloud_cell_module.cloud_mode_enabled() and not egress_module.release_allows_frames(vault_root, path):
@@ -7402,6 +7425,7 @@ def op_get_video_frames(
             start_sec=start_sec,
             end_sec=end_sec,
             max_side=max_side,
+            at_sec=at_sec,
         )
     except video_frames_module.VideoFramesError as e:
         raise ValueError(f"{e.code}: {e.reason}") from e
@@ -7419,9 +7443,26 @@ def op_get_video_frames(
         "max_frames_effective": result.max_frames_effective,
         "max_side_effective": result.max_side_effective or "original",
     }
+    if result.requested_sec is not None:
+        # `timestamp_sec` is the frame's own time; this is the time asked for.
+        meta["requested_sec"] = result.requested_sec
+        # Without this line, agents called the frame "the nearest one, slightly off" and hedged on what was on screen.
+        shown = result.frames[0].timestamp_sec
+        outcome = (f"Nothing is on screen at {result.requested_sec:g} s: the video's first frame appears at {shown:g} s, "
+                   "and this is that frame." if shown > result.requested_sec else
+                   f"This is the frame on screen at {result.requested_sec:g} s. It appeared at {shown:g} s "
+                   "and stays on screen until the next frame.")
+        meta = {"outcome": outcome, **meta}
     if result.not_shown:
         # Left out at the call's byte limit, in time order: a window that starts at the first one shows them.
         meta["not_shown"] = list(result.not_shown)
+    if result.not_shown_reason is not None:
+        cause = ("ran out of request time" if result.not_shown_reason == "time"
+                 else "reached the forward-decode cap")
+        meta["not_shown_reason"] = result.not_shown_reason
+        meta["read_until_sec"] = result.read_until_sec
+        meta["note"] = (f"The read {cause} at {result.read_until_sec}s, before the end of the window; "
+                        "read a window that starts there for the rest.")
     return fastmcp_types.ToolResult(
         content=[fastmcp_types.TextContent(type="text", text=json.dumps(meta, ensure_ascii=False))]
         + [fastmcp_types.Image(data=f.jpeg, format="jpeg").to_image_content() for f in result.frames],
@@ -12328,27 +12369,48 @@ def _media_remediation(code: str) -> str:
     return "Inspect the media artifact and retry processing."
 
 
+def _tile_pairs(value: Any) -> Any:
+    """The read's own refusal for a malformed `tile`, so the type check names the accepted form.
+
+    A bare type error ("Input should be a valid list") does not say what a tile pair is or where the grid
+    comes from; the image read's own rule does, and it is the one rule for both.
+    """
+    from . import image_view
+
+    try:
+        image_view.resolve_tiles(value)
+    except image_view.ImageViewError as error:
+        raise PydanticCustomError("tile_pairs", "{reason}", {"reason": error.reason}) from None
+    return value
+
+
+_TilePairs = Annotated[list[list[int]] | None, BeforeValidator(_tile_pairs)]
+
+
 def op_read_media(
     vault_root: Path,
     path: str | None = None,
-    media: Literal["video", "image", "preview"] = "video",
+    media: Literal["video", "image", "preview", "audio"] = "video",
     paths: list[str] | None = None,
-    max_frames: int = 8,
+    max_frames: int | None = None,
     start_sec: float | None = None,
     end_sec: float | None = None,
     max_side: int | Literal["original"] | None = None,
     region: list[float] | None = None,
     rotate: Literal[90, 180, 270] | None = None,
-    tile: list[list[int]] | None = None,
+    tile: _TilePairs = None,
     tile_side: int | None = None,
+    at_sec: float | None = None,
 ) -> fastmcp_types.ToolResult:
-    """Show images, sampled video frames or a stored preview inline (MCP only).
+    """Show images, sampled video frames or a stored preview inline, or measure audio (MCP only).
 
     Args:
-        path: Image or video path.
+        path: Image, video or audio path.
         paths: Images to show, in order.
+        max_frames: Video frames, default 8.
         start_sec: Start, seconds.
-        end_sec: End, seconds.
+        end_sec: End, seconds; audio reads at most 60 s.
+        at_sec: The one video frame on screen at this time.
         max_side: Long side px or "original".
         region: Crop [x, y, w, h] as fractions, for detail.
         rotate: Clockwise turn in degrees.
@@ -12381,15 +12443,82 @@ def op_read_media(
             vault_root, path=path, paths=paths, max_side=max_side, region=region, rotate=rotate, tile=tile,
             tile_side=tile_side,
         )
+    if media == "audio":
+        if path is None or paths is not None:
+            raise ValueError("MEDIA_PATH_REQUIRED: an audio read takes one `path`")
+        return _audio_result(vault_root, path, start_sec=start_sec, end_sec=end_sec)
     if path is None or paths is not None:
         raise ValueError("MEDIA_PATH_REQUIRED: a video read takes one `path`")
-    return op_get_video_frames(
-        vault_root,
-        path=path,
-        max_frames=max_frames,
-        start_sec=start_sec,
-        end_sec=end_sec,
-        max_side=max_side,
+    return _video_frames_result(vault_root, path, max_frames=max_frames, start_sec=start_sec, end_sec=end_sec,
+                                max_side=max_side, at_sec=at_sec)
+
+
+def _audio_result(vault_root: Path, path: str, *, start_sec: float | None,
+                  end_sec: float | None) -> fastmcp_types.ToolResult:
+    """The audio read's tool result: one metadata block, then the spectrogram as one PNG block.
+
+    The metadata carries the excerpt's download link (D6), or why this deployment cannot mint one.
+    """
+    from . import artifact_recovery, audio_read
+
+    if cloud_cell_module.cloud_mode_enabled():
+        # The surface already withholds this action on a Cloud cell; a direct call gets the same reason.
+        raise ValueError(f"AUDIO_UNAVAILABLE: {CLOUD_WITHHELD_ACTIONS[('read_media', 'audio')][0]}")
+    # The frame release gate: audio, like frames, is a direct representation of the original (D5).
+    if not egress_module.release_allows_frames(vault_root, path):
+        raise ValueError(f"NOT_FOUND: {vault.missing_path_reason(path)}")
+    try:
+        read = audio_read.read_audio(vault_root, path, start_sec=start_sec, end_sec=end_sec)
+    except audio_read.AudioReadError as error:
+        raise ValueError(f"{error.code}: {error.reason}") from error
+    decoded, track = read.decoded, read.decoded.track
+    start, end = round(decoded.start_sec, 3), round(decoded.end_sec, 3)
+    outcome = f"Measured {end - start:.1f} s of audio from {start:g} s to {end:g} s; the spectrogram is below."
+    if read.cut_by_cap:
+        outcome += f" The range was cut to its first {audio_read.cap_seconds()} s; read on from {end:g} s for more."
+    try:
+        if track.channels is not None and track.channels > audio_read.FLAC_MAX_CHANNELS:
+            raise ValueError(f"EXCERPT_UNAVAILABLE: the recording has {track.channels} channels and a lossless excerpt "
+                             f"holds at most {audio_read.FLAC_MAX_CHANNELS}")
+        # The grant covers the effective range only, never more than the cap, whatever the rounding above.
+        link = artifact_recovery.prepare_excerpt(vault_root, read.path,
+                                                 (start, min(end, start + audio_read.cap_seconds())))
+        excerpt = {"status": "available", **link,
+                   "note": "Give this link to the person: it downloads the range as a lossless file they can play. "
+                           "It expires; read again for a fresh one."}
+        outcome += " The excerpt link downloads this range as a file the person can play."
+    except ValueError as refused:  # Includes RecoveryUnavailable, with the reason download_files gives.
+        excerpt = {"status": "unavailable", "reason": str(refused)}
+        outcome += " No excerpt link can be made here; the reason is in `excerpt`."
+    meta = {
+        "outcome": outcome,
+        "path": read.path,
+        "duration_sec": None if track.duration_sec is None else round(track.duration_sec, 3),
+        "requested": {"start_sec": read.requested[0], "end_sec": read.requested[1]},
+        "effective": {"start_sec": start, "end_sec": end},
+        "codec": track.codec,
+        "codec_name": track.codec_long_name,
+        "sample_rate": track.sample_rate,
+        "channels": track.channels,
+        "lossy": "unknown" if track.lossy is None else track.lossy,
+        "lossy_note": audio_read.lossy_note(track.lossy),
+        "excerpt": excerpt,
+        "levels": {
+            "peak_dbfs": list(read.levels.peak_dbfs),
+            "rms_dbfs": list(read.levels.rms_dbfs),
+        },
+        "bands": [{"nominal_hz": band.nominal_hz, "dbfs": list(band.dbfs)} for band in read.bands],
+        "measurement_note": (
+            "Levels are in dBFS, where a full-scale sine reads 0; peaks are sample peaks. Each value lists one entry "
+            "per channel, and null means no energy. Bands are one-third-octave bands named by their nominal centre "
+            f"in Hz, measured with bins {read.band_bin_hz:.2g} Hz wide. The spectrogram's frequency axis is linear "
+            f"from 0 to {track.sample_rate / 2000:g} kHz, and its colour scale runs from -120 to 0 dBFS."
+        ),
+    }
+    return fastmcp_types.ToolResult(
+        content=[fastmcp_types.TextContent(type="text", text=json.dumps(meta, ensure_ascii=False)),
+                 fastmcp_types.Image(data=read.spectrogram.png, format="png").to_image_content()],
+        structured_content=meta,
     )
 
 
@@ -12432,9 +12561,11 @@ def _show_images(
     except artifact_recovery.RecoveryUnavailable as error:
         # The custody refusal stays content-free: missing, changed and withheld look the same.
         raise ValueError(f"ORIGINAL_UNAVAILABLE: {selected[0] if len(selected) == 1 else 'an image'} cannot be shown; check the path, or retry if the server was busy") from error
-    shown = result.images
     pages: dict[str, media_readings.PageReadings | None] = {}
-    images = [_shown_image_entry(vault_root, item, pages) for item in shown]
+    result, images = _fit_reply_text(
+        result, [_shown_image_entry(vault_root, item, pages) for item in result.images], image_view.limits().call_bytes,
+    )
+    shown = result.images
     cause = "ran out of request time" if result.not_shown_reason == "time" else "did not fit in this call"
     # A tile call names one image; the time can run out before its first tile, so name it from the request.
     shown_path = shown[0].path if shown else selected[0]
@@ -12448,9 +12579,7 @@ def _show_images(
     meta = {
         "outcome": outcome,
         "images": images,
-        "note": "Models may shrink a large image again; for exact detail, show tiles of its tile_grid, which are "
-        "the original's pixels at full scale. The stored original is unchanged; for the file itself, use "
-        "transfer_artifact operation=download.",
+        "note": image_view.delivery_note(image_view.limits(), shown_path if len(selected) == 1 else "<path>"),
     }
     if region is not None:
         meta["region"] = list(region)
@@ -12470,9 +12599,10 @@ def _show_images(
     if result.grid_bound is not None and result.call_bytes is not None and result.grid_bound > result.call_bytes:
         # Tiling a whole original this large takes several calls of the conversation's budget: the file is the
         # delivery for a whole original.
-        link = _original_link(vault_root, shown_path)
+        link = image_view.original_link(vault_root, shown_path)
         meta["whole_original"] = image_view.whole_original_warning(
-            shown_path, "the whole original", result.grid_bound, result.call_bytes, link=link is not None,
+            shown_path, "the whole original", result.grid_bound, result.call_bytes,
+            link=None if link is None else "original_link",
         )
         if link is not None:
             meta["original_link"] = link
@@ -12481,6 +12611,43 @@ def _show_images(
         + [fastmcp_types.Image(data=item.data, format=item.part.format).to_image_content() for item in shown],
         structured_content=meta,
     )
+
+
+def _fit_reply_text(result, images: list[dict], call_bytes: int):
+    """Leave out the last images until the readings the entries carry, sent twice, fit with the images in the call's bytes.
+
+    The call fills its bytes with images alone, and `call_bytes` already leaves the room that the reply's fixed text
+    needs. But each image entry also repeats the readings that overlap it, and the reply sends its text as content and
+    as structured content. A page with many readings would otherwise push a call that was full of images past the
+    client's ceiling and drop its connection. One image always stays.
+    """
+    from . import image_view
+
+    kept = len(images)
+    wire = [image_view.wire_bytes(item.data) for item in result.images]
+    # The structured copy is the readings' JSON; the text block holds that JSON as a string, which the wire escapes again.
+    text = [
+        len((once := json.dumps(entry.get("readings", []), ensure_ascii=False)).encode())
+        + len(json.dumps(once, ensure_ascii=False).encode())
+        for entry in images
+    ]
+    while kept > 1 and sum(wire[:kept]) + sum(text[:kept]) > call_bytes:
+        kept -= 1
+    if kept == len(images):
+        return result, images
+    left = result.images[kept:]
+    if left[0].part.tile is not None:
+        skipped = tuple(
+            image_view.SkippedTile(item.part.tile, item.part.box, image_view.wire_bytes(item.data), True) for item in left
+        )
+        return replace(
+            result, images=result.images[:kept], tiles_not_shown=skipped + result.tiles_not_shown,
+            not_shown_reason=result.not_shown_reason or "size",
+        ), images[:kept]
+    return replace(
+        result, images=result.images[:kept], not_shown=[item.path for item in left] + result.not_shown,
+        not_shown_reason=result.not_shown_reason or "size",
+    ), images[:kept]
 
 
 def _shown_image_entry(vault_root: Path, item, pages: dict[str, media_readings.PageReadings | None]) -> dict:
@@ -12516,7 +12683,7 @@ def _shown_image_entry(vault_root: Path, item, pages: dict[str, media_readings.P
     if part.shrunk:
         # The client's per-image limit cut the view below the size asked for: link the original.
         entry["shrunk_to_fit"] = True
-        link = _original_link(vault_root, item.path)
+        link = image_view.original_link(vault_root, item.path)
         if link is not None:
             entry["original_link"] = link
     entry.update(_shown_readings(vault_root, item, pages))
@@ -12558,17 +12725,6 @@ def _tile_left_out(item) -> dict:
     entry = {"tile": list(item.tile), "source_box": list(item.box)}
     entry["measured_wire_bytes" if item.measured else "bound_wire_bytes"] = item.wire_bytes
     return entry
-
-
-def _original_link(vault_root: Path, path: str) -> str | None:
-    """The original's short HTTPS download link, or None when none can be minted."""
-    from . import artifact_recovery
-
-    try:
-        https = artifact_recovery.prepare(vault_root, path).get("deliveries", {}).get("https")
-    except ValueError:  # Includes RecoveryUnavailable: a refused or unsigned original gets no link.
-        https = None
-    return https["url"] if https else None
 
 
 def _review_question_submission(path: Any, query: Any, family: Any) -> bool:
@@ -19744,6 +19900,11 @@ def _cloud_previews_selected() -> bool:
     return _cloud_engine_selected(media_engines.PREVIEWS)
 
 
+def _cloud_audio_selected() -> bool:
+    """Never: the audio read decodes in the serving process, and a Cloud cell has no audio engine to select."""
+    return False
+
+
 #: One operation of a served command withheld from a Cloud cell, keyed (command, action), with why.
 #: Each entry lifts when the cell selects the engine that serves the action; until then the
 #: surface cannot even spell it, so a search's media_view move is never offered for it.
@@ -19753,6 +19914,7 @@ CLOUD_WITHHELD_ACTIONS = MappingProxyType({
     ("read_media", "image"): ("the cell is not running the image-view engine", _cloud_images_selected),
     ("read_media", "video"): ("the cell is not running the video-frames engine", _cloud_frames_selected),
     ("read_media", "preview"): ("the cell is not running the previews engine", _cloud_previews_selected),
+    ("read_media", "audio"): ("audio is not read on a Cloud cell", _cloud_audio_selected),
 })
 
 

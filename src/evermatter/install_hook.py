@@ -93,6 +93,12 @@ _CONTINUATION_EVENTS = {
         ("SessionStart", "compact|resume"),
     ),
 }
+# The retrieve hook's session-start entry (`_session_start_item`). Only Claude gets it: Claude Code sends the first
+# prompt once synchronous SessionStart hooks end. Codex gets it once a test on the real client shows the same.
+SESSION_START_FLAG = "--session-start"
+_SESSION_START_CLIENTS = ("claude",)
+# Above the hook's 7 s session-start budget, with room for the interpreter start.
+SESSION_START_TIMEOUT = 10
 DEFAULT_CLIENT = "claude"
 SUPPORTED_CLIENTS = ("claude", "codex")
 SUPPORTED_ACTIVATION_MODES = ("mcp", "working-set")
@@ -699,6 +705,26 @@ def _refresh_items(
     return items
 
 
+def _session_start_item(
+    hook_dir: Path,
+    client: str,
+    home: Path,
+    *,
+    script: str = "evermatter_retrieve_nudge.py",
+    wrapper: str = "evermatter-retrieve-nudge.sh",
+) -> dict:
+    """The retrieve hook's synchronous `SessionStart` entry for every source, which fetches the session context.
+
+    Separate from the refresh entry on the same event: each entry keeps one job (`_is_matching_entry`).
+    """
+    item = _nudge_item(script, wrapper, "SessionStart", hook_dir, client, home, "mcp", SESSION_START_TIMEOUT)
+    item.update(kind="session_start", activation_mode="mcp")
+    item["command"] += f" {SESSION_START_FLAG}"
+    if item.get("commandWindows"):
+        item["commandWindows"] += f" {SESSION_START_FLAG}"
+    return item
+
+
 def _command_basenames(command: str) -> set[str]:
     return set(re.findall(r"[A-Za-z0-9_.-]+(?:\.py|\.sh)(?=[\"'\s]|$)", command))
 
@@ -710,6 +736,10 @@ def _has_client_arg(command: str, client: str) -> bool:
 def _is_matching_entry(hook: dict, item: dict) -> bool:
     command = f"{hook.get('command', '')} {hook.get('commandWindows', '')}"
     if item.get("kind") != "continuation":
+        # The session-start entry shares the retrieve script and the SessionStart event with the refresh entry; its
+        # own flag keeps the two from replacing each other. Prompt and refresh entries still replace each other.
+        if (SESSION_START_FLAG in command.split()) != (item.get("kind") == "session_start"):
+            return False
         # Closed installed script names distinguish retrieval from capture on shared events.
         stem = Path(item["script"]).stem.removeprefix("evermatter_")
         return any(
@@ -1405,6 +1435,17 @@ def check_hooks(
                         "pass" if configured else "fail",
                         f"{item['event']} checkpoint interception is {'configured' if configured else 'unavailable'}",
                     )
+
+        if activation_mode == "mcp" and client in _SESSION_START_CLIENTS:
+            if data is None:
+                unevaluated("config.SessionStart.session_context")
+            else:
+                configured = _configured_item(data, _session_start_item(hd, client, home))
+                add(
+                    "config.SessionStart.session_context",
+                    "pass" if configured else "fail",
+                    f"the session-start fetch is {'configured' if configured else 'not configured'}",
+                )
 
         continuation_items = _continuation_items(hd, client, home, activation_mode)
         for item in continuation_items:
@@ -2141,6 +2182,8 @@ def install_hook(
         installed.append(
             _nudge_item(py_name, sh_name, event, hook_dir, client, home, activation_mode, timeout)
         )
+    if specs is _HOOK_SPECS and activation_mode == "mcp" and client in _SESSION_START_CLIENTS:
+        installed.append(_session_start_item(hook_dir, client, home))
     if specs is _HOOK_SPECS:
         _deploy_file(_HOOK_DIR_SRC / _LOCAL_CREDENTIAL_SCRIPT, hook_dir / _LOCAL_CREDENTIAL_SCRIPT)
         _deploy_file(_HOOK_DIR_SRC / _CONTINUATION_SCRIPT, hook_dir / _CONTINUATION_SCRIPT)
@@ -2163,6 +2206,9 @@ def install_hook(
         # Legacy mode uses a different home; ownership still follows the prior MCP profile.
         refresh_home = home if activation_mode is not None else _profile_home(client, settings_path)
         prior_refresh_items = _refresh_items(hook_dir, client, refresh_home)
+        if client in _SESSION_START_CLIENTS:
+            # The session-start entry fetches only in native activation, so another mode prunes it too.
+            prior_refresh_items.append(_session_start_item(hook_dir, client, refresh_home))
         for script, wrapper in _RETRIEVE_PREVIOUS_NAMES:
             prior_refresh_items += _refresh_items(
                 hook_dir, client, refresh_home, script=script, wrapper=wrapper

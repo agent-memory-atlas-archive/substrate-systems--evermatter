@@ -152,7 +152,7 @@ def embed(
         return relocation_preview(root, {
             "operation": "embed", "path": destination.rel_path, "embed": embed_text,
             "unit_ref": semantic_units._anchored_unit_ref(state.document.parent_ref, anchor),
-        }, preflight, shown)
+        }, preflight, shown, home=home)
     expectations = {destination.rel_path: Expect(revision=destination_meta.revision, sha256=destination_meta.sha256)}
     if home_meta is not None:
         expectations[home] = Expect(revision=home_meta.revision, sha256=guard.expected_content_hash)

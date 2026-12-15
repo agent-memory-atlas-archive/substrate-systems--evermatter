@@ -111,6 +111,8 @@ An operation that names an unanchored unit writes its anchor in the same commit,
 
 **Preview and commit of a move or embed.** A preview lists the visible edits and binds the proposed bytes to a transition token. A profile that gains a line requires that token. The writer validates every supplied token, including an empty string. Only an omitted token allows the preview to issue a new one. Adding an anchor or rewriting an inbound link alone does not trigger the profile requirement.
 
+The final release check requires full, unstripped access to the source and destination before it returns the token or derived fields. Each diff row also requires full, unstripped access to its page. The preview omits a row if it contains managed origin metadata or cannot be rendered exactly within the response budget. It reports an incomplete diff when rendering or release changes what the caller sees. A token still binds the full write plan.
+
 A move leaves an unwritable optional referrer unchanged. Before returning a token, the planner checks the entire remaining write set together, including the home and destination when they change. A required read-only page stops the preview.
 
 The store batch checks the guarded page name against its ownership rule and the write's vault-relative path. When both match, the planner and both commit checks use that name for access decisions and proposed content. A Markdown projection can lag or point elsewhere. File targets still resolve on disk. Commit rechecks access and the stored revision, so a change after preview can still stop the write.

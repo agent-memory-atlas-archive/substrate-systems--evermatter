@@ -30,12 +30,13 @@ from evermatter import (
     semantic_index,
     semantic_writes,
     served_context,
+    unit_moves,
 )
 from evermatter import vault as vault_files
 from evermatter.cli_ops import OpError
 from evermatter.collection_store import connection, runtime
 from evermatter.collection_store.writer import CollectionWriter
-from evermatter.governance import principal
+from evermatter.governance import egress, principal
 from evermatter.vault_store import batch, mode, projector, relationships, unit_anchors, write
 
 
@@ -2046,29 +2047,41 @@ def test_a_relation_that_anchors_a_profile_line_commits_without_a_preview(served
     assert b"Light the lamp. ^" in stored_body(served, _RULES_PAGE)
 
 
-@pytest.mark.parametrize("withhold_referrer", [False, True], ids=["all-visible", "withheld-referrer"])
+@pytest.mark.parametrize("ceiling", [None, egress.LEVEL_NONE, egress.LEVEL_EXCERPT],
+                         ids=["all-visible", "withheld-referrer", "excerpt-only-referrer"])
 def test_public_mcp_moves_a_unit_out_of_a_profile_through_the_step_its_refusal_names(
-    stored, monkeypatch, withhold_referrer,  # noqa: F811
+    stored, monkeypatch, ceiling,  # noqa: F811
 ):
     from test_consolidated_tools import _build, _tool
     from test_governance_egress import write_rule, write_scope
 
     unchanged = "Knowledge Base/Sources/Trail notes.md"
     unchanged_body = b"# Trail notes\n\nSee [[Games#^coop]].\n"
+    final_phrase = b"faint orange trail marker"
     with connection.open_writer(connection.store_path(stored), lease_check=lambda: True) as handle:
         writer = CollectionWriter(stored, handle)
         _games_pages(writer, rule_on_profile=True)
         write.commit(writer, write.StoreChange(
             write.Origin.GOVERNED, "Save an original referrer.", puts=(write.PagePut(unchanged, unchanged_body),),
         ))
+        if ceiling == egress.LEVEL_EXCERPT:
+            alpha = b"# Alpha\n\n" + b"An entry in the route diary. " * 200 + b"\n\n"
+            alpha += b"See [[Games#^coop|the co-op rule]] near the " + final_phrase + b".\n"
+            write.commit(writer, write.StoreChange(
+                write.Origin.GOVERNED, "Record a long referrer.", puts=(write.PagePut(ALPHA, alpha),),
+            ))
         assert projector.Projector(stored, run=lambda work: work(writer)).run_pass().projected
-    if withhold_referrer:
+    if ceiling is not None:
         write_scope(stored, paths=ALPHA.removeprefix("Knowledge Base/"))
-        write_rule(stored, audience="owner", ceiling=0)
+        write_rule(stored, audience="owner", ceiling=ceiling)
     before = {path: stored_body(stored, path) for path in (_RULES_PAGE, _GAMES_LOG, ALPHA, unchanged)}
     monkeypatch.setenv("EVERMATTER_VAULT_PATH", str(stored))
     mcp = _build(monkeypatch)
     with principal.request_scope(principal.owner_principal(surface="mcp")):
+        if ceiling == egress.LEVEL_EXCERPT:
+            excerpt = _tool(mcp, "read_page", {"page": ALPHA})
+            assert excerpt["release_level"] == ceiling
+            assert final_phrase.decode() not in json.dumps(excerpt)
         [unit] = _tool(mcp, "read_page", {"page": _RULES_PAGE, "part": "units"})["units"]
         call = {"operation": "observations.move",
                 "arguments": {"path": _GAMES_LOG, "unit_ref": unit["unit_ref"], "reason": "Keep rules in the log."}}
@@ -2076,10 +2089,10 @@ def test_public_mcp_moves_a_unit_out_of_a_profile_through_the_step_its_refusal_n
         preview = _tool(mcp, "inspect_memory", call)
         assert preview["mutated"] is False
         assert {path: stored_body(stored, path) for path in before} == before
-        shown = {_RULES_PAGE, _GAMES_LOG} if withhold_referrer else {_RULES_PAGE, _GAMES_LOG, ALPHA}
+        shown = {_RULES_PAGE, _GAMES_LOG} if ceiling is not None else {_RULES_PAGE, _GAMES_LOG, ALPHA}
         assert {page["path"] for page in preview["pages"]} == shown
         assert preview["unchanged_referrers"] == [unchanged]
-        assert preview["pages_complete"] is (not withhold_referrer)
+        assert preview["pages_complete"] is (ceiling is None)
         token = preview["transition_token"]
         moved = _tool(mcp, "manage_memory", {**call, "arguments": {**call["arguments"], "transition_token": token}})
         [landed] = _tool(mcp, "read_page", {"page": _GAMES_LOG, "part": "units"})["units"]
@@ -2087,12 +2100,81 @@ def test_public_mcp_moves_a_unit_out_of_a_profile_through_the_step_its_refusal_n
     # The preview came from the read door, so its next step names the door that commits.
     assert "manage_memory" in preview["semantic"]["next_action"], preview
     assert "error" not in moved, moved
-    if withhold_referrer:
+    if ceiling == egress.LEVEL_NONE:
         assert "Alpha" not in json.dumps(preview)
         assert "Alpha" not in json.dumps(moved)
+    assert final_phrase.decode() not in json.dumps(preview)
     links = vault_files.find_body_wikilinks(stored_body(stored, ALPHA).decode())
     targets = [vault_files.split_wikilink_target(link.group()) for link in links]
     assert targets and all(page.rsplit("/", 1)[-1] == "Games log" and anchor == "#^coop" for page, anchor in targets)
     assert stored_body(stored, unchanged) == unchanged_body
     assert moved["unit_ref"] == landed["unit_ref"]
     assert unit_anchors.lookup(stored, unit["unit_ref"]).parent_path == _GAMES_LOG
+
+
+@pytest.mark.parametrize("primary", [None, "source", "destination"],
+                         ids=["scrubbed-line", "source-revoked", "destination-revoked"])
+def test_public_embed_preview_releases_only_admitted_changes(stored, monkeypatch, primary):  # noqa: F811
+    from test_consolidated_tools import _build, _tool
+    from test_governance_egress import write_rule, write_scope
+
+    home = "Knowledge Base/Notes/Weather.md"
+    sample = b"Authorization: Bearer " + b"sk-proj-9dQm2XvKpLzR4wTnBcYeF8aHgJ1sVuNiO0rEyMdA"
+    before = (
+        b"---\ntitle: Weather\ntype: insight\nstatus: active\n"
+        b"exomem_id: 00000000-0000-4000-8000-000000000082\n---\n\n"
+        b"# Weather\n\n- [rule] Wait for clear skies. " + sample + b"\n"
+    )
+    with connection.open_writer(connection.store_path(stored), lease_check=lambda: True) as handle:
+        writer = CollectionWriter(stored, handle)
+        _games_pages(writer, rule_on_profile=False)
+        write.commit(writer, write.StoreChange(
+            write.Origin.GOVERNED, "Record the weather rule.", puts=(write.PagePut(home, before),),
+        ))
+        assert projector.Projector(stored, run=lambda work: work(writer)).run_pass().projected
+    monkeypatch.setenv("EVERMATTER_VAULT_PATH", str(stored))
+    mcp = _build(monkeypatch)
+    with principal.request_scope(principal.owner_principal(surface="mcp")):
+        [unit] = _tool(mcp, "read_page", {"page": home, "part": "units"})["units"]
+        if primary:
+            policy_path = home if primary == "source" else _RULES_PAGE
+            cross_check = egress._withheld_cross_check
+
+            def restrict_at_release(command, root, result, **kwargs):
+                if command == "observe_memory" and "pages" in result:
+                    write_scope(stored, paths=policy_path.removeprefix("Knowledge Base/"))
+                    write_rule(stored, audience="owner", ceiling=egress.LEVEL_EXCERPT)
+                return cross_check(command, root, result, **kwargs)
+
+            monkeypatch.setattr(egress, "_withheld_cross_check", restrict_at_release)
+        preview = _tool(mcp, "inspect_memory", {"operation": "observations.embed", "arguments": {
+            "path": _RULES_PAGE, "unit_ref": unit["unit_ref"], "reason": "Cite the weather rule.",
+        }})
+    assert preview["mutated"] is False and stored_body(stored, home) == before
+    assert preview["pages_complete"] is False
+    assert sample.decode() not in json.dumps(preview)
+    if primary:
+        assert preview["pages"] == []
+        assert not {"transition_token", "semantic", "unit_ref", "embed"}.intersection(preview)
+    else:
+        assert home in {page["path"] for page in preview["pages"]}
+        assert preview["transition_token"]
+
+
+def test_relocation_diff_omits_only_unprovable_rows(monkeypatch):
+    repeated = [f"Line {index % 17}" for index in range(500)]
+    amended = repeated[:]
+    amended[0], amended[-1] = "First new link", "Last new link"
+    old, new = "\n".join(repeated), "\n".join(amended)
+    managed = "<!-- exomem-origin: hidden carrier -->"
+    monkeypatch.setattr(unit_moves, "_PREVIEW_OUTPUT_CHARS", 128)
+    rows, complete = unit_moves.changed_lines((
+        ("Ambiguous.md", old, new),
+        ("Origin.md", managed, managed + "\nNew line"),
+        ("Malformed origin.md", "Before", "<!-- exomem-originX: hidden carrier -->"),
+        ("Large.md", "Before", "A" * 256),
+        ("Referrer.md", old, new),
+    ), referrers={"Referrer.md"})
+    assert complete is False
+    assert rows == [{"path": "Referrer.md", "removed": [repeated[0], repeated[-1]],
+                     "added": ["First new link", "Last new link"]}]

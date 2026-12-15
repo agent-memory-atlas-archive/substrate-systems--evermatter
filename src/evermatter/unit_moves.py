@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import difflib
 import hashlib
 import json
 import os
@@ -17,6 +16,7 @@ from . import (
     edit,
     epistemic_graph,
     markdown_regions,
+    provenance,
     request_budget,
     semantic_blocks,
     semantic_index,
@@ -183,24 +183,68 @@ def _body_text(raw: str, body: str) -> str:
     return raw[:len(raw) - len(original)] + body.replace("\n", newline)
 
 
-def changed_lines(pages: Iterable[tuple[str, str, str]]) -> list[dict]:
-    """The lines each page loses and gains, by (path, before, after): what a relocation's preview shows the owner."""
+_PREVIEW_INPUT_CHARS = 2 * 1024 * 1024
+_PREVIEW_OUTPUT_CHARS = 64 * 1024
+
+
+def _primary_line_change(before: list[str], after: list[str]) -> tuple[list[str], list[str]] | None:
+    start = end = 0
+    shared = min(len(before), len(after))
+    while start < shared and before[start] == after[start]:
+        start += 1
+    while start + end < shared and before[-end - 1] == after[-end - 1]:
+        end += 1
+    removed = before[start:len(before) - end]
+    added = after[start:len(after) - end]
+    # A shared interior line needs alignment. Omitting that row keeps the preview bounded and exact.
+    return (removed, added) if set(removed).isdisjoint(added) else None
+
+
+def changed_lines(
+    pages: Iterable[tuple[str, str, str]], *, referrers: Collection[str] = (),
+) -> tuple[list[dict], bool]:
+    """Render exact changed lines where their positions can be proved within the preview allowance."""
     shown = []
+    complete = True
+    input_remaining, output_remaining = _PREVIEW_INPUT_CHARS, _PREVIEW_OUTPUT_CHARS
     for path, before, after in pages:
-        removed: list[str] = []
-        added: list[str] = []
-        # The first two lines name the files; each hunk then opens with `@@`, and every other line is one change.
-        for line in list(difflib.unified_diff(before.splitlines(), after.splitlines(), n=0, lineterm=""))[2:]:
-            if not line.startswith("@@"):
-                (added if line[0] == "+" else removed).append(line[1:])
-        if removed or added:
-            shown.append({"path": path, "removed": removed, "added": added})
-    return shown
+        request_budget.checkpoint()
+        size = len(before) + len(after)
+        if size > input_remaining:
+            complete = False
+            continue
+        input_remaining -= size
+        if provenance.has_reserved_opener(before) or provenance.has_reserved_opener(after):
+            complete = False
+            continue
+        old_lines, new_lines = before.splitlines(), after.splitlines()
+        if path in referrers:
+            # Referrer rewrites replace link targets in place. A changed line count invalidates that proof.
+            if len(old_lines) != len(new_lines):
+                complete = False
+                continue
+            pairs = [(old, new) for old, new in zip(old_lines, new_lines, strict=True) if old != new]
+            removed, added = [old for old, _ in pairs], [new for _, new in pairs]
+        else:
+            change = _primary_line_change(old_lines, new_lines)
+            if change is None:
+                complete = False
+                continue
+            removed, added = change
+        if not (removed or added):
+            continue
+        size = len(path) + sum(len(line) + 4 for lines in (removed, added) for line in lines)
+        if size > output_remaining:
+            complete = False
+            continue
+        output_remaining -= size
+        shown.append({"path": path, "removed": removed, "added": added})
+    return shown, complete
 
 
 def relocation_preview(
     root: Path, reply: dict, preflight: semantic_writes.ExistingPreflight, shown: Iterable[tuple[str, str, str]], *,
-    complete: bool = True,
+    home: str, referrers: Collection[str] = (), complete: bool = True,
 ) -> dict:
     """An embed's or a move's preview reply: the lines it would write, and the token that commits exactly them.
 
@@ -232,10 +276,11 @@ def relocation_preview(
             ),
         )
         semantic.pop("review_token", None)
-    return {
-        **reply, "mutated": False, "pages": changed_lines(shown), "pages_complete": complete,
+    pages, rendered_all = changed_lines(shown, referrers=referrers)
+    return egress.RelocationPreview({
+        **reply, "mutated": False, "pages": pages, "pages_complete": complete and rendered_all,
         "transition_token": preflight.transition_token, "semantic": semantic,
-    }
+    }, (home, reply["path"]))
 
 
 def _revision(
@@ -398,7 +443,7 @@ def move(
         return relocation_preview(
             root,
             {"operation": "move", "path": destination, "unit_ref": current_ref, "unchanged_referrers": unchanged},
-            preflight, shown, complete=visible.issuperset(preview_edits),
+            preflight, shown, home=home, referrers=preview_edits.keys(), complete=visible.issuperset(preview_edits),
         )
     preflight = replace(preflight, store_expectations=expect, anchor_landings=landings)
     committed = semantic_writes.commit_existing(root, preflight=preflight, history_reason=reason)

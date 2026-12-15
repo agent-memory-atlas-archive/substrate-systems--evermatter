@@ -365,6 +365,7 @@ def _propose(
             return False
         return time.monotonic() + slowest + PAUSE_ROOM_SECONDS > answered_by()
 
+    @curation.timed_phase("relocate_pause")
     def pause(derived: _Derived | None) -> dict[str, Any]:
         """Keep what this call prepared for the same call to go on from, and say how far it got.
 
@@ -633,6 +634,7 @@ def _ended_late(root: Path, answered_by: Callable[[], float]) -> bool:
     return request_budget.current() is not None or store_runtime.on_store_thread(root)
 
 
+@curation.timed_phase("relocate_seal")
 def _seal(
     root: Path,
     prepared: curation.PreparedProposal,
@@ -783,7 +785,8 @@ def _requested(root: Path, pages: Sequence[str] | None, review_ref: str | None) 
     if (pages is None) == (review_ref is None):
         raise _error("INVALID_RELOCATION", "a relocation names pages or one review_ref, not both")
     if review_ref is not None:
-        covered = curation._pages_of_review_item(root, str(review_ref))  # noqa: SLF001
+        with curation.timed_phase("relocate_scan"):
+            covered = curation._pages_of_review_item(root, str(review_ref))  # noqa: SLF001
         if covered is None:
             raise _error(
                 "RELOCATE_REVIEW_ITEM_UNKNOWN", "review_ref names no current review item on a page"
@@ -837,6 +840,7 @@ def _destination_registry(
     return key_plan.registry, registers
 
 
+@curation.timed_phase("relocate_select")
 def _select(root: Path, raw: Sequence[str]) -> tuple[list[_Page], list[dict[str, str]]]:
     """Each named page once, read as it is now; a page the lane cannot change is refused by name.
 
@@ -878,6 +882,7 @@ def _select(root: Path, raw: Sequence[str]) -> tuple[list[_Page], list[dict[str,
     return selected, refused
 
 
+@curation.timed_phase("relocate_derive")
 def _derive(
     root: Path,
     selected: Sequence[_Page],

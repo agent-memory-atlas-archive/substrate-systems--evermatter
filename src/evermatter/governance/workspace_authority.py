@@ -18,7 +18,7 @@ from dataclasses import dataclass
 
 from .. import state_paths
 from ..cli_ops import OpError
-from . import matter_bindings, policy, workspace_members
+from . import matter_bindings, policy, private_namespace, workspace_members
 from .principal import RequestPrincipal
 
 
@@ -69,6 +69,11 @@ def _computed(root, who: RequestPrincipal) -> WorkspaceAuthority | None:
         # No readable revision says this actor owns a workspace alone, so it keeps every restriction.
         return WorkspaceAuthority(member.actor, member.context_id, None, True, matter, walled)
     if len(applied.members) == 1 and applied.members.get(member.actor) == workspace_members.OWNER_ROLE:
+        # A removed member's private memory stays in the store, and a lone owner must not read it any more than a
+        # member of the shared workspace did: one probe of the key index decides, so a workspace that never had
+        # private memory keeps the owner's whole-corpus shortcuts and every key they build.
+        if private_namespace.foreign_namespace_exists(root, private_namespace.reader_keys(member.actor, matter)):
+            return WorkspaceAuthority(member.actor, member.context_id, applied.revision, True, matter, walled)
         if matter is None and not walled:
             return None
         # A wall holds for the owner too: a context that read one matter must not read another.
@@ -98,6 +103,26 @@ def _walls(root, who: RequestPrincipal) -> tuple[str | None, frozenset[str]]:
 def restricted(who: RequestPrincipal) -> bool:
     authority = of(who)
     return authority is not None and authority.restricted
+
+
+def private_keys(who: RequestPrincipal) -> frozenset[str]:
+    """The private-memory keys that `who` reads, or none for a request without a restricted member.
+
+    A restricted member reads its own namespace and its work context's matter namespace; every other key is another
+    member's. An unrestricted owner reads every namespace, because none other holds anything.
+    """
+    authority = of(who)
+    if authority is None or not authority.restricted:
+        return frozenset()
+    return private_namespace.reader_keys(authority.actor, authority.matter)
+
+
+def write_key(who: RequestPrincipal) -> str | None:
+    """The one key that a capture by `who` is written under, or None for a request without a restricted member."""
+    authority = of(who)
+    if authority is None or not authority.restricted:
+        return None
+    return private_namespace.key_for(authority.actor, authority.matter)
 
 
 def walled(who: RequestPrincipal) -> frozenset[str]:

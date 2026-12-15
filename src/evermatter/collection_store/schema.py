@@ -1660,6 +1660,13 @@ def ensure_schema(conn: Connection) -> int:
             # statements, so a writer of any release that opens the store may create it.
             raw.execute(HELD_BY_COLLECTION_INDEX)
             if target >= VAULT_STORE_SCHEMA_VERSION:
+                from ..governance import private_namespace
+
+                # Like the index above, not a revision: it serves the key of a private namespace, which a
+                # workspace member's read and the lone-owner probe filter on, and holds no row of a vault that
+                # has no private memory.
+                for statement in private_namespace.INDEXES:
+                    raw.execute(statement)
                 from ..vault_store import canonicity, path_keys
 
                 path_keys.ensure(raw)

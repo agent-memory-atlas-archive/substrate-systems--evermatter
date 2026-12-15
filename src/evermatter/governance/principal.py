@@ -536,7 +536,7 @@ def cloud_request_principal(cell_id: str, *, surface: str) -> RequestPrincipal:
     """
     from .. import cloud_origin
     from ..cloud_cell import issuer_family
-    from . import matter_bindings, policy, workspace_members
+    from . import matter_bindings, policy, private_namespace, workspace_members
 
     owner = cloud_owner_principal(cell_id, surface=surface)
     if owner.audience_id != OWNER_AUDIENCE:
@@ -556,6 +556,10 @@ def cloud_request_principal(cell_id: str, *, surface: str) -> RequestPrincipal:
         raise workspace_members.policy_open()
     if member is None:
         if applied is not None and len(applied.members) > 1:
+            raise workspace_members.needs_claims()
+        # A bare bearer names no actor, so it cannot read a namespace; once any private memory exists it must say
+        # who it is, as it must in a workspace of several members.
+        if private_namespace.foreign_namespace_exists(root, ()):
             raise workspace_members.needs_claims()
         return cloud_origin.with_origin(owner)
     if applied is None or member.membership_revision > applied.revision:

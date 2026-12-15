@@ -16,7 +16,7 @@ from .. import activation_manifest, find_corpus, reserved_paths, state_migration
 from .. import structured_collections as collections
 from ..cli_ops import target_unavailable
 from ..kbdir import managed_join, managed_split
-from . import companions, membership, policy, workspace_authority
+from . import companions, membership, policy, private_namespace, workspace_authority
 from .decisions import Decision, decide
 from .principal import OWNER_AUDIENCE, ClientBinding, RequestPrincipal
 
@@ -317,19 +317,32 @@ class Ceiling:
     denied: frozenset[str] = frozenset()
     #: The id of the scope that serves the caller's read view, or None without a view.
     view: str | None = None
+    #: The private-memory keys that the caller reads, empty for a request without a restricted workspace member. A
+    #: path in any other key's namespace is withheld whatever its scopes; `restricts` leaves it out, because a page
+    #: in no namespace needs no scope evaluation for it (`namespace_refuses`).
+    private: frozenset[str] = frozenset()
 
     @property
     def restricts(self) -> bool:
-        """Whether the ceiling can withhold anything; an empty ceiling with no view admits every page."""
+        """Whether the ceiling can withhold anything by scope; an empty ceiling with no view admits every page."""
         return bool(self.denied) or self.view is not None
 
     def admits(self, scopes: frozenset[str]) -> bool:
         return not self.denied.intersection(scopes) and (self.view is None or self.view in scopes)
 
+    def namespace_refuses(self, path: str) -> bool:
+        """Whether `path` lies in the private namespace of a key that this caller does not read."""
+        if not self.private:
+            return False
+        key = private_namespace.key_of(path)
+        return key is not None and key not in self.private
+
     def key(self) -> tuple:
-        """A stable, serializable key: the sorted denied scopes alone without a view, as before views existed."""
+        """A stable, serializable key: the sorted denied scopes alone without a view, as before views existed. The
+        keys that the caller reads join only when it has any, so a request without a member keeps its bytes."""
         denied = tuple(sorted(self.denied))
-        return denied if self.view is None else (*denied, ("read_view", self.view))
+        key = denied if self.view is None else (*denied, ("read_view", self.view))
+        return key if not self.private else (*key, ("private", *sorted(self.private)))
 
 
 _UNREAD = object()
@@ -352,15 +365,16 @@ def ceiling(root: Path, who: RequestPrincipal, compiled: policy.Policy | None = 
     else:
         # Without a connector configuration, a member's work context is still walled off from every other matter.
         denied = frozenset() if who.administrative_ingress else workspace_authority.walled(who)
+    private = frozenset() if who.administrative_ingress else workspace_authority.private_keys(who)
     if not view or who.read_view is None:
-        return Ceiling(denied)
+        return Ceiling(denied, private=private)
     from . import read_view
 
     active = compiled if compiled is not None else policy.load(Path(root))
     scope_id = None if active.blocked else read_view.serving_scope(active, who.read_view)
     if scope_id is None:
         raise ReadViewUndeclared()
-    return Ceiling(denied, scope_id)
+    return Ceiling(denied, scope_id, private)
 
 
 def _principal_identity(who: RequestPrincipal, current: Snapshot | None, *, binding: bool = True) -> tuple:
@@ -497,6 +511,8 @@ def permits(root: Path, path: str, who: RequestPrincipal, *, content: bytes | No
     try:
         root = Path(root)
         bound = ceiling(root, who)
+        if bound.namespace_refuses(path):
+            return False
         if bound.restricts and not resolve_bytes and content is None:
             if root / path == activation_manifest.manifest_path(root):
                 return False
@@ -539,7 +555,10 @@ def permits_filter(root: Path, who: RequestPrincipal) -> Callable[[str], bool]:
 
 
 def _ceiling_gate(root: Path, path: str, bound: Ceiling) -> bool | None:
-    """The ceiling's fast answers: an empty ceiling without a view admits, the activation manifest refuses."""
+    """The ceiling's fast answers: another member's namespace and the activation manifest refuse, an empty ceiling
+    without a view admits."""
+    if bound.namespace_refuses(path):
+        return False
     if not bound.restricts:
         return True
     if root / path == activation_manifest.manifest_path(root):

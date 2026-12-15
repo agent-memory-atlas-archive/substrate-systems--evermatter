@@ -75,6 +75,10 @@ CONNECTOR_BOUNDARY_REQUIREMENT_NAME = ".connector-boundary.json"
 # The applied membership revision of a Cloud workspace; governance/workspace_members.py owns the file.
 MEMBERSHIP_REVISION_DESCRIPTOR_ID = "membership-revision"
 MEMBERSHIP_REVISION_NAME = ".membership-revision"
+# A workspace member's private memory lives under `<knowledge base>/<tree>/_Private/<namespace key>/`; the grammar of
+# the key belongs to governance/private_namespace.py. The name is not a scan-excluded one, so the owner of a key finds
+# its pages through every ordinary read.
+PRIVATE_NAMESPACE_DIRNAME = "_Private"
 # Which walled matter each work context of a Cloud workspace member holds; governance/matter_bindings.py owns the tree.
 MATTER_BINDINGS_DESCRIPTOR_ID = "matter-bindings"
 MATTER_BINDINGS_DIRNAME = ".matter-bindings"

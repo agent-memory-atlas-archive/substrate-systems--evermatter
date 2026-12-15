@@ -94,11 +94,13 @@ from . import (
     bridges,
     connector_boundary,
     lifecycle,
+    private_namespace,
     raw_protection,
     receipts,
     scrubber,
     store,
     tokens,
+    workspace_authority,
 )
 from . import membership as membership_module
 from . import policy as policy_module
@@ -2721,9 +2723,15 @@ def _stored_admission_many(
     bound = connector_boundary.admission_identity(root, who, policy)[0] if scope_sets else connector_boundary.Ceiling()
     check_tombstones = bool(tombstones) and not content_only
     answers = {}
+    private = workspace_authority.private_keys(who)
     for path in paths:
         scopes = scope_sets.get(path)
         if scopes is None:
+            answers[path] = scalar(path, publish)
+            continue
+        if private and private_namespace.key_of(path) is not None:
+            # A namespace's pages are decided one by one: another member's are withheld, and the member's own are
+            # read as the owner audience, which a class of pages decided at the caller's audience would not do.
             answers[path] = scalar(path, publish)
             continue
         if scopes not in classes:
@@ -2816,6 +2824,7 @@ def _decide_path(
     if not content_permits(vault_root, rel_path, who, snapshot=page_snapshot, artifact_copy=artifact_copy,
                            on_unavailable=on_unavailable):
         return Decision(DISCLOSURE_MIN)
+    audience = reading_audience(who, rel_path, audience)
     from ..collection_store.connection import CollectionStoreError
 
     try:
@@ -6597,8 +6606,9 @@ def _decide_markdown_snapshot(
     if not container_parent_allows(vault_root, rel_path, policy=policy, principal=principal,
                                    purpose=purpose, content=raw):
         return Decision(DISCLOSURE_MIN)
+    audience = reading_audience(principal, rel_path, principal.audience_id)
     decision = projection_decision(
-        vault_root, rel_path, policy=policy, audience=principal.audience_id,
+        vault_root, rel_path, policy=policy, audience=audience,
         purpose=purpose, authorization_context=principal.verified_authorization_session,
         content=raw,
     )
@@ -6613,7 +6623,7 @@ def _decide_markdown_snapshot(
         active_grants, _session_identity = _active_grants_for_snapshot(
             vault_root,
             policy=policy,
-            audience=principal.audience_id,
+            audience=audience,
             purpose=purpose,
             rel_path=rel_path,
             content_hash=content_hash,
@@ -6622,7 +6632,7 @@ def _decide_markdown_snapshot(
         )
         decision = decide(
             scope_ids,
-            audience=principal.audience_id,
+            audience=audience,
             purpose=purpose,
             policy=policy,
             active_grants=active_grants,
@@ -10396,14 +10406,31 @@ def _session_grant_index(
     return authorization_session_authority.SessionGrantIndex({})
 
 
-def scope_set_level(basis: ReleaseBasis, scopes: frozenset[str]) -> int:
-    """The release level of a plain page whose scope set is `scopes`, decided as `_stored_admission_many` decides a class."""
+def scope_set_level(basis: ReleaseBasis, scopes: frozenset[str], *, audience: str | None = None) -> int:
+    """The release level of a plain page whose scope set is `scopes`, decided as `_stored_admission_many` decides a class.
+
+    `audience` decides the set for another audience than the caller's, under the caller's own ceiling: the owner
+    audience reads the caller's own private memory (`reading_audience`).
+    """
     if not connector_boundary.permits_scopes(basis.ceiling, scopes):
         return DISCLOSURE_MIN
     return _decision_from_scopes(
-        scopes, policy=basis.policy, audience=basis.who.audience_id, purpose=basis.purpose,
+        scopes, policy=basis.policy, audience=audience or basis.who.audience_id, purpose=basis.purpose,
         active_grants=basis.policy.grants,
     ).level
+
+
+def reading_audience(who: RequestPrincipal, rel_path: str, audience: str) -> str:
+    """The audience that decides `rel_path` for `who`: a restricted workspace member reads a page in its own private
+    namespace as the owner audience, under its own ceiling, and every other path as `audience`.
+
+    One rule for the member and not one rule for each member (OpenSpec govern-workspaces-and-releases, task 2.4):
+    the policy never names a namespace, so a member's private memory needs no policy edit and costs no rule.
+    """
+    if who.workspace_member is None or who.audience_id != audience:
+        return audience
+    key = private_namespace.key_of(rel_path)
+    return OWNER_AUDIENCE if key is not None and key in workspace_authority.private_keys(who) else audience
 
 
 def _unproven_classes_scopes(vault_root: Path, who: RequestPrincipal) -> frozenset[str] | None:

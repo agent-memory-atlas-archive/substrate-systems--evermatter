@@ -201,9 +201,11 @@ class Admitted(Protocol):
     def epoch(self) -> str: ...
     def fill(self) -> int | None: ...
     def set_levels(self) -> str: ...
+    def own_set_levels(self) -> str: ...
+    def readers(self) -> str | None: ...
     def overrides(self) -> str: ...
     def include_sensitivity(self) -> bool: ...
-    def stale_level(self, path: str, subject: str, classes: str | None) -> int: ...
+    def stale_level(self, path: str, subject: str, classes: str | None, owned: bool = False) -> int: ...
     def recall_excluded(self, path: str) -> bool: ...
     def cut(self, floor: str, read: Callable[[], dict[str, frozenset[str]]], store: tuple | None = None) -> PageCut: ...
 
@@ -230,7 +232,7 @@ def _floor_levels() -> dict[str, int]:
 
 def install(conn: sqlite3.Connection) -> None:
     """Create the connection's functions and views. Call it before `PRAGMA query_only=ON`."""
-    from ..governance import page_admission, scope_sets
+    from ..governance import page_admission, private_namespace, scope_sets
     from . import sensitivity_lineage
 
     inner = f"gv_{secrets.token_hex(8)}_pages"
@@ -254,9 +256,12 @@ def install(conn: sqlite3.Connection) -> None:
     conn.create_function("exomem_gv_epoch", 0, lambda: bound().epoch())
     conn.create_function("exomem_gv_fill", 0, lambda: bound().fill())
     conn.create_function("exomem_gv_sets", 0, lambda: bound().set_levels())
+    conn.create_function("exomem_gv_own_sets", 0, lambda: bound().own_set_levels())
+    conn.create_function("exomem_gv_readers", 0, lambda: bound().readers())
     conn.create_function("exomem_gv_over", 0, lambda: bound().overrides())
     conn.create_function(
-        "exomem_gv_stale", 3, lambda path, subject, classes: bound().stale_level(path, subject, classes),
+        "exomem_gv_stale", 4,
+        lambda path, subject, classes, owned: bound().stale_level(path, subject, classes, bool(owned)),
     )
     conn.create_function("exomem_recall_excluded", 1, lambda path: int(bound().recall_excluded(path)))
     # `ctl`, `lv` and `ov` are materialized once for each statement, and the joins to them are index probes (an
@@ -267,6 +272,14 @@ def install(conn: sqlite3.Connection) -> None:
     # Each statement parses `exomem_gv_sets()` and `exomem_gv_over()` again; their size is bounded by the distinct
     # scope sets and the named exceptions, never by the number of pages.
     proof = scope_sets.proof_conditions("s", "p", None)
+    # A restricted workspace member's request names the private-memory keys it reads (`readers`). A page in another
+    # key's namespace is level 0 whatever else says, and a page in one of its own is read at the owner audience's set
+    # levels (`own`); a request with no readers materializes three empty tables and decides as it always did. The key
+    # comes from the page's own path, as `private_namespace.sql_key` spells it, and never from a read of the page table
+    # in a CTE of its own: the store guard credits a protected read only to the inner view, and a CTE reports itself.
+    # The expression runs only when the request names readers.
+    namespace = (f"CASE WHEN (SELECT readers FROM ctl) IS NULL THEN NULL ELSE "
+                 f"{private_namespace.sql_key('p.path')} END")
     # A statement that names a missing table fails whole, so a store without lineage tables passes no classes: the
     # stale route then holds a page unproven, which a class policy withholds and any other policy ignores.
     classes = "NULL"
@@ -275,21 +288,29 @@ def install(conn: sqlite3.Connection) -> None:
         # The uncorrelated flag runs once on the stale route. CASE skips lineage probes under a plain policy.
         classes = f"CASE WHEN (SELECT exomem_gv_classes()) THEN {sensitivity_lineage.classes_sql('p.path', 'p.sha256')} END"
     conn.execute(f"""CREATE TEMP VIEW "{inner}" AS
-        WITH ctl(epoch, fill) AS MATERIALIZED (SELECT exomem_gv_epoch(), exomem_gv_fill()),
+        WITH ctl(epoch, fill, readers) AS MATERIALIZED (
+               SELECT exomem_gv_epoch(), exomem_gv_fill(), exomem_gv_readers()),
              lv(id, level) AS MATERIALIZED (SELECT key, value FROM json_each((SELECT exomem_gv_sets()))),
-             ov(path, level) AS MATERIALIZED (SELECT key, value FROM json_each((SELECT exomem_gv_over())))
+             lo(id, level) AS MATERIALIZED (SELECT key, value FROM json_each((SELECT exomem_gv_own_sets()))),
+             ov(path, level) AS MATERIALIZED (SELECT key, value FROM json_each((SELECT exomem_gv_over()))),
+             rk(key) AS MATERIALIZED (SELECT value FROM json_each((SELECT readers FROM ctl)))
         SELECT p.path, p.revision, p.sha256, p.size, p.mtime_ns, p.frontmatter_json,
                CASE
+                 WHEN k.key IS NULL AND {namespace} IS NOT NULL THEN 0
                  WHEN ov.path IS NOT NULL THEN ov.level
                  WHEN (SELECT fill FROM ctl) IS NOT NULL THEN (SELECT fill FROM ctl)
-                 WHEN s.epoch = (SELECT epoch FROM ctl) THEN COALESCE(lv.level, 0)
-                 WHEN f.subject IS NOT NULL THEN exomem_gv_stale(p.path, f.subject, {classes})
+                 WHEN s.epoch = (SELECT epoch FROM ctl)
+                   THEN COALESCE(CASE WHEN k.key IS NOT NULL THEN lo.level ELSE lv.level END, 0)
+                 WHEN f.subject IS NOT NULL
+                   THEN exomem_gv_stale(p.path, f.subject, {classes}, k.key IS NOT NULL)
                  ELSE 0
                END AS level
         FROM store_pages AS p INDEXED BY {META_INDEX}
         LEFT JOIN ov ON ov.path = p.path
+        LEFT JOIN rk AS k ON k.key = {namespace}
         LEFT JOIN page_scope_set AS s ON (SELECT fill FROM ctl) IS NULL AND {proof}
         LEFT JOIN lv ON lv.id = s.scope_set_id
+        LEFT JOIN lo ON lo.id = s.scope_set_id
         LEFT JOIN page_admission AS f
           ON s.epoch <> (SELECT epoch FROM ctl) AND f.path = p.path AND f.sha256 = p.sha256
          AND f.facts_version = {page_admission.FACTS_VERSION} AND f.simple = 1

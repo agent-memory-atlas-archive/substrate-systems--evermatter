@@ -109,10 +109,12 @@ class AdmittedView:
         self._epoch = ""
         self._fill: int | None = None
         self._sets = "{}"
+        self._own_sets = "{}"
+        self._readers: str | None = None
         self._over = "{}"
         self._basis: egress.ReleaseBasis | None = None
         self._header: tuple | None = None
-        self._stale_levels: dict[frozenset[str], int] = {}
+        self._stale_levels: dict[tuple[bool, frozenset[str]], int] = {}
         self._indexable = None
         self._excluded: dict[str, bool] = {}
         self._lookups: dict = {}
@@ -156,6 +158,7 @@ class AdmittedView:
             else:
                 fill = None if basis.filtering else egress.LEVEL_FULL
             levels: dict[str, int] = {}
+            own_levels: dict[str, int] = {}
             over: dict[str, int] = {}
             unproven: frozenset[str] = frozenset()
             classes_decide = True
@@ -180,12 +183,19 @@ class AdmittedView:
             if fill is None:
                 over = {**self._exceptions(conn, basis, unproven), **over}
                 # Each set's text is its identity's preimage (`scope_sets._set_id`); sets are deduplicated across pages.
-                levels = {
-                    set_id: egress.scope_set_level(basis, frozenset(json.loads(text)))
+                sets = [
+                    (set_id, frozenset(json.loads(text)))
                     for set_id, text in conn.execute(
                         f"SELECT scope_set_id, scope_ids FROM {trusted_views.source(conn, 'scope_set')}"  # noqa: S608
                     )
-                }
+                ]
+                levels = {set_id: egress.scope_set_level(basis, scopes) for set_id, scopes in sets}
+                if basis.ceiling.private:
+                    # A member's own private memory is read as the owner audience, under the member's ceiling.
+                    own_levels = {
+                        set_id: egress.scope_set_level(basis, scopes, audience=egress.OWNER_AUDIENCE)
+                        for set_id, scopes in sets
+                    }
             if tombstones and fill != egress.DISCLOSURE_MIN:
                 over.update(dict.fromkeys(tombstones, egress.DISCLOSURE_MIN))
                 for path in lifecycle.unnormalized_paths(conn, trusted_views.source(conn, "store_pages")):
@@ -198,6 +208,8 @@ class AdmittedView:
             self._fill = fill
             # Sorted, so one content gives one text, and a kept cut's key (`cut`) matches it.
             self._sets = json.dumps(levels, sort_keys=True)
+            self._own_sets = json.dumps(own_levels, sort_keys=True)
+            self._readers = json.dumps(sorted(basis.ceiling.private)) if basis.ceiling.private else None
             self._over = json.dumps(over, sort_keys=True)
             # The access file read once for the request; a fail-closed file excludes every path (`access`).
             self._indexable = access.indexable_filter(self._root)[1]
@@ -224,7 +236,8 @@ class AdmittedView:
             self._basis = None
             self._header = None
             self._fill = None
-            self._sets = self._over = "{}"
+            self._sets = self._own_sets = self._over = "{}"
+            self._readers = None
             self._stale_levels = {}
             self._classes_decide = True
             self._excluded = {}
@@ -255,6 +268,16 @@ class AdmittedView:
         self.require_built()
         return self._sets
 
+    def own_set_levels(self) -> str:
+        """The JSON object of each stored scope set's level at the owner audience, which a member's own namespace joins."""
+        self.require_built()
+        return self._own_sets
+
+    def readers(self) -> str | None:
+        """The JSON array of the private-memory keys that the caller reads, or None for a caller with none."""
+        self.require_built()
+        return self._readers
+
     def overrides(self) -> str:
         """The JSON object of each overridden page's level, which the views join."""
         self.require_built()
@@ -265,7 +288,7 @@ class AdmittedView:
         self.require_built()
         return self._basis is not None and bool(self._basis.policy.class_scope_ids)
 
-    def stale_level(self, path: str, subject: str, classes: str | None) -> int:
+    def stale_level(self, path: str, subject: str, classes: str | None, owned: bool = False) -> int:
         """The release level of a simple page whose row is stale, from the stored `subject` under the current policy (D4).
 
         `classes` is the JSON array of the page's proven effective classes, or None when the store cannot prove them.
@@ -298,9 +321,10 @@ class AdmittedView:
                 scopes = page_admission.subject_scopes(self._root, basis.policy, header, path, subject, classes=held)
         if scopes is None:
             return egress.DISCLOSURE_MIN
-        level = self._stale_levels.get(scopes)
+        level = self._stale_levels.get((owned, scopes))
         if level is None:
-            level = self._stale_levels[scopes] = egress.scope_set_level(basis, scopes)
+            level = self._stale_levels[(owned, scopes)] = egress.scope_set_level(
+                basis, scopes, audience=egress.OWNER_AUDIENCE if owned else None)
         return level
 
     def recall_excluded(self, path: str) -> bool:
@@ -335,6 +359,9 @@ class AdmittedView:
             )
             key = None if store is None else (
                 str(self._root), store, self._epoch, self._fill, self._sets, self._over, route,
+                # What a member's namespace reads: its keys and the owner audience's levels. Absent for a caller
+                # with no member, so its key keeps its bytes.
+                *((self._readers, self._own_sets) if self._readers is not None else ()),
             )
             cuts = None
             if key is not None:

@@ -2084,13 +2084,12 @@ _PROFILE_PREVIEW_STEPS = {
         "then send the same call with `transition_token` set to the preview's `transition_token`."
     ),
     ("grouped", "relocate"): (
-        "preview this exact call first (validate_only=true), show the owner the lines in its `pages`, then send the "
-        "same call with `transition_token` set to the preview's `transition_token`."
+        "preview this exact call first (validate_only=true). Follow the preview's `next_action` for when to commit."
     ),
     # The read door previews an embed or a move under the same operation name that the write door commits.
     ("public", "relocate"): (
-        "preview it first by sending the same operation and arguments to inspect_memory, show the owner the lines in "
-        "its `pages`, then send this call again with `transition_token` set to the preview's `transition_token`."
+        "preview it first by sending the same operation and arguments to inspect_memory. "
+        "Follow the preview's `next_action` for when to commit."
     ),
     # An insert or a remove has no preview of its own.
     ("grouped", "observe_other"): (
@@ -2305,7 +2304,7 @@ def preflight_existing(
     per-stage spans, or omit it and nothing about the behaviour or the
     returned payload changes. `accepted_relation` is internal: only the relation
     queue's accept step sets it, never a wire parameter. `profile_pages` names the pages of
-    `relationship_plan` that gain a line, which the profile guard checks as it checks `path`.
+    `relationship_plan` whose authored lines can change, which the profile guard checks as it checks `path`.
     """
     status_basis = status_basis or lifecycle_statuses.Basis(vault_root)
     with (
@@ -2557,8 +2556,7 @@ def _preflight_existing(
             )
     with mutation_timing_span(timings, "preflight.contracts"):
         if not validate_only:
-            # A planned page that gains a line, such as a move's destination, is guarded as `path` is. An anchor or a
-            # link rewrite changes no line's meaning, so a page that only gains those is not in `profile_pages`.
+            # The planner names pages with authored changes. Retargeting an unlabelled link can change its displayed text.
             require_profile_preview(
                 root, before.page_type, after.page_type, *planned_types, previewed=transition_token is not None,
                 step=profile_step or _PREFLIGHT_STEPS.get(operation, "edit"),

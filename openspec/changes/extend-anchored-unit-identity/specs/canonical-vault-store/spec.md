@@ -114,6 +114,10 @@ A move or embed that requires a profile review SHALL accept only a server-issued
 - **WHEN** an authenticated client previews an embed into a profile and a different authenticated client of the same owner supplies its token
 - **THEN** the commit refuses before any page or relationship changes
 
+#### Scenario: An unlabelled profile link is retargeted
+- **WHEN** a move changes the target of an unlabelled authored link on a profile
+- **THEN** the profile edit requires proof from the move preview before it commits
+
 ### Requirement: A page embeds a unit of another page
 A unit SHALL live in one home page; another page SHALL show it with a block embed, not a copy. `#^x` SHALL resolve to the rich unit whose body holds a block that Obsidian names `^x`, outside code. A first embed SHALL reuse a block id or write a new one at the end of the body's first paragraph; a body with no paragraph SHALL refuse with `UNIT_EMBED_NO_PARAGRAPH`. A promotion SHALL keep a compact unit's block id. A page read SHALL expand embeds one level deep, up to 64 embeds and 256 KiB.
 

@@ -1935,6 +1935,7 @@ def test_a_move_into_a_profile_commits_only_the_lines_its_preview_showed(served,
         with pytest.raises(Exception, match="PROFILE_PREVIEW_REQUIRED") as refused:
             commands.op_observe_memory(served, _RULES_PAGE, **move)
         assert "validate_only=true" in str(refused.value) and "edit_memory" not in str(refused.value)
+        assert "next_action" in str(refused.value)
         before = stored_body(served, _RULES_PAGE)
         with pytest.raises(Exception, match="LIFECYCLE_TRANSITION_INVALID_TOKEN"):
             commands.op_observe_memory(served, _RULES_PAGE, **move, transition_token="")
@@ -1951,6 +1952,32 @@ def test_a_move_into_a_profile_commits_only_the_lines_its_preview_showed(served,
     assert b"Tactical cooperative play only." in stored_body(served, _RULES_PAGE)
     assert b"Tactical cooperative play only." not in stored_body(served, _GAMES_LOG)
     assert result["unit_ref"] == preview["unit_ref"]
+
+
+@pytest.mark.parametrize("label", ["", "|the co-op rule"], ids=["unlabelled", "authored-label"])
+def test_a_profile_referrer_reviews_a_plain_retarget(served, writer, label):  # noqa: F811
+    _games_pages(writer, rule_on_profile=False)
+    original = f"See [[Games log#^coop{label}]]."
+    source = stored_body(served, _RULES_PAGE) + f"\n{original}\n".encode()
+    write.commit(writer, write.StoreChange(
+        write.Origin.GOVERNED, "Save a profile link.", puts=(write.PagePut(_RULES_PAGE, source),),
+    ))
+    move = {"operation": "move", "unit_ref": context_refs.vault_ref(_GAMES_LOG) + "#coop",
+            "reason": "Keep the rule with other notes."}
+    with principal.library_scope():
+        if not label:
+            with pytest.raises(semantic_writes.SemanticWriteError, match="PROFILE_PREVIEW_REQUIRED"):
+                commands.op_observe_memory(served, BETA, **move)
+            assert stored_body(served, _RULES_PAGE) == source
+            preview = commands.op_observe_memory(served, BETA, validate_only=True, **move)
+            [referrer] = [row for row in preview["pages"] if row["path"] == _RULES_PAGE]
+            assert referrer["removed"] == [original]
+            move["transition_token"] = preview["transition_token"]
+        commands.op_observe_memory(served, BETA, **move)
+    [link] = vault_files.find_body_wikilinks(stored_body(served, _RULES_PAGE).decode())
+    path, anchor = vault_files.split_wikilink_target(link.group())
+    assert path.rsplit("/", 1)[-1] == "Beta" and anchor == "#^coop"
+    assert link.group().endswith(f"{label}]]")
 
 
 def test_profile_embed_preview_binds_the_authenticated_owner_client(served, writer):  # noqa: F811
@@ -2039,9 +2066,15 @@ def test_a_move_refuses_colliding_referrers_before_issuing_a_token(served, write
     assert all(stored_body(served, path) == incoming for path in twins)
 
 
-def test_an_incomplete_same_page_profile_embed_requires_an_explicit_request(served, writer):  # noqa: F811
+@pytest.mark.parametrize(("eol", "tail", "fits"), [
+    (b"\n", b"", True), (b"\r\n", b"\r\n\r\n\r\n", True), (b"\n", b"\n", False),
+], ids=["no-final-newline", "crlf-blank-tail", "over-budget"])
+def test_same_page_profile_embed_previews_both_edits_when_they_fit(served, writer, monkeypatch, eol, tail, fits):  # noqa: F811
     source = b"---\ntitle: Games\ntype: profile\nstatus: draft\n---\n\n# Games\n\n"
-    source += b"- [rule] Use a timer.\n\nTake a break between matches.\n"
+    source += b"- [rule] Use a timer.\n\nTake a break between matches."
+    source = source.replace(b"\n", eol) + tail
+    if not fits:
+        monkeypatch.setattr(unit_moves, "_PREVIEW_INPUT_CHARS", len(source))
     write.commit(writer, write.StoreChange(
         write.Origin.GOVERNED, "Save the game rules.", puts=(write.PagePut(_RULES_PAGE, source),),
     ))
@@ -2051,7 +2084,17 @@ def test_an_incomplete_same_page_profile_embed_requires_an_explicit_request(serv
             served, _RULES_PAGE, operation="embed", unit_ref=unit.unit_ref,
             reason="Quote the rule at the end of the page.", validate_only=True,
         )
-    assert preview["pages"] == [] and preview["pages_complete"] is False
+    assert preview["pages_complete"] is fits
+    if fits:
+        [page] = preview["pages"]
+        assert page["removed"][0] == "- [rule] Use a timer."
+        assert page["added"][0].startswith("- [rule] Use a timer. ^")
+        assert page["added"][-1] == preview["embed"]
+        assert "Take a break between matches." not in (*page["removed"], *page["added"])
+        if not tail:
+            assert page["added"][1:] == ["", preview["embed"]]
+    else:
+        assert preview["pages"] == []
     guidance = preview["semantic"]["next_action"]
     assert "When `pages_complete` is false, say that some changes are missing" in guidance
     assert "only when the owner's latest message explicitly requests this exact change" in guidance
@@ -2169,6 +2212,7 @@ def test_public_mcp_moves_a_unit_out_of_a_profile_through_the_step_its_refusal_n
         moved = _tool(mcp, "manage_memory", {**call, "arguments": {**call["arguments"], "transition_token": token}})
         [landed] = _tool(mcp, "read_page", {"page": _GAMES_LOG, "part": "units"})["units"]
     assert refused["error"]["code"] == "PROFILE_PREVIEW_REQUIRED" and "inspect_memory" in str(refused), refused
+    assert "next_action" in str(refused)
     # The preview came from the read door, so its next step names the door that commits.
     assert "manage_memory" in preview["semantic"]["next_action"], preview
     assert "error" not in moved, moved

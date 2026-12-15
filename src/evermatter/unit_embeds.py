@@ -133,7 +133,8 @@ def embed(
     newline = vault.document_newline(text)
     target = vault._wikilink_path_key(home)
     embed_text = f"![[{target}#^{block}]]"
-    after = text.rstrip("\r\n") + newline * 2 + embed_text + newline
+    prefix = text.rstrip("\r\n")
+    after = prefix + newline * 2 + embed_text + newline
     # The home's written bytes are in the key, so a preview's token commits only the anchor that preview showed.
     written = vault.content_hash(updated) if writes else ""
     plan = StoredPlan(
@@ -154,7 +155,7 @@ def embed(
         return relocation_preview(root, {
             "operation": "embed", "path": destination.rel_path, "embed": embed_text,
             "unit_ref": semantic_units._anchored_unit_ref(state.document.parent_ref, anchor),
-        }, preflight, shown, home=home)
+        }, preflight, shown, home=home, same_page_append_at=len(prefix) if same and page.edits else None)
     expectations = {destination.rel_path: Expect(revision=destination_meta.revision, sha256=destination_meta.sha256)}
     if home_meta is not None:
         expectations[home] = Expect(revision=home_meta.revision, sha256=guard.expected_content_hash)

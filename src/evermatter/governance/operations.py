@@ -49,6 +49,8 @@ HANDLER_STRATEGY_KEYS = frozenset(
         "private_memory_preview",
         "vocabulary_status",
         "proposal",
+        "release",
+        "release_status",
         "revoke_session",
         "revoke_standing",
         "session",
@@ -56,9 +58,9 @@ HANDLER_STRATEGY_KEYS = frozenset(
         "undo",
     }
 )
-# `administrator` is a role of the workspace's membership revision (an owner or an administrator of the applied one),
-# which the handler rechecks under the writer lease; it is not a policy audience.
-_AUTHORIZATION_KEYS = frozenset({"administrator", "inspect", "owner", "self_session", "token_session"})
+# `administrator` is a role of the workspace's membership revision (an owner or an administrator of the applied one).
+# Each handler that takes it checks the role under the writer lease; it is not a policy audience.
+_AUTHORIZATION_KEYS = frozenset({"administrator", "inspect", "owner", "self_session", "token_session"})  # nosemgrep: ep-word-set -- closed authorization strategies the registry implements.
 
 
 @dataclass(frozen=True, slots=True)
@@ -234,6 +236,9 @@ OPERATION_SPECS: Mapping[str, OperationSpec] = MappingProxyType(
             authorization_exemption=True,
             handler_key="session",
         ),
+        # Sealing writes a transfer record outside the policy tree, so it is not authorization-affecting.
+        "release": OperationSpec(False, "administrator", authorization_exemption=True, handler_key="release"),
+        "release-status": OperationSpec(True, "inspect", handler_key="release_status"),
     }
 )
 

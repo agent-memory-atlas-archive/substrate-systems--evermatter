@@ -167,7 +167,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 # The governance door's private-memory operation (preview, reassign or delete a removed member's private memory)
 # names `private_action`, `member` and `to_member` in manage_memory; the total, 40,019 bytes, and its ceiling round
 # the measured wire up to 10.
-TOTAL_BUDGET = 40_020
+# Directed releases (govern-workspaces-and-releases) name the release and release-status operations of the
+# governance door, which manage_memory and inspect_memory describe; the total, 40,068 bytes, and both ceilings
+# round the measured wire up to 10.
+TOTAL_BUDGET = 40_070
 
 #: Per-tool ceilings for the tools that discovery lists.
 TOOL_CEILINGS: dict[str, int] = {
@@ -189,7 +192,7 @@ TOOL_CEILINGS: dict[str, int] = {
     # (add-face-search) took it to 2,265 B. `files.classify` joined the read door's preview enum on 2026-11-25
     # (classify-sensitive-material-at-capture).
     # `pack.list` and `pack.preview` share the read door (add-domain-packs).
-    "inspect_memory": 2460,
+    "inspect_memory": 2490,
     "list_review_items": 800,
     # faces.set, faces.name and faces.delete joined the write door on 2026-11-27 (add-face-search): 2,679 B.
     # `files.classify` joined the write door on 2026-11-25 (classify-sensitive-material-at-capture).
@@ -199,7 +202,7 @@ TOOL_CEILINGS: dict[str, int] = {
     # `pack.install`, `pack.upgrade`, `pack.disable`, `pack.enable` and `pack.export` joined the write door
     # (add-domain-packs): 2,897 B.
     # `media.attach_readings` joined it (keep-originals-exact-to-the-agent): 2,921 B.
-    "manage_memory": 3030,
+    "manage_memory": 3050,
     "memory_settings": 1230,
     "query_plan_items": 1050,
     # `options` names `query`, the typed version-1 query that a derived collection also answers, added 32 B on

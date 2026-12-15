@@ -682,11 +682,10 @@ def _authorize_operation(
     kwargs: Mapping[str, Any],
 ) -> None:
     """Apply the registry's coarse authorization before handler-specific bounds."""
+    # "administrator" has no branch on purpose: each handler reads the membership revision under the writer lease and
+    # decides there, because a check made here, before the lease, could pass on a revision that has since changed.
     if selection.authorization == "owner":
         _require_owner(kwargs.get("principal"), vault_root=vault_root)
-    elif selection.authorization == "administrator":
-        # A fast refusal; the handler rechecks the role under the writer lease.
-        _private_memory_call(private_memory.require_administrator, vault_root, _principal(kwargs.get("principal")))
     elif selection.authorization in {"self_session", "token_session"}:
         who = _principal(kwargs.get("principal"))
         if who.verified_authorization_session is None:
@@ -1062,7 +1061,7 @@ def _proposal_analysis(
         "unchanged": sum(after[key] == before[key] for key in before),
     }
     direction = classify_transition_direction(before, after)
-    if current.release_grants != prospective.release_grants:
+    if (current.release_grants, current.transfer_documents) != (prospective.release_grants, prospective.transfer_documents):
         direction = "widening"
     samples = [str(row["path"]) for row in manifest[:5]] if all_open else []
     return (
@@ -1688,7 +1687,7 @@ def _standing_grant(vault_root: Path, **kwargs: Any) -> dict[str, Any]:
     current = policy_module.load(vault_root)
     if current.blocked:
         raise GovernanceError("GOVERNANCE_BLOCKED", "current policy cannot be evaluated")
-    if grant_id in {grant.id for grant in (*current.grants, *current.release_grants)}:
+    if grant_id in current.grant_ids:
         raise GovernanceError("GRANT_EXISTS", "standing grant already exists")
     if raw_release is None and not set(raw_scope_ids) <= set(current.scopes):
         raise GovernanceError("SCOPE_UNKNOWN", "one or more scopes do not exist")
@@ -1746,7 +1745,8 @@ def _standing_revoke(vault_root: Path, **kwargs: Any) -> dict[str, Any]:
         raise GovernanceError("GOVERNANCE_BLOCKED", "pending operation needs manual repair")
     store.require_authoring_schema(vault_root)
     current = policy_module.load(vault_root)
-    match = next((grant for grant in (*current.grants, *current.release_grants) if grant.id == grant_id), None)
+    match = next((grant for grants in (current.grants, current.release_grants, *current.transfer_documents)
+                  for grant in grants if grant.id == grant_id), None)
     if match is None:
         raise GovernanceError("GRANT_UNKNOWN", "standing grant does not exist")
     return _yaml_transition(
@@ -2838,7 +2838,9 @@ def _effective_transition_direction(
         prospective = _prospective_policy(vault_root, documents)
     except (GovernanceError, OSError, TypeError, ValueError):
         return "widening"
-    if prospective.blocked or current.release_grants != prospective.release_grants:
+    if prospective.blocked or (current.release_grants, current.transfer_documents) != (
+        prospective.release_grants, prospective.transfer_documents,
+    ):
         return "widening"
     try:
         manifest = _membership_manifest(vault_root, current, prospective, set(documents))
@@ -6933,6 +6935,29 @@ def _vocabulary_status(vault_root: Path, operation: str, **kwargs: Any) -> dict[
     return {"request_id": status.request_id, "state": status.state, "expires_at": status.expires_at}
 
 
+def _transfer_id(kwargs: Mapping[str, Any]) -> str:
+    value = kwargs.get("transfer_id")
+    if not isinstance(value, str) or not value:
+        raise GovernanceError("INVALID_GOVERNANCE_ARGUMENT", "release operations require transfer_id")
+    return value
+
+
+def _release(vault_root: Path, *, operation: str, **kwargs: Any) -> dict[str, Any]:
+    from . import release_transfer
+
+    # `operation` lets the terminal lead with the seal's own sentence instead of the generic "Saved".
+    return {**release_transfer.seal(vault_root, _transfer_id(kwargs), effective_principal()), "operation": operation}
+
+
+def _release_status(vault_root: Path, *, operation: str, **kwargs: Any) -> dict[str, Any]:
+    from . import release_import, release_transfer
+
+    transfer_id, who = _transfer_id(kwargs), effective_principal()
+    # A transfer is either one this cell sealed or one it received; each family answers only a workspace owner or administrator.
+    received = release_import.status(vault_root, transfer_id, who)
+    return received if received is not None else release_transfer.status(vault_root, transfer_id, who)
+
+
 _HANDLER_STRATEGIES: Mapping[str, Any] = MappingProxyType(
     {
         "backfill_companion_commit": _backfill_commit,
@@ -6943,6 +6968,8 @@ _HANDLER_STRATEGIES: Mapping[str, Any] = MappingProxyType(
         "vocabulary_status": _vocabulary_status,
         "proposal": _proposal,
         "commit": _commit,
+        "release": _release,
+        "release_status": _release_status,
         "grant_session": _grant,
         "grant_standing": _standing_grant,
         "revoke_session": _revoke,

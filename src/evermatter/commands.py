@@ -17271,6 +17271,8 @@ _GovernanceOperation = Literal[
     "backfill_companion",
     "private_memory",
     "session",
+    "release",
+    "release-status",
 ]
 if frozenset(_GovernanceOperation.__args__) != frozenset(governance_operations.OPERATION_SPECS):
     raise RuntimeError("govern_memory surface operation choices drifted from governance registry")
@@ -17309,6 +17311,7 @@ def op_govern_memory(
     private_action: Literal["preview", "reassign", "delete"] | None = None,
     member: str | None = None,
     to_member: str | None = None,
+    transfer_id: str | None = None,
 ) -> dict:
     """Manage opt-in confidential access policy.
 
@@ -17337,6 +17340,7 @@ def op_govern_memory(
         private_action: For private_memory: preview counts, reassign moves, delete removes a removed member's private memory.
         member: The removed member's actor id.
         to_member: Current member who receives a reassignment.
+        transfer_id: The release transfer to seal (release) or read (release-status); a workspace owner or administrator only.
     """
     values = {
         "session_action": session_action,
@@ -17366,6 +17370,7 @@ def op_govern_memory(
         "private_action": private_action,
         "member": member,
         "to_member": to_member,
+        "transfer_id": transfer_id,
     }
     return governance_tool_module.op_govern_memory(
         vault_root,

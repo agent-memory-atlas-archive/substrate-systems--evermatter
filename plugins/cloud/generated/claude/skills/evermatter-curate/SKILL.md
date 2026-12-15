@@ -2,7 +2,7 @@
 name: evermatter-curate
 description: 'Improve how Evermatter is organised: links, topics, titles, structure, and moving or splitting pages, through previewed plans. Use when the user asks to clean up, organise, link, restructure, rename or file notes.'
 metadata:
-  skill_contract: dc6178bac76949e6a5a9398a0a350040de296de9485a527203fa39161edf71fe
+  skill_contract: e4aa9d6c27b04e6576f373c09f39a2c9ffa86c2865f924c62298f60a5f2523ad
   version: "0.2.0"
 ---
 

@@ -15405,13 +15405,13 @@ class LexicalStore:
 
         Paths are interned so the verdict maps of every caller share one string per page.
         """
-        return {
-            sys.intern(str(path)): (digest, mtime_ns)
-            for path, digest, mtime_ns in conn.execute(
-                f"SELECT path, content_hash, mtime_ns FROM {lexical_source(conn, 'pages')} WHERE {col} = 1"
-            )
-            if digest is not None
-        }
+        # One step, not one per row: sqlite3 releases the GIL around every step, so a per-row read convoys
+        # behind busy threads. Every column is TEXT or INTEGER, so the JSON round trip keeps each value exact.
+        (rows,) = conn.execute(
+            "SELECT json_group_array(json_array(path, content_hash, mtime_ns)) "
+            f"FROM {lexical_source(conn, 'pages')} WHERE {col} = 1 AND content_hash IS NOT NULL"
+        ).fetchone()
+        return {sys.intern(path): (digest, mtime_ns) for path, digest, mtime_ns in json.loads(rows)}
 
     def _generation_signatures(
         self, col: str, generation: tuple, read: Callable[[], dict[str, tuple]]

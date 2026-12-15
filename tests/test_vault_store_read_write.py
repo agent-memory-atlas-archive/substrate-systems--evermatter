@@ -81,6 +81,49 @@ def stored_body(root, rel):
     return rows(root, "SELECT body FROM store_pages WHERE path = ?", rel)[0][0]
 
 
+def test_stranded_receipt_waits_for_current_store_rows_then_retires_despite_stale_sidecars(
+    stored, writer, monkeypatch
+):
+    import test_pending_recall_delta as delta
+
+    from evermatter import derived_receipts, index_sync, pending_recall
+    from evermatter.vault_store import derivation
+
+    # A proven deletion leaves no stored body. An outside editor can then recreate the file.
+    original = "# Gamma\n\nOriginal text.\n"
+    (stored / NEW).write_text(original)
+    delta._publish_change(
+        stored,
+        batch_id="prior-save",
+        generation="prior",
+        changes=((NEW, original, None, None),),
+    )
+    edited = b"# Gamma\n\nChanged outside the store.\n"
+    (stored / NEW).write_bytes(edited)
+    receipt = derived_receipts._load_receipt(stored, "prior-save")
+    proof = derived_receipts.prove_committed(stored, receipt, current_generation="current")
+    assert proof.outcome == "reconcile_required"
+
+    expected = {NEW: hashlib.sha256(edited).hexdigest()}
+    with read.request_snapshot(stored):
+        assert not pending_recall.recall_lanes_hold(stored, expected)
+        write.commit(writer, write.StoreChange(write.Origin.OUTSIDE_EDITOR, "refresh", refresh=(NEW,)))
+        derivation.drain(stored, writer)
+        assert pending_recall.recall_lanes_hold(stored, expected)
+
+    report = derived_receipts.reconcile_stranded_batches(
+        stored, converge=index_sync.converge_paths_from_current_bytes
+    )
+    assert report == {"stranded": 1, "retired": 1, "remaining": 0}
+    assert not derived_receipts.snapshot_pending_visibility(stored, limit=1).paths
+
+    # A subsequent save can leave both the file and the two indexes behind the stored body.
+    with monkeypatch.context() as patch:
+        patch.setattr(derivation, "SLICE_SECONDS", 0)
+        write.commit(writer, put(NEW, edited + b"Saved in the store.\n"))
+    assert not pending_recall.recall_lanes_hold(stored, expected)
+
+
 @pytest.mark.parametrize("store_rows", ["old_schema", "pending_derivation"])
 def test_replaying_a_full_index_receipt_keeps_store_recall_admitted(stored, writer, monkeypatch, store_rows):
     from evermatter import deferred_index, freshness, index_sync, lexstore, readiness

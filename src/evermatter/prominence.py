@@ -350,15 +350,16 @@ _ORIGINAL_CAPTURE = (
     "with options.correction."
 )
 
-#: The route for a delivery the user reports: find the receipt the adoption left, then link it.
-#: Shared like the doctrine above, so the block and bootstrap give one route.
-#: Advisory is a setting the owner chose over their level, and the level's own setup-written
-#: instruction still says to keep each shown file. Agents follow that instruction over a bare
-#: "offer", so the block says which one wins. It fits the installed hooks' 1,600-character render cap.
-_ADVISORY_PRECEDENCE = (
+#: An owner who sets capture to advisory or off overrides their level, but setup wrote its
+#: instruction once, for the level at that time, and it still says to keep each shown file. Agents
+#: follow that instruction over a bare "offer" or "write only on request", so the block says which one
+#: wins. Every non-silent block carries it; it fits the installed hooks' 1,600-character render cap.
+_SETTING_PRECEDENCE = (
     "It outranks any keep-unasked rule."
 )
 
+#: The route for a delivery the user reports: find the receipt the adoption left, then link it.
+#: Shared like the doctrine above, so the block and bootstrap give one route.
 _DELIVERY_CAPTURE = (
     "Reported delivery: search for the artifact's Evidence receipt, then append a "
     "delivery Record linking it to the compatible collection; no remote byte "
@@ -917,8 +918,8 @@ def capture_policy(disposition: str, link_acceptance: str) -> dict[str, str]:
     from . import envelope
 
     meaning = f"proactive_capture is {disposition}: {envelope.PROACTIVE_CAPTURE_MEANING[disposition]}."
-    if disposition == "advisory":
-        meaning = f"{meaning} {_ADVISORY_PRECEDENCE}"
+    if disposition != "silent":
+        meaning = f"{meaning} {_SETTING_PRECEDENCE}"
     if disposition == "off":
         return {"disposition": disposition, "say": meaning}
     link = f"link_acceptance is {link_acceptance}: {envelope.LINK_ACCEPTANCE_MEANING[link_acceptance]}."

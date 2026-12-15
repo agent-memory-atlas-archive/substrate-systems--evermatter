@@ -949,7 +949,8 @@ def missing_dependencies(arm: Path) -> list[str]:
     """The arm's declared runtime dependencies that this interpreter, which runs every arm, does not satisfy.
 
     A missing one does not stop a session: the tool that imports it fails mid-run and the verdicts read as the
-    product's behaviour, so the run is refused before it starts.
+    product's behaviour, so the run is refused before it starts. Extras are not resolved: `fsspec[http]` checks
+    fsspec, not aiohttp. Two arms whose exact pins differ cannot share one interpreter, so such a pair is refused.
     """
     import tomllib
     from importlib import metadata
@@ -3178,7 +3179,8 @@ def main(argv: list[str] | None = None) -> None:
         if missing := missing_dependencies(path):
             raise SystemExit(
                 f"arm {name}: this interpreter ({sys.executable}) lacks {', '.join(missing)}; "
-                f"run `uv sync --frozen` in {path} and start the runner with that checkout's .venv/bin/python"
+                f"run `uv sync --frozen` in {path} and start the runner with that checkout's .venv/bin/python; "
+                "every arm runs with this one interpreter, so arms whose exact pins differ cannot run together"
             )
     admit_disk(run_root)
     (run_root / "judge").mkdir(parents=True)

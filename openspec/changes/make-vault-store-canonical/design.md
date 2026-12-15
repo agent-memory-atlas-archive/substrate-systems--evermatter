@@ -197,6 +197,40 @@ The graph has to earn its place through denser, typed links measured on outcomes
 
 Vector rows stay derived and are computed after commit by the semantic drain, keyed by page hash and store revision. A reader that needs vectors for a page newer than its vectors falls back to lexical and graph lanes, as it does today when vectors lag.
 
+#### D7a. Finish a staged recovery against an unchanged receipt chain
+
+A restored governed page stays hidden until its indexes and receipts agree. A deletion can originate on another machine.
+The last receipt and the directory timestamps cannot prove that a closed receipt file still contains the bytes the drain verified.
+An ordinary edit can change the bytes without changing the directory.
+
+The vector drain owns one temporary proof for the staged single-page recoveries of a sweep.
+It reads and verifies each producer chain independently, one part per turn, outside the store writer.
+It flushes the active prefix there. It retains only the relevant events, part identities and active head.
+The deletion guard and recovery intent must each match the corresponding manifest.
+The full reconciliation path still owns ambiguous, damaged and older markers.
+
+On Linux, use the existing file watcher dependency's synchronous inotify interface.
+Watch each closed file before the final comparison of its identity, size, modification and change times.
+Include other producers' tips. Exclude only the active tip, which each append checks directly.
+Treat any queued write, attribute change, removal, invalidation or queue overflow as a stale proof.
+The writer checks for pending events directly, without waiting for an observer thread.
+Close the descriptor at sweep end, on cancellation and on errors. Start a fresh sweep after rotation.
+This costs one temporary watch per closed part during recovery. It adds no resident service or persistent index.
+
+Where notification is unavailable, compare all part identities and times once per settlement under the existing projector hold budget.
+Use the native file change time on Windows. End the attempt if the budget expires, leaving the page hidden.
+A persistent inability to finish needs the existing reconciliation path and a visible diagnostic.
+This fallback trades a possible delay for the owner against a stalled foreground writer or release without valid receipts.
+
+Under the writer, recheck both markers, placement, indexes, producer directories, receipt evidence and the active head.
+Hold the receipt lock across both appends. Append the recovery and its terminal in order.
+Only then remove the guard and marker. A concurrent append or changed evidence invalidates the proof and defers the page.
+Never continue extending a chain whose verification failed.
+
+Exercise an in-place change to a closed, unrelated receipt part after preparation, preserving its length and modification time.
+The drain must leave the page hidden and append nothing. Repeat with notification unavailable.
+Prove a disclosure can still win the writer, a different producer's deletion can settle, and the Linux writer does no historical walk.
+
 ### D8. Migration and rollback
 
 A vault is in store mode when two records agree: the vault state manifest records the compatibility id `vault-store-v1`, and the store's `store_mode` row says `store`. Activation records the id before its commit, and rollback drops it after its own commit, so a crash between the two leaves file mode and both commands rerun cleanly. Builds that support the id can roll a vault back with the release capability off. The release capability allows serving and explicit owner migration. File mode is the default, including after a managed upgrade, until D15 step 1. `store-mode migrate` refuses on Windows, including Cygwin and MSYS, until NTFS acceptance passes. The refusal and `store-mode status` name `VAULT_STORE_WINDOWS_UNSUPPORTED`. The platform check applies to migration. Native Windows reads and rollback await verification.

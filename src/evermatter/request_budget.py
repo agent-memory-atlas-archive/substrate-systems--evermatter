@@ -295,6 +295,13 @@ def current() -> RequestBudget | None:
     return _BUDGET.get()
 
 
+def delivery_deadline() -> float:
+    """The monotonic time a media read must finish by: the call's deadline (else a fresh budget) less the delivery reserve."""
+    budget = current()
+    deadline = budget.deadline if budget is not None else time.monotonic() + budget_seconds()
+    return deadline - DELIVERY_RESERVE_SECONDS
+
+
 def set_current(budget: RequestBudget | None):
     """Bind a budget for the current context; returns the reset token."""
     return _BUDGET.set(budget)

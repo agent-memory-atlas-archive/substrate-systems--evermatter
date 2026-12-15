@@ -102,7 +102,7 @@ CHILD_ALARM_GRACE_SECONDS = 2.0
 #: credential boundary: the child runs as the same user and can read the parent's
 #: environment through /proc regardless. Keeping the list small keeps codec
 #: behavior predictable; no secret may ever depend on it.
-_CHILD_ENV_KEYS = ("PATH", "PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "LANG", "LC_ALL", "LC_CTYPE", "TZ")
+_CHILD_ENV_KEYS = ("PATH", "PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "SYSTEMROOT")
 # EXIF tags fixed by the EXIF specification, not by any vault vocabulary.
 _EXIF_IFD = 0x8769
 _DATE_TIME_ORIGINAL = 0x9003
@@ -1246,15 +1246,35 @@ def _request_cancelled() -> bool:
     return video_frames_worker.request_cancelled()
 
 
-def _stop_child(child: subprocess.Popen) -> None:
+def _release_decode_child(child: subprocess.Popen | None) -> None:
+    if child is None or child.poll() is not None:
+        _DECODE.release()
+        return
     try:
-        os.killpg(child.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
+        if os.name == "posix":
+            os.killpg(child.pid, signal.SIGKILL)
+        else:
+            child.kill()
+    except ProcessLookupError:
         pass
+    except PermissionError:
+        try:
+            child.kill()
+        except OSError:
+            pass
     try:
-        child.wait(timeout=5)
+        child.wait(timeout=0.25)
     except subprocess.TimeoutExpired:
-        pass
+        # A slow exit must not hold the HTTP reply open or let a second decoder take its memory.
+        def reap() -> None:
+            try:
+                child.wait()
+            finally:
+                _DECODE.release()
+
+        threading.Thread(target=reap, name="image-decode-reap", daemon=True).start()
+    else:
+        _DECODE.release()
 
 
 def _is_jpeg(data: bytes) -> bool:
@@ -1484,7 +1504,7 @@ def _decode_deadline(clock: Callable[[], float]) -> float:
 
 def _decode_in_child(
     spool, store: Path, suffix: str, request: ViewRequest, path: str,
-    *, vault_root: Path | None = None,
+    *, vault_root: Path | None = None, download_deadline: float | None = None,
     # Test seams: no product caller passes them; tests inject the clock and the process starter.
     clock: Callable[[], float] | None = None,
     start_process: Callable[..., subprocess.Popen] | None = None,
@@ -1503,11 +1523,12 @@ def _decode_in_child(
     # limit enforces it; the scheduler sees the pod's request raised by the budget over the
     # admission fraction, not this number.
     memory_limit = config.budget_for(media_engines.IMAGES).vmdata_bytes
-    deadline = _decode_deadline(clock)
+    deadline = _decode_deadline(clock) if download_deadline is None else download_deadline
     # A tile call stops encoding while one more tile and the answer still fit before the deadline.
     request = replace(request, stop_at=deadline - _IMAGE_RESERVE_SECONDS)
     # The request's own deadline bounds how long a second caller may wait for the decode slot.
-    if not _DECODE.acquire(timeout=max(0.0, deadline - clock())):
+    remaining = deadline - clock()
+    if remaining <= 0 or not _DECODE.acquire(timeout=remaining):
         raise ImageViewError(
             "IMAGE_TIMEOUT",
             f"another image was still decoding when the request ran out of time; retry {path} on its own",
@@ -1522,17 +1543,20 @@ def _decode_in_child(
             # personal path's failed read answers: the original cannot be shown now.
             raise artifact_recovery.RecoveryUnavailable from error
         with output:
+            if clock() >= deadline:
+                raise ImageViewError("IMAGE_TIMEOUT", "the image decode deadline has passed")
             try:
                 # The child reads the original as its seekable stdin: there is no path to leak,
                 # and the unlinked file dies with the last open descriptor.
                 child = start_process(
                     [
-                        sys.executable, "-m", "evermatter.media_preview_child", "view",
+                        sys.executable, "-m", "evermatter.media_preview_child",
+                        "view" if download_deadline is None else "box",
                         suffix, request.to_json(), str(memory_limit),
                         str(deadline + CHILD_ALARM_GRACE_SECONDS),
                     ],
                     stdin=spool, stdout=output, stderr=subprocess.DEVNULL,
-                    env=_child_environment(store), start_new_session=True,
+                    env=_child_environment(store), start_new_session=os.name == "posix",
                 )
             except OSError as error:
                 # A fork the cell cannot make is the same answer again: the original
@@ -1540,10 +1564,8 @@ def _decode_in_child(
                 raise artifact_recovery.RecoveryUnavailable from error
             while True:
                 if _request_cancelled():
-                    _stop_child(child)
                     raise ImageViewError("IMAGE_CANCELLED", f"the request showing {path} was cancelled")
                 if clock() >= deadline:
-                    _stop_child(child)
                     raise ImageViewError(
                         "IMAGE_TIMEOUT",
                         f"{path} could not be decoded before the request deadline; "
@@ -1569,11 +1591,7 @@ def _decode_in_child(
     except _FrameRefused as refused:
         frame = refused.frame
     finally:
-        # A still-running child is killed before the decode slot releases, or the next
-        # decode could run beside it and double the memory the slot exists to bound.
-        if child is not None and child.poll() is None:
-            _stop_child(child)
-        _DECODE.release()
+        _release_decode_child(child)
     # The refusal can mint a download link; the decode slot is free by now, as on the personal path.
     raise _refusal(path, frame, request, vault_root) from None
 
@@ -1719,51 +1737,36 @@ def box_fits(image: ShownImage, region: Region | None) -> bool:
 def derivative_request(derivative: dict) -> ViewRequest:
     """The view that a derivative grant's checked keys name: one region or one tile, at the original scale.
 
-    It has no inline or per-call bound, because a person's browser receives it, not a model's context. A region
-    takes one cell as large as any side the decode accepts, so it is never split into tiles. ImageViewError when
-    the keys name no box, which no minter writes.
+    A browser gets the image within the renderer's memory budget. A region uses one cell, so it is never split.
     """
     rotate = derivative.get("rotation") or 0
     tile, region = derivative.get("tile"), derivative.get("region")
-    unbounded = {"inline_bytes": sys.maxsize, "call_bytes": sys.maxsize}
+    browser_bytes = _wire(_BUDGET_BYTES)
     if tile is not None:
         return ViewRequest(
             side=None, rotate=rotate, tiles=((tile["col"], tile["row"]),), tile_side=tile["side"],
-            grid_side=tile["side"], **unbounded,
+            grid_side=tile["side"], inline_bytes=browser_bytes,
         )
     if region is not None:
         return ViewRequest(
-            side=None, region=Region(*region), rotate=rotate, tile_side=_region_decode_ceiling(), **unbounded,
+            side=None, region=Region(*region), rotate=rotate, tile_side=MAX_DECODE_PIXELS,
+            inline_bytes=browser_bytes,
         )
     raise ImageViewError("DERIVATIVE_NO_BOX", "a derivative link names a region or a tile of the original")
 
 
-def render_derivative(held, descriptor: dict, request: ViewRequest) -> tuple[Part, str, str]:
-    """Cut the requested PNG and compute its digest off the event loop, once for the header and the receipt.
-
-    The bytes are read through the held handle, which refuses bytes read across a change. The decode waits for
-    the process-wide decode slot until the request's deadline, then refuses with IMAGE_TIMEOUT.
-    """
-    from . import reserved_paths
+def render_derivative(
+    root: Path, held, descriptor: dict, request: ViewRequest, deadline: float,
+) -> tuple[Part, str, str]:
+    """Cut a held original in the bounded decoder, then hash the PNG once for the header and receipt."""
+    from . import artifact_recovery, private_state
 
     path = descriptor["path"]
     _, _, suffix = _check_image_kind(held, descriptor, path)
-    deadline = _decode_deadline(time.monotonic)
-    data = reserved_paths.read_held(held, 0, held.size)
-    try:
-        if not _DECODE.acquire(timeout=max(0.0, deadline - time.monotonic())):
-            raise ImageViewError("IMAGE_TIMEOUT", "another image was still decoding; open the link again shortly")
-        try:
-            rendered = _render(io.BytesIO(data), suffix, request)
-        except Exception as error:
-            frame = render_failure(error)
-            if frame is None:
-                raise
-            raise _refusal(path, frame, request) from error
-        finally:
-            _DECODE.release()
-    finally:
-        del data
+    if held.held is None:
+        raise artifact_recovery.RecoveryUnavailable
+    store = private_state.store(root, _SPOOL_STORE)
+    rendered = _decode_in_child(held.held.stream, store, suffix, request, path, download_deadline=deadline)
     import hashlib
 
     part = rendered.parts[0]

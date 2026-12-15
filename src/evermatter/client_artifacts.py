@@ -2258,6 +2258,7 @@ def _commit_staged_sources(
     from . import add as add_module
     from . import (
         document_identity,
+        image_lineage,
         media_jobs,
         source_capture,
         source_corrections,
@@ -2366,12 +2367,8 @@ def _commit_staged_sources(
                             multilingual = pending is not None and pending.language_mode == LANGUAGE_MODE_MULTILINGUAL
                             if pending is not None and pending.do_ocr and (pending.language is not None or multilingual):
                                 language_pin = (pending.language, multilingual)
-                        result = add_module.add(
-                            vault_root,
-                            source_schema,
-                            content="",
-                            title=item_title,
-                            artifact=add_module.SourceArtifact(
+                        capture = dict(
+                            content="", title=item_title, artifact=add_module.SourceArtifact(
                                 staged_path=artifact.path,
                                 filename=artifact.filename,
                                 content_type=artifact.content_type,
@@ -2388,6 +2385,10 @@ def _commit_staged_sources(
                             transcript=transcript,
                             **source_fields,
                         )
+                        try:
+                            result = add_module.add(vault_root, source_schema, **capture)
+                        except image_lineage.ParentChanged:
+                            result = add_module.add(vault_root, source_schema, _derivative_declared_only=True, **capture)
                     elif import_capture is not None:
                         admitted = duplicates.named_duplicate(
                             vault_root, duplicate.sidecar_path, sha256=artifact.sha256,

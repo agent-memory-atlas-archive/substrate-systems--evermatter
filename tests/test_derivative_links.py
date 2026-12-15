@@ -10,6 +10,9 @@ import base64
 import hashlib
 import io
 import json
+import subprocess
+import sys
+import time
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -169,6 +172,38 @@ def test_a_busy_server_answers_a_box_link_with_retry_after(served, monkeypatch, 
 
     assert response.status_code == 503 and response.headers["retry-after"] == "5"
     assert response.json()["code"] == "ORIGINAL_BUSY" and PNG_SIGNATURE not in response.content
+    assert _fetch(client, entry["box_link"]).status_code == 200
+
+
+@pytest.mark.parametrize("expired", [True, False], ids=["before-decode", "running-child"])
+def test_a_box_link_deadline_releases_capacity(served, monkeypatch, expired):
+    from evermatter import request_budget
+
+    mcp, client = served
+    original, _, entry = _region_view(mcp, client)
+    children = []
+    decode = image_view._decode_in_child
+
+    def wait_in_child(*args, **kwargs):
+        def start(_argv, **options):
+            child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"], **options)
+            children.append(child)
+            return child
+
+        return decode(*args, **kwargs, start_process=start)
+
+    with monkeypatch.context() as limited:
+        limited.setattr(image_view, "_decode_in_child", wait_in_child)
+        limited.setattr(request_budget, "delivery_deadline", lambda: time.monotonic() + (-1 if expired else 2))
+        response = _fetch(client, entry["box_link"])
+
+    assert response.status_code == 503 and response.headers["retry-after"] == "5"
+    assert original not in response.content and PNG_SIGNATURE not in response.content
+    if expired:
+        assert not children
+    else:
+        [child] = children
+        child.wait(timeout=2)
     assert _fetch(client, entry["box_link"]).status_code == 200
 
 

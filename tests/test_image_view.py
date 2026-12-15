@@ -159,6 +159,7 @@ def test_a_parent_citation_cannot_reveal_which_encoding_matched(vault, source_sc
 
     parent = preserve.preserve(
         vault, scope="Test", category="photo", filename="sample.png", content_stream=io.BytesIO(_flat_png(80, 40)),
+        text="Two panels.",
     )
     data, claim = _panel(vault, parent.path, 0)
     for payload in (data, _noise_png(40, 40)):
@@ -179,6 +180,7 @@ def test_unavailable_parent_keeps_the_file_without_confirming_a_claim(
 
     parent = preserve.preserve(
         vault, scope="Test", category="photo", filename="sample.png", content_stream=io.BytesIO(_flat_png(80, 40)),
+        text="Two panels.",
     )
     data, claim = _panel(vault, parent.path, 0)
     if reason == "changed":
@@ -199,6 +201,58 @@ def test_unavailable_parent_keeps_the_file_without_confirming_a_claim(
     [receipt] = source_imports.receipt_root(vault).glob("*.json")
     assert json.loads(receipt.read_bytes())["derivative"] == {**claim, "verdict": "declared"}
     assert not pages.parse_frontmatter((vault / result["page"]).read_text())[0].get("sources")
+
+
+@pytest.mark.usefixtures("owner_scope")
+@pytest.mark.parametrize(("rebind", "interrupt"), [(False, False), (True, False), (False, True)],
+                         ids=["revoked", "rebound", "recovered"])
+def test_parent_changes_during_publication(vault, source_schema, tmp_path, monkeypatch, rebind, interrupt):
+    from evermatter import preserve, source_imports
+    from evermatter import vault as pages
+    from evermatter.governance import egress
+
+    class Interrupted(BaseException):
+        pass
+
+    original = _flat_png(80, 40)
+    expected_parent = _noise_png(80, 40) if rebind else original
+    parent = preserve.preserve(
+        vault, scope="Test", category="photo", filename="panels.png", content_stream=io.BytesIO(original),
+        text="Two panels.",
+    )
+    data, claim = _panel(vault, parent.path, 0)
+    changed = False
+    allowed = egress.release_allows_download
+    after = pages._after_batch_destination_published
+
+    def release(root, path, **kwargs):
+        return (rebind or not changed or path != parent.path) and allowed(root, path, **kwargs)
+
+    def change_after_receipt(path):
+        nonlocal changed
+        after(path)
+        if not changed and path.parent == source_imports.receipt_root(vault):
+            assert json.loads(path.read_bytes())["derivative"]["verdict"] == "verified"
+            changed = True
+            if rebind:
+                (vault / parent.path).write_bytes(expected_parent)
+            if interrupt:
+                raise Interrupted
+
+    monkeypatch.setattr(egress, "release_allows_download", release)
+    monkeypatch.setattr(pages, "_after_batch_destination_published", change_after_receipt)
+    if interrupt:
+        with pytest.raises(Interrupted):
+            _save_panel(vault, source_schema, tmp_path, monkeypatch, data, claim)
+
+    saved = _save_panel(vault, source_schema, tmp_path, monkeypatch, data, claim)
+    assert changed
+    [receipt_path] = source_imports.receipt_root(vault).glob("*.json")
+    receipt = json.loads(receipt_path.read_bytes())
+    assert receipt["page"] == saved["page"]
+    assert receipt["derivative"] == {**claim, "verdict": "declared"}
+    assert not pages.parse_frontmatter((vault / saved["page"]).read_text())[0].get("sources")
+    assert (vault / parent.path).read_bytes() == expected_parent
 
 
 def test_agent_sees_a_preserved_photo_upright_and_downscaled(served, vault):

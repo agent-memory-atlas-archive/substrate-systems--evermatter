@@ -515,13 +515,28 @@ def test_a_crop_keeps_its_citation_and_private_receipt_before_projection(stored,
     from evermatter import vault as pages
 
     original = _flat_png(80, 40)
+    parents = []
+
+    def file_original(_writer):
+        with library_scope():
+            parents.append(preserve.preserve(
+                stored, scope="Test", category="photo", filename="panels.png", content_stream=io.BytesIO(original),
+                text="A pair of panels.",
+            ))
+
+    store_thread.run(file_original)
+    [parent] = parents
     with library_scope():
-        parent = preserve.preserve(
-            stored, scope="Test", category="photo", filename="panels.png", content_stream=io.BytesIO(original),
-            text="A pair of panels.",
-        )
         data, claim = _panel(stored, parent.path, 0)
-        item = _save_panel(stored, schema.load_source_schema(stored), tmp_path, monkeypatch, data, claim)
+
+    saves = []
+
+    def save_crop(_writer):
+        with library_scope():
+            saves.append(_save_panel(stored, schema.load_source_schema(stored), tmp_path, monkeypatch, data, claim))
+
+    store_thread.run(save_crop)
+    [item] = saves
     assert (stored / parent.path).read_bytes() == original
     fields = pages.parse_frontmatter(read.owned_bytes(stored, item["page"]).decode())[0]
     assert fields["sources"] == [transcript_links.link_to(parent.sidecar_path)]

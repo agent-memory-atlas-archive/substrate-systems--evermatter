@@ -92,14 +92,21 @@ def _view() -> int:
     remaining = float(deadline) - time.monotonic()
     if remaining <= 0:
         return 1
-    signal.signal(signal.SIGALRM, signal.SIG_DFL)
-    signal.setitimer(signal.ITIMER_REAL, remaining)
-    import resource
+    if os.name == "posix":
+        import resource
 
-    _limit(resource.RLIMIT_DATA, int(memory_limit))
-    _limit(resource.RLIMIT_AS, int(memory_limit))
-    # The first image may reach the inline bound and the rest stop at the call's: the parent reads no more.
-    _limit(resource.RLIMIT_FSIZE, 4 + image_view.FRAME_META_MAX + request.inline_bytes + request.call_bytes)
+        signal.signal(signal.SIGALRM, signal.SIG_DFL)
+        signal.setitimer(signal.ITIMER_REAL, remaining)
+        _limit(resource.RLIMIT_DATA, int(memory_limit))
+        _limit(resource.RLIMIT_AS, int(memory_limit))
+        # The first image may reach the inline bound and the rest stop at the call's.
+        _limit(resource.RLIMIT_FSIZE, 4 + image_view.FRAME_META_MAX + request.inline_bytes + request.call_bytes)
+    else:
+        import msvcrt
+
+        # A Personal link encodes one bounded image, and its parent owns the Windows deadline.
+        msvcrt.setmode(0, os.O_BINARY)
+        msvcrt.setmode(1, os.O_BINARY)
     source = sys.stdin.buffer
     if not source.seekable():
         return 1
@@ -116,7 +123,9 @@ def _view() -> int:
 
 
 def main() -> int:
-    # This platform must provide both a bounded allocation and a real-time kill.
+    if sys.argv[1] == "box":
+        return _view()
+    # Cloud requires both a bounded allocation and a real-time kill inside the child.
     if os.name != "posix":
         return 1
     import resource

@@ -12,6 +12,7 @@ import mimetypes
 import os
 import secrets
 import tempfile
+import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from email.utils import formatdate
@@ -1218,17 +1219,23 @@ async def _send_derivative(vault_root: Path, capability: str, found: tuple, scop
     Nothing is filed and the original's bytes never leave. A busy download slot or decode slot answers 503 with
     `Retry-After`; a box that cannot be cut answers 422; every other refusal is the whole-file route's 404.
     """
-    from . import image_lineage, image_view
+    from . import image_lineage, image_view, media_restore, media_store, request_budget
 
     descriptor, who, _, derivative = found
+    deadline = request_budget.delivery_deadline()
     try:
+        if time.monotonic() >= deadline:
+            raise artifact_recovery.RecoveryBusy
         request = image_view.derivative_request(derivative)
         if not await auth_sessions.origin_session_active(who):
             raise artifact_recovery.RecoveryUnavailable
         async with artifact_recovery.staged(
-            vault_root, descriptor["path"], who, expected=descriptor
+            vault_root, descriptor["path"], who, expected=descriptor,
+            restore=media_store.RESTORE_BACKGROUND, delivery_deadline=deadline,
         ) as (held, _, proofs):
-            part, decoder, digest = await run_in_threadpool(image_view.render_derivative, held, descriptor, request)
+            part, decoder, digest = await run_in_threadpool(
+                image_view.render_derivative, vault_root, held, descriptor, request, deadline,
+            )
             # Authority is live: the grant can expire, the session end or the release change while the box decodes.
             if artifact_recovery.pixel_claim(vault_root, capability) is None:
                 raise artifact_recovery.RecoveryUnavailable
@@ -1240,11 +1247,16 @@ async def _send_derivative(vault_root: Path, capability: str, found: tuple, scop
             artifact_recovery.require_revision(vault_root, who, held, revision, byte_proofs=proofs)
             if artifact_recovery.pixel_claim(vault_root, capability) is None:
                 raise artifact_recovery.RecoveryUnavailable
-    except artifact_recovery.RecoveryBusy:
+            if time.monotonic() >= deadline:
+                raise artifact_recovery.RecoveryBusy
+    except (artifact_recovery.RecoveryBusy, media_restore.MediaRestoring):
         response = _original_busy()
     except (artifact_recovery.RecoveryUnavailable, reserved_paths.ReservedPathLeafError):
-        response = JSONResponse({"code": "ORIGINAL_UNAVAILABLE", "reason": "original recovery is unavailable"},
-                                status_code=404, headers=_RECOVERY_HEADERS)
+        if time.monotonic() >= deadline:
+            response = _original_busy()
+        else:
+            response = JSONResponse({"code": "ORIGINAL_UNAVAILABLE", "reason": "original recovery is unavailable"},
+                                    status_code=404, headers=_RECOVERY_HEADERS)
     except image_view.ImageViewError as error:
         if error.code == "IMAGE_TIMEOUT":
             response = _original_busy()

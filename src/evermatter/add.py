@@ -33,6 +33,7 @@ from . import (
     document_forms,
     document_identity,
     duplicates,
+    image_lineage,
     indexes,
     lexstore,
     link_record,
@@ -562,6 +563,7 @@ def add(
     _validate_inputs: Callable[[], None] | None = None,
     import_capture: source_imports.ImportCapture | None = None,
     _import_resume: tuple[source_imports.Receipt, PathGuard] | None = None,
+    _derivative_declared_only: bool = False,
 ) -> AddResult:
     """Capture a raw source into the KB and update indexes/log atomically.
 
@@ -924,11 +926,14 @@ def add(
     sidecar_shaped = bool(transcript and artifact is not None)
     capture_content = content
     citation = lineage = None
+    lineage_check = None
     if derivative is not None:
-        from . import image_lineage
-
         assert artifact_digest is not None and import_capture is not None
-        citation, lineage = image_lineage.lineage(vault_root, derivative, artifact_digest)
+        if _derivative_declared_only or _import_resume is not None:
+            lineage = image_lineage.declared(derivative)
+        else:
+            lineage_check = image_lineage.LineageCheck(vault_root, derivative)
+            citation, lineage = lineage_check.plan(artifact_digest)
     source_md = _render_source(
         title=title,
         source_type=kind.key,
@@ -1201,6 +1206,8 @@ def add(
                 import_capture.prepare(vault_root, receipt)
             if isinstance(import_capture, source_imports.ResumableCapture):
                 file_commit_witness = import_capture.file_commit_witness(receipt)
+            elif derivative is not None and _import_resume is None:
+                file_commit_witness = import_capture.derivative_commit_witness(vault_root, receipt)
             writes.append(receipt_write)
             bound_receipts.append((vocabulary_auxiliaries.SOURCE_IMPORT_RECEIPT, receipt_write))
             from . import reserved_paths
@@ -1228,6 +1235,8 @@ def add(
             if correction_plan is not None:
                 correction_plan.require_authority(vault_root)
             source_custody.require_publishable(vault_root, source_reference)
+            if lineage_check is not None:
+                lineage_check.require_current()
 
         def prepare_final(planned: list[PlannedWrite]) -> None:
             _prepare({"allocation": allocation, "ref": memory_refs.memory_ref(exomem_id),
@@ -1272,6 +1281,11 @@ def add(
                                _file_commit_witness=file_commit_witness,
                                **({"_payload_custody": payload_custody} if payload_custody is not None else {}))
     except _NativePrepared:
+        raise
+    except image_lineage.ParentChanged:
+        # Only the unwrapped validator error proves there was no publication or that rollback succeeded.
+        assert import_capture is not None and _import_resume is None
+        import_capture.retire_intent(vault_root, receipt)
         raise
     except source_capture.SourceCaptureError:
         raise

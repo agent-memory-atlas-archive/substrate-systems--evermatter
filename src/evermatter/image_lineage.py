@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
+import time
 from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 
@@ -72,44 +73,100 @@ def rendered(root: Path, path: str, original_sha256: str, recipe: dict, part, de
     return claim
 
 
-def lineage(root: Path, claim: dict, digest: str) -> tuple[str | None, dict]:
-    """Bind the citation at commit. Only the private receipt carries a claim and its render verdict."""
-    from . import artifact_recovery, duplicates, originals, reserved_paths, transcript_links, vault
-    from .governance.principal import request_scope
+class ParentChanged(Exception):
+    """The Source batch must roll back its provisional citation before keeping the same upload."""
 
-    who = artifact_recovery.delegated_principal()
-    declared = {**claim, "verdict": "declared"}
-    if not who.resolved or not request_budget.can_afford(request_budget.DELIVERY_RESERVE_SECONDS + _VERIFY_SECONDS):
-        return None, declared
 
-    def check():
-        path = claim["path"]
-        with request_scope(who), request_budget.bound_to(budget.remaining()), artifact_recovery.stage(
-            root, path, who, expected_sha256=claim["original_sha256"], materialize=False, strict_exit=True,
-        ) as (held, _):
-            parent = originals.bound_companion(root, path)
-            if held.relative_path != path or parent is None or duplicates.withheld(root, parent[0]):
-                return None, declared
-            page = parent[0]
-            target = page.removesuffix(".md")
-            # A wiki link with a fragment, alias or a second link would name a different parent.
-            if (page != target + ".md" or not target or target.strip() != target or target.endswith(".md")
-                    or any(char in target for char in "[]|#\n\r")):
-                return None, declared
-            key = _key(root, claim)
-            with _LOCK:
-                proof = _RENDERS.get(key)
-            result = declared
-            if proof is not None and proof[0] == digest:
-                result = {**claim, "verdict": "verified", "decoder": proof[1]}
-            return transcript_links.link_to(page), result
+def declared(claim: dict) -> dict:
+    return {name: value for name, value in claim.items() if name != "decoder"} | {"verdict": "declared"}
 
-    # A worker that finishes after the deadline holds only a read. It never writes a citation or verdict.
-    try:
-        with request_budget.bound_to(_VERIFY_SECONDS) as budget:
-            return request_budget.bounded_blocking_call(
-                check, remaining=budget.remaining, slots=_READERS, wait_for_slot=False, thread_name="image-lineage",
-            )
-    except (artifact_recovery.RecoveryUnavailable, reserved_paths.ReservedPathLeafError, vault.FrontmatterError,
-            vault.VaultPathError, request_budget.ReadBudgetExhausted, OSError, UnicodeError):
-        return None, declared
+
+class LineageCheck:
+    """One sender and one short read allowance across preparation and publication."""
+
+    def __init__(self, root: Path, claim: dict):
+        from . import artifact_recovery
+
+        self.root = root
+        self.claim = claim
+        self.who = artifact_recovery.delegated_principal()
+        self.remaining = _VERIFY_SECONDS
+        self.parent = None
+
+    def plan(self, digest: str) -> tuple[str | None, dict]:
+        self.parent = self._bounded_read(self._read_parent)
+        if self.parent is None:
+            return None, declared(self.claim)
+        key = _key(self.root, self.claim)
+        with _LOCK:
+            proof = _RENDERS.get(key)
+        if proof is None or proof[0] != digest:
+            return self.parent[0], declared(self.claim)
+        return self.parent[0], {**self.claim, "verdict": "verified", "decoder": proof[1]}
+
+    def require_current(self) -> None:
+        if self.parent is not None and not self._bounded_read(self._parent_is_current):
+            raise ParentChanged
+
+    def _bounded_read(self, operation):
+        from . import artifact_recovery, reserved_paths, vault
+        from .collection_store.connection import CollectionStoreError
+
+        if (not self.who.resolved or self.remaining <= 0
+                or not request_budget.can_afford(request_budget.DELIVERY_RESERVE_SECONDS + self.remaining)):
+            return None
+        started = time.monotonic()
+        try:
+            with request_budget.bound_to(self.remaining) as budget:
+                # The worker may finish late, but it never writes a citation or verdict.
+                return request_budget.bounded_blocking_call(
+                    operation, remaining=budget.remaining, slots=_READERS, wait_for_slot=False,
+                    thread_name="image-lineage",
+                )
+        except (artifact_recovery.RecoveryUnavailable, reserved_paths.ReservedPathLeafError, vault.FrontmatterError,
+                vault.VaultPathError, CollectionStoreError, request_budget.ReadBudgetExhausted,
+                TimeoutError, OSError, UnicodeError):
+            return None
+        finally:
+            self.remaining -= time.monotonic() - started
+
+    def _read_parent(self) -> tuple | None:
+        from . import artifact_recovery, duplicates, originals, transcript_links
+        from .governance.principal import request_scope
+        from .vault_store import read as store_read
+
+        path = self.claim["path"]
+        store_read.leave_request_scope()
+        with request_scope(self.who):
+            if not self._session_active():
+                return None
+            revisions = []
+            with store_read.request_snapshot(self.root, holder="image_lineage"), artifact_recovery.stage(
+                self.root, path, self.who, expected_sha256=self.claim["original_sha256"],
+                materialize=False, bound_revision=revisions,
+            ) as (held, descriptor):
+                parent = originals.bound_companion(self.root, path)
+                if held.relative_path != path or parent is None or duplicates.withheld(self.root, parent[0]):
+                    return None
+                page = parent[0]
+                target = page.removesuffix(".md")
+                # A wiki link with a fragment, alias or a second link would name a different parent.
+                if (page != target + ".md" or not target or target.strip() != target or target.endswith(".md")
+                        or any(char in target for char in "[]|#\n\r")):
+                    return None
+                return transcript_links.link_to(page), held, descriptor, revisions[0]
+
+    def _session_active(self) -> bool:
+        import asyncio
+
+        from . import auth_sessions
+
+        return self.who.origin_session is None or asyncio.run(auth_sessions.origin_session_active(self.who))
+
+    def _parent_is_current(self) -> bool:
+        from . import artifact_recovery
+
+        _, held, descriptor, revision = self.parent
+        return self._session_active() and (
+            artifact_recovery.require_retained_binding(self.root, held, self.who, descriptor) == revision
+        )

@@ -75,6 +75,17 @@ def test_cloud_read_decodes_only_in_the_child(vault, cloud_images, monkeypatch):
     assert shown["original_pixels"] == [900, 600]
 
 
+def test_cloud_box_recipe_has_no_bearer_link_with_signing_configured(vault, cloud_images, monkeypatch):
+    monkeypatch.setenv("EVERMATTER_BASE_URL", "https://archive.example")
+    monkeypatch.setenv("EVERMATTER_JWT_SIGNING_KEY", "cloud-image-test-signing-authority")
+    path = _store_photo(vault)
+
+    [view] = _read(vault, path=path, region=[0.1, 0.1, 0.4, 0.4]).structured_content["images"]
+
+    assert view["derivative"]["path"] == path
+    assert "box_link" not in view
+
+
 def test_child_answer_bounds_refuse_malformed_and_oversized_frames(vault, cloud_images):
     """Failure caught: a garbage or oversized child frame reaching the model."""
     import json

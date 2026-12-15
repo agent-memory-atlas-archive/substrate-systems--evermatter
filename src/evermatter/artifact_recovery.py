@@ -258,14 +258,17 @@ def _release(root: Path, copied: reserved_paths.GenericFileCopy, who, *, byte_pr
              allow_capture: bool, selected: str | None = None,
              additional_release: Callable[[reserved_paths.GenericFileCopy], bool] | None = None,
              revalidate_closed: bool = False, expected_descriptor: dict | None = None) -> tuple:
+    from .vault_store import read as store_read
+
     def fresh():
         source = reserved_paths.revalidate_held_binary(copied) if revalidate_closed else nullcontext(copied)
         with source as current:
             for proof in byte_proofs.values():
                 reserved_paths.require_generic_copy_source_version(proof)
             check_access = additional_release is not None
-            before = _admission_revision(root, who, current, check_access=check_access)
-            with request_scope(who), companions.byte_proof_scope(byte_proofs, allow_capture=allow_capture):
+            with (request_scope(who), store_read.request_snapshot(root, holder="original_release"),
+                  companions.byte_proof_scope(byte_proofs, allow_capture=allow_capture)):
+                before = _admission_revision(root, who, current, check_access=check_access)
                 allowed = egress.release_allows_download(
                     root, current.relative_path, principal=who, artifact_copy=current
                 )
@@ -279,7 +282,9 @@ def _release(root: Path, copied: reserved_paths.GenericFileCopy, who, *, byte_pr
                     descriptor = _descriptor(path, metadata, current)
                     if expected_descriptor is not None and descriptor != expected_descriptor:
                         raise RecoveryUnavailable
-            after = _admission_revision(root, who, current, check_access=check_access)
+            # Close the first snapshot so a concurrent store change cannot hide behind its revision.
+            with request_scope(who), store_read.request_snapshot(root, holder="original_release"):
+                after = _admission_revision(root, who, current, check_access=check_access)
             for proof in byte_proofs.values():
                 reserved_paths.require_generic_copy_source_version(proof)
             if not allowed or before != after:
@@ -317,6 +322,12 @@ def require_current(root: Path, copied: reserved_paths.GenericFileCopy, who, *, 
     )
 
 
+def require_retained_binding(root: Path, copied: reserved_paths.GenericFileCopy, who, descriptor: dict) -> tuple:
+    """Recheck an exact, previously hashed binding without holding or restoring its original between checks."""
+    return _release(root, copied, who, byte_proofs={}, allow_capture=True, selected=descriptor["path"],
+                    revalidate_closed=True, expected_descriptor=descriptor)
+
+
 @contextmanager
 def stage(
     root: Path,
@@ -332,6 +343,8 @@ def stage(
     preflight: Callable[[], bool] | None = None,
     additional_release: Callable[[reserved_paths.GenericFileCopy], bool] | None = None,
     restore: str = media_store.RESTORE_INLINE,
+    delivery_deadline: float | None = None,
+    bound_revision: list[tuple] | None = None,
 ):
     """Hold one original open for a request, with no private copy, and release it on refusal and cancellation.
 
@@ -346,7 +359,9 @@ def stage(
     try:
         with ExitStack() as stack:
             try:
-                deadline = request_deadline()
+                deadline = request_deadline() if delivery_deadline is None else delivery_deadline
+                if delivery_deadline is not None and time.monotonic() >= deadline:
+                    raise RecoveryBusy
 
                 def binding():
                     return (selected, _companion(root, selected)[1]) if canonical else _resolve(root, selected)
@@ -361,7 +376,8 @@ def stage(
                     stack.enter_context(media_store.local_originals(root, (path,), read=True, walk=False))
                     # The deadline bounds reading the file. Time spent fetching an evicted one back does not count:
                     # a deadline spent on the fetch refused a file that had just arrived.
-                    deadline += time.monotonic() - fetching
+                    if delivery_deadline is None:
+                        deadline += time.monotonic() - fetching
 
                 def recorded(version):
                     return media_store.cached_sha256(root, path, version, strict_custody=strict_exit)
@@ -402,9 +418,11 @@ def stage(
                     and descriptor != expected
                 ):
                     raise RecoveryUnavailable
-                require_current(root, held, who, byte_proofs=byte_proofs, additional_release=additional_release)
+                revision = require_current(root, held, who, byte_proofs=byte_proofs, additional_release=additional_release)
                 if binding() != (path, metadata):
                     raise RecoveryUnavailable
+                if bound_revision is not None:
+                    bound_revision.append(revision)
                 yield held, descriptor
                 if strict_exit:
                     # Close the pin before checking the live file and authority in a fresh release scope.
@@ -628,6 +646,10 @@ def box_links(root: Path, selected: str, original_sha256: str, derivatives: Sequ
     the caller has just shown that original, and the fetch verifies the held bytes against that identity before
     it decodes. ValueError when this deployment mints no link or the record no longer names `original_sha256`.
     """
+    from . import cloud_cell
+
+    if cloud_cell.cloud_mode_enabled():
+        raise RecoveryUnavailable
     root_key, base, who, descriptor = _derivative_target(root, selected)
     if descriptor["sha256"] != original_sha256:
         raise RecoveryUnavailable

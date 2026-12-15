@@ -250,6 +250,23 @@ The drain must leave the page hidden and append nothing. Force a part rotation o
 Exercise concurrent disclosure, a different producer's deletion and expiry during metadata checks.
 Trace several ready pages with substantial history. Check one metadata pass per page and no fixed wait per historical file.
 
+#### D7b. Measure ordinary vector lag independently of the recovery
+
+A staged recovery needs its own vectors before recall can serve it. Its own vector completion cannot supply the comparison for task 7.6.
+On the isolated copy, create a restricted example and a link target. Give each control page the same shape and link.
+Use three ordinary saves in the same warm service immediately before recovery. Start each write with the vector cursor at the audit head.
+
+Bracket each commit with read-only audit observations. A move can record both paths in one revision.
+Observe the cursor, current page stamp and indexed chunks together. The stamp includes the picture terms version where applicable.
+Time the request separately. While either lifecycle marker remains, avoid competing with settlement through the service.
+After both leave, require a successful page read and a complete search that names the page. Verify the receipts separately.
+
+Compare the recovery interval from commit with the median of the three ordinary vector intervals from commit.
+Pass only when the recovery upper bound is at most the median lower bound.
+Fail when the page is still unavailable beyond the median upper bound.
+Overlapping bounds, concurrent revisions or missing measurements leave this comparison incomplete.
+Report file mode separately from request start. File mode has no store commit to observe.
+
 ### D8. Migration and rollback
 
 A vault is in store mode when two records agree: the vault state manifest records the compatibility id `vault-store-v1`, and the store's `store_mode` row says `store`. Activation records the id before its commit, and rollback drops it after its own commit, so a crash between the two leaves file mode and both commands rerun cleanly. Builds that support the id can roll a vault back with the release capability off. The release capability allows serving and explicit owner migration. File mode is the default, including after a managed upgrade, until D15 step 1. `store-mode migrate` refuses on Windows, including Cygwin and MSYS, until NTFS acceptance passes. The refusal and `store-mode status` name `VAULT_STORE_WINDOWS_UNSUPPORTED`. The platform check applies to migration. Native Windows reads and rollback await verification.

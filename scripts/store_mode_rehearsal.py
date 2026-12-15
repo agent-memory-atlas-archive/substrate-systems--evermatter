@@ -30,7 +30,9 @@ and, after ``store-mode rollback --apply --export-to``, in file mode; times a go
 a restricted page in both modes; and compares the stored relationships before the rollback with
 the ones after ``store-mode migrate --apply``. ``--embeddings`` serves with vectors on, from a
 model cache that the run never downloads into; the stage holds no vectors, so the drain embeds
-the whole vault first. ``prepare`` puts a generated vault in store mode and stages its state as
+the whole vault first. Use ``--plant-policy`` with ``--embeddings`` to measure a matched recovery
+and three independent ordinary saves. A run without either leaves the lag comparison incomplete.
+``prepare`` puts a generated vault in store mode and stages its state as
 the product backup does, so the same ``accept`` command runs on it.
 
 Answer cases are two files. Recall canary cases use the format that ``python -m
@@ -76,6 +78,7 @@ import secrets
 import shutil
 import signal
 import socket
+import sqlite3
 import statistics
 import subprocess
 import sys
@@ -2302,46 +2305,44 @@ print(json.dumps({"relationships": live, "retired": retired, "units": units, "or
 
 #: How far the store-mode vector drain has come, read-only beside a running service: its cursor
 #: against the store's audit head, its stamps, and the stamp of one page against the stored bytes.
+_PROBE_PATHS = _BOUND_COPY + """
+import json
+from evermatter import index_paths, relation_review
+from evermatter.collection_store import connection
+vault = Path(sys.argv[1])
+identity = json.load(sys.stdin)
+prepared = relation_review.lifecycle_prepared_path(vault, identity).relative_to(vault).as_posix() if identity else None
+print(json.dumps([[str(connection.store_path(vault)), str(index_paths.sidecar_path(vault, nonblocking=True))], prepared]))
+"""
+
 _VECTORS_CHILD = _BOUND_COPY + """
-import json, sqlite3, sys
+import json, sqlite3
 from contextlib import closing
-from pathlib import Path
 from evermatter import index_paths
 from evermatter.collection_store import connection
-from evermatter.embedding_index import STORE_CURSOR_SEQ
+from evermatter.embedding_index import StoreRecord
 from evermatter.vault_store import vectors
 vault = Path(sys.argv[1])
-page = json.loads(sys.stdin.read())
 def ro(path):
-    return closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30))
+    return closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=30))
 with ro(connection.store_path(vault)) as store:
     head = store.execute("SELECT COALESCE(MAX(seq), 0) FROM store_audit").fetchone()[0]
-    paths = [] if page else [path for (path,) in store.execute("SELECT path FROM store_pages")]
-    stored = store.execute("SELECT sha256 FROM store_pages WHERE path = ?", (page,)).fetchone() if page else None
-found = {"audit_head": head, "cursor_seq": None, "page_proven": None}
-if not page:
-    found.update(embeddable_pages=sum(map(vectors.embeddable, paths)), stamps=None, owed=None)
+    pages = sum(vectors.embeddable(path) for (path,) in store.execute("SELECT path FROM store_pages"))
+found = {"audit_head": head, "embeddable_pages": pages, "cursor_seq": None, "stamps": None, "owed": None}
 sidecar = index_paths.sidecar_path(vault, nonblocking=True)
 if sidecar.exists():
     with ro(sidecar) as side:
         tables = {name for (name,) in side.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         if "meta" in tables:
-            seq = side.execute("SELECT value FROM meta WHERE key = ?", (STORE_CURSOR_SEQ,)).fetchone()
-            found["cursor_seq"] = None if seq is None else int(seq[0])
+            cursor = vectors.current_cursor(StoreRecord(side))
+            found["cursor_seq"] = None if cursor is None else cursor[1]
         if "store_page_vectors" in tables:
-            if not page:
-                found["stamps"], found["owed"] = side.execute(
-                    "SELECT COUNT(*), COALESCE(SUM(owed), 0) FROM store_page_vectors").fetchone()
-            else:
-                stamp = side.execute(
-                    "SELECT sha256, owed FROM store_page_vectors WHERE file_path = ?", (page,)).fetchone()
-                # The recovery fixture is a plain page, so its stamp is the exact stored hash.
-                found["page_proven"] = (stamp is not None and stored is not None and not stamp[1]
-                                        and stamp[0] == stored[0])
-if not page:
-    found["caught_up"] = found["cursor_seq"] == head and found["owed"] == 0
+            found["stamps"], found["owed"] = side.execute(
+                "SELECT COUNT(*), COALESCE(SUM(owed), 0) FROM store_page_vectors").fetchone()
+found["caught_up"] = found["cursor_seq"] == head and found["owed"] == 0
 print(json.dumps(found))
 """
+
 
 #: Which of the candidate pages a policy restricts, judged by the product's own rule for a
 #: governed lifecycle write (`lifecycle._restricting_scope_ids`), from the files of a file-mode vault.
@@ -2429,7 +2430,8 @@ def markers(vault: Path) -> Path:
 
 #: How often the recovery window asks the door, and the vector drain, whether the page is back.
 POLL_SECONDS = 1.0
-VECTOR_POLL_SECONDS = 5.0
+OBSERVATION_SECONDS = 0.05
+CONTROL_SAVES = 3  # An independent median keeps a single delayed save from hiding slow recovery.
 #: How long a door reconcile and its preview may run as a job before the run stops waiting.
 RECONCILE_SECONDS = 1800.0
 
@@ -2674,6 +2676,111 @@ async def call_for(client: Any, name: str, arguments: dict[str, Any], seconds: f
     return body(result)
 
 
+def elapsed_bounds(commit: tuple[float, float], last_negative: float, first_positive: float) -> tuple[float, float]:
+    """The commit and completion can each fall anywhere inside their observation interval."""
+    return max(0.0, last_negative - commit[1]), first_positive - commit[0]
+
+
+def recovery_comparison(store: dict[str, Any]) -> bool | None:
+    """Compare with independent single-page writes. The restored page needs its own vectors first."""
+    controls = store.get("ordinary_saves", [])
+    if len(controls) != CONTROL_SAVES or not store.get("matched_fixture"):
+        return None
+    samples = [row.get("vector_interval") for row in controls]
+    if not all(samples) or not store.get("vector_interval"):
+        return None
+    lower, upper = (statistics.median(values) for values in zip(*samples))
+    if store.get("unavailable_for", 0) > upper:
+        return False
+    if (served := store.get("served_interval")) and served[1] <= lower:
+        return True
+    return None
+
+
+def guard_present(vault: Path, marker: dict[str, Any]) -> bool:
+    """Read the deletion guard by id. Check the staging directory only once the guard leaves."""
+    from evermatter.governance import lifecycle
+
+    root = markers(vault)
+    try:
+        (root / f"{marker['event_id']}.json").stat()
+        return True
+    except FileNotFoundError:
+        pass
+    try:
+        staged = os.scandir(root / lifecycle.RECOVERY_DIR)
+    except FileNotFoundError:
+        return False
+    with staged:
+        for entry in staged:
+            if entry.name.endswith(".json"):
+                try:
+                    pending = json.loads(Path(entry.path).read_text(encoding="utf-8"))
+                except FileNotFoundError:
+                    continue
+                if pending["source_root"] == marker["source_root"]:
+                    return True
+    return False
+
+
+@dataclasses.dataclass
+class DrainProbe:
+    """Sample committed data without entering the service or holding a snapshot between polls."""
+
+    store: sqlite3.Connection
+    side: sqlite3.Connection
+    page: str
+    head: int
+    absent: float
+    prepared: str | None = None
+    commit: tuple[float, float] | None = None
+    seq: int | None = None
+    meta: Any = None
+    pending: float = 0.0
+
+    def audit_head(self) -> int:
+        return self.store.execute("SELECT COALESCE(MAX(seq), 0) FROM store_audit").fetchone()[0]
+
+    def poll(self, sample: dict[str, Any]) -> bool:
+        from evermatter.embedding_index import StoreRecord
+        from evermatter.vault_store import read, vectors
+
+        if self.commit is None:
+            start = time.monotonic()
+            # The door can first commit this page's review intent. Only the placement starts the lag clock.
+            # A move audits both paths. A create can update navigation in that same commit.
+            self.seq, revision, latest, digest = self.store.execute(
+                "SELECT MAX(seq), MIN(revision), MAX(revision), MAX(sha256) FILTER (WHERE path = ?) "
+                "FROM store_audit WHERE seq > ? AND NOT (operation = 'write' AND path IS ?)",
+                (self.page, self.head, self.prepared),
+            ).fetchone()
+            if self.seq is None:
+                self.absent = start
+                return False
+            if revision != latest or not digest:
+                raise ValueError("the measured write did not commit the target in one revision")
+            self.commit = self.absent, time.monotonic()
+            self.meta = read.StoreSnapshot(revision, self.store).page_meta(self.page)
+            if not self.meta or self.meta.sha256 != digest:
+                raise ValueError("the measured write does not match the stored page")
+        start = time.monotonic()
+        with self.side:
+            self.side.execute("BEGIN")
+            record = StoreRecord(self.side)
+            cursor = vectors.current_cursor(record)
+            stamp = record.stamps([self.page]).get(self.page)
+            if cursor is None:
+                raise ValueError("the vector cursor became unavailable")
+            if cursor[1] < self.seq or not vectors.proves_page(stamp, self.meta):
+                self.pending = start
+                return False
+            # Excluded content also gets a current stamp, with no vectors behind it.
+            if not self.side.execute("SELECT 1 FROM chunks WHERE file_path = ? LIMIT 1", (self.page,)).fetchone():
+                raise ValueError("the indexed page has no chunks")
+        sample.setdefault("vector_interval", elapsed_bounds(self.commit, self.pending, time.monotonic()))
+        return True
+
+
 class Acceptance(Rehearsal):
     """The acceptance run of tasks 7.6 and 5.7 on a copy of a vault in store mode."""
 
@@ -2684,6 +2791,7 @@ class Acceptance(Rehearsal):
         self.steps: list[dict[str, Any]] = []
         self.read_cases: list[dict[str, Any]] = []
         self.recovery_page: dict[str, Any] | None = None
+        self.fixture_anchor: str | None = None
         self.report: dict[str, Any] = {
             "isolation": isolation,
             "options": {
@@ -2884,8 +2992,8 @@ class Acceptance(Rehearsal):
             outcome["reconcile_stop"] = await served.stop()
         return outcome
 
-    async def plant_recovery_page(self) -> dict[str, Any]:
-        """Write the page that the planted policy restricts and the recovery windows trash."""
+    def fixture_page(self) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Give each ordinary save and the governed recovery the same page shape."""
         identity = str(uuid.uuid4())
         fixture = self.rig.child(_FIXTURE_CHILD)
         title = f"Acceptance recovery {identity[:8]}"
@@ -2896,49 +3004,112 @@ class Acceptance(Rehearsal):
             f"- [{fixture['category']}] A trashed page comes back whole when it is recovered.\n"
             f"- [{fixture['category']}] A restricted page stays out of external answers.\n"
         )
+        arguments = {"path": path}
+        if self.fixture_anchor:
+            # A stand-alone review can expire while the page is in the trash. Keep a real link across recovery.
+            text += f"\nThis example follows [[{self.fixture_anchor}]].\n"
+        else:
+            arguments.update(
+                relation_disposition="reviewed_none",
+                relation_review_reason="The recovery fixtures will link to this example.",
+            )
+        arguments["content"] = text
+        return {"path": path, "query": title, "bytes": len(text.encode()), "id": identity}, arguments
+
+    async def plant_recovery_page(self) -> dict[str, Any]:
+        anchor, arguments = self.fixture_page()
         async with Served(self.rig, "plant-recovery-page") as served:
             await self.warm(served.client)
-            made = await self.door(
-                served.client,
-                "create-recovery-page",
-                "files.create",
-                {
-                    "path": path,
-                    "content": text,
-                    "relation_disposition": "reviewed_none",
-                    "relation_review_reason": "The acceptance run trashes and recovers it alone.",
-                },
-            )
+            saved = await self.door(served.client, "create-anchor", "files.create", arguments)
+            if not is_committed(saved):
+                raise RuntimeError(f"creating the recovery link target refused: {refusal_message(saved) or saved}")
+            self.fixture_anchor = anchor["query"]
+            page, arguments = self.fixture_page()
+            made = await self.door(served.client, "create-recovery-page", "files.create", arguments)
             await served.stop()
         if not is_committed(made):
             raise RuntimeError(f"creating the recovery page refused: {refusal_message(made) or made}")
-        return {"path": path, "query": title, "bytes": len(text.encode()), "id": identity}
+        return page
 
-    # -- Vectors ---------------------------------------------------------------------------------
+    def vectors_now(self) -> dict[str, Any]:
+        return self.rig.child(_VECTORS_CHILD, timeout=300)
 
-    def vectors_now(self, page: str | None = None) -> dict[str, Any]:
-        return self.rig.child(_VECTORS_CHILD, page, timeout=300)
+    async def measured_write(
+        self, client: Any, page: dict[str, Any], key: str, operation: str, arguments: dict[str, Any],
+        sample: dict[str, Any], marker: dict[str, Any] | None = None,
+    ) -> Any:
+        """Observe the write's own commit and readiness independently of its MCP reply."""
+        from evermatter.embedding_index import StoreRecord
+        from evermatter.vault_store import vectors
 
-    async def drain_follows(self, started: float, page: str, *, proven: bool) -> tuple[float, float | None]:
-        """Seconds from ``started`` until the vector drain has followed every store write so far.
+        paths, prepared = await asyncio.to_thread(self.rig.child, _PROBE_PATHS, page.get("id") if marker else None)
+        bound = self.args.recovery_bound
+        with contextlib.ExitStack() as stack:
+            store, side = [
+                stack.enter_context(contextlib.closing(sqlite3.connect(Path(path).as_uri() + "?mode=ro", uri=True)))
+                for path in paths
+            ]
+            probe = DrainProbe(store, side, page["path"], 0, time.monotonic(), prepared)
+            deadline = time.monotonic() + bound
+            while True:
+                probe.head = probe.audit_head()
+                cursor = vectors.current_cursor(StoreRecord(side))
+                if cursor and cursor[1] == probe.head:
+                    break
+                if time.monotonic() >= deadline:
+                    raise RuntimeError("no caught-up vector cursor before the measured write")
+                await asyncio.sleep(POLL_SECONDS)
+            if store.execute("SELECT 1 FROM store_pages WHERE path = ?", (probe.page,)).fetchone():
+                raise RuntimeError("the measured page already exists")
+            started = probe.absent = time.monotonic()
+            deadline = started + bound
+            unavailable = 0.0
 
-        Bound completion between the last negative probe's start and the first positive reply.
-        With ``proven`` the drain must also hold vectors for the page's current bytes.
-        """
-        head = None
-        lower = 0.0
-        while time.monotonic() - started < self.args.recovery_bound:
-            probe = time.monotonic() - started
-            now = await asyncio.to_thread(self.vectors_now, page)
-            if head is None:
-                head = now["audit_head"]
-            elapsed = time.monotonic() - started
-            if now["cursor_seq"] is not None and now["cursor_seq"] >= head and (now["page_proven"] or not proven):
-                return lower, elapsed if elapsed <= self.args.recovery_bound else None
-            if now["cursor_seq"] is not None and (now["cursor_seq"] < head or now["page_proven"] is False):
-                lower = probe
-            await asyncio.sleep(VECTOR_POLL_SECONDS)
-        return lower, None
+            async def submit():
+                answer = await self.door(client, key, operation, arguments)
+                sample["request_seconds"] = time.monotonic() - started
+                return answer
+
+            task = asyncio.create_task(submit())
+            try:
+                while time.monotonic() < deadline:
+                    await asyncio.sleep(OBSERVATION_SECONDS)
+                    if time.monotonic() >= deadline or (task.done() and refusal_code(task.result())):
+                        break
+                    proven = probe.poll(sample)
+                    if marker is not None and probe.commit:
+                        observed = time.monotonic()
+                        if guard_present(self.layout.vault, marker):
+                            unavailable = observed
+                            continue
+                        if not task.done():
+                            continue
+                        state = await self.serves(client, page)
+                        if state["read"] and state["search"]:
+                            if time.monotonic() <= deadline and proven:
+                                sample["served_interval"] = elapsed_bounds(probe.commit, unavailable, time.monotonic())
+                                break
+                        elif state["read_code"] == "NOT_FOUND" or (state["search_ready"] and not state["hit"]):
+                            unavailable = observed
+                        elif state["read_code"] or state["search_code"]:
+                            raise ValueError("a refused read or search could not prove recovery")
+                        # A cold matrix can return a partial hit. It proves neither readiness nor continued absence.
+                        await asyncio.sleep(POLL_SECONDS)
+                    elif proven:
+                        break
+            except (OSError, sqlite3.Error, ValueError, KeyError) as error:
+                sample["observation_error"] = str(error)
+            finally:
+                answer = await task
+            if probe.commit:
+                sample["commit_interval"] = [t - started for t in probe.commit]
+                sample["unavailable_for"] = max(0.0, unavailable - probe.commit[1])
+            if probe.seq is None or probe.audit_head() != probe.seq:
+                sample["observation_error"] = "missing target commit or concurrent store changes"
+            if "observation_error" in sample or "request_seconds" not in sample:
+                sample.pop("vector_interval", None)
+                sample.pop("served_interval", None)
+            return answer
 
     def wait_vectors(self, bound: float) -> dict[str, Any]:
         """Poll the vector drain beside a running service until it has caught up, within ``bound``."""
@@ -2976,10 +3147,10 @@ class Acceptance(Rehearsal):
             caught["warm_seconds"] = warm
             caught["stop"] = await served.stop()
         caught["stamps_before_serving"] = before["stamps"]
-        embedded = caught["stamps"] - (before["stamps"] or 0)
-        caught["pages_per_second"] = (
-            round(embedded / caught["served_seconds"], 2) if caught["served_seconds"] else None
-        )
+        caught["pages_per_second"] = None
+        if before["stamps"] is not None and caught["stamps"] is not None and caught["served_seconds"]:
+            delta = caught["stamps"] - before["stamps"]
+            caught["pages_per_second"] = round(delta / caught["served_seconds"], 2)
         return caught
 
     # -- Reads (task 7.6) ------------------------------------------------------------------------
@@ -3059,6 +3230,16 @@ class Acceptance(Rehearsal):
             "search_ready": search_ready(search),
         }
 
+    async def recovery_baseline(self, client: Any, page: dict[str, Any], *, trashed: bool) -> dict[str, Any]:
+        """Wait for a complete search before timing. A partial hit after deletion already disproves absence."""
+        deadline = time.monotonic() + self.args.warm_bound
+        while True:
+            state = await self.serves(client, page)
+            if (state["search_ready"] or state["search_code"] or time.monotonic() >= deadline
+                    or (trashed and (state["read"] or state["hit"]))):
+                return state
+            await asyncio.sleep(POLL_SECONDS)
+
     async def job(self, client: Any, door: str, arguments: dict[str, Any]) -> dict[str, Any]:
         """A maintenance job through the door: start it, then read it until it ends."""
         handle = await call_for(
@@ -3117,8 +3298,8 @@ class Acceptance(Rehearsal):
 
         A deletion still pending after the trash is settled first with the owner's reconcile. The
         window ends when a page read gives the page back, a search finds it and no lifecycle
-        marker is left pending or staged. In store mode with vectors on, the run also times the drain's own
-        lag for the page: the first moment its stamp proves the recovered bytes. A page that is not
+        marker is left pending or staged. In store mode the run compares the post-commit window
+        with the vector drain after independent ordinary writes. A page that is not
         back within the bound gets the owner's reconcile through the door, timed on its own.
         """
         page = self.recovery_page
@@ -3128,7 +3309,7 @@ class Acceptance(Rehearsal):
         async with Served(self.rig, label) as served:
             client = served.client
             found["warm"] = await self.warm(client)
-            found["before"] = await self.serves(client, page)
+            found["before"] = await self.recovery_baseline(client, page, trashed=False)
             trash = await self.door(
                 client,
                 f"{label}-trash",
@@ -3150,7 +3331,7 @@ class Acceptance(Rehearsal):
                 found["trash"]["answer"] = slim_answer(trash)
                 found["stop"] = await served.stop()
                 return found
-            found["after_trash"] = await self.serves(client, page)
+            found["after_trash"] = await self.recovery_baseline(client, page, trashed=True)
             found["markers_after_trash"] = tombstone_states(vault, page["path"])
             if any(state.endswith(":pending") for state in found["markers_after_trash"]):
                 # Both windows start at a settled deletion, as for a page trashed some time ago.
@@ -3167,52 +3348,50 @@ class Acceptance(Rehearsal):
                 found["governed"] = None
                 found["stop"] = await served.stop()
                 return found
-            if store_mode and self.args.embeddings:
-                # A page trashed a while ago, as an owner's is: the drain has followed the trash.
-                _, found["drain_lag_after_trash_seconds"] = await self.drain_follows(
-                    time.monotonic(), page["path"], proven=False
-                )
-                if found["drain_lag_after_trash_seconds"] is None:
-                    found["governed"] = None
-                    found["stop"] = await served.stop()
-                    return found
+            measured = found["measured_from_commit"] = store_mode and self.args.embeddings
+            found["matched_fixture"] = self.report["restriction"].get("fixture", False)
+            if measured and found["matched_fixture"]:
+                controls = found["ordinary_saves"] = []
+                for i in range(CONTROL_SAVES):
+                    control, arguments = self.fixture_page()
+                    sample: dict[str, Any] = {"page_bytes": control["bytes"]}
+                    controls.append(sample)
+                    answer = await self.measured_write(
+                        client, control, f"ordinary-{i}", "files.create", arguments, sample,
+                    )
+                    if not is_committed(answer) or "vector_interval" not in sample:
+                        sample["code"] = refusal_code(answer)
+                        sample.pop("vector_interval", None)
+                        break
             started = time.monotonic()
-            recovered = await self.door(
-                client, f"{label}-recover", "files.recover", {"trash_path": trash_path}
-            )
+            recover = (f"{label}-recover", "files.recover", {"trash_path": trash_path})
+            served_after = None
+            if measured:
+                recovered = await self.measured_write(client, page, *recover, found, marker)
+                if "served_interval" in found:
+                    served_after = found["served_interval"][1]
+            else:
+                recovered = await self.door(client, *recover)
+                found["request_seconds"] = time.monotonic() - started
+                while time.monotonic() - started < self.args.recovery_bound:
+                    if not guard_present(vault, marker):
+                        state = await self.serves(client, page)
+                        if state["read"] and state["search"]:
+                            elapsed = time.monotonic() - started
+                            if elapsed <= self.args.recovery_bound:
+                                served_after = elapsed
+                            break
+                    await asyncio.sleep(POLL_SECONDS)
             found["recover"] = {
-                "seconds": round(time.monotonic() - started, 2),
+                "seconds": found["request_seconds"],
                 "code": refusal_code(recovered),
                 "message": refusal_message(recovered),
                 "warnings": (recovered or {}).get("warnings") if isinstance(recovered, dict) else None,
             }
-            found["markers_after_recover"] = tombstone_states(vault, page["path"])
-            watch = None
-            if store_mode and self.args.embeddings:
-                watch = asyncio.create_task(self.drain_follows(started, page["path"], proven=True))
-            served_after = None
-            unavailable_at = 0.0
-            while time.monotonic() - started < self.args.recovery_bound:
-                probe = time.monotonic() - started
-                state = await self.serves(client, page)
-                pending = [
-                    k for k in tombstone_states(vault, page["path"]) if k.endswith((":pending", ":staged"))
-                ]
-                if state["read"] and state["search"] and not pending:
-                    elapsed = time.monotonic() - started
-                    if elapsed <= self.args.recovery_bound:
-                        served_after = elapsed
-                    break
-                if pending or state["read_code"] == "NOT_FOUND" or (state["search_ready"] and not state["hit"]):
-                    unavailable_at = probe
-                await asyncio.sleep(POLL_SECONDS)
-            found["last_unavailable_seconds"] = unavailable_at
-            found["last_vector_pending_seconds"], found["vector_lag_seconds"] = (
-                await watch if watch is not None else (None, None)
-            )
             found["served_after_seconds"] = served_after
-            found["last_state"] = await self.serves(client, page)
             found["markers_at_bound"] = tombstone_states(vault, page["path"])
+            if measured and served_after is None and not refusal_code(recovered):
+                found["governed"] = None
             if served_after is None:
                 found["reconcile"] = await self.door_reconcile(client)
                 found["after_reconcile"] = await self.serves(client, page)
@@ -3316,19 +3495,16 @@ class Acceptance(Rehearsal):
         )
         with self.step("a page that a policy restricts", fatal=True) as entry:
             assert self.recovery_page is not None
+            if args.plant_policy:
+                self.recovery_page = await self.plant_recovery_page()
             rel = self.recovery_page["path"]
             restricted = rig.child(_RESTRICTED_CHILD, [rel])
-            self.report["restriction"] = {"policy_before": restricted["policy"], "planted": False}
+            self.report["restriction"] = {
+                "policy_before": restricted["policy"], "planted": False, "fixture": args.plant_policy,
+            }
             if not restricted["restricted"]:
                 if not args.plant_policy:
-                    raise RuntimeError(
-                        "the copy has no restricted page to recover; --plant-policy restricts one"
-                    )
-                # The recovery restores the page through the write contract of this release, which
-                # refuses a page written before it (`missing_semantic_unit`); a page the run writes
-                # through the door meets it, so the window measures recall and not that refusal.
-                self.recovery_page = await self.plant_recovery_page()
-                rel = self.recovery_page["path"]
+                    raise RuntimeError("the sampled page is unrestricted. Use --plant-policy for a matched fixture")
                 self.report["restriction"]["planted"] = True
                 self.report["restriction"]["page"] = rel
                 self.report["restriction"]["files"] = plant_policy(self.layout.vault, rel)
@@ -3385,7 +3561,7 @@ class Acceptance(Rehearsal):
         failed = [s["step"] for s in self.steps if s["ok"] is False]
         compared = self.report.get("reads_compared") or {}
         store, files = self.report.get("recovery_store") or {}, self.report.get("recovery_file") or {}
-        lag = store.get("vector_lag_seconds")
+        lag = store.get("vector_interval")
         window = store.get("served_after_seconds")
         relationships = self.report.get("relationships_compared") or {}
         rollback = self.report.get("rollback") or {}
@@ -3403,22 +3579,20 @@ class Acceptance(Rehearsal):
             "read_cells_slower": slower,
             "restriction_planted": (self.report.get("restriction") or {}).get("planted"),
             "store_window_seconds": window,
-            "store_vector_lag_seconds": lag,
+            "store_window_origin": "commit (upper bound)" if store.get("measured_from_commit") else "request start",
+            "store_vector_interval": lag,
+            "ordinary_vector_intervals": [row.get("vector_interval") for row in store.get("ordinary_saves", [])],
+            "store_served_interval": store.get("served_interval"),
             "store_window_needed_reconcile": "reconcile" in store if "served_after_seconds" in store else None,
             "file_window_seconds": files.get("served_after_seconds"),
+            "file_window_origin": "request start",
             "file_window_needed_reconcile": "reconcile" in files if "served_after_seconds" in files else None,
             "relationships": relationships.get("relationships"),
             "unresolved_targets": relationships.get("unresolved_targets"),
             "relationships_survived": relationships.get("survived"),
             "rollback_files_differing": len(differences) if differences is not None else None,
         }
-        # An overlap leaves the order unknown. Polling is not an allowance for slower recovery.
-        within = None
-        if lag is not None:
-            if store.get("last_unavailable_seconds", 0) > lag:
-                within = False
-            elif window is not None and window <= (store.get("last_vector_pending_seconds") or 0):
-                within = True
+        within = recovery_comparison(store)
         totals["window_within_vector_lag"] = within
         reads_and_recovery = (totals["reads_no_slower"], within, store.get("governed"), files.get("governed"))
         totals["verdict"] = {
@@ -3475,7 +3649,9 @@ def accept_summary_markdown(report: dict[str, Any], totals: dict[str, Any]) -> s
         "",
         f"- Reads no slower — {shown(totals['reads_no_slower'])}",
         f"- Recovery within the vector drain's lag — {shown(totals['window_within_vector_lag'])}",
-        f"- Vector drain lag — {shown(totals['store_vector_lag_seconds'], ' s')}",
+        f"- Ordinary save vector intervals from commit (s) — {shown(totals['ordinary_vector_intervals'])}",
+        f"- Recovery vector interval from commit (s) — {shown(totals['store_vector_interval'])}",
+        f"- Recovery served interval from commit (s) — {shown(totals['store_served_interval'])}",
     ]
     for mode in ("store", "file"):
         reads = report.get(f"reads_{mode}") or {}
@@ -3483,7 +3659,8 @@ def accept_summary_markdown(report: dict[str, Any], totals: dict[str, Any]) -> s
             f"- {mode.title()} mode warm-up per start in seconds — {shown(reads.get('warm_seconds'))}",
             f"- {mode.title()} mode unusable replies — {shown(reads.get('unusable'))}",
             f"- {mode.title()} mode refusals — {shown(reads.get('refused'))}",
-            f"- {mode.title()} mode recovery — {shown(totals[f'{mode}_window_seconds'], ' s')}",
+            f"- {mode.title()} mode recovery from {totals[f'{mode}_window_origin']} — "
+            f"{shown(totals[f'{mode}_window_seconds'], ' s')}",
             f"- {mode.title()} mode needed reconcile — {shown(totals[f'{mode}_window_needed_reconcile'])}",
         ])
         after = (report.get(f"recovery_{mode}") or {}).get("after_reconcile")
@@ -3998,7 +4175,7 @@ def build_parser() -> argparse.ArgumentParser:
     accept.add_argument(
         "--embeddings",
         action="store_true",
-        help="measure the recovery window with vectors enabled. Without this, acceptance is incomplete",
+        help="measure recovery with vectors enabled. Task 7.6 requires this and --plant-policy for matched saves",
     )
     accept.add_argument("--model-cache", metavar="DIR", help="HF_HOME that holds the served model")
     accept.add_argument("--cpu-threads", type=at_least(1), default=None, help="the model's threads")
@@ -4033,7 +4210,7 @@ def build_parser() -> argparse.ArgumentParser:
     accept.add_argument(
         "--plant-policy",
         action="store_true",
-        help="restrict the recovery page with a policy written on the copy when none does",
+        help="use a matched recovery fixture and ordinary saves on the copy. Add a policy if needed",
     )
     accept.add_argument(
         "--plant-relationships",

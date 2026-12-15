@@ -189,7 +189,7 @@ def recovery_turns(root: Path, stop: threading.Event, limit: int) -> Iterator[bo
     """
     from .. import embeddings
     from ..governance import lifecycle, receipts
-    from . import batch, projector
+    from . import batch, projector, vectors
 
     def settle(group: list[lifecycle.PendingRecovery], proof: receipts.RecoveryEvidence) -> int:
         completed = 0
@@ -197,6 +197,10 @@ def recovery_turns(root: Path, stop: threading.Event, limit: int) -> Iterator[bo
         def finish(_writer: Any) -> None:
             nonlocal completed
             deadline = time.monotonic() + projector.HOLD_BUDGET_SECONDS
+            # One batched stamp read per hold. Never carry the scan's result across writer admission.
+            current = vectors.current_page_hashes(
+                root, embeddings.get_embedding_index(root), {p.operation.manifest[0].source_path for p in group},
+            )
             with proof.hold(deadline):
                 for pending in group:
                     if stop.is_set() or time.monotonic() >= deadline:
@@ -204,8 +208,7 @@ def recovery_turns(root: Path, stop: threading.Event, limit: int) -> Iterator[bo
                     if pending.unchanged():
                         operation = pending.operation
                         item = operation.manifest[0]
-                        stamp = embeddings.get_embedding_index(root).store_stamps([item.source_path]).get(item.source_path)
-                        if stamp and not stamp.owed and stamp.bytes_hash == item.content_hash:
+                        if current.get(item.source_path) == item.content_hash:
                             report = batch.row_report("upsert", [item.source_path], root=root)
                             lifecycle.finish_recovery(operation, index_report=report.as_dict(), evidence=proof)
                     completed += 1
@@ -225,13 +228,14 @@ def recovery_turns(root: Path, stop: threading.Event, limit: int) -> Iterator[bo
                 and (rel := _page(marker["manifest"])) is not None
             ]
             if pages:
-                stamps = embeddings.get_embedding_index(root).store_stamps({rel for _, _, rel in pages})
+                current = vectors.current_page_hashes(
+                    root, embeddings.get_embedding_index(root), {rel for _, _, rel in pages},
+                )
                 ready.extend(
                     (path, marker) for path, marker, rel in pages
                     if receipts._hex(marker.get("event_id")) and receipts._hex(marker.get("guard_id"))
                     and receipts._hex32(marker.get("operation_nonce"))
-                    and (stamp := stamps.get(rel)) is not None and not stamp.owed
-                    and stamp.bytes_hash == marker["manifest"][0].get("content_hash")
+                    and rel in current and current[rel] == marker["manifest"][0].get("content_hash")
                 )
             if len(candidates) < limit:
                 break

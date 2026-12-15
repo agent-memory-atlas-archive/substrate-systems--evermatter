@@ -295,18 +295,45 @@ def test_read_parity_and_recovery_cannot_spend_polling_uncertainty_as_slack():
 
     compared = rehearsal.compare_reads(cells(109), cells(100))
     assert all(not cell["no_slower"] for cell in compared.values())
-    store = {"governed": True, "vector_lag_seconds": 1.0, "last_vector_pending_seconds": 0.6,
-             "last_unavailable_seconds": 5.9, "served_after_seconds": 6.9}
+    controls = [
+        {"vector_interval": rehearsal.elapsed_bounds((start, start + 0.1), start + 0.9, start + 1)}
+        for start in (0, 5, 80)
+    ]
+    store = {
+        "governed": True, "matched_fixture": True, "ordinary_saves": controls,
+        "vector_interval": (0.1, 0.3), "unavailable_for": 5.9, "served_interval": (5.9, 6.9),
+    }
     run = SimpleNamespace(steps=[], report={
         "reads_store": {"unusable": 0}, "reads_file": {"unusable": 0},
         "reads_compared": rehearsal.compare_reads(cells(100), cells(100)),
         "recovery_store": store, "recovery_file": {"governed": True},
     })
     assert rehearsal.Acceptance.conclude(run)["verdict"]["7.6"] == "fail"
-    store["last_unavailable_seconds"] = 0.5
+    store.update(unavailable_for=0.5, served_interval=(0.5, 0.9))
     assert rehearsal.Acceptance.conclude(run)["verdict"]["7.6"] == "incomplete"
-    store["served_after_seconds"] = 0.55
+    store["served_interval"] = (0.5, 0.55)
     assert rehearsal.Acceptance.conclude(run)["verdict"]["7.6"] == "pass"
+    for control in controls:
+        control["vector_interval"] = (0, 0.6)
+    assert rehearsal.Acceptance.conclude(run)["verdict"]["7.6"] == "incomplete"
+
+
+def test_recovery_probes_wait_for_both_guard_and_staging_marker(vault):
+    from evermatter.governance import lifecycle
+
+    root = rehearsal.markers(vault)
+    folder = root / lifecycle.RECOVERY_DIR
+    folder.mkdir(parents=True, exist_ok=True)
+    guard = root / "guard.json"
+    guard.write_text("{}")
+    marker = {"event_id": "guard", "source_root": "example.md"}
+    assert rehearsal.guard_present(vault, marker)
+    pending = folder / "pending.json"
+    pending.write_text('{"source_root":"example.md"}')
+    guard.unlink()
+    assert rehearsal.guard_present(vault, marker)
+    pending.unlink()
+    assert not rehearsal.guard_present(vault, marker)
 
 
 def test_a_partial_search_can_disprove_absence_but_cannot_prove_it():

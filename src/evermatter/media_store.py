@@ -1101,46 +1101,57 @@ def bound_originals(
     `unconfirmed`, which receives the error, and the walk goes on without that binding.
     """
     from .backfill import iter_kb_files
-    from .vault import parse_frontmatter
 
     subtree = root is not None  # a caller's own folder is below the managed root, not the managed root
     root = root if root is not None else managed_root(vault)
     if not root.is_dir():
         return
-    from .vault_store import read as store_read
-
     archive = originals.ArchiveReads(vault)
     for sidecar in iter_kb_files(root, subtree=subtree):
         if sidecar.suffix.lower() != ".md":
             continue
-        rel = sidecar.relative_to(vault).as_posix()
-        try:
-            raw = reserved_paths.read_generic_bytes(vault, rel)
-            fields, _body, _marker = parse_frontmatter(raw.data.decode("utf-8"), custody=True)
-            relative = originals.bound_path(fields)
-            if not isinstance(relative, str) or (selects is not None and not selects(relative)):
-                continue
-            snapshot = original_state(vault, relative, archive=archive)
-            if snapshot.sidecar_path == sidecar and snapshot.binary_sha256 is not None:
-                yield snapshot
-        except originals.RetirementUnconfirmed as error:
-            # A page that names another companion's original, such as a trashed page that still names its old
-            # path, binds nothing here; the walk meets that companion's own unknown binding where it lies.
-            if error.companion != rel:
-                continue
-            if unconfirmed is None:
-                raise
-            unconfirmed(error)
-        except (UnicodeError, ValueError):
-            continue
-        except reserved_paths.ReservedPathLeafError as error:
-            if error.code in _UNTRUSTED_LEAF:
-                continue
-            # A store-mode file whose page the store moved or deleted is a projection the projector
-            # has not settled yet: it binds nothing, and the page binds at its new path.
-            if error.code == "MISSING" and store_read.serves(vault, rel):
-                continue
+        snapshot = _page_binding(vault, sidecar, archive=archive, selects=selects, unconfirmed=unconfirmed)
+        if snapshot is not None:
+            yield snapshot
+
+
+def _page_binding(
+    vault: Path, sidecar: Path, *, archive: originals.ArchiveReads, selects: Callable[[str], bool] | None = None,
+    unconfirmed: Callable[[originals.RetirementUnconfirmed], None] | None = None,
+) -> OriginalSnapshot | None:
+    """The original that the page at `sidecar` binds as its companion, as `bound_originals` finds it, else None."""
+    from .vault import parse_frontmatter
+    from .vault_store import read as store_read
+
+    rel = sidecar.relative_to(vault).as_posix()
+    try:
+        raw = reserved_paths.read_generic_bytes(vault, rel)
+        fields, _body, _marker = parse_frontmatter(raw.data.decode("utf-8"), custody=True)
+        relative = originals.bound_path(fields)
+        if not isinstance(relative, str) or (selects is not None and not selects(relative)):
+            return None
+        snapshot = original_state(vault, relative, archive=archive)
+        if snapshot.sidecar_path == sidecar and snapshot.binary_sha256 is not None:
+            return snapshot
+    except originals.RetirementUnconfirmed as error:
+        # A page that names another companion's original, such as a trashed page that still names its old
+        # path, binds nothing here; the walk meets that companion's own unknown binding where it lies.
+        if error.companion != rel:
+            return None
+        if unconfirmed is None:
             raise
+        unconfirmed(error)
+    except (UnicodeError, ValueError):
+        return None
+    except reserved_paths.ReservedPathLeafError as error:
+        if error.code in _UNTRUSTED_LEAF:
+            return None
+        # A store-mode file whose page the store moved or deleted is a projection the projector
+        # has not settled yet: it binds nothing, and the page binds at its new path.
+        if error.code == "MISSING" and store_read.serves(vault, rel):
+            return None
+        raise
+    return None
 
 
 def _status_candidates(vault: Path, table: str,
@@ -1406,6 +1417,16 @@ def _offload_candidates(vault: Path, *, limit: int | None = None) -> Iterator[Or
             if error.code == "MISSING" and store_read.serves(root, companion_rel):
                 continue
             raise
+        if snapshot is not None:
+            yield snapshot
+    # A flagged page holds no binding row, yet its original may still resolve as the walk resolves it (a companion
+    # with a malformed recovery reference does). Each pass reads every flagged page, which costs only their number.
+    for companion_rel in media_bindings.flagged_companions(root):
+        sidecar = root / companion_rel
+        if not sidecar.is_relative_to(managed) or any(
+                part in VAULT_SCAN_SKIP_DIRS for part in sidecar.parent.relative_to(managed).parts):
+            continue
+        snapshot = _page_binding(root, sidecar, archive=archive, unconfirmed=skip_unknown_original)
         if snapshot is not None:
             yield snapshot
     if limit is not None:

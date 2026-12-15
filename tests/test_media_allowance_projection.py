@@ -824,7 +824,8 @@ def plain_notes(store_thread, count, *, first=0):
 def test_a_page_that_breaks_its_binding_does_not_send_the_offload_scan_through_every_note(
         stored, selected_store, store_thread, monkeypatch):
     """Catches an offload scan that, once any page holds a binding the projection cannot resolve, walks and parses
-    every note on every pass, because the candidate read took that page as a stale projection."""
+    every note on every pass because the candidate read took that page as a stale projection, and a scan that
+    then drops an original whose companion the projection flags while the walk still finds it."""
     allow(selected_store, stored, 1 << 30)
     assert media_bindings.recover(stored)
     originals_rel = unqueued_originals(stored, store_thread, 3)
@@ -836,10 +837,14 @@ def test_a_page_that_breaks_its_binding_does_not_send_the_offload_scan_through_e
     put_page(store_thread, f"{NOTES}/card-b.md",
              (f"---\nevidence_file: {originals_rel[0]}\nbinary_sha256: {hashlib.sha256(data).hexdigest()}\n"
               f"binary_size: {len(data)}\n---\nB.\n").encode())
+    # A real companion whose recovery reference is malformed: flagged, and still its original's companion.
+    companion = originals_rel[1] + ".md"
+    put_page(store_thread, companion,
+             (stored / companion).read_bytes().replace(b"\n---\n", b"\nstored_object:\n  schema: 1\n---\n", 1))
     media_bindings.follow_until(stored)
     with closing(media_jobs.MediaJobStore(stored)._connect(readonly=True)) as conn:
         assert {path for path, _reason in media_bindings.flagged_pages(conn, limit=10)} == {
-            f"{NOTES}/card-a.md", f"{NOTES}/card-b.md"}
+            f"{NOTES}/card-a.md", f"{NOTES}/card-b.md", companion}
     walked = sorted(snapshot.path.name for snapshot in media_store.bound_originals(stored))
     pages_read: list[str] = []
     read_page = reserved_paths.read_generic_bytes
@@ -853,7 +858,7 @@ def test_a_page_that_breaks_its_binding_does_not_send_the_offload_scan_through_e
     scanned = sorted(snapshot.path.name for snapshot in media_store._offload_candidates(stored))
 
     assert scanned == walked == sorted(Path(rel).name for rel in originals_rel)
-    assert set(pages_read) <= {rel + ".md" for rel in originals_rel}
+    assert set(pages_read) <= {rel + ".md" for rel in originals_rel} | {f"{NOTES}/card-a.md", f"{NOTES}/card-b.md"}
 
 
 def test_the_offload_scan_reads_only_the_unreferenced_bindings_of_an_archive_with_no_pool(

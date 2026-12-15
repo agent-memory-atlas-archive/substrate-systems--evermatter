@@ -219,8 +219,7 @@ def _default_resolver(root: Path):
     each commit, derivation slice and registry batch moves, so it rebuilt from every page on
     nearly every save. A corpus that is absent, behind or unproven answers None (no disk build is
     allowed here).
-    Under a request budget the call never builds on its own thread. It takes that snapshot in file mode
-    too, then borrows the shared resolver if it is current. Otherwise it waits a few seconds for the one
+    Under a request budget the call borrows a current index or waits a few seconds for the one
     background build, and when that has not ended it raises `PageTitlesWarming`: a build reads every page
     under the resolver lock, so a build inside a request can outlast its budget and hold up every request
     queued on that lock. Without a budget (the CLI, operations) the shared resolver answers, building when it must.
@@ -228,27 +227,28 @@ def _default_resolver(root: Path):
     budget = request_budget.current()
     # A fixed phase label; its one field names the route taken, a count.
     with call_spans.span("page_names.resolver", {}) as route:
-        # In file mode too under a budget: the borrow below keys on the event registry, which a process without
-        # a live watcher lacks, while the snapshot forks the warm cache under the key it was stored with.
-        if budget is not None or find_corpus.store_serves(root):
-            resident = find.writer_resolver_snapshot(root, allow_disk=False)
+        stored = find_corpus.store_serves(root)
+        if stored:
+            resident = (
+                find.writer_resolver_snapshot(root, allow_disk=False)
+                if budget is None else semantic_contract.current_store_writer_resolver(root)
+            )
             if resident is not None:
                 route["resident"] = 1
                 return resident
         if budget is None:
             route["shared"] = 1
             return find.shared_resolver(root)
-        borrowed = find.borrow_query_resolver(root, schedule_rebuild=False)
+        # A file-mode writer snapshot walks every path to prove corpus membership even with disk builds off.
+        borrow = find.borrow_query_resolver if stored else find.borrow_preview_resolver
+        borrowed = borrow(root, schedule_rebuild=False)
         if borrowed is not None:
             route["borrowed"] = 1
             return borrowed
-        if find.await_query_resolver_build(root, min(_TITLES_BUILD_WAIT_SECONDS, budget.remaining())):
-            built = find.writer_resolver_snapshot(root, allow_disk=False) or find.borrow_query_resolver(
-                root, schedule_rebuild=False
-            )
-            if built is not None:
-                route["awaited"] = 1
-                return built
+        built = find.await_query_resolver_build(root, min(_TITLES_BUILD_WAIT_SECONDS, budget.remaining()))
+        if built is not None:
+            route["awaited"] = 1
+            return built
         route["warming"] = 1
         # Never None here: `resolve_page` would answer NOT_FOUND for a page that exists.
         raise PageTitlesWarming()

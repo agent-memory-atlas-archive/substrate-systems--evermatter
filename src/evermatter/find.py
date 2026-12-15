@@ -9588,21 +9588,26 @@ def _schedule_recall_resolver_rebuild(root: Path) -> None:
 
 
 def _schedule_query_resolver_rebuild(
-    root: Path, *, require_checkpoint: bool = False, optional: bool = True
+    root: Path, *, require_checkpoint: bool = False, deliver: Callable | None = None,
 ) -> None:
     """Start at most one background broad-resolver build per vault.
 
     The owner that restores the resolver a server's context pack borrowed and
     found missing (`borrow_query_resolver`). Nothing else rebuilds a broad
     resolver that was evicted or never primed, and the pack must not build it.
-    A caller that waits for the build passes `optional=False` (`await_query_resolver_build`).
+    A waiting caller can take the worker's result even without a file watcher.
     """
+    def build(root: Path) -> None:
+        resolver = _get_query_resolver(root, require_checkpoint=require_checkpoint)
+        if deliver is not None:
+            deliver(resolver)
+
     _schedule_resolver_warm(
         root,
         _QUERY_RESOLVER_REBUILDS,
-        lambda root: _get_query_resolver(root, require_checkpoint=require_checkpoint),
+        build,
         "exomem-query-resolver-warm",
-        optional=optional,
+        optional=deliver is None,
     )
 
 
@@ -9859,25 +9864,29 @@ def borrow_query_resolver(
     return None
 
 
-def await_query_resolver_build(vault_root: Path, seconds: float) -> bool:
-    """Start the one background build of the broad resolver unless it runs, and wait up to `seconds` for it.
-
-    For a request that needs the resolver and may not build it on its own thread (`page_names`). The build is
-    required, not warming, so it runs where `EVERMATTER_DISABLE_RESOLVER_WARM` turns the optional warm threads
-    off. Returns whether no build of this vault's resolver still runs; the caller then borrows what it published.
-    """
+def await_query_resolver_build(vault_root: Path, seconds: float):
+    """Wait briefly for a current resolver. Only the worker may walk the vault to prove freshness."""
     root = Path(vault_root)
-    _schedule_query_resolver_rebuild(root, optional=False)
+    completed = []
     deadline = time.monotonic() + max(0.0, float(seconds))
+    _schedule_query_resolver_rebuild(root, deliver=completed.append)
     # The build runs as a bulk pass, which would otherwise park for this foreground thread while it waits.
     with foreground_priority.awaiting_bulk():
         while True:
             with _RECALL_REBUILD_LOCK:
                 if root not in _QUERY_RESOLVER_REBUILDS:
-                    return True
+                    break
             if time.monotonic() >= deadline:
-                return False
+                return None
             time.sleep(0.01)
+    if find_corpus.store_serves(root):
+        # A worker may have built at a different revision than the caller's pinned snapshot.
+        return borrow_query_resolver(root, schedule_rebuild=False)
+    live = freshness.preview_reference_generation(root)
+    if live is not None and live[1] is None and live[3] is None:
+        # Without a watcher, only this request's own disk check can vouch for the result.
+        return completed[0] if completed else None
+    return borrow_preview_resolver(root, schedule_rebuild=False)
 
 
 def writer_resolver_is_resident(vault_root: Path) -> bool:

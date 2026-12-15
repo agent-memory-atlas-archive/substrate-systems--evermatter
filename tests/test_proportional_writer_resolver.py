@@ -9,7 +9,15 @@ from pathlib import Path
 
 import pytest
 
-from evermatter import call_spans, find, freshness, request_budget, semantic_contract, vault
+from evermatter import (
+    call_spans,
+    find,
+    freshness,
+    page_names,
+    request_budget,
+    semantic_contract,
+    vault,
+)
 from evermatter.vault import WikilinkResolver
 
 
@@ -53,6 +61,32 @@ def warm_corpus(tmp_path: Path) -> Path:
     )
     semantic_contract.build_corpus_context(tmp_path)
     return tmp_path
+
+
+@pytest.mark.parametrize("watched", [True, False])
+def test_title_reads_leave_file_membership_checks_to_the_worker(
+    warm_corpus: Path, monkeypatch: pytest.MonkeyPatch, watched: bool,
+) -> None:
+    """A warm corpus used to make each title read walk every path and rebuild the maps."""
+    if not watched:
+        freshness.clear()
+    walks = []
+    walk = vault.walk_vault_md
+
+    def observe(*args, **kwargs):
+        walks.append(threading.current_thread())
+        return walk(*args, **kwargs)
+
+    monkeypatch.setattr(vault, "walk_vault_md", observe)
+    path = "Knowledge Base/Notes/Insights/alpha.md"
+    with request_budget.bound_to(None):
+        assert page_names.resolve_page(warm_corpus, "Alpha") == path
+    if not watched:
+        # A previous build alone cannot certify a later request when no watcher sees the edit.
+        (warm_corpus / path).write_text(_page("Revised"), encoding="utf-8")
+    with request_budget.bound_to(None):
+        assert page_names.resolve_page(warm_corpus, "Alpha" if watched else "Revised") == path
+    assert threading.current_thread() not in walks
 
 
 def test_warm_corpus_supplies_cold_writer_snapshot_without_body_rebuild(

@@ -656,16 +656,16 @@ UNATT_ROLLBACK_INDEX_STRATEGY=(--index-strategy unsafe-best-match)
 unattended_offline_rollback_proof() {
     rm -rf -- "$UNATT_SCRATCH/rollback-proof"
     uv venv --python "$VENV_PYTHON" "$UNATT_SCRATCH/rollback-proof" >/dev/null 2>&1 \
-        && UV_CACHE_DIR="$UNATT_ROLLBACK_CACHE" uv pip install --offline "${UNATT_ROLLBACK_INDEX_STRATEGY[@]}" \
-            --python "$UNATT_SCRATCH/rollback-proof/bin/python" -r "$1" >/dev/null 2>&1
+        && UV_CACHE_DIR="$UNATT_ROLLBACK_CACHE" uv pip install --offline \
+            --python "$UNATT_SCRATCH/rollback-proof/bin/python" -r "$1" "${UNATT_ROLLBACK_INDEX_STRATEGY[@]}" >/dev/null 2>&1
 }
 
 # Install the frozen launcher set online through the rollback cache, which stores what it fetches.
 unattended_refill_rollback_cache() {
     rm -rf -- "$UNATT_SCRATCH/rollback-proof"
     uv venv --python "$VENV_PYTHON" "$UNATT_SCRATCH/rollback-proof" >/dev/null 2>&1 \
-        && UV_CACHE_DIR="$UNATT_ROLLBACK_CACHE" uv pip install "${UNATT_ROLLBACK_INDEX_STRATEGY[@]}" \
-            --python "$UNATT_SCRATCH/rollback-proof/bin/python" -r "$1" >/dev/null 2>&1
+        && UV_CACHE_DIR="$UNATT_ROLLBACK_CACHE" uv pip install \
+            --python "$UNATT_SCRATCH/rollback-proof/bin/python" -r "$1" "${UNATT_ROLLBACK_INDEX_STRATEGY[@]}" >/dev/null 2>&1
 }
 
 # D6: wait until the catalogue repair and the embedding matrix warm have settled.
@@ -1404,7 +1404,7 @@ print(s.get("phase", "missing"), proof, s.get("captured_boot", ""))')
             if [[ -n "$UNATT_ROLLBACK_CACHE" ]]; then
                 export UV_CACHE_DIR="$UNATT_ROLLBACK_CACHE"
             fi
-            uv pip install --offline "${UNATT_ROLLBACK_INDEX_STRATEGY[@]}" --python "$VENV_PYTHON" -r "$ROLLBACK_SET" \
+            uv pip install --offline --python "$VENV_PYTHON" -r "$ROLLBACK_SET" "${UNATT_ROLLBACK_INDEX_STRATEGY[@]}" \
                 --compile-bytecode
         ) >/dev/null \
             || unattended_die stopped "read the install error in the journal (journalctl --user -u $(unattended_unit_name)); when the package index or the uv cache answers again, run: $(unattended_resume_command). Or restore the launcher by hand from $ROLLBACK_SET, as docs/managed-service-upgrades.md describes" \

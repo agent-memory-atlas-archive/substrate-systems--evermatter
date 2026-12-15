@@ -345,7 +345,10 @@ The window, `EVERMATTER_UNATTENDED_SETTLE`, has a floor value that no measuremen
 from a rehearsal on a large vault before you rely on it.
 
 When the launcher install fails, the script reinstalls the frozen set with `uv pip install
---offline`, starts the unit and verifies it. The report names the failed install and the
+--offline`, starts the unit and verifies it. To restore the launcher by hand from the rollback
+set, run `UV_CACHE_DIR=<cache> uv pip install --offline --python <launcher python> -r
+unattended-rollback.txt --index-strategy unsafe-best-match`, where `<cache>` is the path on the
+set's second line. The report names the failed install and the
 version restored. A failed reinstall leaves the unit stopped. A failed start or check
 stops the proved replacement through protected grace. The report says `stopped` after
 exit proof and shows `serving` or `unknown` when the run cannot prove a safe stop.

@@ -116,17 +116,15 @@ def _track_pending_digest(sha256: str) -> bool:
     """Point an attestation that already awaits a refresh at SHA256; report whether it does."""
     plugin = json.loads(CHATGPT_PLUGIN_CONTRACT_PATH.read_text(encoding="utf-8"))
     # A fingerprint back at the registered digest ends the refresh; only a person records that.
-    if not plugin.get("refresh_required") or plugin.get("registered_tool_surface_sha256") == sha256:
+    if plugin.get("refresh_required") is not True or plugin.get("registered_tool_surface_sha256") == sha256:
         return False
     plugin["pending_tool_surface_sha256"] = sha256
     records = plugin.get("records_pending_acceptance")
     if isinstance(records, dict):
         records["pending_tool_surface_sha256"] = sha256
-    CHATGPT_PLUGIN_CONTRACT_PATH.write_text(
-        json.dumps(plugin, ensure_ascii=False, indent=2) + "\n",
-        encoding="utf-8",
-        newline="\n",
-    )
+    text = json.dumps(plugin, ensure_ascii=False, indent=2) + "\n"
+    if text != CHATGPT_PLUGIN_CONTRACT_PATH.read_text(encoding="utf-8"):
+        CHATGPT_PLUGIN_CONTRACT_PATH.write_text(text, encoding="utf-8", newline="\n")
     return True
 
 

@@ -14,6 +14,12 @@ Every MCP tool result that is a JSON object, from a public or an internal tool, 
 - **WHEN** the same agent calls `read_page`, `recall_context` and `query_records` on that install
 - **THEN** each reply carries the same `store` block as the search reply
 
+#### Scenario: A media reply carries metadata and images
+
+- **WHEN** a caller reads media with matching structured and JSON text metadata
+- **THEN** both copies name the same vault and the images stay in order
+- **AND** the wrapper leaves any separately redacted text unchanged
+
 #### Scenario: A refusal names the vault
 
 - **WHEN** a `read_page` call is refused because the page does not exist

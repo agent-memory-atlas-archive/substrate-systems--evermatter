@@ -135,30 +135,43 @@ class HydrationCopy:
             self.store.close()
 
 
-def prepare(root: Path, snapshot, ledger, token) -> HydrationCopy | None:
-    """Use enrolled Source custody; ordinary unregistered originals retain their existing path."""
+def _selection(root: Path, snapshot):
     if not source_custody.available():
         return None
+    binding = originals.bound_companion(root, snapshot.path.relative_to(root).as_posix())
+    if binding is None or hashlib.sha256(binding[2]).hexdigest() != snapshot.sidecar_hash:
+        raise OpError("SOURCE_CUSTODY_TARGET_CHANGED", "the original companion changed")
+    reference = memory_refs.ref_from_markdown(binding[2].decode("utf-8"))
+    if reference is None:
+        return None
+    manifest, _guard = source_custody.read_manifest(root, reference)
+    if manifest is None:
+        return None
+    source_custody.require_publishable(root, reference)
+    return reference, manifest
 
-    def selection():
-        binding = originals.bound_companion(root, snapshot.path.relative_to(root).as_posix())
-        if binding is None or hashlib.sha256(binding[2]).hexdigest() != snapshot.sidecar_hash:
-            raise OpError("SOURCE_CUSTODY_TARGET_CHANGED", "the original companion changed")
-        reference = memory_refs.ref_from_markdown(binding[2].decode("utf-8"))
-        if reference is None:
-            return None
-        manifest, _guard = source_custody.read_manifest(root, reference)
-        if manifest is None:
-            return None
-        source_custody.require_publishable(root, reference)
-        return reference, manifest
 
-    selected = selection()
+def require_restorable(root: Path, snapshot):
+    """Check before a background restore starts and again before a new copy enters custody."""
+    from . import media_store, serving_vault
+
+    selected = _selection(root, snapshot)
+    if selected is not None and serving_vault.frozen(root):
+        raise media_store.MediaStoreError(
+            media_store.RESTORE_READ_ONLY_CODE,
+            "This vault is read-only. Read the original from the writable vault or wait until this vault accepts writes.",
+        )
+    return selected
+
+
+def prepare(root: Path, snapshot, ledger, token) -> HydrationCopy | None:
+    """Use enrolled Source custody. Ordinary unregistered originals retain their existing path."""
+    selected = require_restorable(root, snapshot)
     if selected is None:
         return None
 
     def work():
-        current = selection()
+        current = _selection(root, snapshot)
         if current is None or (current[0], current[1].allocated_hash) != (selected[0], selected[1].allocated_hash):
             raise OpError("SOURCE_CUSTODY_TARGET_CHANGED", "Source enrollment changed before original acquisition")
         return HydrationCopy(root, snapshot, ledger, token, *current)

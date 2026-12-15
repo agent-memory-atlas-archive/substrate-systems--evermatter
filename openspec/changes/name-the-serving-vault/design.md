@@ -196,7 +196,7 @@ The service reads the mode once per process, so a read-only process admits nothi
 - No write-intake row ends as `failed` with either read-only code. A redeem of a kept row is a new write, so the mode refuses it, and the row stays `kept`. A drainer replay that meets the refusal through another path leaves its row queued.
 - Kept saves, import stages that are working or parked, and projection intents under a hold are held, not drained. They wait for a person or the operator, and no process finishes them on its own.
 - The resolution of a held item, keep-mine or keep-store through `maintenance.held_resolve`, completes admitted work, so the dispatcher guard serves it. Both versions of the item are already on this vault. A redeem stays refused, because it dispatches the kept call again with the person's overrides.
-- A resumed link fetch and an upload commit run as admitted work, because a writable process accepted each one. The guard serves them through a context mark. Only the link fetch's resume and the commit of a session whose bytes all arrived set it.
+- A resumed link fetch and an upload commit run as admitted work, because a writable process accepted each one. The guard serves them through a context mark. A queued media job also uses the mark while it restores its own original.
 - Media jobs are derived work, outside the drain. A queued job may still run in the mode, and nothing waits for it. The destination derives each binary again and keeps each completed sidecar, as the next paragraph shows.
 - Derived and machine-local state may change, for example search indexes, caches and usage counts. Reads need them, and they do not travel with a migrated vault.
 - The mode governs Evermatter's own processes only. An editor or a file sync that writes the vault folder directly is outside it.
@@ -204,6 +204,7 @@ The service reads the mode once per process, so a read-only process admits nothi
 One rule, `serving_vault.frozen`, decides what a read-only process may start: new work is refused unless it is a drainer replay or admitted work. These paths check it:
 
 - the dispatcher guard;
+- a restore that needs a new canonical Source copy. The service checks before starting a background restore and before reserving custody. Local reads and ordinary cache fills still work. An authorised caller receives `MEDIA_RESTORE_READ_ONLY` when custody must wait. A download returns HTTP 409 without a retry timer only when the service can confirm current access without the original. Otherwise the file still looks missing.
 - media reconciliation, `reconcile_media` and `reconcile_all_media`, which queues no media job in the mode. The file watcher, the start-up pass and the reconcile command reach it, and an explicit reconcile is refused with `VAULT_READ_ONLY`;
 - offload queuing, `media_store.enqueue_offloads`, because an offload moves an original out of the vault;
 - the upload routes, for every request that would take new bytes.
@@ -283,6 +284,7 @@ The compact size is the block's own UTF-8 JSON. The wire cost is `copy_cost({"st
 
 - The spec bounds the block at 400 bytes compact. On a 10 KB recall reply, a typical block adds about 2 percent. Without `held`, the worst case is 656 bytes on the wire.
 - `error.primary` adds at most 445 bytes compact to a refusal, its key included, and `copy_cost({"primary": primary})` is at most 908 bytes. The worst case has a 40-character label of 4-byte characters, a 200-byte address and a 36-character `vault_id`. A refusal is small, so the cost is acceptable.
+- Media results carry the block in structured metadata and its matching JSON text. The wrapper preserves images and separate text projections. The image fit reserves the wrapper cost before choosing how many images to send. The existing single-image allowance still applies.
 - `record_page.wrapper_reserve()` reserves `copy_cost({"store": block})`, as it reserves the notices. Every other leaf that sizes a result for the wire reserves the same cost.
 - The compact bootstrap core keeps its 15,000-byte ceiling, and the ceiling tests count the widest block. The core's measure escapes each 4-byte label character to 12 bytes, so the widest block costs 737 bytes there, and a labelled one 137 bytes. With the widest block, the core stays inside the ceiling at `maximal` on `claude-code`.
 - The block takes no per-result I/O. The settings are read once per process and `store_id` once per store. The store probe and the two counts run at most once per interval.

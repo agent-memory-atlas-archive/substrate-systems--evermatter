@@ -424,3 +424,43 @@ def test_a_fetch_with_no_room_to_restore_answers_space_busy_not_a_server_error(v
     assert fetched.json()["code"] == "MEDIA_SPACE_BUSY"
     # Nothing here can be evicted, so waiting cannot help and the answer asks for no retry.
     assert "retry-after" not in fetched.headers
+
+
+@codecs
+def test_issued_links_only_report_read_only_restore_while_the_caller_can_download(
+        vault, source_schema, selected_store, monkeypatch, tmp_path):
+    from test_governance_egress import _external, _reset_governance_caches, write_rule, write_scope
+    from test_media_store import _offload
+
+    from evermatter import add, media_store, writer_lease
+
+    client = _served(vault, monkeypatch)
+    monkeypatch.setenv("EVERMATTER_SOURCE_ERASURE_POLICY", '{"enabled_systems":["archive"]}')
+    (tmp_path / "Knowledge Base/Sources").mkdir(parents=True, exist_ok=True)
+    recording = tmp_path / _write(tmp_path, "steps.flac", _stepped(3, 8000), 8000)
+    with request_scope(owner_principal(surface="mcp")), writer_lease.active_manager().mutation_guard(vault):
+        saved = add.add(vault, source_schema, title="Field recording", content="", source_type="session",
+            artifact=add.SourceArtifact(io.BytesIO(recording.read_bytes()), "steps.flac", "audio/flac"),
+            source_identity={"system": "archive", "record_id": "recording", "revision": "one"})
+    path = saved.artifact_path
+
+    with request_scope(_external()):
+        excerpt = commands.op_read_media(vault, media="audio", path=path).structured_content["excerpt"]["url"]
+        whole = commands.op_transfer_artifact(vault, operation="download", artifact=path)["deliveries"]["https"]["url"]
+    with request_scope(owner_principal(surface="mcp")):
+        _offload(vault, vault / path)
+        assert media_store.evict(vault, vault / path)
+
+    monkeypatch.setenv("EVERMATTER_VAULT_READ_ONLY", "1")
+    for url in (whole, excerpt):
+        response = client.get(url)
+        assert response.status_code == 409, response.text
+        assert response.json()["code"] == "MEDIA_RESTORE_READ_ONLY" and "retry-after" not in response.headers
+
+    write_scope(vault, paths=path.removeprefix("Knowledge Base/"))
+    write_rule(vault, ceiling=5)
+    _reset_governance_caches()
+    for url in (whole, excerpt):
+        response = client.get(url)
+        assert response.status_code == 404 and response.json()["code"] == "ORIGINAL_UNAVAILABLE"
+    assert not (vault / path).exists()

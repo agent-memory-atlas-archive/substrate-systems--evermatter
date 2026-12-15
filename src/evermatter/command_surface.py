@@ -1881,7 +1881,10 @@ def with_store_block(result: typing.Any, vault_root: Path | None = None) -> typi
     leaf returned, so one name keeps one meaning. A result that is not an object passes unchanged.
     The result is copied, never changed in place.
     """
-    if not isinstance(result, dict):
+    payload = result
+    if not isinstance(result, dict) and isinstance(result, fastmcp_types.ToolResult):
+        payload = result.structured_content
+    if not isinstance(payload, dict):
         return result
     from . import serving_vault
 
@@ -1890,7 +1893,21 @@ def with_store_block(result: typing.Any, vault_root: Path | None = None) -> typi
     except Exception:  # noqa: BLE001 - the block names the vault; a failure to build it never fails the call
         _log.warning("the store block could not be built", exc_info=True)
         return result
-    return {key: item for key, item in result.items() if key != "store"} | {"store": block}
+    stamped = {key: item for key, item in payload.items() if key != "store"} | {"store": block}
+    if payload is result:
+        return stamped
+
+    content = result.content
+    if content and isinstance(first := content[0], fastmcp_types.TextContent):
+        # Media repeats its metadata before the images. A separate issuance projection can withhold fields.
+        try:
+            text = json.loads(first.text)
+        except ValueError:
+            text = None
+        if text == payload:
+            updated = first.model_copy(update={"text": json.dumps(stamped, ensure_ascii=False, separators=(",", ":"))})
+            content = [updated, *content[1:]]
+    return result.model_copy(update={"structured_content": stamped, "content": content})
 
 
 def with_service_notice(result: typing.Any) -> typing.Any:

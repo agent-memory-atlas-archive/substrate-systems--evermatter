@@ -25,7 +25,7 @@ import threading
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Iterator, Sequence
-from contextlib import ExitStack, closing, contextmanager, suppress
+from contextlib import ExitStack, closing, contextmanager, nullcontext, suppress
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import partial
@@ -86,6 +86,7 @@ def register_path_custody() -> None:
 RESIDENT_CODE = "MEDIA_ORIGINAL_RESIDENT"
 # An original whose plaintext exceeds the whole hydration capacity; waiting never clears it (D3, M4).
 HYDRATION_TOO_LARGE_CODE = "MEDIA_HYDRATION_TOO_LARGE"
+RESTORE_READ_ONLY_CODE = "MEDIA_RESTORE_READ_ONLY"
 # The hydration failures that return a job to the queue: this module's own transport and capacity codes.
 STORE_BUSY_CODE = "MEDIA_STORE_BUSY"
 RETRYABLE_HYDRATION_CODES = frozenset({"MEDIA_STORE_UNAVAILABLE", STORE_BUSY_CODE})
@@ -3511,6 +3512,15 @@ def recopy(vault: Path, path: Path, store_name: str) -> StoredObject | None:
     return replica
 
 
+def _shared_restore_key(vault: Path, snapshot: OriginalSnapshot) -> str | None:
+    from . import media_bindings
+
+    # Trash entries and suffix-less originals come back at their own paths, even with pooling enabled.
+    relative = snapshot.path.resolve().relative_to(vault).as_posix()
+    key = media_bindings.object_key(vault, relative, snapshot.binary_sha256)
+    return key if key != relative and originals.may_share_bytes(relative) else None
+
+
 def _hydrate(vault: Path, snapshot: OriginalSnapshot, ledger: MediaJobStore, token: str, *,
              progress: Progress | None = None) -> None:
     """Hydrate in one stream into one temporary file in the original's folder (D12, choice 3).
@@ -3518,7 +3528,7 @@ def _hydrate(vault: Path, snapshot: OriginalSnapshot, ledger: MediaJobStore, tok
     The reservation names the temporary before it exists, so a stop at any point
     leaves a row that names its file, and nothing at the original's path.
     """
-    from . import media_bindings, source_original_custody
+    from . import source_original_custody
     from .cli_ops import OpError
 
     current = original_state(vault, snapshot.path)
@@ -3526,11 +3536,7 @@ def _hydrate(vault: Path, snapshot: OriginalSnapshot, ledger: MediaJobStore, tok
         raise MediaStoreError("MEDIA_ORIGINAL_CHANGED", "the original changed before hydration")
     if current.state != "evicted":
         return  # Another completed hydration needs no second provider read.
-    relative = ledger._relative(snapshot.path)
-    # Only a filing hydrates into the pool; a Trash entry comes back as an ordinary file at its own Trash path,
-    # and so does a suffix-less original, whose pool-only companion the egress census could not tell from a note.
-    key = media_bindings.object_key(vault, relative, snapshot.binary_sha256)
-    if key != relative and originals.may_share_bytes(relative):
+    if (key := _shared_restore_key(vault, snapshot)) is not None:
         try:
             _hydrate_shared(vault, snapshot, ledger, token, key, progress=progress)
         except OpError as error:
@@ -4198,7 +4204,11 @@ def open_original(vault: Path, path: str | Path, *, physical: bool = False, read
                 from . import media_restore
 
                 media_restore.answer(vault, target, snapshot)  # evicted between the first look and the pin
-            _hydrate(vault, snapshot, ledger, token)
+            from . import serving_vault
+
+            # Only the claimed job's own acquisition belongs to the admitted work.
+            with serving_vault.admitted_work() if job is not None else nullcontext():
+                _hydrate(vault, snapshot, ledger, token)
             snapshot = _read_state(vault, target, strict_custody=strict_custody)
         with ExitStack() as opened:
             try:
@@ -5855,6 +5865,10 @@ def require_restorable(vault: Path, snapshot: OriginalSnapshot) -> None:
     if size > limits.temporary_bytes:
         raise MediaStoreError(HYDRATION_TOO_LARGE_CODE, "the original exceeds the whole hydration capacity")
     media_capacity.require_hydration_room(vault, size)
+    from . import serving_vault, source_original_custody
+
+    if serving_vault.frozen(vault) and _shared_restore_key(vault, snapshot) is None:
+        source_original_custody.require_restorable(vault, snapshot)
 
 
 def drain_step(vault: Path, claimable: Callable[[], object | None] | None = None) -> int:

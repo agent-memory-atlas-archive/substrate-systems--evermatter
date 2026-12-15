@@ -1091,6 +1091,12 @@ def repr_digest(sha256_hex: str) -> str:
     return f"sha-256=:{base64.b64encode(bytes.fromhex(sha256_hex)).decode('ascii')}:"
 
 
+def _restore_read_only(error: BaseException | None) -> JSONResponse | None:
+    if isinstance(error, media_store.MediaStoreError) and error.code == media_store.RESTORE_READ_ONLY_CODE:
+        return JSONResponse({"code": error.code, "reason": error.reason}, status_code=409, headers=_RECOVERY_HEADERS)
+    return None
+
+
 def _hydration_too_large(error: BaseException | None) -> JSONResponse | None:
     """The final refusal for an original larger than the whole hydration capacity (D3, M4).
 
@@ -1306,8 +1312,8 @@ async def _send_excerpt(vault_root: Path, capability: str, found: tuple, scope, 
     except (artifact_recovery.RecoveryUnavailable, reserved_paths.ReservedPathLeafError) as error:
         # Answered as the whole-file route answers: a store fault is not "this original is gone".
         cause = error.__cause__
-        if too_large := _hydration_too_large(cause):
-            response = too_large
+        if deferred := _restore_read_only(cause) or _hydration_too_large(cause):
+            response = deferred
         elif isinstance(cause, media_store.MediaStoreError) and cause.code == media_restore.RESTORE_EXPIRED_CODE:
             response = refusal(503, {"code": cause.code,
                                      "reason": "the restore waited too long for room; open this link again later"},
@@ -1404,11 +1410,13 @@ class _OriginalDownloadResponse(Response):
             if started:
                 raise
             await _original_busy()(scope, receive, send)
-        except (artifact_recovery.RecoveryUnavailable, reserved_paths.ReservedPathLeafError):
+        except (artifact_recovery.RecoveryUnavailable, reserved_paths.ReservedPathLeafError) as error:
             if started:
                 raise
-            await JSONResponse({"code": "ORIGINAL_UNAVAILABLE", "reason": "original recovery is unavailable"},
-                status_code=404, headers=_RECOVERY_HEADERS)(scope, receive, send)
+            refusal = _restore_read_only(error.__cause__) or JSONResponse(
+                {"code": "ORIGINAL_UNAVAILABLE", "reason": "original recovery is unavailable"},
+                status_code=404, headers=_RECOVERY_HEADERS)
+            await refusal(scope, receive, send)
 
 
 async def _receive_ticket_upload(vault_root: Path, request: Request, ticket: dict) -> JSONResponse:
@@ -2246,8 +2254,8 @@ class _CloudOriginalDownloadResponse(Response):
             # An evicted original whose store cannot supply it is retryable; anything else says nothing about the path.
             if isinstance(error, artifact_recovery.RecoveryBusy):
                 refusal = _original_busy()
-            elif too_large := _hydration_too_large(error.__cause__):
-                refusal = too_large
+            elif deferred := _restore_read_only(error.__cause__) or _hydration_too_large(error.__cause__):
+                refusal = deferred
             elif isinstance(error.__cause__, media_store.MediaStoreError):
                 refusal = JSONResponse({"code": "ORIGINAL_UNAVAILABLE", "reason": "the original is stored off this cell and the store is unreachable"},
                     status_code=503, headers=_RECOVERY_HEADERS)
@@ -3387,7 +3395,7 @@ out.textContent=r.status+' '+await r.text();}}catch(err){{out.textContent='Error
                     status_code=409,
                 )
             except media_store.MediaStoreError as error:
-                return _hydration_too_large(error) or JSONResponse(
+                return _restore_read_only(error) or _hydration_too_large(error) or JSONResponse(
                     {"code": "ORIGINAL_UNAVAILABLE", "reason": "the stored original is unavailable; retry later"},
                     status_code=503,
                 )

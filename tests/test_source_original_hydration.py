@@ -217,3 +217,38 @@ def test_legacy_unknown_original_declaration_hydrates_without_claiming_whole_sou
             assert native.observe(retained[0].binding_id, destination=True).matching is True
         finally:
             store.close()
+
+
+def test_a_read_only_restore_never_starts_source_custody(vault, enrolled_original, monkeypatch):
+    manager, reference, path, expected = enrolled_original
+
+    def reservations():
+        with manager.mutation_guard(vault):
+            return source_native_custody.NativeCustody(vault).lookup(source_ref=reference).reservations
+
+    before = reservations()
+    monkeypatch.setenv("EVERMATTER_VAULT_READ_ONLY", "1")
+    for mode in (media_store.RESTORE_BACKGROUND, media_store.RESTORE_INLINE):
+        with pytest.raises(media_store.MediaStoreError, match="MEDIA_RESTORE_READ_ONLY"):
+            with media_store.open_original(vault, path, read=True, restore=mode):
+                pytest.fail("the read would have created a canonical copy")
+    assert not path.exists() and reservations() == before
+
+    monkeypatch.delenv("EVERMATTER_VAULT_READ_ONLY")
+    with media_store.open_original(vault, path) as opened:
+        assert opened.stream.read() == expected
+    monkeypatch.setenv("EVERMATTER_VAULT_READ_ONLY", "1")
+    with media_store.open_original(vault, path, read=True) as opened:
+        assert opened.stream.read() == expected
+
+
+def test_a_previously_queued_job_can_still_restore_its_source(vault, enrolled_original, monkeypatch):
+    _, _, path, expected = enrolled_original
+    ledger = media_jobs.MediaJobStore(vault)
+    job_id = ledger.enqueue(media_jobs.MediaJob(path, path.with_name(path.name + ".md"), "text"))
+    monkeypatch.setenv("EVERMATTER_VAULT_READ_ONLY", "1")
+    job = ledger.claim_next()
+    assert job.id == job_id
+    with media_store.open_original(vault, path, job=job) as opened:
+        assert opened.stream.read() == expected
+    ledger.complete(job)

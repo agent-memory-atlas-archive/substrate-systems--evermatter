@@ -696,3 +696,17 @@ def test_cellctl_refuses_exactly_the_values_that_the_runtime_ignores(monkeypatch
     assert serving_vault_values.label_ok(value) == (serving_vault.valid_label(value) is not None)
     assert serving_vault_values.address_ok(value) == (serving_vault.valid_address(value) is not None)
     assert serving_vault_values.vault_id_ok(value) == (serving_vault.valid_vault_id(value) is not None)
+
+
+def test_the_store_block_preserves_a_separate_text_projection(vault, monkeypatch):
+    from evermatter import command_surface, fastmcp_types
+
+    monkeypatch.setenv("EVERMATTER_VAULT_LABEL", "Archive")
+    projected = fastmcp_types.TextContent(type="text", text='{"detail":"withheld"}')
+    original = fastmcp_types.ToolResult(content=[projected], structured_content={"detail": "private"})
+
+    stamped = command_surface.with_store_block(original, vault)
+
+    assert stamped.structured_content["store"]["label"] == "Archive"
+    assert stamped.content == [projected]
+    assert original.structured_content == {"detail": "private"}

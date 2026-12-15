@@ -38,6 +38,7 @@ Non-goals: no sync between vaults, no new role or vocabulary set, no change to w
 
 ### Modified Capabilities
 
+- The `audio-moments` and `video-frames` reads defer a restore that would create a new canonical Source copy on a read-only vault.
 - `mutation-terminal-contract`: the write summary ends with the label or the store name, read at render time. The narration rule says that each result's `store` names the vault that served it. The store names match the code.
 - `agent-bootstrap-contract`: bootstrap's `store` is the serving-vault block, the compact core carries it over MCP, and the store names match the code.
 - `busy-write-intake`: a read-only vault refuses a new Planning save with `VAULT_READ_ONLY`, and the earlier queued save still lands.
@@ -45,7 +46,7 @@ Non-goals: no sync between vaults, no new role or vocabulary set, no change to w
 
 ## Impact
 
-- Code: a new serving-vault module, plus `cloud_cell.py`, `writer_lease.py`, `command_surface.py`, `mutation_terminal.py`, `recall_summary.py`, `commands.py`, `bootstrap_core.py`, `record_page.py`, `import_filing.py`, `write_intake.py`, `write_intake_kept.py`, `server_transfer.py`, `upload_sessions.py`, `link_acquisition.py`, `media_processing.py`, `media_store.py`, `media_replicas.py`, `original_fixity.py`, `agent_refusal.py`, `collection_store/admission.py`, `collection_store/import_modes.py`, `vault_store/mode.py`, `_hooks/evermatter_local_credentials.py` and `server.py` under `src/evermatter/`.
+- Code: a new serving-vault module, plus `cloud_cell.py`, `writer_lease.py`, `command_surface.py`, `mutation_terminal.py`, `recall_summary.py`, `commands.py`, `bootstrap_core.py`, `record_page.py`, `import_filing.py`, `write_intake.py`, `write_intake_kept.py`, `server_transfer.py`, `upload_sessions.py`, `link_acquisition.py`, `media_processing.py`, `media_store.py`, `source_original_custody.py`, `artifact_recovery.py`, `media_replicas.py`, `original_fixity.py`, `agent_refusal.py`, `collection_store/admission.py`, `collection_store/import_modes.py`, `vault_store/mode.py`, `_hooks/evermatter_local_credentials.py` and `server.py` under `src/evermatter/`.
 - Skill text: the scaffold skill, its workflow skills, and their generated plugin copies.
 - Infrastructure: a per-cell value map in the Helm chart, its schema and its serving-environment policy, and the cellctl settings, validation and rendering that carry it. The Cloud rehearsal accepts both codes.
 - Clients: a client that matches `CLOUD_CELL_READ_ONLY` on a new refusal must also match `VAULT_READ_ONLY`. A client that matches a whole `user_summary` sees the label when an operator sets one.

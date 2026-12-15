@@ -80,6 +80,8 @@ Each test runs on a personal install with `EVERMATTER_VAULT_READ_ONLY=1` in temp
 - [x] 5.17 An unknown setting value turns the mode on and logs the setting name.
 - [x] 5.18 No `memory_settings` key and no MCP tool changes the mode.
 - [x] 5.19 The refusal names the primary with its `vault_id` when one is configured. Without one, or with an invalid address or id, it tells the agent to tell the person.
+- [x] 5.25 Verify that a read defers new Source custody before a restore, and that queued work and cache fills still finish.
+- [x] 5.26 Verify that issued links report a deferred restore only while access permits it.
 
 ## 6. Tests: results carry the store block
 
@@ -91,6 +93,7 @@ Each test runs on a personal install with `EVERMATTER_VAULT_READ_ONLY=1` in temp
 - [x] 6.6 The write summary ends with the label, and a replay after a label change shows the new label.
 - [x] 6.7 The worst-case block is at most 400 bytes, a full record page still fits, and the compact core stays within 15,000 bytes.
 - [x] 6.8 An invalid label is omitted, and the service starts.
+- [x] 6.9 Check media metadata, matching text, redacted projections and the size of the complete image reply.
 
 ## 7. Docs and user note
 

@@ -151,6 +151,15 @@ In read-only mode the service SHALL serve every command that the registry declar
 - **WHEN** an agent asks for the `status` mode of a records import on a read-only vault
 - **THEN** the import's status is returned
 
+### Requirement: Reads start no new Source custody on a read-only vault
+
+The service SHALL defer a new restore that would register a canonical Source copy. It SHALL check before starting a background restore and before allocating custody. A previously queued job MAY restore its own original. An authorised download SHALL return HTTP 409 with `MEDIA_RESTORE_READ_ONLY` and no retry timer when a restore must wait. If the service cannot confirm current access without fetching the bytes, it SHALL keep the missing-file response.
+
+#### Scenario: An issued download link outlives access
+
+- **WHEN** a caller loses access before opening a link to an evicted original on a read-only vault
+- **THEN** the link reveals neither the original nor its restore status
+
 ### Requirement: Admitted work drains in read-only mode
 
 Work that the vault admitted before the mode began SHALL complete and land: queued write-intake rows, pending projections, open link fetches and upload sessions whose bytes all arrived. Because the service reads the mode once per process, a writable process admitted every such item. In the mode, the write intake SHALL keep no new row. No write-intake row SHALL end as failed with either read-only code. An upload whose bytes had not all arrived is not admitted work.

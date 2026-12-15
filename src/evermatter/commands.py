@@ -12622,8 +12622,9 @@ def _fit_reply_text(result, images: list[dict], call_bytes: int):
     as structured content. A page with many readings would otherwise push a call that was full of images past the
     client's ceiling and drop its connection. One image always stays.
     """
-    from . import image_view
+    from . import image_view, record_page
 
+    call_bytes -= record_page.wrapper_reserve()
     kept = len(images)
     wire = [image_view.wire_bytes(item.data) for item in result.images]
     # The structured copy is the readings' JSON; the text block holds that JSON as a string, which the wire escapes again.

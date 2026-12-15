@@ -424,6 +424,19 @@ def stage(
                 vault.FrontmatterError,
                 connector_boundary.BoundaryUnavailable,
             ) as error:
+                if isinstance(error, media_store.MediaStoreError) and error.code == media_store.RESTORE_READ_ONLY_CODE:
+                    # A restore can stop before the held-byte release check. Withheld links must still look missing.
+                    def may_disclose():
+                        with request_scope(who):
+                            current, recorded = binding()
+                            if expected is not None and _recorded_descriptor(current, recorded) != expected:
+                                return False
+                            if preflight is not None:
+                                return preflight()
+                            return egress.release_allows_download(root, current, principal=who)
+
+                    if not Context().run(may_disclose):
+                        raise RecoveryUnavailable from None
                 raise RecoveryUnavailable from error
     finally:
         _SLOTS.release()

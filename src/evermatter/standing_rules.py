@@ -140,6 +140,9 @@ def _compile(
     root: Path, caller: Any, *, slice_block: Mapping[str, Any], query: str, snapshot: Any, today: date, about: bool,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], set[str]]:
     """The block, the units it serves (each line's unit and predecessor, then the refs) and the pages only counted."""
+    if _limit(root) == 0:
+        # A budget of 0 turns the block off, as it does `positions`: unknown, not "no rule".
+        return _block("unavailable", "disabled", about=about), [], set()
     state = slice_block.get("state")
     if state == "empty":
         return _block("empty", about=about), [], set()

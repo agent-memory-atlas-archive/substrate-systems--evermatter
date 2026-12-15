@@ -101,7 +101,7 @@ The framing SHALL tell the agent to say that a later change may not be shown whe
 - **THEN** its `about` tells the agent that rules may exist that are not shown
 
 ### Requirement: The Default Reply Carries Every State Of The Block
-The default compact reply SHALL carry the block in every state with its `state`, `reason` and `supersession`, and, when present, its `about`, `items` with each item's fields, `overflow_refs` and `omitted`. `limits` SHALL name an `unavailable` block as rules in force that could not be read, except with reason `slice_off`, which it SHALL name as turned off.
+The default compact reply SHALL carry the block in every state with its `state`, `reason` and `supersession`, and, when present, its `about`, `items` with each item's fields, `overflow_refs` and `omitted`. `limits` SHALL name an `unavailable` block as rules in force that could not be read, except with reason `slice_off` or `disabled`, which it SHALL name as turned off.
 
 #### Scenario: A connector client sees "could not check"
 - **WHEN** a client receives the default compact reply and the block is `unavailable`

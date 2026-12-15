@@ -84,7 +84,8 @@ def admit(
 
     By default an unproven cross-page replacement walk raises `CurrencyUnavailable`. `keep_unproven` returns the
     units unretired instead, marked `unproven`; `with_pairs` adds the same-page pairs that `annotate` resolved.
-    Either choice returns an `Admitted`.
+    Either choice returns an `Admitted`. A unit that `units` leaves out still takes part in currency, so a
+    successor of another kind retires the unit it replaced; it is never returned.
     """
     candidates: dict[str, list[working_set.LaneItem]] = {}
     guards = {}
@@ -92,6 +93,7 @@ def admit(
     node_keys: dict[tuple[str, str], str] = {}
     source_hashes: dict[str, str] = {}
     admitted_pages = {}
+    wanted: set[tuple[str, str]] = set()
     for path in sorted(paths):
         source, guard = vault.read_guarded_text(root, root / path)
         guards[path] = guard
@@ -112,9 +114,12 @@ def admit(
     for path, page in admitted_pages.items():
         document = documents.get(path, page.document)
         for unit in document.units:
-            if not unit.unit_ref or (units is not None and not units(unit)) or document.has_errors_in(unit):
+            if not unit.unit_ref or document.has_errors_in(unit):
                 continue
-            if check_replacements:
+            # Every unit of the page enters currency: a successor of another kind still retires what it replaced.
+            if units is None or units(unit):
+                wanted.add((path, unit.unit_ref))
+            if check_replacements and (path, unit.unit_ref) in wanted:
                 occurrence = semantic_units.occurrence_key(unit.form, unit.span, unit.source_hash)
                 node_keys[path, unit.unit_ref] = epistemic_graph.unit_node_key(path, occurrence, unit.form)
                 source_hashes[path] = page.source_hash
@@ -135,7 +140,8 @@ def admit(
         admitted.extend(item for item, verdict in zip(group_items, verdicts, strict=True) if verdict == egress.UNIT_KEPT)
     vault.recheck_path_guards(root, (guards[path] for path in {item.path for item in admitted}))
     basis = lifecycle_statuses.Basis(root)
-    current, pairs = working_set_currency.annotate(admitted, status_basis=basis, visible=caller.visible, pairs=True)
+    annotated, pairs = working_set_currency.annotate(admitted, status_basis=basis, visible=caller.visible, pairs=True)
+    current = tuple(item for item in annotated if (item.path, item.ref) in wanted)
     detailed = keep_unproven or with_pairs
 
     def answer(items: tuple[working_set.LaneItem, ...], replacements: str) -> Any:

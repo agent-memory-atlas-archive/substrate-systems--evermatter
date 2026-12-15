@@ -78,8 +78,8 @@ _FIT_REASONS = frozenset({"budget", "lane_truncated"})
 _LANE_TRUNCATED = "lane_truncated"
 _LANE_FAILED = "lane_failed"
 _UNAVAILABLE = "unavailable"
-#: The standing-rules block's reason when the operator turned the turn slice off.
-_SLICE_OFF = "slice_off"
+#: The standing-rules reasons that mean an operator turned the check off: the slice, or the block's own budget at 0.
+_RULES_OFF = frozenset({"slice_off", "disabled"})  # nosemgrep: ep-word-set -- closed reasons the block declares.
 #: The entry states of the `records` block (`records_rows`) that carry rows.
 _SERVED_STATES = frozenset({"ready", "partial"})  # nosemgrep: ep-word-set -- closed states the records block declares.
 _UNCHANGED = "unchanged"
@@ -329,7 +329,7 @@ def _limits(packet: Mapping[str, Any], *, empty_turn: bool = False) -> list[str]
         if not isinstance(block, Mapping):
             continue
         state = block.get("state") or block.get("reason")
-        if state == _UNAVAILABLE and name == "standing_rules" and block.get("reason") == _SLICE_OFF:
+        if state == _UNAVAILABLE and name == "standing_rules" and block.get("reason") in _RULES_OFF:
             # Turned off by the operator, not unreadable: said in its own words.
             fired["rules_off"] = True
         elif state == _UNAVAILABLE:

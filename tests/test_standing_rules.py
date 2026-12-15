@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 from test_activate_context_maps import _activate
-from test_context_catalogue import _built, _page
+from test_context_catalogue import _built, _page, _write
 from test_context_views import OWNER
 from test_governance_egress import _external
 from test_working_set_withheld_twins import _withhold
@@ -162,6 +162,19 @@ def test_currency_that_cannot_be_read_is_an_unavailable_block_the_limits_name(va
     assert any("rules in force" in line for line in reply["limits"]), reply["limits"]
 
 
+def test_a_budget_of_zero_turns_the_block_off_and_says_so(vault: Path, maps: pytest.MonkeyPatch) -> None:
+    """An operator who sets the budget to 0 turned the check off; serving rules anyway, or "no rule", misleads."""
+    _schedule(vault)
+    _write(vault, "Knowledge Base/_Schema/activation-conventions.yaml", "schema_version: 1\nbudgets:\n  standing_rules_max_chars: 0\n")
+    _ready(vault)
+
+    reply = _recall_over_mcp(maps)
+
+    block = reply["standing_rules"]
+    assert (block["state"], block["reason"], block["items"]) == ("unavailable", "disabled", [])
+    assert recall_summary._LIMIT_RULES_OFF in reply["limits"]
+
+
 def test_a_fault_in_the_block_leaves_the_slice_and_the_recall_unchanged(vault: Path, maps: pytest.MonkeyPatch) -> None:
     _schedule(vault)
     _ready(vault)
@@ -294,6 +307,22 @@ def test_a_page_bound_tightened_after_compile_fails_the_guard(
     assert len(rule.strip()) + len(earlier.strip()) > egress.PAGE_EXCERPT_MAX
     assert (block["state"], block["reason"], block["items"]) == ("unavailable", "guard", [])
     assert rule.strip() not in json.dumps(block)
+
+
+def test_a_rule_a_finding_replaced_on_its_page_is_not_served_as_in_force(vault: Path, maps: pytest.MonkeyPatch) -> None:
+    """A successor of another kind must still retire the rule it replaced, or the agent applies a dead rule."""
+    finding = "The kiln now fires glaze loads on Saturdays as well."
+    _schedule(vault, (
+        "Glaze firing schedule for the kiln.\n\n"
+        f"- [constraint] {EARLIER} (2026-03-01) ^weekdays\n\n"
+        f"## Finding\n- id: saturdays\n- relations: supersedes: [[#weekdays]]\n\n{finding}\n"
+    ))
+    _ready(vault)
+
+    block = _recall_over_mcp(maps)["standing_rules"]
+
+    assert EARLIER not in [item["text"] for item in block.get("items", ())]
+    assert block["state"] == "empty"
 
 
 def test_an_answering_relation_is_not_a_replacement(vault: Path, maps: pytest.MonkeyPatch) -> None:

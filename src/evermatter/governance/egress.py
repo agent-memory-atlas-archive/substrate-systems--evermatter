@@ -2861,7 +2861,8 @@ def _decide_path(
             binding=held.parent if held is not None else None):
         return Decision(DISCLOSURE_MIN)
     canonical = projection_decision(
-        vault_root, rel_path, policy=policy, audience=audience, purpose=purpose,
+        # The store joins the caller's bound write. Only scope decisions use the private namespace's owner audience.
+        vault_root, rel_path, policy=policy, audience=who.audience_id, purpose=purpose,
         authorization_context=authorization_context, content=raw if raw is not None else b"",
     )
     if canonical is not None:
@@ -6608,7 +6609,7 @@ def _decide_markdown_snapshot(
         return Decision(DISCLOSURE_MIN)
     audience = reading_audience(principal, rel_path, principal.audience_id)
     decision = projection_decision(
-        vault_root, rel_path, policy=policy, audience=audience,
+        vault_root, rel_path, policy=policy, audience=principal.audience_id,
         purpose=purpose, authorization_context=principal.verified_authorization_session,
         content=raw,
     )

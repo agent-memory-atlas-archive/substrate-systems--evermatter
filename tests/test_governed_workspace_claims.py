@@ -200,7 +200,6 @@ def _post(app, headers, body=BODY):
 @contextlib.contextmanager
 def _serving(monkeypatch):
     """The cell's HTTP app over the vault as it stands now, stopped on exit."""
-    monkeypatch.setenv("EVERMATTER_LEXICAL_BACKEND", "python")
     monkeypatch.setattr(server, "load_dotenv", lambda *args, **kwargs: None)
     mcp = server.build_server(require_auth=True)
     app = mcp.http_app(stateless_http=True, json_response=True, middleware=server.http_middleware(mcp))
@@ -213,6 +212,7 @@ def _serving(monkeypatch):
 @pytest.fixture
 def cell_app(vault, gateway_key, monkeypatch):
     """A cell on a file-mode vault: it serves one member, which is all a file-mode vault may serve."""
+    monkeypatch.setenv("EVERMATTER_LEXICAL_BACKEND", "python")
     with _serving(monkeypatch) as app:
         yield app
 
@@ -232,6 +232,8 @@ def store_cell(vault, gateway_key, monkeypatch, store_backend):  # noqa: F811
 
     def open(*, writes=False):  # noqa: A001 - reads as the act it names
         store_backend()
+        # The Python escape hatch reads the old file catalogue after a canonical-store write.
+        monkeypatch.setenv("EVERMATTER_LEXICAL_BACKEND", "auto")
         monkeypatch.setenv(cloud_origin.WORKSPACE_CLAIMS_ENV, "1")
         if writes:
             stack.enter_context(serving_store(vault, monkeypatch))

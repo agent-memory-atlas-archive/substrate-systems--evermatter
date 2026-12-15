@@ -4072,6 +4072,20 @@ def test_active_part_growth_past_the_cap_fails_closed(
         receipts.event_records(vault, lifecycle_only=True, checkpoint=grow_during_read)
 
 
+def test_recovery_detects_an_older_edit_between_pages_in_one_writer_turn(vault: Path):
+    for year in (2000, 2001):
+        receipts.append_event(vault, event_type="disclosure", payload={"outcomes": []},
+                              timestamp=f"{year}-01-01T00:00:00Z")
+    proof = receipts.RecoveryEvidence(vault, set())
+    list(proof.prepare())
+    with proof.hold(time.monotonic() + 5):
+        proof.verify_prefix()
+        [old] = receipts._events_root(vault).glob("*/2000-01.jsonl")
+        old.write_bytes(old.read_bytes().replace(b'"durable":false', b'"durable":true ', 1))
+        with pytest.raises(receipts.RecoveryChanged):
+            proof.verify_prefix()
+
+
 def test_lifecycle_read_lock_contention_respects_the_disclosure_budget(vault: Path) -> None:
     receipts.begin_event(vault, operation="delete", prior=_PRIOR, target=_TARGET)
     held = threading.Event()

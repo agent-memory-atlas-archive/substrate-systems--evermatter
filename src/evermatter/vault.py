@@ -3160,10 +3160,14 @@ class _BatchWorkspace:
             self.recheck_identity()
             return
         self.recheck_identity()
-        iterator = None
-        try:
-            descriptor_relative = os.scandir in getattr(os, "supports_fd", set())
-            iterator = os.scandir(self.descriptor if descriptor_relative else self.path)
+        with ExitStack() as stack:
+            # Like held enumeration, each scan needs a fresh directory stream after a stage write.
+            if os.scandir in getattr(os, "supports_fd", set()):
+                descriptor = _open_directory_at(self.descriptor, ".")
+                stack.callback(os.close, descriptor)
+                iterator = stack.enter_context(os.scandir(descriptor))
+            else:
+                iterator = stack.enter_context(os.scandir(self.path))
             seen: set[str] = set()
             for entry in iterator:
                 name = entry.name
@@ -3182,9 +3186,6 @@ class _BatchWorkspace:
             if seen != self.artifacts.keys():
                 raise PathGuardError("PATH_GUARD_CHANGED", "batch workspace census changed")
             self.recheck_identity()
-        finally:
-            if iterator is not None:
-                iterator.close()
 
     def create_artifact(
         self, name: str, content: bytes, *, custody: _ArtifactCustody | None = None, allocation_vault: Path | None = None,

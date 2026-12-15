@@ -1832,6 +1832,7 @@ def _restored_derivatives_exact(operation: LifecycleOperation) -> bool:
                 include_lexical=lexical_exists and not stored,
                 include_vectors=vectors_enabled,
                 include_graph=graph_enabled and not stored,
+                restored_vector_parents=stored,
             )
         except (OSError, UnicodeError, ValueError, sqlite3.Error):
             return False
@@ -1967,8 +1968,7 @@ def finish_recovery(
         return False
     with receipts._receipt_lock(operation.vault_root) if evidence is not None else nullcontext():
         if evidence is not None:
-            assert operation.event_id and operation.tombstone_path
-            evidence.verify_endpoints(operation.event_id, operation.tombstone_path.stem.removeprefix("recovery-"))
+            evidence.verify_prefix()
         _record_lifecycle(operation, "recovery", operation.target_digest, evidence)
         _checkpoint("recovery_record")
         receipts.terminal_event(

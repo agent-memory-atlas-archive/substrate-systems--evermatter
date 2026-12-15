@@ -96,7 +96,8 @@ _IDENTITY_FLAGS = (
 
 
 def _names(descriptor: int, keep_file: Callable[[str], bool] | None = None) -> Iterator[str]:
-    scan_descriptor = _dup(descriptor)
+    # A duplicate shares directory scan state. On Btrfs the next listing can miss a newly staged file.
+    scan_descriptor = _open_relative(descriptor, ".", _DIRECTORY_FLAGS)
     try:
         with _scandir(scan_descriptor) as children:
             for child in children:

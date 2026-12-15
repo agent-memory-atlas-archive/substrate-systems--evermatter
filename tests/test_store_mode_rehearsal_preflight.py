@@ -287,6 +287,37 @@ def test_a_fast_search_that_missed_the_page_cannot_pass_parity():
     assert rehearsal.search_finds({"hits": [page]}, page)
 
 
+def test_read_parity_and_recovery_cannot_spend_polling_uncertainty_as_slack():
+    from types import SimpleNamespace
+
+    def cells(ms):
+        return {name: rehearsal.spread([ms, ms]) for name in rehearsal.READ_CELLS}
+
+    compared = rehearsal.compare_reads(cells(109), cells(100))
+    assert all(not cell["no_slower"] for cell in compared.values())
+    store = {"governed": True, "vector_lag_seconds": 1.0, "last_vector_pending_seconds": 0.6,
+             "last_unavailable_seconds": 5.9, "served_after_seconds": 6.9}
+    run = SimpleNamespace(steps=[], report={
+        "reads_store": {"unusable": 0}, "reads_file": {"unusable": 0},
+        "reads_compared": rehearsal.compare_reads(cells(100), cells(100)),
+        "recovery_store": store, "recovery_file": {"governed": True},
+    })
+    assert rehearsal.Acceptance.conclude(run)["verdict"]["7.6"] == "fail"
+    store["last_unavailable_seconds"] = 0.5
+    assert rehearsal.Acceptance.conclude(run)["verdict"]["7.6"] == "incomplete"
+    store["served_after_seconds"] = 0.55
+    assert rehearsal.Acceptance.conclude(run)["verdict"]["7.6"] == "pass"
+
+
+def test_a_partial_search_can_disprove_absence_but_cannot_prove_it():
+    page = {"path": "target.md"}
+    partial = {"notice": "Results still loading", "hits": [page]}
+    assert rehearsal.has_hit(partial, page)
+    assert not rehearsal.search_ready(partial)
+    assert not rehearsal.search_ready({"hits": [], "lag": {"derived_pending": 1}})
+    assert rehearsal.search_ready({"hits": []})
+
+
 def test_a_fast_refusal_cannot_count_as_the_first_read_after_warmup():
     """The only first request was refused. A fast error must not beat a successful search."""
     calls = [

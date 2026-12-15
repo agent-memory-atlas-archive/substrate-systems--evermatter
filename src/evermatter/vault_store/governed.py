@@ -203,8 +203,11 @@ def recovery_turns(root: Path, stop: threading.Event, limit: int) -> Iterator[bo
                         break
                     if pending.unchanged():
                         operation = pending.operation
-                        report = batch.row_report("upsert", [operation.manifest[0].source_path], root=root)
-                        lifecycle.finish_recovery(operation, index_report=report.as_dict(), evidence=proof)
+                        item = operation.manifest[0]
+                        stamp = embeddings.get_embedding_index(root).store_stamps([item.source_path]).get(item.source_path)
+                        if stamp and not stamp.owed and stamp.bytes_hash == item.content_hash:
+                            report = batch.row_report("upsert", [item.source_path], root=root)
+                            lifecycle.finish_recovery(operation, index_report=report.as_dict(), evidence=proof)
                     completed += 1
 
         projector.store_thread_runner(root, operation="governed_settle")(finish)

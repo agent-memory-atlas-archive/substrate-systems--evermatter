@@ -1563,6 +1563,44 @@ class Rehearsal:
             "steps": self.steps,
         }
 
+    def rollback(self) -> dict[str, Any]:
+        """`store-mode rollback --apply --export-to`; every stored page must equal its file after it."""
+        layout = self.layout
+        stored = self.rig.child(_PAGES_CHILD, None, self.args.long_step_seconds)
+        applied = self.rig.store_json(
+            "rollback",
+            "--apply",
+            "--export-to",
+            str(layout.export),
+            "--why",
+            "derive the file-mode baseline of a vault copy",
+            operator=True,
+            wait_for_lease=True,
+            timeout=self.args.long_step_seconds,
+        )
+        if applied.get("_exit") != 0:
+            raise RuntimeError(f"rollback refused: {applied}")
+        differing = [
+            path
+            for path, sha in stored
+            if not (layout.vault / path).is_file()
+            or hashlib.sha256((layout.vault / path).read_bytes()).hexdigest() != sha
+        ]
+        exported = layout.export / "relationships"
+        return {
+            "applied": applied,
+            "stored_pages": len(stored),
+            "files_differing": differing,
+            "relations_files_exported": sum(1 for p in exported.rglob("*") if p.is_file())
+            if exported.is_dir()
+            else 0,
+            "relationship_history_rows": sum(
+                1 for _ in (layout.export / "relationship-history.jsonl").open("rb")
+            )
+            if (layout.export / "relationship-history.jsonl").is_file()
+            else 0,
+        }
+
     @contextlib.contextmanager
     def step(self, name: str, *, fatal: bool = False) -> Iterator[dict[str, Any]]:
         entry: dict[str, Any] = {"step": name, "ok": None, "seconds": None}
@@ -2054,33 +2092,13 @@ class Rehearsal:
                 "rollback", "--dry-run"
             )
         with self.step("rollback --apply --export-to", fatal=True) as entry:
-            stored = await asyncio.to_thread(rig.child, _PAGES_CHILD)
-            applied = rig.store_json(
-                "rollback",
-                "--apply",
-                "--export-to",
-                str(layout.export),
-                "--why",
-                "rehearse the way back on a vault copy",
-                operator=True,
-                wait_for_lease=True,
-                timeout=self.args.long_step_seconds,
-            )
-            entry["detail"] = applied
-            self.report["rollback_apply"] = applied
-            if applied.get("_exit") != 0:
-                raise RuntimeError(f"rollback refused: {applied}")
-            differing = [
-                path
-                for path, sha in stored
-                if not (layout.vault / path).is_file()
-                or hashlib.sha256((layout.vault / path).read_bytes()).hexdigest() != sha
-            ]
+            rolled = await asyncio.to_thread(self.rollback)
+            entry["detail"] = self.report["rollback_apply"] = rolled["applied"]
             self.report["rollback_pages"] = {
-                "stored": len(stored),
-                "files_differing": len(differing),
+                "stored": rolled["stored_pages"],
+                "files_differing": len(rolled["files_differing"]),
             }
-            entry["ok"] = not differing
+            entry["ok"] = not rolled["files_differing"]
         with self.step("file mode again: serve, run the answer cases, stop") as entry:
             again = await self.answers("file-after-rollback")
             self.report["file_after_rollback"] = slim(again)
@@ -2164,13 +2182,20 @@ class Rehearsal:
 # 7. `store-mode migrate --apply`: 5.7's re-migration; relationships compared with step 2.
 # 8. Store mode: a governed recovery window (task 7.6).
 
+_BOUND_COPY = """
+import sys
+from pathlib import Path
+from evermatter import layout
+layout.bind(Path(sys.argv[1]))
+"""
+
 #: The product backup's state stage holds no state manifest: the manifest belongs to one state
 #: root, and the stage is copied to another. The run writes it with the product's offline adoption
 #: (`maintain --migrate-state --offline --adopt-state external`), then records the optional
 #: compatibility ids that the staged store needs, through the seams that enrolment and migrate call.
 #: Without `vault-store-v1` a store in store mode reads as file mode. The run is the only writer of
 #: its scratch state root and no service runs, which is the stop window those seams require.
-_INSTALL_STATE_CHILD = """
+_INSTALL_STATE_CHILD = _BOUND_COPY + """
 import json, sqlite3, sys
 from contextlib import closing
 from pathlib import Path
@@ -2191,7 +2216,7 @@ print(json.dumps({"schema_version": version, "stored_mode": None if row is None 
 
 #: The owner's offline adoption, as `collections adopt-local` runs it. In store mode that command
 #: refuses and names the door, and the door refuses while the store it would adopt cannot open.
-_ADOPT_LOCAL_CHILD = """
+_ADOPT_LOCAL_CHILD = _BOUND_COPY + """
 import json, sys
 from pathlib import Path
 from evermatter.collection_store import admission
@@ -2205,7 +2230,7 @@ print(json.dumps({"step": preview.get("step"), "status": applied.get("status")},
 """
 
 #: The product backup's own staging of the state families it keeps, for a vault this run made.
-_STAGE_CHILD = """
+_STAGE_CHILD = _BOUND_COPY + """
 import json, sys
 from pathlib import Path
 from evermatter import vault_backup
@@ -2214,7 +2239,7 @@ print(json.dumps({"files": count, "findings": findings}))
 """
 
 #: Pages that recall reaches, with a title to search for: the read cases and the recovery page.
-_SAMPLE_CHILD = """
+_SAMPLE_CHILD = _BOUND_COPY + """
 import json, random, sqlite3, sys
 from contextlib import closing
 from pathlib import Path
@@ -2244,7 +2269,7 @@ print(json.dumps({"pages": len(rows), "eligible": len(eligible), "chosen": chose
 
 #: The store's live relationships, its unit ids, and the unresolved targets that the product's own
 #: audit reports (`RELATIONSHIP_ORPHAN`), as task 5.7 compares them across a rollback.
-_RELATIONSHIPS_CHILD = """
+_RELATIONSHIPS_CHILD = _BOUND_COPY + """
 import json, sqlite3, sys
 from contextlib import closing
 from pathlib import Path
@@ -2277,7 +2302,7 @@ print(json.dumps({"relationships": live, "retired": retired, "units": units, "or
 
 #: How far the store-mode vector drain has come, read-only beside a running service: its cursor
 #: against the store's audit head, its stamps, and the stamp of one page against the stored bytes.
-_VECTORS_CHILD = """
+_VECTORS_CHILD = _BOUND_COPY + """
 import json, sqlite3, sys
 from contextlib import closing
 from pathlib import Path
@@ -2291,10 +2316,11 @@ def ro(path):
     return closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=30))
 with ro(connection.store_path(vault)) as store:
     head = store.execute("SELECT COALESCE(MAX(seq), 0) FROM store_audit").fetchone()[0]
-    paths = [path for (path,) in store.execute("SELECT path FROM store_pages")]
+    paths = [] if page else [path for (path,) in store.execute("SELECT path FROM store_pages")]
     stored = store.execute("SELECT sha256 FROM store_pages WHERE path = ?", (page,)).fetchone() if page else None
-found = {"audit_head": head, "embeddable_pages": sum(map(vectors.embeddable, paths)), "cursor_seq": None,
-         "stamps": 0, "owed": 0, "page_proven": None}
+found = {"audit_head": head, "cursor_seq": None, "page_proven": None}
+if not page:
+    found.update(embeddable_pages=sum(map(vectors.embeddable, paths)), stamps=None, owed=None)
 sidecar = index_paths.sidecar_path(vault, nonblocking=True)
 if sidecar.exists():
     with ro(sidecar) as side:
@@ -2303,21 +2329,23 @@ if sidecar.exists():
             seq = side.execute("SELECT value FROM meta WHERE key = ?", (STORE_CURSOR_SEQ,)).fetchone()
             found["cursor_seq"] = None if seq is None else int(seq[0])
         if "store_page_vectors" in tables:
-            found["stamps"], found["owed"] = side.execute(
-                "SELECT COUNT(*), COALESCE(SUM(owed), 0) FROM store_page_vectors").fetchone()
-            if page:
+            if not page:
+                found["stamps"], found["owed"] = side.execute(
+                    "SELECT COUNT(*), COALESCE(SUM(owed), 0) FROM store_page_vectors").fetchone()
+            else:
                 stamp = side.execute(
                     "SELECT sha256, owed FROM store_page_vectors WHERE file_path = ?", (page,)).fetchone()
-                # A picture page's stamp adds its picture-terms version; a plain page's is its hash.
+                # The recovery fixture is a plain page, so its stamp is the exact stored hash.
                 found["page_proven"] = (stamp is not None and stored is not None and not stamp[1]
-                                        and stamp[0].startswith(stored[0]))
-found["caught_up"] = found["cursor_seq"] == head and not found["owed"]
+                                        and stamp[0] == stored[0])
+if not page:
+    found["caught_up"] = found["cursor_seq"] == head and found["owed"] == 0
 print(json.dumps(found))
 """
 
 #: Which of the candidate pages a policy restricts, judged by the product's own rule for a
 #: governed lifecycle write (`lifecycle._restricting_scope_ids`), from the files of a file-mode vault.
-_RESTRICTED_CHILD = """
+_RESTRICTED_CHILD = _BOUND_COPY + """
 import hashlib, json, sys
 from pathlib import Path
 from evermatter import find_corpus
@@ -2356,17 +2384,48 @@ _PLANTED_RULE = (
     'scope_ids: ["01ARZ3NDEKTSV4RRFFQ69G5FAV"]\naudience: external\nceiling: 4\n'
 )
 _PLANTED_NAME = "acceptance-run.yaml"
-#: The governance folder and its lifecycle markers, under the managed root (`governance.lifecycle`).
-GOVERNANCE = "Knowledge Base/_Governance"
-TOMBSTONES = f"{GOVERNANCE}/deletion-tombstones"
-#: The managed root's trash, where a file-mode delete puts a page and its sidecar.
-TRASH = "Knowledge Base/_trash"
+# Choose from the installed wheel and the copy's overlays. A fixture needs an ordinary compiled
+# page, an unscoped observation and an explicit relation with no special endpoint requirements.
+_FIXTURE_CHILD = _BOUND_COPY + """
+import json
+from evermatter import kbdir, note_types, relation_registry, semantic_language_registry
+from evermatter.vocabulary import registry
+vault = Path(sys.argv[1])
+types = registry.load(note_types.SPEC, vault).typed.types
+note = next(t for t in types.values() if t.status == "active" and t.role == "compiled"
+            and t.folder and t.claim_sections and t.statuses and not t.required_fields
+            and not t.profile and t.partition == "none")
+language = semantic_language_registry.load_registry(vault)
+category = next(c.key for c in (*language.core_categories.values(), *language.categories.values())
+                if c.status == "active" and not c.projects and not c.page_types
+                and language.resolve_category(c.key, page_type=note.key).definition == c)
+relations = relation_registry.load_registry(vault)
+relation = next(d.key for d in (*relations.core.values(), *relations.extensions.values())
+                if d.status == "active" and relations.is_specific(d.key)
+                and not (d.projects or d.source_kinds or d.target_kinds or relations.endpoints_of(d.key))
+                and relations.resolve(d.key, page_type=note.key, origin="semantic_relation").status in ("core", "extension"))
+print(json.dumps({"folder": kbdir.managed_join(layout.area_folder(note, layout.of(vault))),
+                  "type": note.key, "status": note.statuses[0], "category": category, "relation": relation}))
+"""
 
-#: Where the planted relationship pages go, and the relation kind and observation category they
-#: use: the shipped pack's, as the product's own refusal of a unit-less page names the category.
-PLANTED_FOLDER = "Knowledge Base/Notes/Observations"
-PLANTED_RELATION = "supports"
-PLANTED_CATEGORY = "operating constraint"
+
+def managed_root(vault: Path) -> Path:
+    from evermatter import kbdir, layout
+
+    return kbdir.managed_root(vault, layout=layout.of(vault))
+
+
+def governance_folder(vault: Path) -> Path:
+    from evermatter.governance import policy
+
+    return managed_root(vault) / policy.GOVERNANCE_DIRNAME
+
+
+def markers(vault: Path) -> Path:
+    from evermatter.governance import lifecycle
+
+    return governance_folder(vault) / lifecycle.TOMBSTONE_DIR
+
 
 #: How often the recovery window asks the door, and the vector drain, whether the page is back.
 POLL_SECONDS = 1.0
@@ -2412,9 +2471,9 @@ def timing_cells(starts: Sequence[dict[str, Any]]) -> dict[str, dict[str, Any]]:
 
 
 def compare_reads(
-    store: dict[str, dict[str, Any]], files: dict[str, dict[str, Any]], tolerance: float
+    store: dict[str, dict[str, Any]], files: dict[str, dict[str, Any]]
 ) -> dict[str, dict[str, Any]]:
-    """Store mode against file mode, cell by cell: no slower when its median is within the tolerance."""
+    """Store mode against file mode, cell by cell: no slower when its median does not exceed file mode."""
     compared = {}
     for cell in READ_CELLS:
         first, second = store[cell]["median"], files[cell]["median"]
@@ -2423,7 +2482,7 @@ def compare_reads(
             "store_median_ms": first,
             "file_median_ms": second,
             "store_minus_file_ms": round(first - second, 1) if known else None,
-            "no_slower": first <= second * (1 + tolerance) if known else None,
+            "no_slower": first <= second if known else None,
         }
     return compared
 
@@ -2490,26 +2549,34 @@ def read_returns(answer: Any, page: dict[str, Any]) -> bool:
     )
 
 
-def search_finds(answer: Any, page: dict[str, Any]) -> bool:
-    """Only a ready answer that names the sampled page can count toward parity."""
+def search_ready(answer: Any) -> bool:
     from evermatter.commands import _search_notice
 
-    if not isinstance(answer, dict) or refusal_code(answer):
-        return False
-    # Agent replies fold partial results into a notice. A timed call can also retain raw lag.
-    if answer.get("notice") or answer.get("lag") or _search_notice(answer):
-        return False
-    hits = answer.get("hits")
-    for hit in hits or []:
-        if not isinstance(hit, dict):
-            continue
-        ref = str(hit.get("ref") or "")
-        if hit.get("path") == page["path"] or (page.get("id") and ref.endswith(f"memory/{page['id']}")):
-            return True
-    return False
+    return (
+        isinstance(answer, dict) and isinstance(answer.get("hits"), list)
+        and not refusal_code(answer) and not answer.get("notice") and not answer.get("lag")
+        and not _search_notice(answer)
+    )
 
 
-_RECOVERY_PROOF_CHILD = """
+def has_hit(answer: Any, page: dict[str, Any]) -> bool:
+    """A hit in a partial response still disproves absence."""
+    if not isinstance(answer, dict):
+        return False
+    return any(
+        isinstance(hit, dict) and (
+            hit.get("path") == page["path"]
+            or (page.get("id") and str(hit.get("ref") or "").endswith(f"memory/{page['id']}"))
+        )
+        for hit in answer.get("hits") or []
+    )
+
+
+def search_finds(answer: Any, page: dict[str, Any]) -> bool:
+    return search_ready(answer) and has_hit(answer, page)
+
+
+_RECOVERY_PROOF_CHILD = _BOUND_COPY + """
 import json, sys
 from pathlib import Path
 from evermatter.governance import lifecycle, receipts
@@ -2555,7 +2622,7 @@ print(json.dumps(verified()))
 
 
 def deletion_marker(vault: Path, source: str, trash: str) -> dict[str, Any] | None:
-    for marker in (vault / TOMBSTONES).glob("*.json"):
+    for marker in markers(vault).glob("*.json"):
         data = json.loads(marker.read_text(encoding="utf-8"))
         if (
             data.get("operation") == "deletion" and data.get("state") == "committed"
@@ -2571,7 +2638,7 @@ def tombstone_states(vault: Path, path: str | None = None) -> dict[str, int]:
     """How many lifecycle markers the governance folder holds, by operation and state; with
     ``path``, only the markers of that page, so a copy's own earlier markers do not count."""
     counts: dict[str, int] = {}
-    for marker in sorted((vault / TOMBSTONES).rglob("*.json")):
+    for marker in sorted(markers(vault).rglob("*.json")):
         with contextlib.suppress(OSError, ValueError):
             data = json.loads(marker.read_text(encoding="utf-8"))
             if path is not None and data.get("source_root") != path:
@@ -2583,10 +2650,11 @@ def tombstone_states(vault: Path, path: str | None = None) -> dict[str, int]:
 
 def plant_policy(vault: Path, rel: str) -> list[str]:
     """Restrict ``rel`` from an external audience; return the policy files written."""
-    governance = vault / GOVERNANCE
+    governance = governance_folder(vault)
+    relative = (vault / rel).relative_to(managed_root(vault)).as_posix()
     written = []
     for folder, text in (
-        ("scopes", _PLANTED_SCOPE.format(path=json.dumps(rel.removeprefix("Knowledge Base/")))),
+        ("scopes", _PLANTED_SCOPE.format(path=json.dumps(relative))),
         ("rules", _PLANTED_RULE),
     ):
         target = governance / folder / _PLANTED_NAME
@@ -2624,7 +2692,6 @@ class Acceptance(Rehearsal):
                 "pages_read": args.pages,
                 "repeats": args.repeats,
                 "starts": args.starts,
-                "tolerance": args.tolerance,
                 "recovery_bound_seconds": args.recovery_bound,
                 "embed_bound_seconds": args.embed_bound,
                 "plant_policy": args.plant_policy,
@@ -2759,16 +2826,17 @@ class Acceptance(Rehearsal):
         to the old page unresolved, as the product's audit reports it, so the run makes that one
         as `test_vault_store_migration` does, through the file and the owner's reconcile.
         """
+        fixture = self.rig.child(_FIXTURE_CHILD)
         # Created in this order: the gone page links to the kept page in prose.
         ids = {name: str(uuid.uuid4()) for name in ("kept", "gone", "source")}
-        pages = {name: f"{PLANTED_FOLDER}/Acceptance {name}.md" for name in ids}
+        pages = {name: f"{fixture['folder']}/Acceptance {name}.md" for name in ids}
         outcome: dict[str, Any] = {"pages": pages}
 
         def content(name: str, identity: str) -> str:
             text = (
-                f"---\ntitle: Acceptance {name}\ntype: insight\nstatus: active\n"
+                f"---\ntitle: Acceptance {name}\ntype: {fixture['type']}\nstatus: {fixture['status']}\n"
                 f"exomem_id: {identity}\n---\n\n# Acceptance {name}\n\n"
-                f"## Observations\n\n- [{PLANTED_CATEGORY}] The {name} page keeps "
+                f"## Observations\n\n- [{fixture['category']}] The {name} page keeps "
                 "its retries bounded.\n"
             )
             # The gone page links in prose, so a later write to it asks for no reason why it
@@ -2791,10 +2859,10 @@ class Acceptance(Rehearsal):
                     "key": f"acceptance-observe-{target}",
                     "arguments": {
                         "note": pages["source"],
-                        "category": PLANTED_CATEGORY,
-                        "text": f"The {target} page supports this finding.",
+                        "category": fixture["category"],
+                        "text": f"This finding links to the {target} page.",
                         "links": [
-                            {"relation": PLANTED_RELATION, "page": f"exomem://memory/{ids[target]}"}
+                            {"relation": fixture["relation"], "page": f"exomem://memory/{ids[target]}"}
                         ],
                     },
                 }
@@ -2819,13 +2887,14 @@ class Acceptance(Rehearsal):
     async def plant_recovery_page(self) -> dict[str, Any]:
         """Write the page that the planted policy restricts and the recovery windows trash."""
         identity = str(uuid.uuid4())
+        fixture = self.rig.child(_FIXTURE_CHILD)
         title = f"Acceptance recovery {identity[:8]}"
-        path = f"{PLANTED_FOLDER}/{title}.md"
+        path = f"{fixture['folder']}/{title}.md"
         text = (
-            f"---\ntitle: {title}\ntype: insight\nstatus: active\nexomem_id: {identity}\n---\n\n"
+            f"---\ntitle: {title}\ntype: {fixture['type']}\nstatus: {fixture['status']}\nexomem_id: {identity}\n---\n\n"
             f"# {title}\n\n## Observations\n\n"
-            f"- [{PLANTED_CATEGORY}] A trashed page comes back whole when it is recovered.\n"
-            f"- [{PLANTED_CATEGORY}] A restricted page stays out of external answers.\n"
+            f"- [{fixture['category']}] A trashed page comes back whole when it is recovered.\n"
+            f"- [{fixture['category']}] A restricted page stays out of external answers.\n"
         )
         async with Served(self.rig, "plant-recovery-page") as served:
             await self.warm(served.client)
@@ -2850,19 +2919,26 @@ class Acceptance(Rehearsal):
     def vectors_now(self, page: str | None = None) -> dict[str, Any]:
         return self.rig.child(_VECTORS_CHILD, page, timeout=300)
 
-    async def drain_follows(self, started: float, page: str, *, proven: bool) -> float | None:
+    async def drain_follows(self, started: float, page: str, *, proven: bool) -> tuple[float, float | None]:
         """Seconds from ``started`` until the vector drain has followed every store write so far.
 
-        With ``proven`` the drain must also hold vectors for the page's current bytes. None when
-        the drain has not done so within the recovery bound.
+        Bound completion between the last negative probe's start and the first positive reply.
+        With ``proven`` the drain must also hold vectors for the page's current bytes.
         """
-        head = (await asyncio.to_thread(self.vectors_now, page))["audit_head"]
+        head = None
+        lower = 0.0
         while time.monotonic() - started < self.args.recovery_bound:
+            probe = time.monotonic() - started
             now = await asyncio.to_thread(self.vectors_now, page)
-            if (now["cursor_seq"] or 0) >= head and (now["page_proven"] or not proven):
-                return round(time.monotonic() - started, 1)
+            if head is None:
+                head = now["audit_head"]
+            elapsed = time.monotonic() - started
+            if now["cursor_seq"] is not None and now["cursor_seq"] >= head and (now["page_proven"] or not proven):
+                return lower, elapsed if elapsed <= self.args.recovery_bound else None
+            if now["cursor_seq"] is not None and (now["cursor_seq"] < head or now["page_proven"] is False):
+                lower = probe
             await asyncio.sleep(VECTOR_POLL_SECONDS)
-        return None
+        return lower, None
 
     def wait_vectors(self, bound: float) -> dict[str, Any]:
         """Poll the vector drain beside a running service until it has caught up, within ``bound``."""
@@ -2870,11 +2946,11 @@ class Acceptance(Rehearsal):
         samples = []
         while True:
             now = self.vectors_now()
-            elapsed = round(time.monotonic() - started, 1)
+            elapsed = time.monotonic() - started
             samples.append({"seconds": elapsed, "stamps": now["stamps"], "owed": now["owed"]})
             if now["caught_up"] or elapsed > bound:
                 return {
-                    "caught_up": now["caught_up"],
+                    "caught_up": now["caught_up"] and elapsed <= bound,
                     "seconds": elapsed,
                     "embeddable_pages": now["embeddable_pages"],
                     "stamps_at_start": samples[0]["stamps"],
@@ -2929,7 +3005,7 @@ class Acceptance(Rehearsal):
                         ):
                             started = time.perf_counter()
                             data = await call(client, tool, arguments)
-                            ms = round((time.perf_counter() - started) * 1000, 1)
+                            ms = (time.perf_counter() - started) * 1000
                             found = search_finds(data, case) if tool == "search_memory" else None
                             usable = found if tool == "search_memory" else read_returns(data, case)
                             calls.append(
@@ -2979,6 +3055,8 @@ class Acceptance(Rehearsal):
             "read_code": refusal_code(read),
             "search": search_finds(search, page),
             "search_code": refusal_code(search),
+            "hit": has_hit(search, page),
+            "search_ready": search_ready(search),
         }
 
     async def job(self, client: Any, door: str, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -3026,7 +3104,7 @@ class Acceptance(Rehearsal):
         itself reads. Only a file-mode delete answers without the path, and there the trash is
         files; the door serves no trash listing to look it up by."""
         newest = None
-        for meta in sorted((self.layout.vault / TRASH).glob("*/*.meta.json")):
+        for meta in sorted((managed_root(self.layout.vault) / "_trash").glob("*/*.meta.json")):
             with contextlib.suppress(OSError, ValueError):
                 if json.loads(meta.read_text(encoding="utf-8")).get("original_path") == path:
                     newest = meta  # sorted by day folder, then by the time that prefixes the name
@@ -3080,15 +3158,24 @@ class Acceptance(Rehearsal):
                 found["markers_after_settle"] = tombstone_states(vault, page["path"])
             marker = deletion_marker(vault, page["path"], trash_path)
             found["governed"] = False
-            if (not marker or not found["before"]["read"] or not found["before"]["search"]
-                    or found["after_trash"]["read"] or found["after_trash"]["search"]):
+            after = found["after_trash"]
+            if not marker or after["read"] or after["hit"]:
+                found["stop"] = await served.stop()
+                return found
+            if (not found["before"]["read"] or not found["before"]["search"]
+                    or after["read_code"] != "NOT_FOUND" or not after["search_ready"]):
+                found["governed"] = None
                 found["stop"] = await served.stop()
                 return found
             if store_mode and self.args.embeddings:
                 # A page trashed a while ago, as an owner's is: the drain has followed the trash.
-                found["drain_lag_after_trash_seconds"] = await self.drain_follows(
+                _, found["drain_lag_after_trash_seconds"] = await self.drain_follows(
                     time.monotonic(), page["path"], proven=False
                 )
+                if found["drain_lag_after_trash_seconds"] is None:
+                    found["governed"] = None
+                    found["stop"] = await served.stop()
+                    return found
             started = time.monotonic()
             recovered = await self.door(
                 client, f"{label}-recover", "files.recover", {"trash_path": trash_path}
@@ -3104,16 +3191,25 @@ class Acceptance(Rehearsal):
             if store_mode and self.args.embeddings:
                 watch = asyncio.create_task(self.drain_follows(started, page["path"], proven=True))
             served_after = None
+            unavailable_at = 0.0
             while time.monotonic() - started < self.args.recovery_bound:
+                probe = time.monotonic() - started
                 state = await self.serves(client, page)
                 pending = [
                     k for k in tombstone_states(vault, page["path"]) if k.endswith((":pending", ":staged"))
                 ]
                 if state["read"] and state["search"] and not pending:
-                    served_after = round(time.monotonic() - started, 1)
+                    elapsed = time.monotonic() - started
+                    if elapsed <= self.args.recovery_bound:
+                        served_after = elapsed
                     break
+                if pending or state["read_code"] == "NOT_FOUND" or (state["search_ready"] and not state["hit"]):
+                    unavailable_at = probe
                 await asyncio.sleep(POLL_SECONDS)
-            found["vector_lag_seconds"] = await watch if watch is not None else None
+            found["last_unavailable_seconds"] = unavailable_at
+            found["last_vector_pending_seconds"], found["vector_lag_seconds"] = (
+                await watch if watch is not None else (None, None)
+            )
             found["served_after_seconds"] = served_after
             found["last_state"] = await self.serves(client, page)
             found["markers_at_bound"] = tombstone_states(vault, page["path"])
@@ -3129,44 +3225,6 @@ class Acceptance(Rehearsal):
         return found
 
     # -- The run ---------------------------------------------------------------------------------
-
-    def rollback(self) -> dict[str, Any]:
-        """`store-mode rollback --apply --export-to`; every stored page must equal its file after it."""
-        layout = self.layout
-        stored = self.rig.child(_PAGES_CHILD, None, self.args.long_step_seconds)
-        applied = self.rig.store_json(
-            "rollback",
-            "--apply",
-            "--export-to",
-            str(layout.export),
-            "--why",
-            "derive the file-mode baseline of a vault copy",
-            operator=True,
-            wait_for_lease=True,
-            timeout=self.args.long_step_seconds,
-        )
-        if applied.get("_exit") != 0:
-            raise RuntimeError(f"rollback refused: {applied}")
-        differing = [
-            path
-            for path, sha in stored
-            if not (layout.vault / path).is_file()
-            or hashlib.sha256((layout.vault / path).read_bytes()).hexdigest() != sha
-        ]
-        exported = layout.export / "relationships"
-        return {
-            "applied": applied,
-            "stored_pages": len(stored),
-            "files_differing": differing,
-            "relations_files_exported": sum(1 for p in exported.rglob("*") if p.is_file())
-            if exported.is_dir()
-            else 0,
-            "relationship_history_rows": sum(
-                1 for _ in (layout.export / "relationship-history.jsonl").open("rb")
-            )
-            if (layout.export / "relationship-history.jsonl").is_file()
-            else 0,
-        }
 
     def migrate(self) -> dict[str, Any]:
         dry = self.rig.store_json("migrate", "--dry-run")
@@ -3254,7 +3312,7 @@ class Acceptance(Rehearsal):
             entry["detail"] = file_reads["cells"]
             entry["ok"] = file_reads["unusable"] == 0
         self.report["reads_compared"] = compare_reads(
-            store_reads["cells"], file_reads["cells"], args.tolerance
+            store_reads["cells"], file_reads["cells"]
         )
         with self.step("a page that a policy restricts", fatal=True) as entry:
             assert self.recovery_page is not None
@@ -3354,9 +3412,13 @@ class Acceptance(Rehearsal):
             "relationships_survived": relationships.get("survived"),
             "rollback_files_differing": len(differences) if differences is not None else None,
         }
-        # Both polls add uncertainty. A run without a vector measurement cannot prove the window.
-        slack = VECTOR_POLL_SECONDS + POLL_SECONDS
-        within = None if lag is None else window is not None and window <= lag + slack
+        # An overlap leaves the order unknown. Polling is not an allowance for slower recovery.
+        within = None
+        if lag is not None:
+            if store.get("last_unavailable_seconds", 0) > lag:
+                within = False
+            elif window is not None and window <= (store.get("last_vector_pending_seconds") or 0):
+                within = True
         totals["window_within_vector_lag"] = within
         reads_and_recovery = (totals["reads_no_slower"], within, store.get("governed"), files.get("governed"))
         totals["verdict"] = {
@@ -3946,12 +4008,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     accept.add_argument(
         "--starts", type=at_least(1), default=2, help="served starts in each mode (default 2)"
-    )
-    accept.add_argument(
-        "--tolerance",
-        type=float,
-        default=0.10,
-        help="store mode is no slower when each median is within this share of file mode's",
     )
     accept.add_argument(
         "--recovery-bound",

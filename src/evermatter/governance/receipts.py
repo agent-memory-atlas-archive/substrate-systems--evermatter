@@ -1599,7 +1599,6 @@ class RecoveryEvidence:
         self.tail = (0, GENESIS_HASH)
         self.tip: Path | None = None
         self.ready = False
-        self._checked = False
         self._deadline: float | None = None
 
     def _stamp(self, path: Path) -> tuple:
@@ -1671,31 +1670,24 @@ class RecoveryEvidence:
                 yield
             finally:
                 self._deadline = None
-                self._checked = False
 
     def _check_budget(self) -> None:
         if self._deadline is None or time.monotonic() >= self._deadline:
             raise ReceiptError("receipt check exhausted the store hold; a persistent delay needs reconciliation")
 
-    def verify_endpoints(self, event_id: str, guard_id: str) -> None:
+    def verify_prefix(self) -> None:
         if not self.ready or self.tip is None:
             raise ReceiptError("recovery requires a verified active instance")
-        if not self._checked:
-            # An in-place edit to an older part leaves the directory stamp and tip unchanged.
-            # Share one time-bounded metadata pass across the pages in this receipt lock hold.
-            for path, stamp in self.parts.items():
-                self._check_budget()
-                if self._stamp(path) != stamp:
-                    raise RecoveryChanged("receipt evidence changed since verification")
-            for path, stamp in self.directories.items():
-                self._check_budget()
-                if _directory_stamp(path) != stamp:
-                    raise RecoveryChanged("receipt namespace changed since verification")
+        # A local edit between pages need not touch the tip or take the receipt lock.
+        for path, stamp in self.parts.items():
             self._check_budget()
-            self._checked = True
-        paths = {Path(row["_path"]) for key in (event_id, guard_id) for row in self.records[key]}
-        if any(self._stamp(path) != self.parts[path] for path in paths):
-            raise RecoveryChanged("recovery receipt changed since verification")
+            if self._stamp(path) != stamp:
+                raise RecoveryChanged("receipt evidence changed since verification")
+        for path, stamp in self.directories.items():
+            self._check_budget()
+            if _directory_stamp(path) != stamp:
+                raise RecoveryChanged("receipt namespace changed since verification")
+        self._check_budget()
 
     def read_tail(self, directory: Path) -> dict[str, Any] | None:
         if not self.ready or directory != self.directory or self.tip is None:

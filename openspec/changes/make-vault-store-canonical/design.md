@@ -222,7 +222,8 @@ Use the existing projector hold budget for a slice. Keep runnable continuation d
 Submit a bounded group of ready pages to the writer. Start the hold budget before taking the receipt lock.
 Limit both local and process lock acquisition to the remaining budget. On contention, return without appending and retry later.
 Hold that lock across the check and the group.
-Before the first append compare each prepared part's identity, size, modification and change times once.
+Before each page's first append compare each prepared part's identity, size, modification and change times.
+The receipt lock serializes appends but cannot stop a local edit between pages.
 On Windows use the native file change time. Recheck producer directories and the active head.
 A file watcher cannot certify this prefix because notifications can miss changes on shared filesystems.
 Keep the mandatory bounded reads of the actual final record and durable locator on each append.
@@ -237,7 +238,8 @@ Persistent delay needs the existing reconciliation path and fails the recovery w
 This costs the owner a delayed page instead of making every queued save wait for unbounded history.
 A history that cannot pass this budget is a measured limit to resolve before the switch.
 
-For each page, recheck both markers, placement, indexes and receipt endpoints.
+For each page, recheck both markers, placement, indexes, current vector stamp and receipt endpoints.
+Use indexed lookups for the restored parent. Leave the vector and trash census to reconciliation.
 Append the recovery and its terminal in order. Never interrupt the pair for a deadline or rotation.
 Update the verified head and part stamps on both appends, including a rotation by either append.
 Only then remove the guard and marker. Do not retain the guarded check across holds.
@@ -246,7 +248,7 @@ Any intervening disclosure or change to prepared evidence requires a new proof b
 Exercise a same-size in-place edit to an unrelated closed part after preparation, preserving its modification time.
 The drain must leave the page hidden and append nothing. Force a part rotation on the first append and verify one terminal.
 Exercise concurrent disclosure, a different producer's deletion and expiry during metadata checks.
-Trace several ready pages with substantial history. Check one metadata pass per hold and no fixed wait per historical file.
+Trace several ready pages with substantial history. Check one metadata pass per page and no fixed wait per historical file.
 
 ### D8. Migration and rollback
 

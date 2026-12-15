@@ -69,8 +69,12 @@ def _choose_block(
 def embed(
     root: Path, *, path: str, unit_ref: str, expected_hash: str | None,
     expected_revision: int | None, expected_fingerprint: str | None, reason: str | None,
+    validate_only: bool = False, transition_token: str | None = None,
 ) -> dict:
-    """Add one embed and the home block ID it needs, atomically."""
+    """Add one embed and the home block ID it needs, atomically.
+
+    `validate_only` previews the embed and writes nothing; its `transition_token` commits that exact embed.
+    """
     from .observe_memory import (
         _RelationshipPage,
         _splice_relationship_anchors,
@@ -136,9 +140,19 @@ def embed(
     preflight = semantic_writes.preflight_existing(
         root, path=destination.rel_path, after_source=after, operation="edit",
         expected_before_hash=destination.raw_hash, relationship_plan=plan,
-        # This call takes no preview, so a profile page names the edit_memory preview instead.
-        profile_step=profile_preview_step("embed"),
+        transition_token=transition_token, validate_only=validate_only, profile_step=profile_preview_step("embed"),
     )
+    if validate_only:
+        from .unit_moves import changed_lines
+
+        shown = [(destination.rel_path, destination.raw_text, after)]
+        if writes:
+            shown.append((home, raw, updated))
+        return {
+            "operation": "embed", "path": destination.rel_path, "mutated": False, "embed": embed_text,
+            "unit_ref": semantic_units._anchored_unit_ref(state.document.parent_ref, anchor),
+            "pages": changed_lines(shown), "semantic": preflight.as_dict(),
+        }
     expectations = {destination.rel_path: Expect(revision=destination_meta.revision, sha256=destination_meta.sha256)}
     if home_meta is not None:
         expectations[home] = Expect(revision=home_meta.revision, sha256=guard.expected_content_hash)

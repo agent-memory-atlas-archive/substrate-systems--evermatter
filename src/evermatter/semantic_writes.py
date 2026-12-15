@@ -2054,12 +2054,13 @@ _PROFILE_PREVIEW_STEPS = {
         'preview this exact observation first (operation="validate"), show the owner the resulting lines, '
         "then send the same call with `transition_token` set to the preview's `transition_token`."
     ),
-    # A supersede or an assess previews with `validate_only`; `operation="validate"` would preview another change.
-    ("grouped", "observe_claim"): (
+    # A supersede, an assess, an embed or a move previews with `validate_only`; `operation="validate"` would preview
+    # another change.
+    ("grouped", "observe_validate_only"): (
         "preview this exact observation first (validate_only=true), show the owner the resulting lines, "
         "then send the same call with `transition_token` set to the preview's `transition_token`."
     ),
-    # An insert, a remove, an embed or a move has no preview of its own.
+    # An insert or a remove has no preview of its own.
     ("grouped", "observe_other"): (
         "this observation has no preview of its own: preview the same change as an edit_memory change "
         "(validate_only=true), show the owner the resulting lines, then send that edit_memory call with "
@@ -2483,6 +2484,7 @@ def _preflight_existing(
             origin_inputs = _prepare_origin_inputs(
                 root, path, after_source, before_source=before_source
             )
+        planned_types: list[object] = []
         if relationship_plan is not None and relationship_plan.writes:
             pages = {}
             for planned in relationship_plan.writes:
@@ -2504,6 +2506,7 @@ def _preflight_existing(
         if relationship_plan is not None and relationship_plan.writes:
             for rel, proposed in pages.items():
                 prior = before_corpus.pages.get(rel)
+                planned_types += (proposed.page_type, prior.page_type if prior is not None else None)
                 unit_names.append((rel, prior.document if prior is not None else None, proposed.document))
                 if prior is not None:
                     unit_references.require_kept(
@@ -2517,8 +2520,9 @@ def _preflight_existing(
             )
     with mutation_timing_span(timings, "preflight.contracts"):
         if not validate_only:
+            # A relocation writes other pages beside `path`; a profile among them changes only from a preview too.
             require_profile_preview(
-                root, before.page_type, after.page_type, previewed=transition_token is not None,
+                root, before.page_type, after.page_type, *planned_types, previewed=transition_token is not None,
                 step=profile_step or _PREFLIGHT_STEPS.get(operation, "edit"),
             )
         before_contracts = memory_schema.resolve_contracts(
@@ -2757,7 +2761,7 @@ def _preflight_existing(
         closure_plan,
         origin_inputs,
         provenance_server_at=provenance_server_at,
-        profile=_is_profile(root, before.page_type, after.page_type),
+        profile=_is_profile(root, before.page_type, after.page_type, *planned_types),
         ignored_review_fields=ignored_review_fields,
         relationship_plan=relationship_plan,
         retire_units=retire_units,

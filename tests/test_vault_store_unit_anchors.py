@@ -1909,26 +1909,77 @@ def test_a_write_replaces_the_stale_record_that_the_anchor_writer_left(served, w
     assert slot.after_fingerprint == semantic_contract.review_content_fingerprint(LIFECYCLE_PAGE_ID, stored_text)
 
 
-def test_an_embed_into_a_profile_follows_the_step_its_refusal_names(served, writer):  # noqa: F811
-    home = "Knowledge Base/Notes/Games log.md"
-    profile = "Knowledge Base/Notes/Profiles/Games.md"
+_GAMES_LOG = "Knowledge Base/Notes/Games log.md"
+_GAMES_PROFILE = "Knowledge Base/Notes/Profiles/Games.md"
+
+
+def _games_pages(writer, *, rule_on_profile: bool):  # noqa: F811
+    rule = "- [rule] Tactical cooperative play only. ^coop\n"
     write.commit(writer, write.StoreChange(write.Origin.GOVERNED, "Record the games pages.", puts=(
-        write.PagePut(home, b"---\ntitle: Games log\n---\n\n# Games log\n\n- [rule] Tactical cooperative play only. ^coop\n"),
-        write.PagePut(profile, b"---\ntitle: Games\ntype: profile\nstatus: draft\n---\n\n# Games\n\nShort sessions.\n"),
+        write.PagePut(_GAMES_LOG, f"---\ntitle: Games log\n---\n\n# Games log\n\n{'' if rule_on_profile else rule}".encode()),
+        write.PagePut(_GAMES_PROFILE, (
+            f"---\ntitle: Games\ntype: profile\nstatus: draft\n---\n\n# Games\n\nShort sessions.\n\n{rule if rule_on_profile else ''}"
+        ).encode()),
+        write.PagePut(ALPHA, b"# Alpha\n\nSee [[Games#^coop|the co-op rule]] and [[Games log#^coop]].\n"),
     )))
+
+
+def test_a_move_into_a_profile_commits_only_the_lines_its_preview_showed(served, writer):  # noqa: F811
+    _games_pages(writer, rule_on_profile=False)
     with principal.library_scope():
-        [unit] = semantic_index.selected_parent_index_state(served, home).document.units
-        # An embed takes neither validate_only nor transition_token, so its refusal must name a call that does.
-        with pytest.raises(Exception) as refused:
-            commands.op_observe_memory(served, profile, operation="embed", unit_ref=unit.unit_ref, reason="Cite it.")
-        assert "edit_memory" in str(refused.value) and "validate_only=true" in str(refused.value)
-        change = {"kind": "replace_string", "old_string": "Short sessions.\n",
-                  "new_string": "Short sessions.\n\n![[Games log]]\n"}
-        preview = commands.op_edit_memory(
-            served, path=profile, why="cite the rule", operation={**change, "validate_only": True},
+        [unit] = semantic_index.selected_parent_index_state(served, _GAMES_LOG).document.units
+        move = {"operation": "move", "unit_ref": unit.unit_ref, "reason": "Keep the rule with the profile."}
+        with pytest.raises(Exception, match="PROFILE_PREVIEW_REQUIRED") as refused:
+            commands.op_observe_memory(served, _GAMES_PROFILE, **move)
+        assert "validate_only=true" in str(refused.value) and "edit_memory" not in str(refused.value)
+        before = stored_body(served, _GAMES_PROFILE)
+        preview = commands.op_observe_memory(served, _GAMES_PROFILE, **move, validate_only=True)
+        assert stored_body(served, _GAMES_PROFILE) == before
+        added = {page["path"]: page["added"] for page in preview["pages"]}
+        assert any("Tactical cooperative play only." in line for line in added[_GAMES_PROFILE])
+        result = commands.op_observe_memory(
+            served, _GAMES_PROFILE, **move, transition_token=preview["semantic"]["transition_token"],
         )
-        token = preview["semantic"]["transition_token"]
-        commands.op_edit_memory(
-            served, path=profile, why="cite the rule", operation={**change, "transition_token": token},
+    assert b"Tactical cooperative play only." in stored_body(served, _GAMES_PROFILE)
+    assert b"Tactical cooperative play only." not in stored_body(served, _GAMES_LOG)
+    assert result["unit_ref"] == preview["unit_ref"]
+
+
+def test_a_move_out_of_a_profile_keeps_the_unit_and_refuses_a_preview_its_pages_outdated(served, writer):  # noqa: F811
+    _games_pages(writer, rule_on_profile=True)
+    with principal.library_scope():
+        old = context_refs.vault_ref(_GAMES_PROFILE) + "#coop"
+        move = {"operation": "move", "unit_ref": old, "reason": "Keep rules in the log."}
+        preview = commands.op_observe_memory(served, _GAMES_LOG, **move, validate_only=True)
+        assert ALPHA in {page["path"] for page in preview["pages"]}
+        # The referrer changes after the owner saw the preview, so that preview's token commits nothing.
+        write.commit(writer, write.StoreChange(write.Origin.GOVERNED, "Edit the referrer.", puts=(
+            write.PagePut(ALPHA, b"# Alpha\n\nPlay [[Games#^coop|the co-op rule]] and [[Games log#^coop]].\n"),
+        )))
+        with pytest.raises(Exception, match="LIFECYCLE_TRANSITION_MISMATCH"):
+            commands.op_observe_memory(
+                served, _GAMES_LOG, **move, transition_token=preview["semantic"]["transition_token"],
+            )
+        preview = commands.op_observe_memory(served, _GAMES_LOG, **move, validate_only=True)
+        commands.op_observe_memory(
+            served, _GAMES_LOG, **move, transition_token=preview["semantic"]["transition_token"],
         )
-    assert b"Games log]]" in stored_body(served, profile)
+        moved = commands.read_memory_stored(served, _GAMES_PROFILE, unit_ref=old)
+    assert b"Tactical cooperative play only." in stored_body(served, _GAMES_LOG)
+    assert b"Tactical cooperative play only." not in stored_body(served, _GAMES_PROFILE)
+    assert moved["parent"]["path"] == _GAMES_LOG
+
+
+def test_an_embed_into_a_profile_follows_the_step_its_refusal_names(served, writer):  # noqa: F811
+    _games_pages(writer, rule_on_profile=False)
+    with principal.library_scope():
+        [unit] = semantic_index.selected_parent_index_state(served, _GAMES_LOG).document.units
+        embed = {"operation": "embed", "unit_ref": unit.unit_ref, "reason": "Cite it."}
+        with pytest.raises(Exception, match="PROFILE_PREVIEW_REQUIRED") as refused:
+            commands.op_observe_memory(served, _GAMES_PROFILE, **embed)
+        assert "validate_only=true" in str(refused.value)
+        preview = commands.op_observe_memory(served, _GAMES_PROFILE, **embed, validate_only=True)
+        commands.op_observe_memory(
+            served, _GAMES_PROFILE, **embed, transition_token=preview["semantic"]["transition_token"],
+        )
+    assert preview["embed"].encode() in stored_body(served, _GAMES_PROFILE)

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import difflib
 import hashlib
 import json
 import os
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import replace
 from functools import partial
 from itertools import groupby
@@ -181,6 +182,21 @@ def _body_text(raw: str, body: str) -> str:
     return raw[:len(raw) - len(original)] + body.replace("\n", newline)
 
 
+def changed_lines(pages: Iterable[tuple[str, str, str]]) -> list[dict]:
+    """The lines each page loses and gains, by (path, before, after): what a relocation's preview shows the owner."""
+    shown = []
+    for path, before, after in pages:
+        removed: list[str] = []
+        added: list[str] = []
+        # The first two lines name the files; each hunk then opens with `@@`, and every other line is one change.
+        for line in list(difflib.unified_diff(before.splitlines(), after.splitlines(), n=0, lineterm=""))[2:]:
+            if not line.startswith("@@"):
+                (added if line[0] == "+" else removed).append(line[1:])
+        if removed or added:
+            shown.append({"path": path, "removed": removed, "added": added})
+    return shown
+
+
 def _revision(
     snapshot: read.StoreSnapshot, path: str, digest: str, wanted: int | None = None,
 ) -> Expect:
@@ -194,9 +210,13 @@ def _revision(
 
 def move(
     root: Path, *, path: str, unit_ref: str, expected_hash: str | None, expected_revision: int | None,
-    expected_fingerprint: str | None, reason: str | None,
+    expected_fingerprint: str | None, reason: str | None, validate_only: bool = False,
+    transition_token: str | None = None,
 ) -> dict:
-    """Relocate the unit, retaining its stable ID and current typed relationships."""
+    """Relocate the unit, retaining its stable ID and current typed relationships.
+
+    `validate_only` previews the move and writes nothing; its `transition_token` commits that exact move.
+    """
     from .observe_memory import (
         _add_compact,
         _append_visible_record,
@@ -263,6 +283,7 @@ def move(
         if result_unit is None or result_unit.form != unit.form or result_unit.kind != unit.kind:
             raise OpError("INVALID_SEMANTIC_UNIT", "the destination does not recognize the moved unit")
         planned = [vault.PlannedWrite(root / destination, new_destination, guard=destination_guard)]
+        shown = [(home, located.raw, new_home), (destination, target.raw_text, new_destination)]
         expect = {
             home: _revision(snapshot, home, located.guard.expected_content_hash),
             destination: destination_expect,
@@ -288,6 +309,8 @@ def move(
             if not complete:
                 left.append(referrer)
             planned.append(change)
+            if view.visible is None or view.visible(referrer):
+                shown.append((referrer, raw, rewritten))
             expect[referrer] = _revision(snapshot, referrer, guard.expected_content_hash)
 
         previous = None
@@ -306,16 +329,23 @@ def move(
         all_old_refs = {semantic_units._anchored_unit_ref(located.state.document.parent_ref, name) for name in names}
         landings = (first, *(replace(first, old_ref=ref, previous=None, legacy_ref=None)
                              for ref in sorted(all_old_refs - {old_ref})))
-        key = hashlib.sha256(json.dumps([old_ref, destination, target.raw_hash, anchor]).encode()).hexdigest()
+        # Every page the move writes is in the key, so a preview's token commits only the pages that preview showed.
+        writes = sorted((change.path.relative_to(root).as_posix(), vault.content_hash(str(change.content)))
+                        for change in planned)
+        key = hashlib.sha256(json.dumps([old_ref, destination, target.raw_hash, anchor, writes]).encode()).hexdigest()
         plan = StoredPlan(key, writes=tuple(planned), anchor_landings=landings, moved_unit_refs=(old_ref,))
     from .observe_memory import profile_preview_step
 
     preflight = semantic_writes.preflight_existing(
         root, path=home, after_source=new_home, operation="edit",
         expected_before_hash=located.guard.expected_content_hash, relationship_plan=plan,
-        # This call takes no preview, so a profile page names the edit_memory preview instead.
-        profile_step=profile_preview_step("move"),
+        transition_token=transition_token, validate_only=validate_only, profile_step=profile_preview_step("move"),
     )
+    if validate_only:
+        return {
+            "operation": "move", "path": destination, "unit_ref": current_ref, "mutated": False,
+            "pages": changed_lines(shown), "semantic": preflight.as_dict(),
+        }
     preflight = replace(preflight, store_expectations=expect, anchor_landings=landings)
     committed = semantic_writes.commit_existing(root, preflight=preflight, history_reason=reason)
     return {

@@ -8305,10 +8305,10 @@ _SELECTOR_ADAPTERS: dict[tuple[str, str], dict[str, str]] = {
         "insert": "mutation",
         "update": "mutation",
         "remove": "mutation",
-        "embed": "mutation",
-        "move": "mutation",
+        # A claim correction or a relocation with `validate_only` is its preview, which writes nothing.
+        "embed": "validation",
+        "move": "validation",
         "validate": "structure",
-        # A claim correction with `validate_only` is its preview, which writes nothing.
         "supersede": "validation",
         "assess": "validation",
     },

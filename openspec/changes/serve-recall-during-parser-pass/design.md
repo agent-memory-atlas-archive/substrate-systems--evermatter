@@ -17,7 +17,7 @@ Search, recall, activation and display reads mark the request as an answer read.
 
 `AdmittedParents` skips complete summaries that predate the running parser. `require_complete` still raises for other incompleteness. The parent stays a page hit where the lane returns pages. Only current units can qualify the page for a unit filter. Interpreting candidates precedes the result limit, so parsing them again at query time would have no bound.
 
-A graph filter can still use the vocabulary of an admitted anchor page. The reader selects it from the page's stored frontmatter without interpreting old units.
+A graph filter can still use the vocabulary of an explicit, admitted page anchor. The reader selects it from the page's stored frontmatter without interpreting old units. An old hint about a unit's parent cannot select the unit's vocabulary.
 
 ### Nothing reads as exact
 

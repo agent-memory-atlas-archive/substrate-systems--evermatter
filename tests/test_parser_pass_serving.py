@@ -20,6 +20,9 @@ from fastmcp import FastMCP
 from test_context_catalogue import _built
 from test_managed_collections_migration import coordinator_url  # noqa: F401
 from test_service_ingress import _body, _call, _scope
+from test_vault_store_graph_readers import build_indexes, migrate_apply, write_pages
+from test_vault_store_graph_readers import configured_boundary as configured_boundary  # noqa: F401
+from test_vault_store_graph_readers import private_instances as private_instances  # noqa: F401
 from test_vault_store_migration import ALPHA, BETA, vault  # noqa: F401
 from test_vault_store_read_write import stored, writer  # noqa: F401
 from test_vault_store_readers import EXTERNAL, restrict_external
@@ -255,6 +258,44 @@ def test_a_restricted_caller_is_served_through_a_pass_without_the_pages_its_poli
     for answer in (found, asked, recalled):
         assert "re-reading stored pages" in answer["notice"]
         assert "lag" not in answer, "a restricted caller is shown no figure of the vault's writes or pages"
+
+
+def test_a_stale_parent_hint_cannot_choose_the_vocabulary_of_a_current_unit(vault, private_instances, monkeypatch):  # noqa: F811
+    """A public page still claims the reference. Only the private page has the current unit."""
+    from test_connector_boundary import SCOPE
+
+    from evermatter import memory_refs
+    from evermatter.vault_store import derive
+    from evermatter.vocabulary import instances, registry_spec
+
+    identity = memory_refs.new_id()
+    hint = "Knowledge Base/Notes/Before.md"
+    current = "Knowledge Base/Notes/Insights/Procedure.md"
+    write_pages(vault, {
+        hint: "# Before\n\nFormer location.\n",
+        current: (
+            f"---\ntype: insight\nproject: private-project\nexomem_id: {identity}\n---\n"
+            "# Procedure\n\n## Container\n\n### Protocol\n- id: local-protocol\n\nCheck the lamp.\n"
+        ),
+    })
+    with request_scope(private_instances("full")):
+        overlay = instances.select(vault, registry_spec("categories"), SCOPE).overlay(vault)
+        overlay.parent.mkdir(parents=True, exist_ok=True)
+        overlay.write_text("schema_version: 1\ncategories: {}\nkinds:\n  protocol:\n    description: Local procedure\n")
+        build_indexes(vault)
+        assert migrate_apply(vault) == 0
+        monkeypatch.setattr(semantic_index, "PARSER_VERSION", semantic_index.PARSER_VERSION + 1)
+        with store_writer(vault) as bound, bound.handle.transaction() as tx:
+            derive.rederive_pages(tx, vault, [current])
+            tx.execute(
+                "INSERT OR REPLACE INTO graph_parent_refs(path, parent_ref) "
+                "SELECT ?, parent_ref FROM graph_parent_refs WHERE path = ?", (hint, current),
+            )
+        answer = commands.op_graph_context(
+            vault, unit_ref=f"{memory_refs.memory_ref(identity)}#local-protocol", kinds=["protocol"], depth=0,
+        )
+        assert read.PARSER_PASS_LANE in answer["degraded"]
+        assert [node["path"] for node in answer["seeds"]] == [current], answer
 
 
 def test_a_decision_is_refused_while_a_pass_runs_though_answers_are_served(pass_halfway):

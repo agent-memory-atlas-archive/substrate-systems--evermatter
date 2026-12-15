@@ -12,7 +12,7 @@
 
 ## 3. Pass cost
 
-- [x] 3.1 Reuse the resident resolver across registry-pass batches. Count resolver builds across a multi-batch pass, and prove that a commit between two batches is not missed.
+- [x] 3.1 Reuse the resident resolver across registry-pass batches. Check resolver builds and catalogue counts across batches. Prove that the worker sees an intervening commit.
 
 ## 4. Proof and delivery
 

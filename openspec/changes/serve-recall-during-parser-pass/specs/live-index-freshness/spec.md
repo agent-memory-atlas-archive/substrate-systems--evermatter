@@ -20,6 +20,12 @@ During a parser pass, a parent whose stored summary predates the running parser 
 - **THEN** the page can be returned as a page hit
 - **AND** none of its stored units is returned
 
+#### Scenario: An old parent hint precedes a current unit
+
+- **WHEN** a caller filters a graph by unit reference and an earlier parser points to another admitted page
+- **THEN** the old hint cannot select the vocabulary for the current unit
+- **AND** an explicit page anchor can still select its own vocabulary from its stored frontmatter
+
 ### Requirement: Nothing reads as exact during a parser pass
 
 While a parser pass runs, an answer that a later page could change SHALL NOT read as exact. A unit filter, a unit lookup that finds nothing, a unit-edge total and a semantic count SHALL each report partial or unknown, never an exact empty answer or zero.
@@ -66,10 +72,13 @@ The registry pass SHALL reuse the resident link resolver while it matches the tr
 
 A refresh that preserves the catalogue's paths and titles SHALL reuse the resolver maps without copying the entire catalogue.
 
+A batch with a matching resolver SHALL use its page count without scanning the vault index to check catalogue identity.
+
 #### Scenario: A multi-batch pass builds the resolver once
 
 - **WHEN** a registry pass runs over several batches with no commit between them
 - **THEN** the link resolver is built at most once for the pass
+- **AND** the worker checks catalogue identity without recounting the vault in each batch
 
 #### Scenario: A commit between batches is not missed
 

@@ -13175,6 +13175,9 @@ def _query_meaning(
         parent = view.parent(anchor)
         definitions = parent.definitions if parent is not None else None
         if anchor in view.parents.awaiting_parser:
+            if not path:
+                # An old unit hint can precede a current parent with a different vocabulary.
+                return None
             # The admitted page's own fields select its instance without interpreting old units.
             snapshot = store_read.snapshot_for_connection(view.conn)
             meta = snapshot.page_meta(anchor) if snapshot is not None else None

@@ -784,10 +784,24 @@ def test_a_pass_builds_the_graph_resolver_once_not_once_per_batch(
 
     monkeypatch.setattr(vault_module.WikilinkResolver, "from_entries", staticmethod(counted))
 
-    outcomes = settle_to_the_end(stored, writer)
+    # Sample the vault count on this connection so the check follows its actual SQL.
+    sample = []
+    writer.connection.set_trace_callback(sample.append)
+    try:
+        read.vault_triple(writer.connection, 0)
+    finally:
+        writer.connection.set_trace_callback(None)
+    assert sample, "the baseline count must be visible to the trace"
+    recounts = []
+    writer.connection.set_trace_callback(lambda sql: recounts.append(sql) if sql in sample else None)
+    try:
+        outcomes = settle_to_the_end(stored, writer)
+    finally:
+        writer.connection.set_trace_callback(None)
 
     assert outcomes[-1] == rederive.DONE and len(outcomes) > 3, "the pass must span several batches"
     assert len(built) == builds
+    assert len(recounts) <= builds, "a matching resolver already has the vault page count"
 
 
 def test_a_page_committed_between_two_batches_resolves_for_the_batches_that_follow(

@@ -8340,11 +8340,13 @@ def _find_semantic(
                 snapshot_hash=page.snapshot_hash,
                 **(part_match or {}),
             )
-            hit.transcript_ts = (
-                transcript.timestamp if transcript else _transcript_ts_for_hit(
+            if transcript is not None:
+                hit.transcript_ts = transcript.timestamp
+            elif page.rel_path not in pending_passages:
+                # Only the chosen passage can supply a deferred recording's time.
+                hit.transcript_ts = _transcript_ts_for_hit(
                     page, chunk, query_norm, passage_ts=(part_match or {}).get("transcript_ts"),
                 )
-            )
             if hit.scene_frame is None and page.media_type == "video" and page.media_file:
                 # A localized match on a video — CLIP keyframe first (existing), else a
                 # timed-transcript match — attaches the nearest PERSISTED frame so the

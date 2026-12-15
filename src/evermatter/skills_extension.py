@@ -49,8 +49,9 @@ from . import (
 from .collection_store import ownership
 from .governance import connector_boundary, egress, lifecycle, principal
 from .governance import policy as policy_module
+from .vault_store import mode as store_mode
 from .vault_store import read as store_read
-from .working_set_runtime import READY
+from .working_set_runtime import READY, name_lookup_stamp
 
 IDENTIFIER = "io.modelcontextprotocol/skills"
 #: The base protocol revision the extension is defined for; an older connection never lists skills.
@@ -159,7 +160,9 @@ def _offered(root: Path, who: principal.RequestPrincipal) -> tuple[_Offer, conte
 
 def _catalogue_offer(root: Path, who: principal.RequestPrincipal) -> tuple[_Offer, context_views.CallerView] | None:
     view = context_views.CallerView.current(root)
-    state, catalogue, _stale = context_catalogue.ensure(root)
+    # Without the current store stamp, even a held offer walks the whole catalogue on each unmanaged read.
+    stamp = name_lookup_stamp(store_read.recall_checkpoint(root, "kb")) if store_mode.store_mode_for_reads(root) else ""
+    state, catalogue, _stale = context_catalogue.ensure(root, freshness_stamp=stamp)
     if state != READY or catalogue is None:
         return None
     key = (str(root), who.audience_id, view.purpose)

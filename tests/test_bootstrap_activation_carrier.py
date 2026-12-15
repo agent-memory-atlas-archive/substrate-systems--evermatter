@@ -92,6 +92,21 @@ def test_the_line_is_absent_at_light_and_off(level: str) -> None:
     assert "recall_context" not in prominence.CONTRACTS[level].recall
 
 
+def test_the_standing_decision_sentence_is_in_the_balanced_recall_contract() -> None:
+    assert prominence.STANDING_DECISION_LINE in prominence.CONTRACTS["balanced"].recall
+
+
+@pytest.mark.parametrize("level", SILENT_LEVELS)
+def test_the_standing_decision_sentence_is_absent_at_light_and_off(level: str) -> None:
+    assert prominence.STANDING_DECISION_LINE not in prominence.CONTRACTS[level].recall
+
+
+def test_the_recall_tool_description_carries_the_same_standing_decision_sentence() -> None:
+    """A client that never reads the bootstrap sees only the tool description, so both must say it."""
+    description = " ".join((commands.op_activate_context.__doc__ or "").split())
+    assert prominence.STANDING_DECISION_LINE in description
+
+
 def test_the_line_instructs_both_the_call_and_the_disambiguation() -> None:
     line = prominence.ACTIVATION_CARRIER_LINE
 

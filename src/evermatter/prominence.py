@@ -229,6 +229,17 @@ ACTIVATION_CARRIER_LINE = (
 )
 
 
+#: The one sentence that makes an agent check standing decisions before it asks the person to choose.
+#: It lives here once; the `recall_context` tool description repeats it for a client that never reads the
+#: bootstrap, and a test keeps the two in step. It names no command, so the surface filter keeps it
+#: wherever recall is exported under another name. Served at `balanced` only: absent at `light` and `off` for
+#: the reason the carrier is, and left out of `maximal` for lack of ceiling room (see that contract).
+STANDING_DECISION_LINE = (
+    "Before you ask the person to choose, recall with the question as the turn "
+    "and apply a standing decision that settles it."
+)
+
+
 #: The same carrier for a surface that does not export `recall_context` (hosted).
 #: The surface filter drops any string naming an unavailable command, so on such a
 #: surface the whole recall contract, which opens with the line above, used to vanish
@@ -531,7 +542,8 @@ CONTRACTS: dict[str, ProminenceContract] = {
         recall=(
             ACTIVATION_CARRIER_LINE + " "
             "Search memory for project, domain, entity, or conclusion context. "
-            "Skip chit-chat, control messages, and context-free fresh tasks."
+            "Skip chit-chat, control messages, and context-free fresh tasks. "
+            + STANDING_DECISION_LINE
         ),
         capture=(
             LINK_NAMED_IDENTITIES_LINE
@@ -563,6 +575,9 @@ CONTRACTS: dict[str, ProminenceContract] = {
             ACTIVATION_CARRIER_LINE + " "
             "Search memory before answering any substantive turn. Assume the knowledge base may hold "
             "something relevant until a search says otherwise. Skip only pure "
+            # No STANDING_DECISION_LINE here: the populated maximal core sits within bytes of its hard
+            # ceiling (`tests/test_bootstrap_core.py`), and this text already says to search before any
+            # substantive turn; the `recall_context` description carries the sentence at every level.
             "chit-chat and control messages."
         ),
         capture=(

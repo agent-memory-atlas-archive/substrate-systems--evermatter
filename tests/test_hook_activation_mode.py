@@ -1079,3 +1079,72 @@ def test_codex_gets_no_session_start_fetch_yet(tmp_path):
     installer.install_hook(hook_dir=tmp_path / "hooks", settings_path=settings, client="codex", activation_mode="mcp")
 
     assert _session_start_entries(settings) == []
+
+
+def _flagged_entries(settings: Path, event: str, flag: str) -> list[tuple[dict, dict]]:
+    groups = json.loads(settings.read_text(encoding="utf-8"))["hooks"].get(event, [])
+    return [(g, h) for g in groups for h in g["hooks"] if flag in h["command"].split()]
+
+
+def test_claude_gets_one_question_check_that_outlasts_its_own_budget(tmp_path):
+    """A hook entry timed out before the check's own budget would end the call with no answer either way."""
+    settings, hooks = tmp_path / "profile" / "settings.json", tmp_path / "hooks"
+    for _ in range(2):
+        installer.install_hook(hook_dir=hooks, settings_path=settings, client="claude", activation_mode="mcp")
+
+    ((group, hook),) = _flagged_entries(settings, "PreToolUse", installer.QUESTION_CHECK_FLAG)
+    assert group["matcher"] == "AskUserQuestion"
+    assert hook["timeout"] > retrieve.QUESTION_CHECK_BUDGET_SECONDS
+    ((_, start),) = _session_start_entries(settings)
+    assert start["timeout"] > retrieve.SESSION_START_BUDGET_SECONDS
+    assert installer.check_hooks(
+        clients=("claude",), hook_dir=hooks, settings_path=settings, activation_mode="mcp"
+    )["success"]
+
+
+def test_the_question_check_and_the_session_start_fetch_do_not_replace_each_other(tmp_path):
+    """Both run the retrieve script; only their flags tell them apart, so a reinstall must keep each exactly once."""
+    settings, hooks = tmp_path / "profile" / "settings.json", tmp_path / "hooks"
+    installer.install_hook(hook_dir=hooks, settings_path=settings, client="claude", activation_mode="mcp")
+    installer.install_hook(hook_dir=hooks, settings_path=settings, client="claude", activation_mode="mcp")
+
+    assert len(_session_start_entries(settings)) == 1
+    assert len(_flagged_entries(settings, "PreToolUse", installer.QUESTION_CHECK_FLAG)) == 1
+
+
+def test_another_mode_removes_the_question_check(tmp_path):
+    """Without the standing block served the check has nothing to read, and a leftover entry would still run."""
+    settings, hooks = tmp_path / "profile" / "settings.json", tmp_path / "hooks"
+    installer.install_hook(hook_dir=hooks, settings_path=settings, client="claude", activation_mode="mcp")
+
+    installer.install_hook(hook_dir=hooks, settings_path=settings, client="claude", activation_mode="working-set")
+
+    assert _flagged_entries(settings, "PreToolUse", installer.QUESTION_CHECK_FLAG) == []
+    assert _session_start_entries(settings) == []
+
+
+def test_reinstalling_elsewhere_leaves_no_stale_flagged_entry(tmp_path):
+    """A different hook home changes the command's other arguments; matching by script and flag still finds the old entry."""
+    settings, hooks = tmp_path / "profile" / "settings.json", tmp_path / "hooks"
+    installer.install_hook(
+        hook_dir=hooks, settings_path=settings, client="claude", activation_mode="mcp", hook_home=tmp_path / "home-a"
+    )
+
+    installer.install_hook(
+        hook_dir=hooks, settings_path=settings, client="claude", activation_mode="mcp", hook_home=tmp_path / "home-b"
+    )
+    assert len(_flagged_entries(settings, "PreToolUse", installer.QUESTION_CHECK_FLAG)) == 1
+    assert len(_session_start_entries(settings)) == 1
+
+    installer.install_hook(
+        hook_dir=hooks, settings_path=settings, client="claude", activation_mode="working-set", hook_home=tmp_path / "home-c"
+    )
+    assert _flagged_entries(settings, "PreToolUse", installer.QUESTION_CHECK_FLAG) == []
+    assert _session_start_entries(settings) == []
+
+
+def test_codex_gets_no_question_check(tmp_path):
+    settings = tmp_path / "codex" / "hooks.json"
+    installer.install_hook(hook_dir=tmp_path / "hooks", settings_path=settings, client="codex", activation_mode="mcp")
+
+    assert _flagged_entries(settings, "PreToolUse", installer.QUESTION_CHECK_FLAG) == []

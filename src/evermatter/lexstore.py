@@ -4226,8 +4226,14 @@ def _term_units(units) -> list[list[object]]:
 #: Stems one catalogue generation's frequency cache may hold before it
 #: starts again; a vault's working vocabulary sits far below it.
 _TERM_FREQUENCY_CACHE_MAX = 50_000
-#: Admitted corpora retained per store: one per distinct admitted page set.
+#: Admitted corpora retained per store for each kind (page figures, semantic-unit figures): one per admitted page set.
+#: Each kind has its own bound, so a request that ranks pages and units of the carry's and the task lane's sets does
+#: not evict one kind with the other. Four holds those two sets in both scopes, as `_ADMITTED_BASES_MAX` keeps four
+#: bases; a kind never holds more entries than the two kinds once shared, so the cache holds at most twice as many.
 _ADMITTED_STATISTICS_MAX = 4
+#: The kinds of `_admitted_statistics`, each bounded by `_ADMITTED_STATISTICS_MAX`.
+_PAGE_STATISTICS = "pages"
+_UNIT_STATISTICS = "semantic-units"
 #: Admitted recall row sets retained per store: both scopes at the current
 #: catalogue revision, and the same two at the one a request may still pin.
 _ADMITTED_RECALL_ROWS_MAX = 4
@@ -4919,11 +4925,14 @@ def _read_catalogue_rows(
         else "p.rowid IN (SELECT rowid FROM fts)" if paths is None
         else "EXISTS(SELECT 1 FROM fts WHERE fts.rowid = p.rowid)"
     )
-    found = conn.execute(
-        "SELECT p.path, p.title, p.emitted_parent_path, p.in_vault, p.in_kb, "
-        f"(1{raw_clause}), p.content_hash, {has_text}, p.rowid, p.updated, p.is_nav FROM {pages_from}",
+    # One step, not one per row: sqlite3 releases the GIL around every step, so a per-row read convoys behind busy
+    # threads. Every column is TEXT or INTEGER, so the JSON round trip keeps each value exact.
+    (found_json,) = conn.execute(
+        "SELECT json_group_array(json_array(p.path, p.title, p.emitted_parent_path, p.in_vault, p.in_kb, "
+        f"(1{raw_clause}), p.content_hash, {has_text}, p.rowid, p.updated, p.is_nav)) FROM {pages_from}",
         (*raw_params, *wanted),
-    ).fetchall()
+    ).fetchone()
+    found = json.loads(found_json)
     # A page with no content hash is an unparseable one, whose text is its identity (`_page_identity`).
     unparsed = [row[0] for row in found if row[6] is None and row[7]]
     texts = dict(conn.execute(
@@ -4943,11 +4952,12 @@ def _read_catalogue_rows(
         unit_revisions if paths is None
         else f"json_each(?) AS wanted CROSS JOIN {unit_revisions} ON parent_path = wanted.value"
     )
+    (revisions_json,) = conn.execute(
+        f"SELECT json_group_array(json_array(parent_path, revision)) FROM {revisions_from}", wanted
+    ).fetchone()
     revisions = {
         parent_path: (revision, _framed(parent_path, revision.encode()))
-        for parent_path, revision in conn.execute(
-            f"SELECT parent_path, revision FROM {revisions_from}", wanted
-        )
+        for parent_path, revision in json.loads(revisions_json)
     }
     return rows, revisions
 
@@ -7667,12 +7677,12 @@ class LexicalStore:
         # scope) for bounded queries; see `_catalogue_term_frequencies`.
         self._term_frequency_cache: tuple[tuple, Mapping[str, int], int] | None = None
         self._filtered_term_frequency_cache: tuple[tuple, Mapping[str, int], int] | None = None
-        # (scope, catalogue generation, admitted-set digest) -> that admitted
-        # corpus's Okapi figures. A miss can reuse the math when every admitted
-        # page's identity (content hash, path, KB folder, catalogue identity) is
-        # unchanged. Each entry holds one vocabulary-sized mapping and the page
-        # terms it was counted from.
-        self._admitted_statistics: dict[tuple, _AdmittedStatisticsEntry] = {}
+        # kind -> (scope, catalogue generation, admitted-set digest) -> that admitted
+        # corpus's Okapi figures, least recently used first. A miss can reuse the
+        # math when every admitted page's identity (content hash, path, KB folder,
+        # catalogue identity) is unchanged. Each entry holds one vocabulary-sized
+        # mapping and the page terms it was counted from. See `_kept_statistics`.
+        self._admitted_statistics: dict[str, OrderedDict[tuple, _AdmittedStatisticsEntry]] = {}
         # (scope, admitted-set digest) -> the pages that admitted corpus was last built from, most recent
         # last; see `_admitted_corpus` and `_ADMITTED_BASES_MAX`. Guarded by `_term_frequency_cache_lock`.
         self._admitted_bases: OrderedDict[tuple[str, str], _AdmittedBase] = OrderedDict()
@@ -13647,8 +13657,7 @@ class LexicalStore:
             ).hexdigest()
             generation = self._snapshot_generation(conn)
             key = (scope, *generation, digest)
-            with self._term_frequency_cache_lock:
-                cached = self._admitted_statistics.get(key)
+            cached = self._kept_statistics(_PAGE_STATISTICS, key)
             if cached is not None:
                 return cached, generation
             col = "in_vault" if scope == "vault" else "in_kb"
@@ -13671,7 +13680,7 @@ class LexicalStore:
             with self._term_frequency_cache_lock:
                 retained = next((
                     entry
-                    for retained_key, entry in self._admitted_statistics.items()
+                    for retained_key, entry in self._admitted_statistics.get(_PAGE_STATISTICS, {}).items()
                     if same_inputs(retained_key, entry)
                 ), None)
             if retained is not None:
@@ -13697,17 +13706,11 @@ class LexicalStore:
                         self._admitted_bases[(scope, digest)] = base
                         while len(self._admitted_bases) > _ADMITTED_BASES_MAX:
                             self._admitted_bases.popitem(last=False)
-            with self._term_frequency_cache_lock:
-                # Equivalent snapshot aliases must not evict another admitted corpus.
-                # Recheck here because another reader can install during aggregation.
-                for retained_key, entry in tuple(self._admitted_statistics.items()):
-                    if same_inputs(retained_key, entry):
-                        del self._admitted_statistics[retained_key]
-                if len(self._admitted_statistics) >= _ADMITTED_STATISTICS_MAX:
-                    self._admitted_statistics.pop(next(iter(self._admitted_statistics)))
-                entry = self._admitted_statistics[key] = _AdmittedStatisticsEntry(
-                    current_fingerprint, statistics, postings=postings
-                )
+            # Recheck on keeping, because another reader can install during aggregation.
+            entry = self._keep_statistics(
+                _PAGE_STATISTICS, key, _AdmittedStatisticsEntry(current_fingerprint, statistics, postings=postings),
+                same_inputs,
+            )
             return entry, generation
         finally:
             if owns_snapshot:
@@ -13881,9 +13884,8 @@ class LexicalStore:
         generation = self._snapshot_generation(conn)
         dependency = view.interpretations.dependency()
         # This technical tag separates unit statistics from page statistics.
-        key = ("semantic-units", scope, *generation, digest, dependency)
-        with self._term_frequency_cache_lock:
-            cached = self._admitted_statistics.get(key)
+        key = (_UNIT_STATISTICS, scope, *generation, digest, dependency)
+        cached = self._kept_statistics(_UNIT_STATISTICS, key)
         if cached is not None:
             return cached
         # A parent with no row here has no unit row either: every write that gives it one gives it a revision.
@@ -13897,13 +13899,13 @@ class LexicalStore:
 
         def same_inputs(retained_key: tuple, entry: _AdmittedStatisticsEntry) -> bool:
             return (
-                retained_key[0] == "semantic-units" and retained_key[1] == scope
+                retained_key[0] == _UNIT_STATISTICS and retained_key[1] == scope
                 and retained_key[-2:] == (digest, dependency) and entry.fingerprint == current_fingerprint
             )
 
         with self._term_frequency_cache_lock:
             retained = next((
-                entry for retained_key, entry in self._admitted_statistics.items()
+                entry for retained_key, entry in self._admitted_statistics.get(_UNIT_STATISTICS, {}).items()
                 if same_inputs(retained_key, entry)
             ), None)
         if retained is not None:
@@ -14006,14 +14008,33 @@ class LexicalStore:
                     scope, base_key, kept_parents, kept_bytes, earlier if private else counted,
                     (base.merged if same_key else None) if private else merge,
                 )
+        return self._keep_statistics(_UNIT_STATISTICS, key, entry, same_inputs)
+
+    def _kept_statistics(self, kind: str, key: tuple) -> _AdmittedStatisticsEntry | None:
+        """The figures kept under `key` for `kind`, now the most recently used of that kind; None on a miss."""
         with self._term_frequency_cache_lock:
-            # Equivalent snapshot aliases must not evict another admitted corpus.
-            for retained_key, other in tuple(self._admitted_statistics.items()):
+            kept = self._admitted_statistics.get(kind)
+            entry = None if kept is None else kept.get(key)
+            if entry is not None:
+                kept.move_to_end(key)
+            return entry
+
+    def _keep_statistics(
+        self, kind: str, key: tuple, entry: _AdmittedStatisticsEntry,
+        same_inputs: Callable[[tuple, _AdmittedStatisticsEntry], bool],
+    ) -> _AdmittedStatisticsEntry:
+        """Keep `entry` under `key` for `kind`, dropping the least recently used entry of that kind past the bound.
+
+        Equivalent snapshot aliases (`same_inputs`) are replaced, so they never evict another admitted corpus.
+        """
+        with self._term_frequency_cache_lock:
+            kept = self._admitted_statistics.setdefault(kind, OrderedDict())
+            for retained_key, other in tuple(kept.items()):
                 if same_inputs(retained_key, other):
-                    del self._admitted_statistics[retained_key]
-            if len(self._admitted_statistics) >= _ADMITTED_STATISTICS_MAX:
-                self._admitted_statistics.pop(next(iter(self._admitted_statistics)))
-            self._admitted_statistics[key] = entry
+                    del kept[retained_key]
+            while len(kept) >= _ADMITTED_STATISTICS_MAX:
+                kept.popitem(last=False)
+            kept[key] = entry
         return entry
 
     def _keep_unit_parents(

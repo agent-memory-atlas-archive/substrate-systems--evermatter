@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from . import (
+    context_refs,
     currency_boundary,
     epistemic_graph,
     lifecycle_statuses,
@@ -116,7 +117,7 @@ def admit(
     })
     # A store-mode successor may hold its `supersedes` relation only as a stored edge; one keyed query reads them.
     stored_successors = {
-        (path, source) for path, found in unit_edges.current_supersessions(
+        (path, context_refs.stored(source)) for path, found in unit_edges.current_supersessions(
             root, admitted_pages, relation_registry.load_registry(root),
         ).items() for source, _target in found
     } if units is not None and admitted_pages else set()
@@ -130,7 +131,7 @@ def admit(
             )
             if units is None or units(unit):
                 wanted.add((path, unit.unit_ref))
-            elif not provenance.get("supersedes_targets") and (path, unit.unit_ref) not in stored_successors:
+            elif not provenance.get("supersedes_targets") and (path, context_refs.stored(unit.unit_ref)) not in stored_successors:
                 # An unwanted unit enters currency only as a successor: one of another kind still retires what it
                 # replaced, and the page's other units cost nothing.
                 continue

@@ -325,6 +325,39 @@ def test_a_rule_a_finding_replaced_on_its_page_is_not_served_as_in_force(vault: 
     assert block["state"] == "empty"
 
 
+def test_a_stored_replacement_spelled_in_the_stored_scheme_retires_its_rule(vault: Path, maps: pytest.MonkeyPatch) -> None:
+    """In store mode a replacement lives only as a stored edge whose refs use the stored scheme; matched raw, it never
+    retired the old rule, so both rules read as in force."""
+    from evermatter import context_refs, lifecycle_statuses, relation_registry, unit_edges
+    from evermatter.vault_store import mode
+
+    from evermatter import context_views
+
+    page = _schedule(vault, (
+        "Glaze firing schedule for the kiln.\n\n"
+        f"- [constraint] {EARLIER} ^weekdays\n\n- [constraint] {LATER} ^weekends\n"
+    ))
+    _ready(vault)
+    with principal.request_scope(OWNER):
+        caller = context_views.CallerView.current(vault, principal=OWNER)
+        admitted = session_units.admit(vault, caller, {page}, lambda _page: True, with_pairs=True)
+    earlier, later = sorted(admitted.items, key=lambda item: item.ref.endswith("#weekends"))
+    path = later.path
+    maps.setattr(unit_edges, "current_supersessions", lambda *_args: {
+        path: [(context_refs.stored(later.ref), context_refs.stored(earlier.ref))],
+    })
+    maps.setattr(mode, "store_mode_for_reads", lambda _root: True)
+    # The fixture has no store to load a vault registry from; the core registry names `supersedes`.
+    maps.setattr(relation_registry, "load_registry", lambda *_args, **_kwargs: relation_registry.core_registry())
+
+    annotated, pairs = working_set_currency.annotate(
+        admitted.items, status_basis=lifecycle_statuses.Basis(vault), pairs=True,
+    )
+
+    assert {item.ref: item.lifecycle for item in annotated}[earlier.ref] == working_set_currency.SUPERSEDED
+    assert pairs == ((path, later.ref, earlier.ref),)
+
+
 def test_an_answering_relation_is_not_a_replacement(vault: Path, maps: pytest.MonkeyPatch) -> None:
     answer = "Glaze loads fire at cone 6 from now on."
     _schedule(vault, (

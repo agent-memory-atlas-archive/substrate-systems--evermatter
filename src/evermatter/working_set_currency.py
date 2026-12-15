@@ -205,10 +205,14 @@ def annotate(
         for index in indices:
             if reference := items[index].ref:
                 unit_indices.setdefault(reference, []).append(index)
-        for source, target in stored.get(path, ()):
-            if source in unit_indices:
-                superseded.update(unit_indices.get(target, ()))
-                if target in unit_indices and target != source:
+        # A stored edge may spell its refs in either scheme; compare through the stored one.
+        by_stored = {context_refs.stored(reference): reference for reference in unit_indices}
+        for stored_source, stored_target in stored.get(path, ()):
+            source = by_stored.get(context_refs.stored(stored_source))
+            target = by_stored.get(context_refs.stored(stored_target))
+            if source is not None and target is not None:
+                superseded.update(unit_indices[target])
+                if target != source:
                     found[path, source, target] = None
         references = tuple(unit_indices)
         if not references:

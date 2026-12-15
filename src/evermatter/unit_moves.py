@@ -380,7 +380,7 @@ def move(
             raise OpError("INVALID_SEMANTIC_UNIT", "the destination does not recognize the moved unit")
         planned = [vault.PlannedWrite(root / destination, new_destination, guard=destination_guard)]
         preview_edits = {}
-        preview_remaining = _PREVIEW_INPUT_CHARS - sum(map(len, (located.raw, new_home, target.raw_text, new_destination)))
+        preview_remaining = _PREVIEW_INPUT_CHARS
         all_preview_edits = True
         expect = {
             home: _revision(snapshot, home, located.guard.expected_content_hash),

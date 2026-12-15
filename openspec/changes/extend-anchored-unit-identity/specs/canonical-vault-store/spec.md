@@ -88,12 +88,6 @@ For the same bytes, the unit rows SHALL reproduce file mode's lexical semantic-u
 ### Requirement: Agents change a unit by its reference
 Writers SHALL update, insert, retire, move and embed by unit reference. Each write SHALL bind the revision it read. A caller revision is optional. The write SHALL anchor a previously unanchored unit in the same commit and return its anchored reference. A stale reference SHALL refuse with `STALE_UNIT_REFERENCE`. A move SHALL keep the unit id and rewrite writable inbound links and embeds in scope with a valid target. It SHALL refuse with `UNIT_MOVE_TOO_WIDE` above the configured page bound.
 
-A move or embed that requires a profile review SHALL accept only a server-issued preview token for its exact write plan, operation, vault and authenticated caller. Any supplied move or embed token SHALL pass the same check. A preview SHALL change no page or relationship and SHALL identify when its displayed edits are incomplete.
-
-#### Scenario: Another owner client cannot use a profile relocation token
-- **WHEN** an authenticated client previews an embed into a profile and a different authenticated client of the same owner supplies its token
-- **THEN** the commit refuses before any page or relationship changes
-
 #### Scenario: An edited unit keeps its reference
 - **WHEN** an agent updates the text of a unit without an anchor three times through `observe_memory`
 - **THEN** the first update anchors the unit and every reply names the same anchored reference
@@ -112,6 +106,13 @@ A move or embed that requires a profile review SHALL accept only a server-issued
 #### Scenario: A move past the bound refuses
 - **WHEN** an agent moves a unit whose referring pages in its scope exceed the move bound
 - **THEN** the move refuses with `UNIT_MOVE_TOO_WIDE`, names the count and suggests embedding the unit from the destination instead
+
+### Requirement: Profile relocation requires proof of a server preview
+A move or embed that requires a profile review SHALL accept only a server-issued preview token for its exact write plan, operation, vault and authenticated caller. Any supplied move or embed token SHALL pass the same check. A preview SHALL change no page or relationship and SHALL identify when its displayed edits are incomplete.
+
+#### Scenario: Another owner client cannot use a profile relocation token
+- **WHEN** an authenticated client previews an embed into a profile and a different authenticated client of the same owner supplies its token
+- **THEN** the commit refuses before any page or relationship changes
 
 ### Requirement: A page embeds a unit of another page
 A unit SHALL live in one home page; another page SHALL show it with a block embed, not a copy. `#^x` SHALL resolve to the rich unit whose body holds a block that Obsidian names `^x`, outside code. A first embed SHALL reuse a block id or write a new one at the end of the body's first paragraph; a body with no paragraph SHALL refuse with `UNIT_EMBED_NO_PARAGRAPH`. A promotion SHALL keep a compact unit's block id. A page read SHALL expand embeds one level deep, up to 64 embeds and 256 KiB.

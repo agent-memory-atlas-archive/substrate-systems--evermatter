@@ -13,7 +13,7 @@ Other changes own the first three: capture owns the first, recall accuracy the s
 
 ## What Changes
 
-- In Claude Code native activation mode, the retrieve hook adds a `PreToolUse` entry for `AskUserQuestion`. Before a question reaches the person, the hook recalls with the question as the turn. When recall's `standing` block holds a unit that bears on the question, the hook denies the question with those units and what they replaced as the reason. The reason asks the agent to apply a decision that settles the question and to tell the person which one it applied. It also asks the agent to ask again when no decision settles the question, or when the person is revisiting that decision. The hook denies at most once per user prompt.
+- In Claude Code native activation mode, the retrieve hook adds a `PreToolUse` entry for `AskUserQuestion`. Before a question reaches the person, the hook recalls with the question as the turn. When recall's `standing_rules` block holds a unit that bears on the question, the hook denies the question with those units and what they replaced as the reason. The reason asks the agent to apply a decision that settles the question and to tell the person which one it applied. It also asks the agent to ask again when no decision settles the question, or when the person is revisiting that decision. The hook denies at most once per user prompt.
 - The client instructions that every client reads tell the agent to recall with the question as the turn before it asks the person to choose. This is the lever for Codex, Devin and Cloud clients, which have no such hook.
 - Six follow-ups from the review of the session-start delivery change join this batch.
 
@@ -30,5 +30,5 @@ None.
 ## Impact
 
 - The retrieve hook, its installer and the client instructions.
-- The check reads the `standing` block that the recall-accuracy change adds to recall, and is built after that change merges. Against a service that does not advertise the marker, every question passes at once.
+- The check reads the `standing_rules` block that the recall-accuracy change adds to recall, and is built after that change merges. Against a service that does not advertise the marker, every question passes at once.
 - A question waits up to 7 s for the recall. A wrongly fired deny can make the agent act on the wrong decision before its note tells the person which decision it applied, so the person may have to undo that action.

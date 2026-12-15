@@ -1036,8 +1036,9 @@ def _has_snapshot(backup: dict[str, Any] | None) -> bool:
 
 
 def run_cycle(vault: Path, *, force: bool = False, init: bool = False, stop: threading.Event | None = None,
-              ) -> dict[str, Any]:
-    """Run each due activity once, in one flight. `force` makes the backup due now. Returns what ran."""
+              wait: float = 0) -> dict[str, Any]:
+    """Run each due activity once, in one flight. `force` makes the backup due now. `wait` is how long to wait
+    for a flight that is already running before refusing with `already_running`. Returns what ran."""
     vault = Path(vault).resolve()
     config = load_config(vault)
     if config is None:
@@ -1046,7 +1047,7 @@ def run_cycle(vault: Path, *, force: bool = False, init: bool = False, stop: thr
     record = _read_record(vault) or {}
     if not (force or any(_due(record.get(name), now) for name in _ACTIVITIES)):
         return {"ran": []}
-    lock = FileLock(private_state.store(vault, STORE_DIRNAME) / "flight.lock", timeout=0)
+    lock = FileLock(private_state.store(vault, STORE_DIRNAME) / "flight.lock", timeout=wait)
     try:
         lock.acquire()
     except Timeout:
@@ -1096,10 +1097,18 @@ def run_cycle(vault: Path, *, force: bool = False, init: bool = False, stop: thr
 # --- owner operations -------------------------------------------------------------------------
 
 
+#: How long an owner's "back up now" waits for the service's own flight to finish. A daily flight with its check
+#: and sampled restore fits well inside it; a flight still running after it is stuck and is reported as running.
+RUN_NOW_WAIT_SECONDS = 2 * 60 * 60
+
+
 def run_now(vault: Path, *, init_repository: bool = False) -> dict[str, Any]:
-    """Owner operation: back up now. The check and the sampled restore stay on their own intervals."""
+    """Owner operation: back up now. The check and the sampled restore stay on their own intervals.
+
+    A flight that is already running finishes first, then this one runs: its snapshot may predate the request,
+    so it does not stand in for a backup taken now."""
     _require_owner(Path(vault))
-    return run_cycle(vault, force=True, init=init_repository)
+    return run_cycle(vault, force=True, init=init_repository, wait=RUN_NOW_WAIT_SECONDS)
 
 
 def _checked_target(vault: Path, target: Path) -> Path:

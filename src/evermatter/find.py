@@ -7261,15 +7261,17 @@ def _speech_pages(
 
 def _place_cited_recording(
     hits: list[Hit],
-    recordings: Mapping[str, Hit],
+    recordings: Sequence[str],
+    recording: Callable[[str], Hit | None],
     *,
     limit: int,
     listed: Callable[[Hit], list[str] | None],
 ) -> tuple[list[Hit], str, tuple[str, str] | None]:
     """`hits` with one cited recording placed after its note, the step's outcome, and `(note, recording)`.
 
-    `recordings` are the recordings chosen for the notes, best score against the query first. `listed` gives a compiled
-    hit's `sources` links and None for any other hit. The notes are the first three compiled hits
+    `recordings` are the paths of the recordings chosen for the notes, best score against the query first.
+    `recording` gives a path's hit, or None when it has no timed passage; it is asked only for a path that
+    the note cites. `listed` gives a compiled hit's `sources` links and None for any other hit. The notes are the first three compiled hits
     before the last returned hit: after the last of `limit` hits a recording is cut, and with fewer
     hits every ranked recording is already among them.
     """
@@ -7281,8 +7283,10 @@ def _place_cited_recording(
     ]
     shown = False
     for at, links in notes:
-        for path, recording in recordings.items():
+        for path in recordings:
             if not links or not transcript_passages.cites_path(links, path):
+                continue
+            if (hit := recording(path)) is None:
                 continue
             current = next((index for index, hit in enumerate(hits) if hit.path == path), None)
             if current is not None and current <= at + 1:
@@ -7291,7 +7295,7 @@ def _place_cited_recording(
             # After its note, unlike the lift that puts a Source above its summary: the note stays the
             # answer and the recording is its evidence, so the note's own rank is never taken.
             order = [hit for hit in hits if hit.path != path]
-            order.insert(at + 1, recording)
+            order.insert(at + 1, hit)
             return order, "inserted", (hits[at].path, path)
     if shown:
         return hits, "already_shown", None
@@ -8049,6 +8053,9 @@ def _find_semantic(
     cited_scores: dict[str, float] = {}
     # Recordings that the shipped rank rule chose: their score is the lane's order, not a similarity.
     cited_by_rank: set[str] = set()
+    # Rows of recordings that only the cited step chose. finish() builds one when it places it: building every
+    # one is a whole-transcript passage match per note's recording, and the step shows one recording.
+    cited_rows: dict[str, tuple[str, ParsedPage, str | None]] = {}
     # Collect and rank with the original limit. Only an entirely proved page
     # prefix can join units before hydration; rerank passages retain their path.
     if (
@@ -8197,8 +8204,7 @@ def _find_semantic(
                     ranked = unbuilt = []
                 for rel_path in unbuilt:
                     if (row := selected_page(rel_path)) and row[1].media_type in media_engines.SPEECH_KINDS:
-                        selected.append(row)
-                        extra_paths.add(rel_path)
+                        cited_rows[rel_path] = row
                 # finish() keeps only built speech pages; the lane's order stands for a score.
                 for rel_path in ranked:
                     cited_scores[rel_path] = -float(vector_rank_by_path[rel_path])
@@ -8211,20 +8217,19 @@ def _find_semantic(
                 if not qualifying or qualifying[0] in cited_scores:
                     continue
                 rel_path = qualifying[0]
-                if rel_path not in selected_paths:
+                if rel_path not in selected_paths and rel_path not in extra_paths:
                     row = selected_page(rel_path)
                     if row is None:
                         continue
                     chunk_refs[rel_path] = rows[rel_path][1]
-                    selected.append(row)
-                    extra_paths.add(rel_path)
+                    cited_rows[rel_path] = row
                 # A selected recording is already a ranked hit: finish() moves it after its note.
                 cited_scores[rel_path] = rows[rel_path][0]
 
         # Freeze the eligible prefix before proof checks. Missing selected text
         # reduces coverage; it must not pull lower fused rows into the answer.
         selected_refs = {}
-        for rel_path, _page, _excerpt in selected:
+        for rel_path, _page, _excerpt in [*selected, *cited_rows.values()]:
             ref = chunk_refs.get(rel_path)
             if ref is not None:
                 selected_refs.setdefault(ref.proof, []).append((rel_path, ref))
@@ -8238,17 +8243,18 @@ def _find_semantic(
                 if pair in texts:
                     chunk_text_by_path[rel_path] = texts[pair]
 
-        for rel_path, page, keyword_excerpt in selected:
+        def build_hit(rel_path: str, page: ParsedPage, keyword_excerpt: str | None) -> Hit | None:
+            """The hit for one selected row, or None when its text or a page it needs is missing."""
             sources = {page.rel_path: page.snapshot_hash}
             ref = chunk_refs.get(rel_path)
             if ref is not None:
                 if rel_path not in chunk_text_by_path:
                     incomplete()
-                    continue
+                    return None
                 chunk_page = _page_of(ref.path)
                 if chunk_page is None:
                     incomplete()
-                    continue
+                    return None
                 sources[chunk_page.rel_path] = chunk_page.snapshot_hash
             frame_path = bundle.frame_sources.get(rel_path)
             frame_page = None
@@ -8256,7 +8262,7 @@ def _find_semantic(
                 frame_page = _page_of(frame_path)
                 if frame_page is None:
                     incomplete()
-                    continue
+                    return None
                 sources[frame_page.rel_path] = frame_page.snapshot_hash
             chunk = chunk_text_by_path.get(rel_path)
             excerpt = _semantic_excerpt(page, query_norm, chunk, keyword_excerpt)
@@ -8336,13 +8342,17 @@ def _find_semantic(
                         frame_page = _page_of(_frame_image_page(hit.scene_frame))
                         if frame_page is None:
                             incomplete()
-                            continue
+                            return None
                         if frame_page.rel_path not in sources:
                             # It supplied the frame only; the excerpt stays the hit's own if it is withheld.
                             hit.lent_roles[frame_page.rel_path] = (LENT_FRAME,)
                         sources[frame_page.rel_path] = frame_page.snapshot_hash
             hit.evidence_sources = sources
-            hits.append(hit)
+            return hit
+
+        for rel_path, page, keyword_excerpt in selected:
+            if (hit := build_hit(rel_path, page, keyword_excerpt)) is not None:
+                hits.append(hit)
 
     def finish() -> list[Hit]:
         nonlocal hits
@@ -8599,10 +8609,13 @@ def _find_semantic(
         if cited_recording_skipped:
             cited_outcome = "skipped_deadline"
         elif prefer_source_passages:
-            recordings = {
-                path: built[path] for path in sorted(cited_scores, key=lambda p: (-cited_scores[p], p))
-                if path in timed_passages and path in built and built[path].media_type in media_engines.SPEECH_KINDS
-            }
+            def recording(path: str) -> Hit | None:
+                if path not in built and (row := cited_rows.pop(path, None)) is not None:
+                    built[path] = build_hit(*row)
+                hit = built.get(path)
+                if hit is None or path not in timed_passages or hit.media_type not in media_engines.SPEECH_KINDS:
+                    return None
+                return hit
 
             def listed_by(hit: Hit) -> list[str] | None:
                 note = _page_of(hit.path)
@@ -8612,7 +8625,11 @@ def _find_semantic(
 
             shown_before = [hit.path for hit in hits[:limit]]
             hits, cited_outcome, placement = _place_cited_recording(
-                hits, recordings, limit=limit, listed=listed_by,
+                hits,
+                sorted(cited_scores, key=lambda p: (-cited_scores[p], p)),
+                recording,
+                limit=limit,
+                listed=listed_by,
             )
             if cited_recording_failed and cited_outcome == "cited_not_retrieved":
                 # The shipped rank rule found nothing either; the reader learns the read failed (Honest values).

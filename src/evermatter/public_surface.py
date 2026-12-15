@@ -947,7 +947,10 @@ def write_selectors() -> tuple[str, ...]:
     selectors = {name for name, tool in surface.tools.items() if tool.effect == "write" and tool.captures}
     for op in surface.doors[DOORS["write"]].values():
         operations = operation_entries.register_operations(op.command)
-        if operations is not None and operations.capture_write:
+        if operations is not None and operations.capture_write and any(
+            entry.kind == op.kind and entry.rendering == op.rendering and not entry.outward
+            for entry in operations.entries
+        ):
             selectors.add(f"{op.door}:{op.name}")
     return tuple(sorted(selectors))
 

@@ -390,6 +390,11 @@ def test_the_hook_counts_every_capture_write_and_no_read_of_the_surface() -> Non
     assert reads and not any(_hook_sees_a_write(op.door, {"operation": op.name}) for op in reads)
 
 
+def test_sending_a_list_does_not_satisfy_the_memory_capture_check() -> None:
+    assert _hook_sees_a_write("manage_memory", {"operation": "records.refresh_source"})
+    assert not _hook_sees_a_write("manage_memory", {"operation": "records.deliver_list"})
+
+
 def test_the_hook_ignores_a_failed_or_malformed_collection_write() -> None:
     appended = {"collection": INCIDENTS, "item": _ITEM, "why": "Recurring incident"}
     failed = {"name": "mcp__exomem__add_record", "input": appended, "failed": True}

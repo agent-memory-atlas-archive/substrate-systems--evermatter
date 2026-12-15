@@ -17516,7 +17516,11 @@ def invocation_writes_outward(command: Command, kwargs: dict[str, Any]) -> bool:
 
     It stays a write for the tool's effect and the read-only cell: a delivery hands a list to another service.
     """
-    return command.name == "record_memory" and kwargs.get("action") == "deliver_list"
+    operations = operation_entries.OPERATIONS.get(command.name)
+    if operations is None or operations.selector is None:
+        return False
+    action = kwargs.get(operations.selector)
+    return any(entry.outward and entry.matches(action, kwargs) for entry in operations.entries)
 
 
 def invocation_issues_ticket(command: Command, kwargs: dict[str, Any]) -> bool:

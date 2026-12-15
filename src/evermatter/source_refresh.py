@@ -542,6 +542,7 @@ def _settled(vault_root: Path, connected: _Connected, job: Mapping[str, Any]) ->
 def refresh(vault_root: Path, connection: Any) -> dict[str, Any]:
     """Fetch the connected source's new items into its collection; see the module docstring."""
     from .collection_store import ownership
+    from .governance.principal import effective_principal, request_scope
 
     row = _row(connection)
     connected_sources.available(row)
@@ -553,7 +554,8 @@ def refresh(vault_root: Path, connection: Any) -> dict[str, Any]:
     # This call's writes can create a collection, so no read in it rests on the ownership proof that the dispatcher
     # took before the body: each read proves ownership itself, as a direct call does, and the reply is released on a
     # proof taken after the writes.
-    with ownership.outside_read_scope():
+    # Bind the same caller to every nested dispatch, including the restrictive default for an unbound call.
+    with request_scope(effective_principal()), ownership.outside_read_scope():
         return _refresh(vault_root, row, connection)
 
 

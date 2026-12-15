@@ -31,7 +31,7 @@ Effect = Literal["read", "write"]
 #: What a completed write did, in the one word the user-facing summary leads with. This is a closed
 #: contract set, not vault vocabulary: the summary sentence is built from it, and each write
 #: operation declares exactly one (a write that declares none gets no summary).
-OutcomeVerb = Literal["saved", "updated", "moved", "deleted", "replaced", "discarded", "restored", "retracted"]
+OutcomeVerb = Literal["saved", "updated", "moved", "deleted", "replaced", "discarded", "restored", "retracted", "delivered"]
 
 #: How the MCP surface publishes a converted command. `public` lists the typed tools and
 #: the two doors of `public_surface`, and `grouped` names the grouped command itself.
@@ -263,6 +263,8 @@ class OperationEntry:
     public_kind: str | None = None
     #: What a completed write of this operation reports. A write declares one; a read declares none.
     outcome_verb: OutcomeVerb | None = None
+    #: A provider-only write needs neither the store writer nor a capture acknowledgement.
+    outward: bool = False
     #: A repeat of this write changes nothing more than its first run did. Reads are idempotent already.
     idempotent: bool = False
     #: The service may queue this write when the boundary is busy and apply it later (`write_intake`).
@@ -579,6 +581,7 @@ def _entry(
     constraints: tuple[LiteralConstraint, ...] = (),
     public_kind: str | None = None,
     outcome_verb: OutcomeVerb | None = None,
+    outward: bool = False,
     idempotent: bool = False,
     queues_when_busy: bool = True,
     receipted: bool = False,
@@ -598,6 +601,7 @@ def _entry(
         constraints=constraints,
         public_kind=public_kind,
         outcome_verb=outcome_verb,
+        outward=outward,
         idempotent=idempotent,
         queues_when_busy=queues_when_busy,
         receipted=receipted,
@@ -779,7 +783,7 @@ RECORDS = CommandOperations(
         # A delivery hands a list to a destination and writes nothing in the vault.
         _entry(
             "deliver_list", CHANGE_RECORDS, ("connection", "title", "rows"), ("connection", "title", "rows"),
-            effect="write", queues_when_busy=False,
+            effect="write", outcome_verb="delivered", outward=True, queues_when_busy=False,
         ),
     ),
 )
@@ -1708,7 +1712,7 @@ def write_selectors() -> tuple[str, ...]:
             continue
         reads = {entry.action for entry in operations.entries if entry.effect == "read"}
         for entry in operations.entries:
-            if entry.effect != "write":
+            if entry.effect != "write" or entry.outward:
                 continue
             selectors.add(f"{entry.rendering}:{entry.kind}")
             if entry.action not in reads:

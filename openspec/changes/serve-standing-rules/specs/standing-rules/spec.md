@@ -112,7 +112,7 @@ The default compact reply SHALL carry the block in every state with its `state`,
 - **THEN** the reply carries the block with `supersession: unchecked` and the item's `replaced`
 
 ### Requirement: The Standing Rules Block Proves Its Cost
-The block SHALL issue one batched semantic-unit query per recall over the turn slice's lead pages, within its own time cap and row cap. On the recall latency instrument, at the 6 s hook door and at the connector door, the block's 90th-percentile stage time SHALL stay within `standing_rules_seconds()` on turns where the block is `empty` and on turns where it serves a rule; a round that the block ends `unavailable` for its budget counts at that cap. At the 6 s hook door, each turn's median count of task leads served over its rounds SHALL NOT fall below the same turn's median on the tree without the block.
+The block SHALL issue one batched semantic-unit query per recall over the turn slice's lead pages, within its own time cap and row cap. On the recall latency instrument, the block's 90th-percentile stage time SHALL stay within `standing_rules_seconds()` at the 6 s hook door and the connector door, on turns where it is `empty` and on turns where it serves a rule. At the 6 s hook door, no turn's median task-lead count SHALL fall below its median on the tree without the block.
 
 #### Scenario: One query for the block
 - **WHEN** a turn slice serves five leads

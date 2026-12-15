@@ -1041,7 +1041,7 @@ def _record_ledger_row(
         mcp_protocol_features,
         mcp_retry_scope,
     )
-    from .governance.principal import resolve_mcp_principal
+    from .governance.principal import current_principal, resolve_mcp_principal
 
     # Snapshot diagnostics under the request. The worker needs its call token,
     # not its credential, HTTP request, or FastMCP session.
@@ -1058,7 +1058,8 @@ def _record_ledger_row(
                 "protocol_version": None, "client_capabilities": None, "client_extensions": None,
             }
         try:
-            principal_kind: str | None = resolve_mcp_principal().principal_kind
+            # The principal the call ran as. Resolving again would walk the member revision and policy a second time.
+            principal_kind: str | None = (current_principal() or resolve_mcp_principal()).principal_kind
         except Exception:  # noqa: BLE001 - a missing label must not lose the row
             principal_kind = None
         # Read here, at the one point every exit passes through, and while the

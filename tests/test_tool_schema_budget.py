@@ -158,7 +158,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 # Domain packs share the read and write tools; `media.attach_readings` joined the write door's enum on 2026-12-13
 # (keep-originals-exact-to-the-agent), 18 B. The total rounds the measured wire up to 10.
 # save_source says when to keep a file unasked on 2026-12-15, because clients that see only the MCP tools get no
-# setup-written instruction (keep-shown-files-unasked), 206 B. The total and the save_source ceiling round it up to 10.
+# setup-written instruction (keep-shown-files-unasked), 200 B. The total and the save_source ceiling round it up to 10.
 TOTAL_BUDGET = 39_930
 
 #: Per-tool ceilings for the tools that discovery lists.

@@ -17,6 +17,7 @@ from . import (
     epistemic_graph,
     markdown_regions,
     provenance,
+    relocation_proof,
     request_budget,
     semantic_blocks,
     semantic_index,
@@ -185,6 +186,7 @@ def _body_text(raw: str, body: str) -> str:
 
 _PREVIEW_INPUT_CHARS = 2 * 1024 * 1024
 _PREVIEW_OUTPUT_CHARS = 64 * 1024
+_REFERRER_BATCH_BYTES = 2 * 1024 * 1024
 
 
 def _primary_line_change(before: list[str], after: list[str]) -> tuple[list[str], list[str]] | None:
@@ -285,7 +287,8 @@ def relocation_preview(
     pages, rendered_all = changed_lines(shown, referrers=referrers)
     return egress.RelocationPreview({
         **reply, "mutated": False, "pages": pages, "pages_complete": complete and rendered_all,
-        "transition_token": preflight.transition_token, "semantic": semantic,
+        "transition_token": relocation_proof.issue(root, reply["operation"], preflight.transition_token),
+        "semantic": semantic,
     }, (home, reply["path"]))
 
 
@@ -318,6 +321,7 @@ def move(
 
     if not mode.store_mode_for_reads(root):
         raise OpError("UNIT_STORE_MODE_REQUIRED", "this operation requires a store-mode vault")
+    transition_token = relocation_proof.open_token(root, "move", transition_token)
     with read.request_snapshot(root), read.snapshot(root) as snapshot:
         located = unit_references.locate(root, unit_ref, expected_fingerprint=expected_fingerprint)
         home, unit = located.state.path, located.unit
@@ -376,33 +380,42 @@ def move(
             raise OpError("INVALID_SEMANTIC_UNIT", "the destination does not recognize the moved unit")
         planned = [vault.PlannedWrite(root / destination, new_destination, guard=destination_guard)]
         preview_edits = {}
+        preview_remaining = _PREVIEW_INPUT_CHARS - sum(map(len, (located.raw, new_home, target.raw_text, new_destination)))
+        all_preview_edits = True
         expect = {
             home: _revision(snapshot, home, located.guard.expected_content_hash),
             destination: destination_expect,
         }
         left = [path for path, complete in ((home, home_complete), (destination, destination_complete)) if not complete]
-        for referrer, targets in referrers.items():
-            if vault.in_append_only_tree(referrer) is not None:
-                left.append(referrer)
-                continue
-            try:
-                raw, guard = vault.read_guarded_text(root, root / referrer)
-                original_body = vault.parse_frontmatter(raw)[1]
-                rewritten_body, complete = rewrite(original_body, targets=targets)
-                rewritten = raw[:len(raw) - len(original_body)] + rewritten_body
-                if rewritten == raw:
+        # Preserve the pinned guards while loading referrer bodies in byte-bounded, traversal-ordered batches.
+        with snapshot.prefetch(referrers, max_bytes=_REFERRER_BATCH_BYTES):
+            for referrer, targets in referrers.items():
+                if vault.in_append_only_tree(referrer) is not None:
                     left.append(referrer)
                     continue
-                change = unit_references.plan_reference_edit(root, referrer, rewritten, guard)
-            except (OSError, ValueError):
-                left.append(referrer)
-                continue
-            if not complete:
-                left.append(referrer)
-            planned.append(change)
-            if validate_only:
-                preview_edits[referrer] = (raw, rewritten)
-            expect[referrer] = _revision(snapshot, referrer, guard.expected_content_hash)
+                try:
+                    raw, guard = vault.read_guarded_text(root, root / referrer)
+                    original_body = vault.parse_frontmatter(raw)[1]
+                    rewritten_body, complete = rewrite(original_body, targets=targets)
+                    rewritten = raw[:len(raw) - len(original_body)] + rewritten_body
+                    if rewritten == raw:
+                        left.append(referrer)
+                        continue
+                    change = unit_references.plan_reference_edit(root, referrer, rewritten, guard)
+                except (OSError, ValueError):
+                    left.append(referrer)
+                    continue
+                if not complete:
+                    left.append(referrer)
+                planned.append(change)
+                if validate_only:
+                    size = len(raw) + len(rewritten)
+                    if size <= preview_remaining:
+                        preview_edits[referrer] = (raw, rewritten)
+                        preview_remaining -= size
+                    else:
+                        all_preview_edits = False
+                expect[referrer] = _revision(snapshot, referrer, guard.expected_content_hash)
 
         # A commit reports only unresolved links. A preview also shows each visible rewrite.
         visible = set(left).union(preview_edits)
@@ -449,7 +462,8 @@ def move(
         return relocation_preview(
             root,
             {"operation": "move", "path": destination, "unit_ref": current_ref, "unchanged_referrers": unchanged},
-            preflight, shown, home=home, referrers=preview_edits.keys(), complete=visible.issuperset(preview_edits),
+            preflight, shown, home=home, referrers=preview_edits.keys(),
+            complete=all_preview_edits and visible.issuperset(preview_edits),
         )
     preflight = replace(preflight, store_expectations=expect, anchor_landings=landings)
     committed = semantic_writes.commit_existing(root, preflight=preflight, history_reason=reason)

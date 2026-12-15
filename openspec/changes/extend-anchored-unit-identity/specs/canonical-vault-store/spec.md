@@ -88,6 +88,12 @@ For the same bytes, the unit rows SHALL reproduce file mode's lexical semantic-u
 ### Requirement: Agents change a unit by its reference
 Writers SHALL update, insert, retire, move and embed by unit reference. Each write SHALL bind the revision it read. A caller revision is optional. The write SHALL anchor a previously unanchored unit in the same commit and return its anchored reference. A stale reference SHALL refuse with `STALE_UNIT_REFERENCE`. A move SHALL keep the unit id and rewrite writable inbound links and embeds in scope with a valid target. It SHALL refuse with `UNIT_MOVE_TOO_WIDE` above the configured page bound.
 
+A move or embed that requires a profile review SHALL accept only a server-issued preview token for its exact write plan, operation, vault and authenticated caller. Any supplied move or embed token SHALL pass the same check. A preview SHALL change no page or relationship and SHALL identify when its displayed edits are incomplete.
+
+#### Scenario: Another owner client cannot use a profile relocation token
+- **WHEN** an authenticated client previews an embed into a profile and a different authenticated client of the same owner supplies its token
+- **THEN** the commit refuses before any page or relationship changes
+
 #### Scenario: An edited unit keeps its reference
 - **WHEN** an agent updates the text of a unit without an anchor three times through `observe_memory`
 - **THEN** the first update anchors the unit and every reply names the same anchored reference

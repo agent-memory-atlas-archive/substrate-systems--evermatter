@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -31,6 +32,7 @@ from evermatter import (
     semantic_writes,
     served_context,
     unit_moves,
+    write_intake,
 )
 from evermatter import vault as vault_files
 from evermatter.cli_ops import OpError
@@ -1940,10 +1942,37 @@ def test_a_move_into_a_profile_commits_only_the_lines_its_preview_showed(served,
         assert stored_body(served, _RULES_PAGE) == before
         added = {page["path"]: page["added"] for page in preview["pages"]}
         assert any("Tactical cooperative play only." in line for line in added[_RULES_PAGE])
-        result = commands.op_observe_memory(served, _RULES_PAGE, **move, transition_token=preview["transition_token"])
+        token = preview["transition_token"]
+        unsigned = token.rsplit(".", 1)[0]
+        with pytest.raises(OpError, match="LIFECYCLE_TRANSITION_INVALID_TOKEN"):
+            commands.op_observe_memory(served, _RULES_PAGE, **move, transition_token=unsigned)
+        assert stored_body(served, _RULES_PAGE) == before
+        result = commands.op_observe_memory(served, _RULES_PAGE, **move, transition_token=token)
     assert b"Tactical cooperative play only." in stored_body(served, _RULES_PAGE)
     assert b"Tactical cooperative play only." not in stored_body(served, _GAMES_LOG)
     assert result["unit_ref"] == preview["unit_ref"]
+
+
+def test_profile_embed_preview_binds_the_authenticated_owner_client(served, writer):  # noqa: F811
+    _games_pages(writer, rule_on_profile=False)
+    owner = principal.owner_principal(surface="mcp")
+    reader = replace(owner, client_binding=principal.ClientBinding("local", "reader"))
+    other_client = replace(owner, client_binding=principal.ClientBinding("local", "other-client"))
+    arguments = {
+        "operation": "embed", "unit_ref": context_refs.vault_ref(_GAMES_LOG) + "#coop",
+        "reason": "Quote the rule in the profile.",
+    }
+    before = stored_body(served, _RULES_PAGE)
+    with principal.request_scope(reader):
+        preview = commands.op_observe_memory(served, _RULES_PAGE, validate_only=True, **arguments)
+    with principal.request_scope(other_client), pytest.raises(OpError, match="LIFECYCLE_TRANSITION_INVALID_TOKEN"):
+        commands.op_observe_memory(served, _RULES_PAGE, transition_token=preview["transition_token"], **arguments)
+    assert stored_body(served, _RULES_PAGE) == before
+    record = write_intake.principal_record(reader)
+    assert record is not None
+    with write_intake.replay_scope(record) as replayed, principal.request_scope(replayed):
+        result = commands.op_observe_memory(served, _RULES_PAGE, transition_token=preview["transition_token"], **arguments)
+    assert result["mutated"] is True
 
 
 def test_a_move_out_of_a_profile_keeps_the_unit_and_refuses_a_preview_its_pages_outdated(served, writer):  # noqa: F811
@@ -2090,6 +2119,7 @@ def test_public_mcp_moves_a_unit_out_of_a_profile_through_the_step_its_refusal_n
 ):
     from test_consolidated_tools import _build, _tool
     from test_governance_egress import write_rule, write_scope
+    from test_vault_store_served import held_elsewhere
 
     unchanged = "Knowledge Base/Sources/Trail notes.md"
     unchanged_body = b"# Trail notes\n\nSee [[Games#^coop]].\n"
@@ -2130,6 +2160,11 @@ def test_public_mcp_moves_a_unit_out_of_a_profile_through_the_step_its_refusal_n
         assert preview["unchanged_referrers"] == [unchanged]
         assert preview["pages_complete"] is (ceiling is None)
         token = preview["transition_token"]
+        if ceiling is None:
+            with held_elsewhere(stored):
+                while_busy = _tool(mcp, "inspect_memory", call)
+            assert while_busy["pages"] == preview["pages"]
+            token = while_busy["transition_token"]
         moved = _tool(mcp, "manage_memory", {**call, "arguments": {**call["arguments"], "transition_token": token}})
         [landed] = _tool(mcp, "read_page", {"page": _GAMES_LOG, "part": "units"})["units"]
     assert refused["error"]["code"] == "PROFILE_PREVIEW_REQUIRED" and "inspect_memory" in str(refused), refused

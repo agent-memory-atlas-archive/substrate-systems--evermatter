@@ -16,6 +16,7 @@ from . import (
     edit,
     epistemic_graph,
     markdown_regions,
+    relocation_proof,
     request_budget,
     semantic_blocks,
     semantic_units,
@@ -83,6 +84,7 @@ def embed(
 
     if not mode.store_mode_for_reads(root):
         raise OpError("UNIT_STORE_MODE_REQUIRED", "this operation requires a store-mode vault")
+    transition_token = relocation_proof.open_token(root, "embed", transition_token)
     located = unit_references.locate(root, unit_ref, expected_fingerprint=expected_fingerprint)
     raw, guard, state, unit = located.raw, located.guard, located.state, located.unit
     home = state.path

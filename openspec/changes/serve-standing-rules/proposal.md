@@ -4,7 +4,7 @@
 
 A person states a rule once: a decision or a constraint. Memory keeps it as a unit on a compiled page. A later turn asks a question that the rule settles, and the agent should apply the rule instead of asking again.
 
-In an incident on 15 December 2026 the agent asked the person to choose between two tools, although memory held the decision as a `[decision]` unit on a compiled note that recall reached. Nothing in the recall result marked any unit as a rule in force, so the person had to restate the decision.
+In an incident on 15 December 2026 the agent asked the person to choose between two tools, although memory held the decision as a `[decision]` unit on a compiled note that was the first lead of the turn slice. Nothing in the recall result marked any unit as a rule in force, so the person had to restate the decision.
 
 Recall has no notion of a rule in force today:
 

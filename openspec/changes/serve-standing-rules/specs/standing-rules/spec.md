@@ -112,7 +112,7 @@ The default compact reply SHALL carry the block in every state with its `state`,
 - **THEN** the reply carries the block with `supersession: unchecked` and the item's `replaced`
 
 ### Requirement: The Standing Rules Block Proves Its Cost
-The block SHALL issue one batched semantic-unit query per recall over the turn slice's lead pages, within its own time cap and row cap. The block's stage-time p50 on the recall latency instrument SHALL NOT exceed the `positions` block's for each turn class, turns serving no unit and turns serving one, and task discovery SHALL serve as many leads at the 6 s hook door as before.
+The block SHALL issue one batched semantic-unit query per recall over the turn slice's lead pages, within its own time cap and row cap. On the recall latency instrument, the block's stage-time p50 SHALL NOT exceed the `positions` block's on turns where neither serves a unit, its admission time per admitted page SHALL NOT exceed `positions`' per page, and task discovery SHALL serve as many leads at the 6 s hook door as before.
 
 #### Scenario: One query for the block
 - **WHEN** a turn slice serves five leads

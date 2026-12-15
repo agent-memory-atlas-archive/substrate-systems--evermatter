@@ -4,7 +4,7 @@
 - [x] 1.2 Add `context_catalogue.fold_paths` (named paths only, keeps other pending rows, unrestricted scope, runs beside a whole fold under the sidecar's token check, no whole fold) and call it inside the batch's transaction in `vault_store/derivation._derive`, before the queue rows go; a failed fold (an exception or an `unavailable` result) fails the batch's intents through `_record_failure` (design, D1).
 - [x] 1.3 Measure the fold's cost per skill commit at 2,000 pages and at the 20,000-page load target against the 0.5 s budget, timed apart from the per-page cost; state the result in the design, and apply D1's fallback if the budget is exceeded.
 
-## 2. The catalogue lists an ordinary vault's skills
+## 2. The catalogue ships a larger bound
 
 - [x] 2.1 Raise the shipped `skills_max_chars` to 8,000 in the scaffold's activation conventions and their comment, and add the 25-skill scenario test.
 

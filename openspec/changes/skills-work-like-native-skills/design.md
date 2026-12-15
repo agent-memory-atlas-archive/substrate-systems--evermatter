@@ -14,7 +14,7 @@ In a store-mode vault, a skill written with `files.create` is not listed on the 
 
 Goals:
 - A written, moved or deleted skill reaches the next recall and the next extension list in a store-mode vault.
-- An ordinary vault's skills are all listed with their summaries.
+- A larger catalogue allowance fits more skills with their summaries.
 - The word for a method that agents follow is "skill", and the guard that a skill needs comes with it.
 
 Non-goals:
@@ -71,7 +71,7 @@ Steering agent methods to skills widens what agents follow without an approval s
 
 ### D4. No per-turn skill block by search
 
-A block that points at the skills fitting a turn, ranked by search over the skills' descriptions, was measured before it was built. It missed the bar set for it, so this change adds no such block. The agent picks from the complete catalogue by the skills' own descriptions, as it does for a client's own skills.
+A block that points at the skills fitting a turn, ranked by search over the skills' descriptions, was measured before it was built. It missed the bar set for it, so this change adds no such block. The agent can use the catalogue's descriptions and look up a skill that appears by name only.
 
 Deferred: a per-turn pointer becomes necessary when serving the whole catalogue gets expensive or a vault's skills outgrow its bound. That work measures a better method against the same bar before it ships.
 

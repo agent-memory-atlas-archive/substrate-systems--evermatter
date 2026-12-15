@@ -164,7 +164,16 @@ Keep the launcher's path as the unit identity. Use the independent worker for ev
 Read its path from the existing active record with site initialization disabled.
 Require a separate worker environment as at preflight.
 
-Choose one path before reading the launcher version, revision or imports.
+Keep every observation before proof independent of launcher startup, including nested subprocesses.
+The hosted-root validator always runs under the same worker interpreter that checked placement, including with a positive supervisor PID.
+
+First resolve outstanding stop reservations under D13. In particular, a supervisor in cleanup-held has no ready worker.
+Verify the exact held cleanup intent, supervisor and binding with the worker interpreter.
+Retire only that matching intent and wait for the supervisor to admit a worker.
+If a proof fails, leave the intent alone. A later timeout preserves the transition receipt for retry.
+This step permits no launcher inspection.
+
+Then choose one path before reading the launcher version, revision or imports.
 
 1. For a stopped unit, prove stop authority, empty processes and listeners, and the original binding.
    For an installed rollback, verify the restored copy and discard changed source-backed caches under D4a.
@@ -172,7 +181,8 @@ Choose one path before reading the launcher version, revision or imports.
    Keep the existing forward-install and legacy receipt checks.
 2. Otherwise, obtain ready status through the worker interpreter. Match its release, runtime, launcher, port and worker to the receipt and unit.
    Require a positive supervisor PID and prove the replacement through the existing independent unit and worker checks.
-   Check the listener and readiness. Only then inspect launcher imports and identity. Recheck the same generation before accepting it.
+   Check the listener and readiness. Recheck the same worker generation through the worker interpreter.
+   Only then inspect launcher imports and identity. Retain the final generation and import checks before acceptance.
    Never clean caches or start the unit on this path.
 3. If neither proof succeeds, report unknown state and leave the receipt, image and unit alone.
    A transient manager failure costs the operator another resume attempt. It cannot authorize launching unchecked code.
@@ -182,7 +192,8 @@ Keep the existing start and final readiness checks. Do not retry an installation
 
 Exercise a stopped rollback with a failed state lookup and a stale startup cache.
 Verify no launcher startup, no restart and an intact rollback receipt. Restore observation and resume successfully.
-Exercise the running replacement and previous-boot cases with the same status reader.
+Exercise the running replacement, held cleanup and previous-boot cases with the same status reader.
+Verify hosted placement with an unavailable launcher and a working validator in the independent interpreter.
 
 ### D5. The maintenance as code
 

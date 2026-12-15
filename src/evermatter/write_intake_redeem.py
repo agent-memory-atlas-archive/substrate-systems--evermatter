@@ -255,7 +255,7 @@ def redeem(vault_root: Path, ref: Any, overrides: Any) -> Any:
             return reply
         # An unknown outcome, or a fault past the dispatch: only the owner settles it (decision 12).
         _finish(vault_root, intake_id, claim, _unknown(error, overrides))
-        raise
+        raise _unknown_reply(error, taken) from error
     finally:
         write_intake._REDEEM.reset(token)  # noqa: SLF001
         if not same_row and not running.detached:
@@ -342,6 +342,7 @@ class _Taken:
         self.attempts = int(row["attempt_count"] or 0)
         self.fill = row["redeem_fill"]
         self.title = row["title"]
+        self.read_first = bool(row["read_first"])
         self.target = (row["target_collection"], row["target_item"])
         target = json.loads(row["resolved_target"]) if row["resolved_target"] else None
         self.resolved_target = (target[0], target[1]) if (
@@ -454,7 +455,8 @@ def _take(
             if row["unresolved"]:
                 from .write_intake_settle import unknown_step
 
-                help_text = (unknown_step(row["title"], read_first=bool(row["read_first"])) if row["state"] == write_intake.FAILED
+                help_text = (unknown_step(row["title"], read_first=bool(row["read_first"]), redeemed=True)
+                             if row["state"] == write_intake.FAILED
                              else "It was settled as superseded. If the person still wants the change, send it again.")
                 raise OpError(
                     "KEPT_SAVE_NEEDS_OWNER",
@@ -608,6 +610,18 @@ def _wrote_nothing() -> _Ending:
     reason = {"code": write_intake_settle.NOT_LANDED_CODE, "message": "The redeemed save ran and wrote nothing.",
               "remediation": "Read its target first: it may already hold this change."}
     return write_intake_kept.KEPT, write_intake_settle.NOT_LANDED_CODE, reason, None
+
+
+def _unknown_reply(error: Exception, taken: _Taken) -> Exception:
+    """The refusal of a redeem whose outcome is now unknown. It advises no retry: a second redeem is refused."""
+    from .write_intake_settle import unknown_step
+
+    if not isinstance(error, OpError):
+        return error
+    details = {key: value for key, value in (error.details or {}).items() if key != "retry_after_ms"}
+    step = unknown_step(taken.title, read_first=taken.read_first, redeemed=True)
+    return OpError(error.code, error.message, error.remediation,
+                   details={**details, "committed": None, "fate": f"Whether it was saved is not known. {step}"})
 
 
 def _unknown(error: Exception, overrides: Any = None) -> _Ending:

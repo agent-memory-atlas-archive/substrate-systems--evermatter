@@ -644,6 +644,35 @@ def _kept_remember(vault: Path, number: int) -> str:
     return refused.value.kept["ref"]
 
 
+def test_an_unconfirmed_kept_save_does_not_advise_a_redeem_that_will_be_refused(vault: Path, monkeypatch) -> None:
+    mcp = _mcp(monkeypatch)
+    ref = _kept_remember(vault, 90)
+    request = _redeem(ref, {"note_type": None})
+    invoke = writer_lease.invoke_command
+
+    def interrupted(command, *args, **kwargs):
+        if command.name == "remember":
+            raise OpError(
+                "MUTATION_ACKNOWLEDGEMENT_PENDING", "The save has not answered.",
+                details={"status": "uncertain", "committed": None, "retry_after_ms": 500},
+            )
+        return invoke(command, *args, **kwargs)
+
+    with monkeypatch.context() as paused:
+        paused.setattr(writer_lease, "invoke_command", interrupted)
+        first = _mcp_call(mcp, "manage_memory", request)["error"]
+    repeated = _mcp_call(mcp, "manage_memory", request)["error"]
+    assert first["code"] == "MUTATION_ACKNOWLEDGEMENT_PENDING", first
+    assert repeated["code"] == "KEPT_SAVE_NEEDS_OWNER", repeated
+    for reply in (first, repeated):
+        assert "retry" not in reply, reply
+        assert "decide_review_item" in reply["message"], reply
+        assert "same call again" not in reply["message"], reply
+    # A save whose target cannot have changed ends on the redeem that the settled row accepts, not on a resend.
+    step = write_intake_settle.unknown_step("Note", read_first=False, redeemed=True)
+    assert "redeem the kept save" in step and "same call again" not in step
+
+
 def test_a_refused_note_type_is_not_kept_in_the_validation_message(vault: Path, monkeypatch) -> None:
     mcp = _mcp(monkeypatch)
     ref = _kept_remember(vault, 89)

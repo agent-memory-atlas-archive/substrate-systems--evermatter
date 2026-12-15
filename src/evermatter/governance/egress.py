@@ -7859,7 +7859,9 @@ def _release_pending_write_refs(command, vault_root, result, arguments):
         elif pending:
             summary = f"Evermatter accepted this save and it is still waiting. Check its outcome with {route} and this ref."
         else:
-            summary = f"No save of yours is waiting under this ref. Check whether it landed with {route} and this ref."
+            # Not waiting is not landed: a settled save also leaves the list, so this read cannot confirm either way.
+            summary = (f"No save of yours is waiting under this ref, so this read cannot confirm whether it landed. "
+                       f"Check it with {route} and this ref.")
         result["user_summary"] = summary
     return result
 

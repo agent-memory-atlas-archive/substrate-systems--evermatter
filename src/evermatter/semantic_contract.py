@@ -2832,7 +2832,8 @@ def _store_resident_entry(
         return entry
     disk = _disk_page_census(root)
     if disk is None:
-        log.info("semantic corpus advance declined reason=%s", "census_unsafe")
+        # DEBUG, as the census logs its cause: a tree that holds an alias declines every lookup until it goes.
+        log.debug("semantic corpus advance declined reason=%s", "census_unsafe")
         return None
     if disk != frozenset(item for item in entry[0] if item[1] == "f"):
         entry = _advance_unowned_files(root, cache_key, entry, disk, registry, language)
@@ -5474,6 +5475,7 @@ def build_corpus_context_with_census(
     enriches the pages it may see and keeps nothing.
     """
     from .governance import egress
+    from .governance.principal import effective_principal
 
     root = Path(vault_root)
     basis = status_basis or lifecycle_statuses.Basis(root)
@@ -5532,7 +5534,16 @@ def build_corpus_context_with_census(
         )
 
     with egress.disclosure_boundary(root, "semantic_corpus_admission", sink=True):
-        visible = egress.restricted_release_filter(root)
+        # `restricted_release_filter` hands a bound store's owner a filter too, to keep collection views
+        # current, which costs a store-thread write minutes and also withheld tombstoned pages and views whose
+        # bytes are not the current render. The owner gets the corpus that file mode gives, built off the
+        # store thread. The explicit principal keeps a caller that no surface bound restricted:
+        # `caller_restricted(root)` reads that caller as unrestricted wherever no connector boundary is armed.
+        visible = (
+            egress.restricted_release_filter(root)
+            if egress.caller_restricted(root, principal=effective_principal())
+            else None
+        )
         restricted = visible is not None or writer_visibility is not None
         report["restricted"] = int(restricted)
         memo = prepared = None
@@ -5594,8 +5605,8 @@ def build_corpus_context_with_census(
         withheld = frozenset() if admitted is None else frozenset(context.pages) - admitted
         report["withheld"] = len(withheld)
         report["admit_ms"] = (time.perf_counter() - admit_started) * 1000.0
-        # A kind or label save keeps most pages' parse. A bound store filters the owner too, so the
-        # test is whether this caller sees every page; any other caller re-parses its own.
+        # A kind or label save keeps most pages' parse. A page this caller is withheld, or a writer
+        # whose links resolve over fewer pages, re-parses its own.
         reuse = (
             _HeadingReuse.between(stale, definitions, selection)
             if stale is not None and not withheld and writer_visibility is None

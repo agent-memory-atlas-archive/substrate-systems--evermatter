@@ -775,13 +775,14 @@ def iter_inbound_rewrites(
         if pages and path.lower().endswith(".md") and pointer_write.identity_at(vault_root, path) is not None
     }
     # The moved page's readers are decided by the frontmatter it will have, not the one it has.
-    withholds = {old_rel: _name_withholder(vault_root, old_rel, new_rel, moved_text)} if pages else {}
+    # `pages` only batches each withholder's class reads of the linking pages.
+    withholds = {old_rel: _name_withholder(vault_root, old_rel, new_rel, moved_text, pages)} if pages else {}
     if pages and paired and paired[0] in targets:
         from .vault import served_page_bytes
 
         original = served_page_bytes(vault_root, paired[0])
         withholds[paired[0]] = _name_withholder(
-            vault_root, *paired, original.decode("utf-8", errors="replace") if original is not None else None
+            vault_root, *paired, original.decode("utf-8", errors="replace") if original is not None else None, pages
         )
     for rel in pages:
         if check is not None:
@@ -895,10 +896,10 @@ def iter_inbound_rewrites(
 
 
 def _name_withholder(
-    vault_root: Path, old_rel: str, new_rel: str, moved_text: str | None
+    vault_root: Path, old_rel: str, new_rel: str, moved_text: str | None, linking: Sequence[str] = (),
 ) -> Callable[[str, str], bool] | None:
     """Which linking pages keep their old link, so the moved page's new name reaches no reader that may not
-    read the moved page at its new path (`name_disclosure.withholder`)."""
+    read the moved page at its new path (`name_disclosure.withholder`). `linking` only batches their class reads."""
     from .governance import name_disclosure
 
     frontmatter: dict[str, Any] | None = {}
@@ -909,7 +910,8 @@ def _name_withholder(
             # Unreadable frontmatter may hide the selectors that withhold the page; judge it unknown.
             with suppress(FrontmatterError):
                 frontmatter = parse_frontmatter(moved_text, strict=True)[0]
-    return name_disclosure.withholder(vault_root, new_rel, frontmatter)
+    # The moved item keeps its stored classes, which the store holds under its old path until the move derives.
+    return name_disclosure.withholder(vault_root, new_rel, frontmatter, classes_at=old_rel, linking=linking)
 
 
 def move_file(

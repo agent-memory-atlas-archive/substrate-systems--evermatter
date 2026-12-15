@@ -4206,8 +4206,11 @@ def open_original(vault: Path, path: str | Path, *, physical: bool = False, read
                 media_restore.answer(vault, target, snapshot)  # evicted between the first look and the pin
             from . import serving_vault
 
-            # Only the claimed job's own acquisition belongs to the admitted work.
-            with serving_vault.admitted_work() if job is not None else nullcontext():
+            # A stale job must fail before it can register custody. The pin rechecks after transfer.
+            admitted = job is not None and serving_vault.frozen(vault) and _shared_restore_key(vault, snapshot) is None
+            if admitted and not ledger.bind_original(job, relative, claimed_path=relative):
+                raise MediaStoreError("MEDIA_ORIGINAL_CHANGED", "the job no longer owns these original bytes")
+            with serving_vault.admitted_work() if admitted else nullcontext():
                 _hydrate(vault, snapshot, ledger, token)
             snapshot = _read_state(vault, target, strict_custody=strict_custody)
         with ExitStack() as opened:
@@ -5909,36 +5912,56 @@ def _drain_pass(vault: Path, claimable: Callable[[], object | None] | None) -> t
         return 0, None  # Inside the margin band neither this nor eviction moves a byte.
     ledger = MediaJobStore(vault)
     claimable = claimable or ledger.next_pending
-    hydrated = skipped = 0
-    while True:
+    from . import serving_vault
+
+    frozen = serving_vault.frozen(vault)
+    cursor = "read_only_drain_cursor"
+    after = (-1, 0)
+    if frozen:
         with closing(ledger._connect(readonly=True)) as conn:
-            owner_read = conn.execute("SELECT MAX(owner_read) FROM media_cache").fetchone()[0]
+            saved = _eviction_status_record(conn, cursor, config) or {}
+            after = saved.get("size", -1), saved.get("slot", 0)
+    initial = after
+    hydrated = 0
+    waiting = None
+    # SQLite scans the whole size tie for a tuple comparison. Seek inside the tie, then the next size.
+    visited = 0
+    while not frozen or visited < _EVICTION_BATCH:
+        visited += 1
+        with closing(ledger._connect(readonly=True)) as conn:
             usage = shutil.disk_usage(vault)
-            # What one more original may add: below the threshold less the margin, within the hydration capacity.
             fits = min(bounds.hydration_bytes, int(threshold * usage.total) - int(margin * usage.total) - usage.used)
             row = conn.execute(
-                "SELECT COALESCE((SELECT b.binary_rel FROM media_bindings b WHERE b.object_key = c.binary_rel "
+                "SELECT c.size, c.rowid AS slot, "
+                "COALESCE((SELECT b.binary_rel FROM media_bindings b WHERE b.object_key = c.binary_rel "
                 "AND b.reference IS NOT NULL ORDER BY b.binary_rel LIMIT 1), c.binary_rel) AS binary_rel "
-                "FROM media_cache c WHERE c.evicted = 1 AND c.size IS NOT NULL AND c.size <= ? "
-                "ORDER BY c.size, c.binary_rel LIMIT 1 OFFSET ?", (fits, skipped)).fetchone()
-        if row is None:
-            return hydrated, None
+                "FROM media_cache c WHERE c.size <= ? AND c.rowid = COALESCE("
+                "(SELECT rowid FROM media_cache WHERE evicted = 1 AND size = ? AND rowid > ? ORDER BY rowid LIMIT 1), "
+                "(SELECT rowid FROM media_cache WHERE evicted = 1 AND size > ? ORDER BY size, rowid LIMIT 1))",
+                (fits, *after, after[0])).fetchone()
+            if row is None:
+                after = (-1, 0)
+                break
+            owner_read = conn.execute("SELECT MAX(owner_read) FROM media_cache").fetchone()[0]
         if owner_read is not None and time.time() - owner_read < idle:
-            return hydrated, WAIT_OWNER_READ
+            waiting = WAIT_OWNER_READ
+            break
         if claimable() is not None:
-            return hydrated, WAIT_PENDING_JOB
-        if reserved_paths.classify_logical(row["binary_rel"]).blocked:
-            skipped += 1  # An orphan physical row supplies no filing authority for hydration.
-            continue
-        try:
-            done = hydrate_evicted(vault, vault / row["binary_rel"])
-        except MediaStoreError as error:
-            if error.code in RETRYABLE_HYDRATION_CODES:
-                return hydrated, error.code  # An outage or a busy slot ends the pass; the next tick asks again.
-            skipped += 1  # An original that fails its check stays counted, and the pass goes on to the next.
-            continue
-        hydrated += done
-        skipped += not done
+            waiting = WAIT_PENDING_JOB
+            break
+        if not reserved_paths.classify_logical(row["binary_rel"]).blocked:
+            try:
+                hydrated += hydrate_evicted(vault, vault / row["binary_rel"])
+            except MediaStoreError as error:
+                if error.code in RETRYABLE_HYDRATION_CODES:
+                    waiting = error.code
+                    break
+                # A deferred or unverifiable original stays counted. Other cache fills may still run.
+        after = row["size"], row["slot"]
+    if frozen and after != initial:
+        with closing(ledger._connect()) as conn, conn:
+            _save_eviction_status(conn, cursor, config, size=after[0], slot=after[1])
+    return hydrated, waiting
 
 
 def clear_served_drain(vault: Path) -> None:

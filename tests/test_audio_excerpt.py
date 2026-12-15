@@ -457,6 +457,28 @@ def test_issued_links_only_report_read_only_restore_while_the_caller_can_downloa
         assert response.status_code == 409, response.text
         assert response.json()["code"] == "MEDIA_RESTORE_READ_ONLY" and "retry-after" not in response.headers
 
+    from types import SimpleNamespace
+
+    from evermatter import auth_sessions, source_original_custody
+
+    original = source_original_custody.require_restorable
+    for url in (whole, excerpt):
+        for loss in ("session", "link"):
+            with monkeypatch.context() as during:
+                async def revoked(who):
+                    return False
+
+                def revoke(*args, loss=loss, **kwargs):
+                    if loss == "session":
+                        during.setattr(auth_sessions, "origin_session_active", revoked)
+                    else:
+                        during.setattr(upload_tokens, "time", SimpleNamespace(time=lambda: 10**12))
+                    return original(*args, **kwargs)
+
+                during.setattr(source_original_custody, "require_restorable", revoke)
+                response = client.get(url)
+                assert response.status_code == 404 and response.json()["code"] == "ORIGINAL_UNAVAILABLE"
+
     write_scope(vault, paths=path.removeprefix("Knowledge Base/"))
     write_rule(vault, ceiling=5)
     _reset_governance_caches()

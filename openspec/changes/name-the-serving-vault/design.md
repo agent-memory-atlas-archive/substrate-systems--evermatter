@@ -196,7 +196,7 @@ The service reads the mode once per process, so a read-only process admits nothi
 - No write-intake row ends as `failed` with either read-only code. A redeem of a kept row is a new write, so the mode refuses it, and the row stays `kept`. A drainer replay that meets the refusal through another path leaves its row queued.
 - Kept saves, import stages that are working or parked, and projection intents under a hold are held, not drained. They wait for a person or the operator, and no process finishes them on its own.
 - The resolution of a held item, keep-mine or keep-store through `maintenance.held_resolve`, completes admitted work, so the dispatcher guard serves it. Both versions of the item are already on this vault. A redeem stays refused, because it dispatches the kept call again with the person's overrides.
-- A resumed link fetch and an upload commit run as admitted work, because a writable process accepted each one. The guard serves them through a context mark. A queued media job also uses the mark while it restores its own original.
+- A resumed link fetch and an upload commit run as admitted work, because a writable process accepted each one. The guard serves them through a context mark. A queued media job uses the mark to restore its own original only after the ledger confirms its running claim.
 - Media jobs are derived work, outside the drain. A queued job may still run in the mode, and nothing waits for it. The destination derives each binary again and keeps each completed sidecar, as the next paragraph shows.
 - Derived and machine-local state may change, for example search indexes, caches and usage counts. Reads need them, and they do not travel with a migrated vault.
 - The mode governs Evermatter's own processes only. An editor or a file sync that writes the vault folder directly is outside it.
@@ -204,7 +204,8 @@ The service reads the mode once per process, so a read-only process admits nothi
 One rule, `serving_vault.frozen`, decides what a read-only process may start: new work is refused unless it is a drainer replay or admitted work. These paths check it:
 
 - the dispatcher guard;
-- a restore that needs a new canonical Source copy. The service checks before starting a background restore and before reserving custody. Local reads and ordinary cache fills still work. An authorised caller receives `MEDIA_RESTORE_READ_ONLY` when custody must wait. A download returns HTTP 409 without a retry timer only when the service can confirm current access without the original. Otherwise the file still looks missing.
+- a restore that needs a new canonical Source copy. The service checks before starting a background restore and before reserving custody. Local reads and ordinary cache fills still work. In read-only mode each drain tick checks one batch and resumes after its last candidate. An authorised caller receives `MEDIA_RESTORE_READ_ONLY` when custody must wait. A download returns HTTP 409 without a retry timer only when the service can confirm current access without the original. Otherwise the file still looks missing.
+- discovery of images that lack a vector. A writable process resumes discovery at its next scan.
 - media reconciliation, `reconcile_media` and `reconcile_all_media`, which queues no media job in the mode. The file watcher, the start-up pass and the reconcile command reach it, and an explicit reconcile is refused with `VAULT_READ_ONLY`;
 - offload queuing, `media_store.enqueue_offloads`, because an offload moves an original out of the vault;
 - the upload routes, for every request that would take new bytes.
@@ -219,7 +220,7 @@ These file-watcher paths stay open in the mode:
 
 - The store-mode import of a person's own edits to the vault's files. The mode governs only Evermatter's own processes, and skipping the import would leave the store behind its files.
 - The re-queue of sidecars that already wait for text recognition. Each one is admitted work.
-- Derived and machine-local state: image indexing, cache eviction, name advice, preview retirement, the index, embedding and graph updates, binding recovery and the access-policy refresh.
+- Derived and machine-local state: queued image indexing, cache eviction, name advice, preview retirement, the index, embedding and graph updates, binding recovery and the access-policy refresh.
 
 `store.pending` counts the admitted items that land without a person: queued intake rows, projection intents under no hold, open link fetches and open upload commits. An open upload commit is a session whose bytes all arrived and whose commit has not ended, which the service resumes at its start. No status counts them all today, so the module adds one from the existing counters.
 

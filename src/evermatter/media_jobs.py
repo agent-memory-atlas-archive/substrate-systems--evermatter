@@ -971,6 +971,8 @@ def index_media_cache(conn: sqlite3.Connection, *, table: str = "media_cache",
                       index: str = "media_cache_candidates") -> None:
     """Index a table shaped as `media_cache` for eviction's candidate scan."""
     conn.execute(f"CREATE INDEX IF NOT EXISTS {index} ON {table}(evicted, size)")
+    # Draining yields after any owner read, including one between two candidates.
+    conn.execute(f"CREATE INDEX IF NOT EXISTS {index}_read ON {table}(owner_read)")
 
 
 # Each ledger file whose full schema this process already set up: its file identity and SQLite schema cookie
@@ -1901,17 +1903,18 @@ class MediaJobStore:
         finally:
             conn.close()
 
-    def bind_original(self, job: MediaJob, object_key: str) -> bool:
+    def bind_original(self, job: MediaJob, object_key: str, *, claimed_path: str | None = None) -> bool:
         """Bind a current claim to its first acquired bytes, retaining that key across slices."""
         if job.id is None:
-            return True  # In-memory jobs have no durable claim to narrow.
+            return claimed_path is None  # In-memory jobs cannot prove admission.
         conn = self._connect()
         try:
             with conn:
                 return conn.execute(
                     "UPDATE jobs SET object_key = ? WHERE id = ? AND claim_revision = ? "
-                    "AND state = 'running' AND pinned = 1 AND (object_key IS NULL OR object_key = ?)",
-                    (object_key, job.id, job.claim_revision, object_key),
+                    "AND state = 'running' AND pinned = 1 AND (object_key IS NULL OR object_key = ?) "
+                    "AND (? IS NULL OR binary_rel = ?)",
+                    (object_key, job.id, job.claim_revision, object_key, claimed_path, claimed_path),
                 ).rowcount == 1
         finally:
             conn.close()

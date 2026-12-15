@@ -12559,6 +12559,8 @@ def _show_images(
     except artifact_recovery.RecoveryBusy as error:
         # Parallel calls compete for the bounded original slots; one call with `paths` shows them in turn.
         raise ValueError("ORIGINAL_BUSY: other pictures are being shown; show several in one call with `paths`, or retry shortly") from error
+    except artifact_recovery.RecoveryDeferred as error:
+        raise image_view.ImageViewError(error.refusal.code, error.refusal.reason) from error
     except artifact_recovery.RecoveryUnavailable as error:
         # The custody refusal stays content-free: missing, changed and withheld look the same.
         raise ValueError(f"ORIGINAL_UNAVAILABLE: {selected[0] if len(selected) == 1 else 'an image'} cannot be shown; check the path, or retry if the server was busy") from error

@@ -1091,10 +1091,25 @@ def repr_digest(sha256_hex: str) -> str:
     return f"sha-256=:{base64.b64encode(bytes.fromhex(sha256_hex)).decode('ascii')}:"
 
 
-def _restore_read_only(error: BaseException | None) -> JSONResponse | None:
-    if isinstance(error, media_store.MediaStoreError) and error.code == media_store.RESTORE_READ_ONLY_CODE:
-        return JSONResponse({"code": error.code, "reason": error.reason}, status_code=409, headers=_RECOVERY_HEADERS)
-    return None
+def _restore_read_only(error: media_store.MediaStoreError) -> JSONResponse:
+    return JSONResponse({"code": error.code, "reason": error.reason}, status_code=409, headers=_RECOVERY_HEADERS)
+
+
+async def _issued_restore_notice(root: Path, capability: str, who, error: artifact_recovery.RecoveryDeferred,
+                                 *, excerpt: bool = False) -> JSONResponse:
+    # The login and the signed link can both expire while the original is being staged.
+    if await auth_sessions.origin_session_active(who):
+        try:
+            if excerpt:
+                artifact_recovery.excerpt_claim(root, capability)
+            else:
+                artifact_recovery.claim(root, capability, delivery=upload_tokens.ARTIFACT_HTTPS)
+        except artifact_recovery.RecoveryUnavailable:
+            pass
+        else:
+            return _restore_read_only(error.refusal)
+    return JSONResponse({"code": "ORIGINAL_UNAVAILABLE", "reason": "original recovery is unavailable"},
+                        status_code=404, headers=_RECOVERY_HEADERS)
 
 
 def _hydration_too_large(error: BaseException | None) -> JSONResponse | None:
@@ -1312,7 +1327,9 @@ async def _send_excerpt(vault_root: Path, capability: str, found: tuple, scope, 
     except (artifact_recovery.RecoveryUnavailable, reserved_paths.ReservedPathLeafError) as error:
         # Answered as the whole-file route answers: a store fault is not "this original is gone".
         cause = error.__cause__
-        if deferred := _restore_read_only(cause) or _hydration_too_large(cause):
+        if isinstance(error, artifact_recovery.RecoveryDeferred):
+            response = await _issued_restore_notice(vault_root, capability, who, error, excerpt=True)
+        elif deferred := _hydration_too_large(cause):
             response = deferred
         elif isinstance(cause, media_store.MediaStoreError) and cause.code == media_restore.RESTORE_EXPIRED_CODE:
             response = refusal(503, {"code": cause.code,
@@ -1413,9 +1430,11 @@ class _OriginalDownloadResponse(Response):
         except (artifact_recovery.RecoveryUnavailable, reserved_paths.ReservedPathLeafError) as error:
             if started:
                 raise
-            refusal = _restore_read_only(error.__cause__) or JSONResponse(
-                {"code": "ORIGINAL_UNAVAILABLE", "reason": "original recovery is unavailable"},
-                status_code=404, headers=_RECOVERY_HEADERS)
+            if isinstance(error, artifact_recovery.RecoveryDeferred):
+                refusal = await _issued_restore_notice(self.vault_root, self.capability, who, error)
+            else:
+                refusal = JSONResponse({"code": "ORIGINAL_UNAVAILABLE", "reason": "original recovery is unavailable"},
+                    status_code=404, headers=_RECOVERY_HEADERS)
             await refusal(scope, receive, send)
 
 
@@ -2252,9 +2271,14 @@ class _CloudOriginalDownloadResponse(Response):
             if started:
                 raise
             # An evicted original whose store cannot supply it is retryable; anything else says nothing about the path.
+            if isinstance(error, artifact_recovery.RecoveryDeferred):
+                with cloud_origin.bound(self.request_origin):
+                    if await auth_sessions.origin_session_active(who):
+                        await _restore_read_only(error.refusal)(scope, receive, send)
+                        return
             if isinstance(error, artifact_recovery.RecoveryBusy):
                 refusal = _original_busy()
-            elif deferred := _restore_read_only(error.__cause__) or _hydration_too_large(error.__cause__):
+            elif deferred := _hydration_too_large(error.__cause__):
                 refusal = deferred
             elif isinstance(error.__cause__, media_store.MediaStoreError):
                 refusal = JSONResponse({"code": "ORIGINAL_UNAVAILABLE", "reason": "the original is stored off this cell and the store is unreachable"},
@@ -3369,11 +3393,9 @@ out.textContent=r.status+' '+await r.text();}}catch(err){{out.textContent='Error
             # Raised as the route's own NOT_FOUND rather than a new code, so a
             # withheld artifact is byte-identical to one that never existed:
             # a distinct "forbidden" reply would itself be an existence oracle.
-            if not egress.release_allows_download(
-                vault_root, rel, principal=who
-            ):
-                raise VaultPathError("NOT_FOUND", f"path does not exist: {rel}")
             try:
+                if not egress.release_allows_download(vault_root, rel, principal=who):
+                    raise VaultPathError("NOT_FOUND", f"path does not exist: {rel}")
                 # The grant route's pin: hydrate only after the release gate, and
                 # keep eviction out until the bytes are read.
                 with media_store.local_originals(vault_root, (rel,), read=True):
@@ -3395,7 +3417,14 @@ out.textContent=r.status+' '+await r.text();}}catch(err){{out.textContent='Error
                     status_code=409,
                 )
             except media_store.MediaStoreError as error:
-                return _restore_read_only(error) or _hydration_too_large(error) or JSONResponse(
+                if error.code == media_store.RESTORE_READ_ONLY_CODE:
+                    if not artifact_recovery.permits_restore_notice(vault_root, rel, who):
+                        raise VaultPathError("NOT_FOUND", f"path does not exist: {rel}") from None
+                    if not await auth_sessions.origin_session_active(who):
+                        return JSONResponse({"code": "UNAUTHORIZED", "reason": "missing or invalid download credential"},
+                                            status_code=401)
+                    return _restore_read_only(error)
+                return _hydration_too_large(error) or JSONResponse(
                     {"code": "ORIGINAL_UNAVAILABLE", "reason": "the stored original is unavailable; retry later"},
                     status_code=503,
                 )

@@ -93,7 +93,12 @@ def check_space(runtime: Path, size: tuple[int, int], copies: int) -> None:
 
 
 def source_cache(path: Path) -> bool:
-    if path.parent.name != "__pycache__" or path.suffix != ".pyc":
+    if path.parent.name != "__pycache__":
+        return False
+    # CPython writes <cache>.<decimal id> before atomically replacing the cache.
+    if path.suffix[1:].isdecimal():
+        path = path.with_suffix("")
+    if path.suffix != ".pyc":
         return False
     try:
         source = Path(importlib.util.source_from_cache(str(path)))
@@ -180,18 +185,32 @@ def main() -> None:
         import site
 
         base = set(sys.path)
+        finders, hooks = tuple(sys.meta_path), tuple(sys.path_hooks)
         site.main()
         root = Path(sys.prefix).resolve()
         for path in set(sys.path) - base:
             require(Path(path).resolve().is_relative_to(root), "external package path in the launcher")
         # Namespace packages can add import locations without changing the interpreter's search path.
-        allowed = [root, *(Path(path).resolve() for path in base)]
-        for module in list(sys.modules.values()):
+        for name, module in list(sys.modules.items()):
             spec = getattr(module, "__spec__", None)
             for locations in (getattr(module, "__path__", None), getattr(spec, "submodule_search_locations", None)):
                 for location in locations or ():
                     path = Path(location).resolve()
-                    require(any(path.is_relative_to(parent) for parent in allowed), "external package namespace in the launcher")
+                    if path.is_relative_to(root):
+                        continue
+                    # A base site-packages directory is also below the standard library.
+                    standard = name.partition(".")[0] in sys.stdlib_module_names
+                    require(standard and any(path == Path(parent).joinpath(*name.split(".")).resolve() for parent in base),
+                            "external package namespace in the launcher")
+        # Only uv's virtualenv and setuptools' distutils shims have supported finder semantics.
+        # An arbitrary lazy finder need not expose its external paths until the first import.
+        require(tuple(sys.path_hooks) == hooks, "unsupported package path hook in the launcher")
+        for finder in sys.meta_path:
+            if finder not in finders:
+                kind = type(finder)
+                require((kind.__module__, kind.__name__) in {
+                    ("_virtualenv", "_Finder"), ("_distutils_hack", "DistutilsMetaFinder"),
+                }, "unsupported package finder in the launcher")
         return
     action, python, backup, record_name, reserve_name, *args = sys.argv[1:]
     root = Path(python).parents[1]

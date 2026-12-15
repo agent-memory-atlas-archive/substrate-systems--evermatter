@@ -244,6 +244,9 @@ def systemd_run(args):
 
 def launcher_or_active(which, args):
     state = load()
+    if which == "launcher" and CONFIG.get("stale_cache") and "-S" not in args:
+        if Path(CONFIG["stale_cache"]).exists():
+            raise RuntimeError("the stopped launcher loaded stale bytecode before checking its source")
     if args[:3] == ["-I", "-B", "-S"] and args[-1:] == ["imports"]:
         return 0  # The shell fixture has no site directory. The wheel test runs the real interpreter.
     if which == "launcher" and CONFIG.get("broken_launcher") and args[:1] == ["-c"]:

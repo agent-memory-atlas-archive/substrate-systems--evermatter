@@ -136,12 +136,19 @@ This reserve protects the recovery writes on the runtime volume. It cannot cover
 
 Preserve internal links and the base interpreter binding. Refuse editable installs, external import and package namespace paths, external package links, special files and nested mounts. Never share writable file inodes with the launcher or uv. Keep the copy until the transition closes. Insufficient space, unsupported layouts and failed checks leave the service running. The operator must replace unsupported packages before retrying. This prevents a false restoration when the original source disappears. A refresh needs up to one extra environment on disk.
 
+A custom finder can load external code only when the launcher first imports a package.
+Reject additional path hooks and package finders except the virtual environment and distutils shims from uv and setuptools.
+Do not treat third-party packages under the base interpreter as standard library namespaces.
+
 Copy and verify both trees before reserving the worker. During the reservation, read both trees again before publication. This catches changes during the backup and quiet checks. The reservation lasts longer for large launchers.
 
 After a failed install, verify the saved identity and digest. Exchange the stopped launcher with the copy in one Linux rename operation. The original path keeps its interpreter, entry points and absolute references.
 Check all bytes before exchange. A failed start can populate the Python bytecode cache.
 Keep its digest separate. If only that cache changes, invalidate cached bytecode with a verified source file before restarting.
-Treat sourceless bytecode as installed package content. Flush both parent directories after the exchange, including on resume. Verify the restored tree, complete freeze and version before recording rollback and starting the service.
+Include temporary cache files left by an interrupted Python write. Treat sourceless bytecode as installed package content.
+On stopped resume, disable site initialization until the active worker can read the settings and verify the binding.
+Check the restored copy before loading any launcher packages.
+Flush both parent directories after the exchange, including on resume. Verify the restored tree, complete freeze and version before recording rollback and starting the service.
 
 Use the same recovery in the script and in the operator's explicit resume. Read resume settings from the active worker because an interrupted install can leave the launcher without its package. Verify the restored tree and package set even when a receipt already records the rollback and the unit remains stopped. If an interruption left the saved directory at the launcher path, finish verification there. Never exchange it back or retry the forward install over that copy. Keep the unit stopped and report any failed verification. Older transitions with only a freeze retain their existing offline recovery.
 

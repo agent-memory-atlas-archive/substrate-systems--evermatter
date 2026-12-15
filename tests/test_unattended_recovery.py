@@ -92,6 +92,7 @@ def test_resume_rolls_back_from_the_proven_cache_when_its_environment_changes(tm
 def test_resume_starts_a_proven_offline_rollback_without_reinstalling(tmp_path: Path, phase: str) -> None:
     require_posix_executable_scripts()
     world = _world(tmp_path)
+    (tmp_path / "launcher/startup.py").write_text("value = 1")
     world.set(
         install_fails=True,
         kill_after_receipt_phase=None if phase == "failed" else phase,
@@ -102,6 +103,10 @@ def test_resume_starts_a_proven_offline_rollback_without_reinstalling(tmp_path: 
     assert interrupted.returncode != 0 and world.stopped()
     receipt = world.receipt()
     assert receipt["phase"] == phase and receipt["rollback_install"]["version"] == LAUNCHER_VERSION
+    cache = tmp_path / "launcher/__pycache__/startup.cpython-313.pyc"
+    cache.parent.mkdir()
+    cache.write_bytes(b"stale")
+    world.set(stale_cache=str(cache))
     install_calls = world.lines("uv pip install")
     start_calls = world.lines("systemctl --user start")
     world.set(kill_after_receipt_phase=None, start_fails=False, rollback_install_fails=True, cgroup_not_empty=True)

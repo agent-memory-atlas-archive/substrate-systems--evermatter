@@ -129,11 +129,13 @@ def test_a_paused_review_logs_each_step_once_across_calls(
         for message in caplog.messages if "phase=relocate_" in message
     ]
     assert {row["phase"] for row in rows} >= {
-        "relocate_scan", "relocate_derive", "relocate_step", "relocate_pause", "relocate_seal",
+        "relocate_scan", "relocate_select", "relocate_fit", "relocate_derive",
+        "relocate_step", "relocate_pause", "relocate_seal",
     }
     assert len({row["request_id"] for row in rows}) == 3
     assert all(float(row["elapsed_ms"]) >= 0 for row in rows)
-    assert sum(row["phase"] == "relocate_step" for row in rows) == sealed["steps"]
+    steps = [int(row["ordinal"]) for row in rows if row["phase"] == "relocate_step"]
+    assert steps == list(range(sealed["steps"]))
 
 
 def test_a_relocation_that_spent_the_window_answers_preparing_and_the_next_call_goes_on(

@@ -6065,13 +6065,15 @@ def _advance(
                 )
         except (CurationError, OpError) as error:
             # A refusal, or a busy vault at a self-guarded leaf's own guard or a step's settle hold.
+            _phase_seconds("curation_step_stopped", started)
             if ran == 0:
                 raise
             stop = error
             break
-        slowest = max(slowest, _phase_seconds("curation_step", started))
         if not result.get("mutated"):
+            # Resuming a completed run only reads its result.
             break
+        slowest = max(slowest, _phase_seconds("curation_step", started))
         ran += 1
         if result.get("phase") not in _OPEN_RUN_PHASES:
             break

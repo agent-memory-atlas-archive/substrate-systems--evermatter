@@ -747,6 +747,7 @@ def _drop_paused(root: Path, key: str | None) -> None:
         return
 
 
+@curation.timed_phase("relocate_fit")
 def _fitting(root: Path, selected: Sequence[_Page]) -> int:
     """How many pages, from the head of a review item's batch, one sealed plan holds.
 

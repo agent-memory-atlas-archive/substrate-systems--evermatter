@@ -195,7 +195,8 @@ _RELEASE_DEPENDENCY_FIELDS = frozenset(
 )
 _RELEASE_OPTIONS_FIELDS = frozenset({"strip_provenance"})
 _RULE_OPTION_STRING_FIELDS = frozenset({"notice", "constraint", "abstract", "bridge"})
-_RULE_OPTION_CONTROL_FIELDS = frozenset({"suspended"})
+# `write` lets the rule's audience write the rule's scopes (`decisions.writable_scopes`); it reads no more than the ceiling does.
+_RULE_OPTION_CONTROL_FIELDS = frozenset({"suspended", "write"})
 _RULE_OPTION_FIELDS = _RULE_OPTION_STRING_FIELDS | _RULE_OPTION_CONTROL_FIELDS
 _PURPOSE_CONDITIONS = frozenset({"matches", "outside"})
 _RULE_KINDS = frozenset({"standing", "org_cap"})
@@ -2717,14 +2718,15 @@ def _parse_rule(data: dict[str, Any], rel: str) -> tuple[Rule | None, list[dict[
                         f"{key} must be a bounded provenance-free string",
                     )
                 )
-        if "suspended" in options and not isinstance(options["suspended"], bool):
-            findings.append(
-                _finding(
-                    "invalid_field",
-                    f"{rel}:options.suspended",
-                    "suspended must be a boolean",
+        for key in _RULE_OPTION_CONTROL_FIELDS:
+            if key in options and not isinstance(options[key], bool):
+                findings.append(
+                    _finding(
+                        "invalid_field",
+                        f"{rel}:options.{key}",
+                        f"{key} must be a boolean",
+                    )
                 )
-            )
 
     if doc_id is None or not scope_ids or audience is None or ceiling is None:
         return None, findings

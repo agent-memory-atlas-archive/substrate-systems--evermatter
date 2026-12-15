@@ -76,7 +76,9 @@ from . import (
     homes as homes_module,
 )
 from . import project_keys as project_keys_module
+from .governance import workspace_authority
 from .governance.membership import MembershipUnresolved
+from .governance.principal import effective_principal
 from .kbdir import managed_join, managed_relative, managed_root, managed_split_parts
 from .vault import (
     MISSING_CONTENT_HASH,
@@ -2265,6 +2267,14 @@ def note(
         ) from error
     except ValueError as error:
         raise NoteError("INVALID_NOTE", ["project"], str(error)) from error
+
+    if (key_plan.introductions or topic_writes) and workspace_authority.write_key(effective_principal()) is not None:
+        # A private capture writes no shared registry: a new project key or topic would show every member that it exists.
+        return vocabulary_resolution.VocabularyPreparation(
+            {"family": "project" if key_plan.introductions else "topic",
+             "requested": ", ".join(key_plan.introduced_keys) or str(topics)},
+            deferred=True,
+        )
 
     adjusted_arguments: dict = {}
     err = _validate(

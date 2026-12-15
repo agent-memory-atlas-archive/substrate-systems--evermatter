@@ -702,6 +702,11 @@ class WriteCeiling:
     current: Snapshot | None
     compiled: policy.Policy
     purpose: str | None
+    #: The one namespace key that a restricted workspace member writes private memory under, or None. A writer that has
+    #: one also writes shared pages inside `writable` alone, and never writes under another key.
+    namespace: str | None = None
+    #: The scopes that the writer's ceiling denies, which a private page may not belong to either.
+    denied: frozenset[str] = frozenset()
 
 
 def write_ceiling(root: Path, who: RequestPrincipal) -> WriteCeiling | None:
@@ -715,6 +720,11 @@ def write_ceiling(root: Path, who: RequestPrincipal) -> WriteCeiling | None:
     if who.administrative_ingress:
         return None
     current = snapshot(root)
+    namespace = workspace_authority.write_key(who)
+    if namespace is not None:
+        # A member of a shared workspace, and the owner of one, write their own namespace and the shared scopes that
+        # a `write` rule names: without a configured connector the owner would otherwise write every namespace.
+        return _namespace_ceiling(root, who, namespace, current)
     non_owner = who.audience_id != OWNER_AUDIENCE
     # A context behind a wall writes as a fenced owner does: the walls alone never leave a writer unconfined.
     if current is None and not non_owner and not workspace_authority.walled(who):
@@ -732,6 +742,22 @@ def write_ceiling(root: Path, who: RequestPrincipal) -> WriteCeiling | None:
         raise BoundaryUnavailable() from error
     return WriteCeiling(who, current.writable_scopes(who) if current is not None else frozenset(), current, compiled,
                         purpose=purpose)
+
+
+def _namespace_ceiling(root: Path, who: RequestPrincipal, namespace: str, current: Snapshot | None) -> WriteCeiling:
+    from . import decisions, egress
+
+    compiled = policy.load(root)
+    denied = ceiling(root, who, compiled, current=current, view=False).denied
+    try:
+        purpose = egress._declared_purpose(root, who, who.purpose)
+    except egress.AuthorizationSessionDecisionUnavailable as error:
+        raise BoundaryUnavailable() from error
+    # The owner writes every scope; a member writes the scopes that its `write` rules name. Both lose what the walls deny.
+    shared = frozenset(compiled.scopes) if who.audience_id == OWNER_AUDIENCE else decisions.writable_scopes(
+        compiled, who.audience_id, purpose)
+    writable = (current.writable_scopes(who) if current is not None else frozenset()) | shared
+    return WriteCeiling(who, writable - denied, current, compiled, purpose, namespace, denied)
 
 
 def require_in_view(root: Path, path: str, *, content: bytes) -> None:
@@ -776,14 +802,20 @@ def view_name_tag(draft_id: str) -> str | None:
     return tag
 
 
-def _writable(ceiling: WriteCeiling, scopes: frozenset[str]) -> bool:
-    """A scope set that is non-empty, inside the writable scopes, and read in full by the writer."""
+def _writable(ceiling: WriteCeiling, scopes: frozenset[str], *, private: bool = False) -> bool:
+    """A scope set that is non-empty, inside the writable scopes, and read in full by the writer.
+
+    A page in the writer's own namespace needs no writable scope: the writer reads it as the owner audience under its
+    own ceiling, so it only has to belong to no scope that the ceiling denies.
+    """
     who = ceiling.who
     # Class scopes can restrict the current target's read. Placement comes from the other scopes.
     classes = scopes & ceiling.compiled.class_scope_ids
     if classes and ceiling.current is not None and ceiling.current._denied_scopes(who) & classes:
         return False
     placement = scopes - classes
+    if private:
+        return bool(scopes) and not ceiling.denied & scopes and who.resolved and not ceiling.compiled.blocked
     return (bool(placement) and placement <= ceiling.writable and who.resolved and not ceiling.compiled.blocked
             and decide(scopes, audience=who.audience_id, purpose=ceiling.purpose,
                        policy=ceiling.compiled).level >= policy.DISCLOSURE_MAX)
@@ -805,7 +837,7 @@ def _in_inbox(root: Path, path: str, ceiling: WriteCeiling, *, directory: bool =
 
 
 def _is_writable_page(root: Path, path: str, ceiling: WriteCeiling, *, missing_allowed: bool = False) -> bool:
-    """Whether `path` is an existing page that the writer reads in full inside its writable scopes."""
+    """Whether `path` is an existing page that the writer reads in full inside its writable scopes, or in its namespace."""
     from ..vault_store import read
 
     try:
@@ -814,12 +846,39 @@ def _is_writable_page(root: Path, path: str, ceiling: WriteCeiling, *, missing_a
         sets = _membership_sets(Path(root), path, ceiling.compiled, who=ceiling.who)
     except _ADMISSION_REFUSALS:
         return False
-    return bool(sets) and all(_writable(ceiling, scopes) for scopes in sets)
+    private = _own_namespace(ceiling, path)
+    return bool(sets) and all(_writable(ceiling, scopes, private=private) for scopes in sets)
+
+
+def _own_namespace(ceiling: WriteCeiling, path: str) -> bool:
+    """Whether `path` lies in the writer's own namespace; a path in another key's namespace is nobody's but that key's."""
+    return ceiling.namespace is not None and private_namespace.key_of(path) == ceiling.namespace
+
+
+def _namespace_target_admitted(root: Path, path: str, ceiling: WriteCeiling, *, existing: bool, directory: bool) -> bool:
+    """A namespace writer's target: a page of its own namespace, or a shared page inside its writable scopes.
+
+    The key is read from the path alone, before any stat, so another key's page, an absent page and a page that the
+    writer may not write all refuse alike.
+    """
+    key = private_namespace.key_of(path)
+    if key is not None and key != ceiling.namespace:
+        return False
+    try:
+        placement = membership.evaluate_path_selectors(Path(root), f"{path}/x" if directory else path, ceiling.compiled)
+    except _ADMISSION_REFUSALS:
+        return False
+    if not _writable(ceiling, placement, private=key is not None):
+        return False
+    # A new name has only its path to place it. An existing page is rechecked from the scopes that it holds now.
+    return directory or not existing or _is_writable_page(root, path, ceiling, missing_allowed=True)
 
 
 def _target_admitted(root: Path, path: str, ceiling: WriteCeiling, *, existing: bool, directory: bool = False) -> bool:
     if Path(root) / path == activation_manifest.manifest_path(root) or policy.is_governance_path(path):
         return False
+    if ceiling.namespace is not None:
+        return _namespace_target_admitted(root, path, ceiling, existing=existing, directory=directory)
     inbox = _in_inbox(root, path, ceiling, directory=directory)
     if inbox and (not existing or directory or not ceiling.compiled.class_scope_ids):
         return True
@@ -881,6 +940,11 @@ def effect_admission(root: Path) -> Callable[[str | Path], bool]:
         return lambda page: False
     if ceiling is None:
         return lambda page: True
+    if ceiling.namespace is not None:
+        # A private write's effect lands in the writer's own namespace alone. A shared page's index entry, log line,
+        # back-reference or count would show another member that the private page exists.
+        return lambda page: ((rel := relative(page)) is not None and _own_namespace(ceiling, rel)
+                             and _target_admitted(root, rel, ceiling, existing=True))
     return lambda page: (rel := relative(page)) is not None and _target_admitted(root, rel, ceiling, existing=True)
 
 
@@ -922,6 +986,8 @@ def inbox_destination(root: Path, folder: str, leaf: str) -> str | None:
         ceiling = write_ceiling(root, effective_principal())
         if ceiling is None:
             return None
+        if ceiling.namespace is not None:
+            return _namespace_destination(ceiling, folder, leaf)
         if _in_inbox(root, f"{folder}/{leaf}", ceiling):
             return folder
         tree, _, rest = (managed_split(folder) or "").partition("/")
@@ -933,6 +999,34 @@ def inbox_destination(root: Path, folder: str, leaf: str) -> str | None:
     except BoundaryUnavailable:
         pass
     raise target_unavailable()
+
+
+def _namespace_destination(ceiling: WriteCeiling, folder: str, leaf: str) -> str:
+    """A namespace writer's folder for a page that a door places in `folder/leaf`: the same folder inside its namespace.
+
+    The shared destination `<knowledge base>/<tree>/<rest>` becomes `<knowledge base>/<tree>/_Private/<key>/<rest>`, so a
+    capture with no shared target is private and keeps its type's own subfolders. A destination that already lies in the
+    writer's namespace stays; one in another key's namespace refuses like an absent target.
+    """
+    key = private_namespace.key_of(f"{folder}/{leaf}")
+    if key is not None:
+        if key == ceiling.namespace:
+            return folder
+        raise target_unavailable()
+    tree, _, rest = (managed_split(folder) or "").partition("/")
+    if not tree:
+        raise target_unavailable()
+    own = private_namespace.folder(ceiling.namespace, managed_join(tree))
+    return f"{own}/{rest}" if rest else own
+
+
+def namespace_folder(tree: str) -> str | None:
+    """The folder under `<knowledge base>/<tree>` that holds the current caller's private memory, or None for a caller
+    that writes no namespace."""
+    from .principal import effective_principal
+
+    key = workspace_authority.write_key(effective_principal())
+    return None if key is None else private_namespace.folder(key, managed_join(tree))
 
 
 def require_target(root: Path, path: str) -> None:
@@ -1068,7 +1162,9 @@ def require_write(
             placement = membership.evaluate_path_selectors(Path(root), target, compiled)
             if any(capture_refuses(scopes, placement, compiled=compiled) for scopes in sets):
                 return False
-        return bool(sets) and (ceiling is None or scope_exempt or all(_writable(ceiling, scopes) for scopes in sets))
+        private = ceiling is not None and _own_namespace(ceiling, target)
+        return bool(sets) and (ceiling is None or scope_exempt
+                               or all(_writable(ceiling, scopes, private=private) for scopes in sets))
 
     proposed = proposed or {}
     companion = None

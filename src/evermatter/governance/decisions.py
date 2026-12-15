@@ -94,6 +94,21 @@ def _rule_matches(
     return True
 
 
+def writable_scopes(policy: Policy, audience: str, purpose: str | None = None) -> frozenset[str]:
+    """The scopes that a standing rule with the `write` option lets `audience` write, as the rule matches it.
+
+    A `write` rule grants no read: the ceiling of the rule and the walls of the caller's work context still decide
+    what the writer reads in full, and a write needs that read.
+    """
+    return frozenset(
+        scope_id
+        for rule in policy.rules
+        if rule.kind == "standing" and rule.options.get("write") is True
+        and _rule_matches(rule, frozenset(rule.scope_ids), audience, purpose)
+        for scope_id in rule.scope_ids
+    )
+
+
 def _grant_matches(grant: StandingGrant, scope_id: str, audience: str) -> bool:
     return grant.audience == audience and scope_id in grant.scope_ids
 

@@ -50,7 +50,13 @@ from test_write_intake import (
 from test_write_intake import drainer as drainer
 from test_write_intake import managers as managers
 
-from evermatter import cloud_origin, command_surface, entity_types, writer_lease
+from evermatter import (
+    activation_manifest,
+    cloud_origin,
+    command_surface,
+    entity_types,
+    writer_lease,
+)
 from evermatter import context_views as cv
 from evermatter import working_set_runtime as runtime
 from evermatter.governance import principal as principal_module
@@ -214,9 +220,17 @@ def test_a_queued_save_that_meets_a_cell_behind_its_revision_stays_queued_and_la
     _writer, holder = managers
     member = _cloud_owner_of_the_shared_workspace(monkeypatch)
     _hold(vault, 5, SHARED, monkeypatch)
+    # The owner of a shared workspace writes into its own namespace: a confined write in a closed policy, which cannot
+    # install the vault's activation manifest (a served vault holds it from its first start) and whose draft names
+    # that namespace.
+    _govern(vault)
+    with principal_module.library_scope():
+        activation_manifest.ensure_manifest(vault)
+    with principal_module.request_scope(member):
+        kwargs = _remember_kwargs(vault, 32)
 
     (receipt,) = _hold_and_queue(
-        holder, vault, lambda: _send(_command("remember"), vault, _remember_kwargs(vault, 32), principal=member),
+        holder, vault, lambda: _send(_command("remember"), vault, kwargs, principal=member),
         monkeypatch=monkeypatch, then=lambda: _hold(vault, 4, SHARED, monkeypatch),  # the cell is back at revision 4
     )
     ref = receipt["queued_write"]["ref"]

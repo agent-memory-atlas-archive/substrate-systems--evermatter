@@ -6263,6 +6263,15 @@ def _plan_required_audit(
     body: str,
     token_hash: str,
 ) -> vault.LogWritePlan:
+    from .governance import private_namespace
+
+    if private_namespace.key_of(manifest.storage.source) is not None:
+        # The audit entry names the collection and goes to the shared activity log, which every member reads.
+        raise collections.CollectionError(
+            "RECORD_AUDIT_UNAVAILABLE",
+            "A collection in private memory cannot keep its audit entry in the shared activity log. "
+            "Create the collection in a shared folder instead. Nothing was saved.",
+        )
     profile = profile_for(manifest.semantic_profile)
     plan = vault.plan_log_writes(
         root,

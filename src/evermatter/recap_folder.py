@@ -34,15 +34,16 @@ def recap_folder(vault_root: Path) -> str:
 
 
 def inbox_folders(vault_root: Path | None) -> tuple[str, ...]:
-    """The recap folder of each capture path in the Sources tree, as vault-relative folders."""
+    """The recap folder of each capture path in the Sources tree, and of the caller's own private namespace there, as
+    vault-relative folders."""
     if vault_root is None:
         return ()
     from .governance import connector_boundary
 
-    return tuple(
-        f"{folder}/{source_taxonomy.EPISODE_PATH_LABEL}"
-        for folder in connector_boundary.capture_folders(Path(vault_root), tree=source_taxonomy.SOURCES_ROOT)
-    )
+    folders = list(connector_boundary.capture_folders(Path(vault_root), tree=source_taxonomy.SOURCES_ROOT))
+    if (private := connector_boundary.namespace_folder(source_taxonomy.SOURCES_ROOT)) is not None:
+        folders.append(private)
+    return tuple(f"{folder}/{source_taxonomy.EPISODE_PATH_LABEL}" for folder in folders)
 
 
 def recap_folders(vault_root: Path | None) -> tuple[str, ...]:

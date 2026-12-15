@@ -215,12 +215,12 @@ _UNIT_GUARD = (
     _guard("expected_fingerprint", "as_sent"),
     _guard("expected_revision", "as_sent"),
 )
-# The same arguments on an append pin the page or unit it adds to.
 # nosemgrep: ep-word-set -- closed tool-schema field names of observe_memory's embed and move.
 _RELOCATION_FIELDS = (
     "path", "unit_ref", "expected_fingerprint", "expected_hash", "expected_revision", "reason", "validate_only",
     "transition_token",
 )
+# The same arguments on an append pin the page or unit it adds to.
 _UNIT_PINS = ("expected_hash", "expected_fingerprint", "expected_revision")
 
 

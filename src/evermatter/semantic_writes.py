@@ -1940,10 +1940,12 @@ def _existing_applicability(
 
 PROFILE_PREVIEW_REQUIRED = "PROFILE_PREVIEW_REQUIRED"
 # The proof shows the preview happened, not that the owner agreed, so the preview says when its proof may be used.
-def profile_preview_next_action(proof: str = "`review` set to this preview's `review_token`") -> str:
-    """What a profile preview tells the agent; `proof` names the argument its commit takes."""
+def profile_preview_next_action(
+    proof: str = "`review` set to this preview's `review_token`", call: str = "the same call",
+) -> str:
+    """What a profile preview tells the agent; `call` names the call that commits and `proof` the argument it takes."""
     return (
-        f"This changes a profile page. Show the owner the resulting lines. Send the same call with {proof} only after "
+        f"This changes a profile page. Show the owner the resulting lines. Send {call} with {proof} only after "
         "the owner confirms these exact lines, or when the owner's latest message asked for this profile change. A "
         "preference the owner only states is not that request: use it in your answer and offer the line."
     )

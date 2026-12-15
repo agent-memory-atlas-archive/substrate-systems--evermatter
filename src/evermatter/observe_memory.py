@@ -198,8 +198,8 @@ def observe_memory(
 ) -> dict[str, Any]:
     """Validate or atomically mutate one semantic unit in a compiled or entity page.
 
-    `validate_only` previews a supersede, assess, embed or move, as `validate` previews an add or update:
-    the reply carries the transition token that the same call then commits with.
+    `validate_only` previews a supersede, assess, embed or move, as `validate` previews an add or
+    update: the reply carries the transition token that the same call then commits with.
     """
     op = str(operation or "").strip().lower()
     _require_operation(op)
@@ -213,7 +213,8 @@ def observe_memory(
             "context": context, "relations": relations, "verdict": verdict, "check_by": check_by,
             "as_of": as_of, "until": until, "id": id, "relation_disposition": relation_disposition,
             "relation_review_hash": relation_review_hash,
-            "relation_review_reason": relation_review_reason, "target_fingerprints": target_fingerprints,
+            "relation_review_reason": relation_review_reason,
+            "target_fingerprints": target_fingerprints,
         })
         relocate = unit_embeds.embed if op == "embed" else unit_moves.move
         return relocate(
@@ -2124,7 +2125,7 @@ def _require_operation(op: str) -> None:
 
 
 def _require_relocation_request(op: str, arguments: Mapping[str, Any]) -> None:
-    """Refuse an embed or move that carries more than the destination, the exact home unit and its preview's proof."""
+    """Refuse an embed or move that carries more than its destination, home unit and token."""
     if (
         not arguments.get("unit_ref")
         or arguments.get("unit")
@@ -2168,7 +2169,8 @@ def _require_edit_request(
     if validate_only and op not in {"supersede", "assess"}:
         raise ObserveMemoryError(
             "INVALID_OBSERVE_INPUT",
-            f"validate_only previews a supersede, assess, embed or move; preview {op} as operation validate",
+            f"validate_only previews a supersede, assess, embed or move; "
+            f"preview {op} as operation validate",
         )
     # Unlike the drift guards below, the vault mode gates no later check of an insert, so a call
     # that cannot read the mode still checks the rest of its arguments. A file-mode vault refuses

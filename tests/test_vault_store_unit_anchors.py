@@ -2020,6 +2020,8 @@ def test_public_mcp_moves_a_unit_out_of_a_profile_through_the_step_its_refusal_n
         moved = _tool(mcp, "manage_memory", {**call, "arguments": {**call["arguments"], "transition_token": token}})
         [landed] = _tool(mcp, "read_page", {"page": _GAMES_LOG, "part": "units"})["units"]
     assert refused["error"]["code"] == "PROFILE_PREVIEW_REQUIRED" and "inspect_memory" in str(refused), refused
+    # The preview came from the read door, so its next step names the door that commits.
+    assert "manage_memory" in preview["semantic"]["next_action"], preview
     assert "error" not in moved, moved
     assert moved["unit_ref"] == landed["unit_ref"]
     assert unit_anchors.lookup(stored, unit["unit_ref"]).parent_path == _GAMES_LOG

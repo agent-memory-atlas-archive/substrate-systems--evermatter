@@ -205,12 +205,19 @@ def relocation_preview(
 
     `complete` is False when a page the caller cannot see is written too, so `pages` never reads as the whole change.
     """
+    from . import capabilities
+
     semantic = preflight.as_dict()
-    # A relocation commits with `transition_token`, never with `review`, so its profile step names that argument.
+    # A relocation commits with `transition_token`, never with `review`, and a public caller previews on the read
+    # door, so "the same call" would only preview again: the step names the call that commits.
     if "next_action" in semantic:
+        public = capabilities.current_tool_shape() == "public"
         semantic["next_action"] = semantic["next_action"].replace(
             semantic_writes.PROFILE_PREVIEW_NEXT_ACTION,
-            semantic_writes.profile_preview_next_action("`transition_token` set to this preview's `transition_token`"),
+            semantic_writes.profile_preview_next_action(
+                "`transition_token` set to this preview's `transition_token`",
+                "the same operation and arguments to manage_memory" if public else "the same call without validate_only",
+            ),
         )
         semantic.pop("review_token", None)
     return {

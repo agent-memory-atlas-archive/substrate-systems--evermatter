@@ -1141,7 +1141,7 @@ def _page_binding(
         if unconfirmed is None:
             raise
         unconfirmed(error)
-    except (UnicodeError, ValueError):
+    except (UnicodeError, ValueError, RecursionError):  # front matter nested too deep fails on every read
         return None
     except reserved_paths.ReservedPathLeafError as error:
         if error.code in _UNTRUSTED_LEAF:

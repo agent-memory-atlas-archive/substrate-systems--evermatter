@@ -55,7 +55,7 @@ The upgrade script SHALL offer an unattended install, run as a transient user un
 
 ### Requirement: An unattended launcher stop requires proven preconditions
 
-Before a launcher refresh stops the unit, the script SHALL prove the opt-in, each trigger read from its named source, a ready supervisor with no transition in flight, a distinct active interpreter with its release intact, the main process as sole listener, no full lexical repair, a resolving launcher install, a working offline install of the launcher's package set, a verified backup under the active interpreter, and quiet ingress over a bounded window. A failed precondition SHALL stop nothing.
+Before a launcher refresh stops the unit, the script SHALL prove the opt-in, each trigger read from its named source, a ready supervisor with no transition in flight, a distinct active interpreter with its release intact, the main process as sole listener, no full lexical repair, a resolving launcher install, a verified private offline copy of the installed launcher, a verified backup under the active interpreter, and quiet ingress over a bounded window. A failed precondition SHALL stop nothing.
 
 #### Scenario: The install runs without the opt-in
 
@@ -172,12 +172,12 @@ The managed operator SHALL verify support before a protected stop. A handoff or 
 
 ### Requirement: A failed launcher refresh retains recovery and reports
 
-A launcher refresh SHALL keep its transition receipt in the installed unit's runtime until verification or explicit recovery completes. A failed launcher install SHALL reinstall the previous launcher version from the local cache without network access. Cleanup SHALL stop only a proved replacement with a protected stop. Each outcome that needs the operator SHALL write an owner-only report, fail the transient unit until the next run and appear in doctor. Recovery SHALL require an explicit resume.
+The script SHALL keep the runtime receipt across reboots until verification or explicit recovery completes. On install failure it SHALL restore the verified launcher offline. Cleanup SHALL stop only a proved replacement through protected stop. When the operator must act, the run SHALL write an owner-only report, fail the transient unit until the next run and appear in doctor. Recovery SHALL require explicit resume.
 
 #### Scenario: The launcher install fails
 
 - **WHEN** the install into the stopped launcher fails
-- **THEN** the script reinstalls the previous launcher version from the local cache without network access, starts the unit and verifies it
+- **THEN** the script exchanges the failed environment with the verified copy, checks the restored launcher, starts the unit and verifies it
 - **AND** the report names the failed install and the restored version
 
 #### Scenario: The restart does not verify
@@ -186,6 +186,12 @@ A launcher refresh SHALL keep its transition receipt in the installed unit's run
 - **THEN** the run proves the unit is stopped or uses protected cleanup on the exact replacement
 - **AND** the report records the observed unit state and names the journal unit and the explicit resume
 - **AND** if proof is incomplete, the replacement stays under the existing unit and the receipt remains active
+
+#### Scenario: Resume after an interrupted launcher restore
+
+- **WHEN** an exchange restored the launcher before the script recorded the rollback
+- **THEN** explicit resume verifies the saved environment at the original path and continues the rollback
+- **AND** the script neither exchanges the failed environment back nor retries the forward install
 
 #### Scenario: Another operator meets an unfinished launcher refresh
 

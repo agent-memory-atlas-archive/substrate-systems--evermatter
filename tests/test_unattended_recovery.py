@@ -35,15 +35,15 @@ def test_a_mixed_rollback_does_not_start_the_unit(tmp_path: Path) -> None:
     assert world.report()["step"] == "launcher_install_rollback"
 
 
-def test_resume_cannot_use_another_lock_after_an_interrupted_install(tmp_path: Path) -> None:
+def test_resume_cannot_use_another_copy_after_an_interrupted_install(tmp_path: Path) -> None:
     require_posix_executable_scripts()
     world = _world(tmp_path, install_fails=True, rollback_install_fails=True)
     assert world.run("--refresh-launcher").returncode != 0 and world.stopped()
-    (world.runtime / "pylock.rollback.toml").write_text("replacement lock")
+    (world.runtime / "launcher-rollback/bin/python").write_text("different launcher")
     world.set(rollback_install_fails=False)
     assert world.run("--refresh-launcher", "--resume-stopped-transition").returncode != 0
     assert world.stopped() and world.state()["starts"] == 0
-    assert "saved launcher lock" in world.report()["detail"]
+    assert "saved launcher copy" in world.report()["detail"]
 
 
 def test_a_failed_launcher_install_is_rolled_back_offline_and_the_old_launcher_serves(tmp_path: Path) -> None:
@@ -51,11 +51,14 @@ def test_a_failed_launcher_install_is_rolled_back_offline_and_the_old_launcher_s
     from the frozen set, not started, or the failure is reported as a success."""
     require_posix_executable_scripts()
     world = _world(tmp_path)
-    world.set(install_fails=True)
-    result = world.run("--unattended")
+    world.set(install_fails=True, profile_too_large=True)
+    result = world.run("--unattended", "--profile", "media")
+    assert world.lines("install out of space")
+    assert not (world.runtime / "launcher-recovery-space").exists()
 
     assert result.returncode != 0
-    assert world.lines("rollback cache ")
+    assert not (tmp_path / "launcher/bin/forward-extra").exists()
+    assert not (world.runtime / "launcher-rollback").exists()
     assert world.state()["launcher_version"] == LAUNCHER_VERSION
     assert world.state()["starts"] == 1 and world.state()["service"]["state"] == "active"
     report = world.report()
@@ -82,7 +85,7 @@ def test_resume_rolls_back_from_the_proven_cache_when_its_environment_changes(tm
     assert resumed.returncode != 0
     assert world.report()["unit_state"] == "serving"
     assert world.report()["restored_version"] == LAUNCHER_VERSION
-    assert world.lines("rollback cache ") == [f"rollback cache {original_cache}"] * 2
+    assert not (tmp_path / "launcher/bin/forward-extra").exists()
 
 
 @pytest.mark.parametrize("phase", ["installed", "starting", "failed"])

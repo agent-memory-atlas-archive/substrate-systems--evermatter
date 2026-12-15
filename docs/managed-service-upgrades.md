@@ -303,11 +303,11 @@ exits 1.
 4. The unit's main process is the only listener on its port.
 5. No full lexical repair is running.
 6. The launcher can install the serving release and its profile dependencies (`uv pip install --dry-run`).
-7. The script records the installed package versions in a rollback lock. It checks matching
-   packages against the release's hashes and resolves other packages through the configured
-   sources. It rebuilds the launcher offline in an empty environment and compares the full
-   package list. A cache miss triggers one online refill and a fresh offline check.
-   A failed check leaves the unit running.
+7. The script saves a private copy of the launcher in the managed runtime. It verifies
+   the files, interpreter, version and package list offline. The launcher needs a dedicated
+   virtual environment on the runtime filesystem. Allow space for a full copy and ongoing writes.
+   The script checks space before copying and reserves room for recovery records before shutdown.
+   If a check fails, the unit keeps running.
 8. A new vault backup completes with no findings. The script uses the active worker's
    interpreter and reads `EVERMATTER_VAULT_PATH` and `EVERMATTER_STATE_ROOT` from `service.env`.
    It also reads `EVERMATTER_VAULT_BACKUP_CONFIG` there and falls back to the invoking
@@ -345,15 +345,16 @@ When the launcher install fails, the script restores the old launcher offline, s
 unit and verifies it. The report names the failed install and the restored version.
 A failed reinstall leaves the unit stopped.
 
-To restore the launcher by hand, use its runtime directory. Set `UV_CACHE_DIR` to the
-path on the second line of `unattended-rollback.txt` if present.
+Keep both `launcher-rollback` and `unattended-rollback.txt` in the private runtime until
+recovery finishes. The resume command below verifies the saved copy and completes an
+interrupted exchange at the original launcher path. If recovery reports a changed copy,
+restore the original copy and record before you resume. The package index and shared cache
+can change without affecting this restore.
 
-1. If the third line names a lock, verify its SHA-256 digest against `pylock.rollback.toml`.
-2. For a saved lock, run `uv pip install --offline --exact --require-hashes --python <launcher-python> -r pylock.rollback.toml`.
-3. For an older record without a lock, run `uv pip install --offline --python <launcher-python> -r unattended-rollback.txt`.
-4. Compare `uv pip freeze --python <launcher-python>` with the package list in `unattended-rollback.txt`.
+Only older transitions with a freeze alone need the shared cache. Resume uses the recorded
+cache path when present and reinstalls that package list offline.
 
-The launcher now holds the recorded release. A failed start or check
+A failed start or check
 stops the proved replacement through protected grace. The report says `stopped` after
 exit proof and shows `serving` or `unknown` when the run cannot prove a safe stop.
 

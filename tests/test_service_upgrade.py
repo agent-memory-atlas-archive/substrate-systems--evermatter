@@ -1112,78 +1112,56 @@ def test_mirror_install_uses_the_hashed_export_instead_of_direct_downloads(tmp_p
     )
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="the managed service runs on Linux")
 def test_rollback_restores_the_installed_set_after_its_mirror_disappears(tmp_path: Path) -> None:
-    """An incomplete mirror, a manual update and a different target profile must not strand a launcher."""
-    from functools import partial
-    from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
-
+    """A same-version replacement survives a pin-based reinstall even when the freeze matches."""
     mirror = tmp_path / "mirror"
     wheels = tmp_path / "wheels"
-    dep = _wheel(wheels / "fixture_dep-1-py3-none-any.whl", name="fixture-dep", version="1")
-    _wheel(mirror / "local-dep/local_dep-2-py3-none-any.whl", name="local-dep", version="2")
-    _wheel(mirror / "forward/forward-1-py3-none-any.whl", name="forward", version="1")
-    env = {k: v for k, v in os.environ.items() if not k.startswith("UV_")}
-    env.update(UV_CACHE_DIR=str(tmp_path / "cache"), UV_NO_CONFIG="1")
+    _wheel(mirror / "exomem-9.9.9-py3-none-any.whl", files={"evermatter/build": b"original"})
+    _wheel(mirror / "local_dep-2-py3-none-any.whl", name="local-dep", version="2")
+    _wheel(wheels / "fixture_dep-1-py3-none-any.whl", name="fixture-dep", version="1")
+    replacement = _wheel(tmp_path / "incoming/exomem-9.9.9-py3-none-any.whl",
+                         files={"evermatter/build": b"replacement"})
     launcher = tmp_path / "launcher/bin/python"
-    scratch = tmp_path / "scratch"
-    scratch.mkdir()
+    runtime = tmp_path / "runtime"
+    scratch = runtime / "scratch"
+    scratch.mkdir(parents=True)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("UV_")}
+    env.update(
+        UV_CACHE_DIR=str(tmp_path / "cache"), UV_NO_CONFIG="1", UV_NO_INDEX="1",
+        VENV_PYTHON=str(launcher), ACTIVE_PYTHON=sys.executable, SCRIPT_DIR=str(ROOT / "scripts"),
+        RUNTIME_DIR=str(runtime), UNATT_SCRATCH=str(scratch), UNATT_ROLLBACK_VERSION="9.9.9",
+        ROLLBACK_SET=str(runtime / "unattended-rollback.txt"), PROFILE="lean",
+    )
 
     def run(*args: str | Path) -> str:
         return subprocess.check_output(args, cwd=tmp_path, env=env, text=True, timeout=30)
 
-    def rollback(script: str) -> None:
-        run("bash", "-ec", 'set -o pipefail; source "$1"; ' + script, "bash", ROOT / "scripts/_unattended-upgrade.sh")
+    def rollback(script: str) -> str:
+        return run("bash", "-ec", 'set -o pipefail; source "$SCRIPT_DIR/_service-common.sh"; '
+                   'source "$SCRIPT_DIR/_unattended-upgrade.sh"; ' + script)
 
-    env.update(
-        VENV_PYTHON=str(launcher), EXOMEM_INSTALL_INFO_TOOL=str(ROOT / "src/evermatter/install_info.py"),
-        UNATT_SCRATCH=str(scratch), UNATT_ROLLBACK_CACHE=env["UV_CACHE_DIR"], UNATT_ROLLBACK_VERSION="9.9.9",
-    )
     run("uv", "venv", "--python", sys.executable, launcher.parents[1])
-    with ThreadingHTTPServer(("127.0.0.1", 0), partial(SimpleHTTPRequestHandler, directory=tmp_path)) as server:
-        server_thread = threading.Thread(target=server.serve_forever, daemon=True)
-        server_thread.start()
-        try:
-            url = f"http://127.0.0.1:{server.server_port}"
-            env["UV_DEFAULT_INDEX"] = f"{url}/mirror"
-            lock = f'''lock-version = "1.0"
-created-by = "test"
-
-[[packages]]
-name = "fixture-dep"
-version = "1"
-index = "{url}/wheels"
-wheels = [{{ url = "{url}/wheels/{dep.name}", hashes = {{ sha256 = "{hashlib.sha256(dep.read_bytes()).hexdigest()}" }} }}]]
-
-[[packages]]
-name = "local-dep"
-version = "1"
-
-[[packages]]
-name = "unused"
-version = "1"
-'''
-            _wheel(
-                mirror / "exomem/exomem-9.9.9-py3-none-any.whl",
-                files={"evermatter/_release_lock/pylock.standard.toml": lock.encode()},
-            )
-            for wheel in [*mirror.glob("*/*.whl"), dep]:
-                digest = hashlib.sha256(wheel.read_bytes()).hexdigest()
-                wheel.with_name("index.html").write_text(f'<a href="{wheel.name}#sha256={digest}">{wheel.name}</a>')
-            run(
-                "uv", "pip", "install", "--python", launcher, "exomem", "local-dep",
-                "--find-links", f"{url}/wheels/", "fixture-dep",
-            )
-            original = run("uv", "pip", "freeze", "--python", launcher)
-            rollback("unattended_prepare_rollback")
-            run("uv", "pip", "install", "--python", launcher, "--exact", "forward")
-        finally:
-            server.shutdown()
-            server_thread.join()
-    del env["UV_DEFAULT_INDEX"]
-    env["UV_NO_INDEX"] = "1"
-    env["UNATT_ROLLBACK_LOCK"] = str(scratch / "pylock.rollback.toml")
-    rollback('unattended_install_rollback "$VENV_PYTHON" "$UNATT_SCRATCH/launcher-freeze.txt" --offline')
+    run("uv", "pip", "install", "--python", launcher, "--find-links", mirror, "--find-links", wheels,
+        "exomem", "local-dep", "fixture-dep")
+    original = run("uv", "pip", "freeze", "--python", launcher)
+    env["UNATT_IMAGE"] = rollback(
+        'unattended_prepare_rollback; unattended_image publish "$UNATT_SCRATCH" "$RUNTIME_DIR"; echo "$UNATT_IMAGE"'
+    ).strip()
+    run("uv", "pip", "install", "--python", launcher, "--reinstall", "--exact", replacement)
+    build = next(launcher.parents[1].glob("lib/python*/site-packages/evermatter/build"))
+    assert build.read_bytes() == b"replacement"
+    extra = launcher.with_name("forward-extra")
+    extra.touch()
+    for folder in (mirror, wheels, replacement.parent, tmp_path / "cache"):
+        shutil.rmtree(folder)
+    env["PROFILE"] = "standard"
+    # Interrupt the run between directory exchange and the receipt. Resume must never swap back.
+    rollback('unattended_image restore "$RUNTIME_DIR" "$UNATT_IMAGE"')
+    assert rollback('unattended_image check "$RUNTIME_DIR" "$UNATT_IMAGE"').strip() == "restored"
+    rollback("unattended_install_rollback")
     assert run("uv", "pip", "freeze", "--python", launcher) == original
+    assert build.read_bytes() == b"original" and not extra.exists()
 
 
 def test_a_mirror_set_only_in_uv_toml_installs_the_hashed_export(tmp_path, monkeypatch, capsys):

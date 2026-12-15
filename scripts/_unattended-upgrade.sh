@@ -537,7 +537,7 @@ unattended_install_launcher() {
 
 # D3: every precondition of the stop. A failed one stops nothing.
 unattended_preconditions() {
-    local main_pid listeners repair body cache_dir
+    local main_pid listeners repair body
     local protocol
     unattended_step precondition:supervisor_ready
     [[ "$(json_get "$STATUS" 't = s.get("transition"); print("ready" if s.get("phase") == "ready" and s.get("pending") is None and (t is None or (s.get("last_transition") or {}).get("transition") == t) else "not ready")')" == "ready" ]] \
@@ -602,76 +602,66 @@ unattended_preconditions() {
         || unattended_die unchanged "check that $LAUNCHER_REQUIREMENT and its dependency lock resolve from the package index: rerun the probe with uv pip install --dry-run" \
             "the serving release, or the dependency lock its artifact carries, does not resolve as a launcher install: $LAUNCHER_REQUIREMENT"
 
-    # The launcher already holds its own packages, so uv would read no cache for a dry run. A real offline
-    # install into a throwaway venv proves that the local cache can rebuild the launcher if the install fails.
     unattended_step precondition:offline_rollback_install
-    cache_dir="$(uv cache dir 2>/dev/null)" && [[ -n "$cache_dir" && "$cache_dir" != *$'\n'* ]] &&
-        UNATT_ROLLBACK_CACHE="$(realpath -m -- "$cache_dir")" \
-        || unattended_die unchanged "check UV_CACHE_DIR and rerun the upgrade" "the offline rollback cache could not be resolved"
     UNATT_ROLLBACK_VERSION="$(evermatter_installed_version "$VENV_PYTHON" -I || true)"
-    if ! unattended_prepare_rollback; then
-        unattended_die unchanged \
-            "Check the launcher's dependency lock and the configured package sources. Retry the upgrade online to refill the uv cache." \
-            "the launcher package set could not be rebuilt offline from the uv cache"
-    fi
-    rm -rf -- "$UNATT_SCRATCH/rollback-proof"
-
+    unattended_prepare_rollback || unattended_die unchanged \
+        "check free space and the launcher directory in the journal, then retry the upgrade" \
+        "the launcher could not be copied and verified offline"
     unattended_backup
     unattended_quiet
 }
 
-# Resolve the installed pins before the forward install can replace the launcher. Keep the
-# exact lock that passed the offline proof so resume needs neither the old profile nor its indexes.
-unattended_prepare_rollback() {
-    local freeze="$UNATT_SCRATCH/launcher-freeze.txt"
-    [[ -n "$UNATT_ROLLBACK_VERSION" ]] || return 1
-    uv pip freeze --python "$VENV_PYTHON" | LC_ALL=C sort >"$freeze" || return 1
-    [[ -s "$freeze" ]] || return 1
-    UNATT_ROLLBACK_LOCK="$UNATT_SCRATCH/pylock.rollback.toml"
-    if unattended_compile_rollback --offline && unattended_rollback_proof --offline; then
-        return 0
-    fi
-    echo "Refilling the launcher cache from its release lock and configured package sources..."
-    unattended_compile_rollback && unattended_rollback_proof && unattended_rollback_proof --offline
+unattended_image() {
+    local action="$1" directory="$2"
+    shift 2
+    "$ACTIVE_PYTHON" -I -S "$SCRIPT_DIR/launcher_rollback.py" "$action" "$VENV_PYTHON" \
+        "$directory/launcher-rollback" "$@" "$VAULT" "$MANAGED_STATE_ROOT" "$UNIT_FILE" "$BINDING_PATH" "${ACTIVE_PYTHON%/bin/*}"
 }
 
-unattended_compile_rollback() {
-    (umask 077
-     UV_CACHE_DIR="$UNATT_ROLLBACK_CACHE" "$VENV_PYTHON" -I "$EXOMEM_INSTALL_INFO_TOOL" --rollback "$@" \
-         <"$UNATT_SCRATCH/launcher-freeze.txt" >"$UNATT_ROLLBACK_LOCK" 2>/dev/null) &&
-        [[ -s "$UNATT_ROLLBACK_LOCK" ]]
+unattended_check_packages() {
+    local python="$1" freeze="$2"
+    [[ "$(evermatter_installed_version "$python" -I -B)" == "$UNATT_ROLLBACK_VERSION" ]] &&
+        uv pip freeze --python "$python" | LC_ALL=C sort >"$UNATT_SCRATCH/rebuilt.txt" &&
+        sed '/^#/d' "$freeze" | cmp -s - "$UNATT_SCRATCH/rebuilt.txt"
+}
+
+unattended_prepare_rollback() {
+    local freeze="$UNATT_SCRATCH/unattended-rollback.txt"
+    [[ -n "$UNATT_ROLLBACK_VERSION" ]] || return 1
+    UNATT_IMAGE="$(unattended_image prepare "$UNATT_SCRATCH")" || return 1
+    (
+        umask 077
+        exec >"$freeze" || exit 1
+        printf '# launcher-version: %s\n# launcher-image: %s\n' "$UNATT_ROLLBACK_VERSION" "$UNATT_IMAGE" || exit 1
+        uv pip freeze --python "$VENV_PYTHON" | LC_ALL=C sort
+    ) && grep -q '^[^#]' "$freeze" &&
+        unattended_check_packages "$UNATT_SCRATCH/launcher-rollback/bin/python" "$freeze"
+}
+
+# Reserve blocks and inodes for the small receipt and report replacements even if uv fills the volume.
+unattended_reserve_recovery() {
+    local reserve="$RUNTIME_DIR/launcher-recovery-space"
+    mkdir -m 700 -- "$reserve" && fallocate -l 1M "$reserve/blocks" &&
+        touch "$reserve/receipt" "$reserve/report" && sync "$reserve/blocks" "$reserve" "$RUNTIME_DIR"
+}
+
+unattended_release_reserve() {
+    local reserve="$RUNTIME_DIR/launcher-recovery-space"
+    [[ ! -L "$reserve" ]] || return 1
+    if [[ -d "$reserve" ]]; then
+        rm -f -- "$reserve/blocks" "$reserve/receipt" "$reserve/report" && rmdir -- "$reserve"
+    fi
 }
 
 unattended_install_rollback() {
-    local python="$1" freeze="$2"
-    shift 2
-    if [[ -z "$UNATT_ROLLBACK_LOCK" ]]; then
-        # A stop recorded before rollback locks shipped has only the complete freeze.
-        uv pip install "$@" --python "$python" --compile-bytecode -r "$freeze"
-        return
+    if [[ -n "$UNATT_IMAGE" ]]; then
+        unattended_image restore "$RUNTIME_DIR" "$UNATT_IMAGE" &&
+            unattended_check_packages "$VENV_PYTHON" "$ROLLBACK_SET"
+    else
+        # Older transitions recorded only a freeze and, optionally, the original cache location.
+        ( [[ -z "$UNATT_ROLLBACK_CACHE" ]] || export UV_CACHE_DIR="$UNATT_ROLLBACK_CACHE"
+          uv pip install --offline --python "$VENV_PYTHON" --compile-bytecode -r "$ROLLBACK_SET" )
     fi
-    [[ "$python" != "$VENV_PYTHON" ]] || set -- "$@" --compile-bytecode
-    uv pip install "$@" --python "$python" --exact --require-hashes -r "$UNATT_ROLLBACK_LOCK" || return 1
-    uv pip freeze --python "$python" | LC_ALL=C sort >"$UNATT_SCRATCH/rebuilt.txt" || return 1
-    sed '/^#/d' "$freeze" | cmp -s - "$UNATT_SCRATCH/rebuilt.txt"
-}
-
-# A warm launcher satisfies a dry run even with an empty cache. Every attempt starts empty.
-unattended_rollback_proof() {
-    local proof="$UNATT_SCRATCH/rollback-proof"
-    rm -rf -- "$proof" || return 1
-    uv venv --python "$VENV_PYTHON" "$proof" >/dev/null 2>&1 || return 1
-    UV_CACHE_DIR="$UNATT_ROLLBACK_CACHE" unattended_install_rollback "$proof/bin/python" \
-        "$UNATT_SCRATCH/launcher-freeze.txt" "$@" >/dev/null 2>&1
-}
-
-unattended_resume_rollback_lock() {
-    local header digest
-    header="$(sed -n '3p' "$ROLLBACK_SET")" || return 1
-    [[ "$header" == '# launcher-lock:'* ]] || return 0
-    UNATT_ROLLBACK_LOCK="$RUNTIME_DIR/pylock.rollback.toml"
-    digest="$(sha256sum <"$UNATT_ROLLBACK_LOCK")" || return 1
-    [[ "$header" == "# launcher-lock: toml ${digest%% *}" ]]
 }
 
 # D6: wait until the catalogue repair and the embedding matrix warm have settled.
@@ -954,7 +944,10 @@ unattended_post_stop_phase() {
 }
 
 unattended_clear_rollback() {
-    rm -f -- "$ROLLBACK_SET" "$RUNTIME_DIR/pylock.rollback.toml"
+    if [[ -e "$RUNTIME_DIR/launcher-rollback" || -L "$RUNTIME_DIR/launcher-rollback" ]]; then
+        unattended_image clear "$RUNTIME_DIR" || return 1
+    fi
+    unattended_release_reserve && rm -f -- "$ROLLBACK_SET"
 }
 
 unattended_finish_installed_refresh() {
@@ -1268,7 +1261,7 @@ unattended_resume_cleanup_stop() {
 # D5: the maintenance. $1 is `fresh` after the preconditions, or `resume` for a stop an earlier run made.
 unattended_maintenance() {
     local mode="$1" group captured installed current receipt receipt_phase install_proof captured_boot
-    local retired=0 stop_status=0 preparation=0
+    local retired=0 stop_status=0 preparation=0 image_state=ready
     unattended_lock_operator || unattended_die unchanged "retry after the other managed operation finishes" \
         "another managed operator holds the unit binding"
     unattended_read_unit_stop || unattended_die unknown "finish the recorded managed operation before refreshing the launcher" \
@@ -1316,17 +1309,8 @@ sys.exit(0 if ready and same else 1)' "$ACTIVE_PYTHON" "$SERVING_VERSION" \
         # Kept beside the runtime records, not in the scratch directory, so a resume can still roll back. Its
         # first line records the launcher's release, which the resume reads back below.
         unattended_clear_rollback || unattended_die unchanged "" "could not clear the previous rollback set"
-        mv -- "$UNATT_ROLLBACK_LOCK" "$RUNTIME_DIR/" || unattended_die unchanged "" "could not save the launcher lock"
-        UNATT_ROLLBACK_LOCK="$RUNTIME_DIR/pylock.rollback.toml"
-        (
-            umask 077
-            exec >"$ROLLBACK_SET" || exit 1
-            printf '# launcher-version: %s\n' "$UNATT_ROLLBACK_VERSION" || exit 1
-            printf '# uv-cache-dir: %s\n' "$UNATT_ROLLBACK_CACHE" || exit 1
-            digest="$(sha256sum <"$UNATT_ROLLBACK_LOCK")" || exit 1
-            printf '# launcher-lock: toml %s\n' "${digest%% *}" || exit 1
-            cat "$UNATT_SCRATCH/launcher-freeze.txt"
-        ) || unattended_die unchanged "" "could not save the launcher rollback set"
+        unattended_reserve_recovery && unattended_image publish "$UNATT_SCRATCH" "$RUNTIME_DIR" \
+            || unattended_die unchanged "check space in the managed runtime and retry" "could not save the launcher rollback set"
         evermatter_create_transition_receipt "$VENV_PYTHON" "$TRANSITION_RECEIPT" "$SERVICE_ID" "$BINDING_PATH" \
             "$MANAGED_STATE_ROOT" "$VAULT" "$PORT" "$PORT" "$UNATT_MAIN_PID" "$LISTENER_PIDS_BEFORE" \
             "$UNATT_STOP_ATTEMPT" "$UNATT_STOP_BOOT" \
@@ -1397,9 +1381,16 @@ print(s.get("phase", "missing"), proof, s.get("captured_boot", ""))')
             || unattended_die stopped "restore the launcher by hand and start the unit, as docs/managed-service-upgrades.md describes; the resume cannot roll back without that set" \
                 "no rollback set was recorded at $ROLLBACK_SET"
         UNATT_ROLLBACK_VERSION="$(sed -n '1s/^# launcher-version: //p' "$ROLLBACK_SET")"
-        unattended_resume_rollback_lock \
-            || unattended_die stopped "restore the original launcher lock beside the rollback set and resume" \
-                "the saved launcher lock is missing or changed"
+        UNATT_IMAGE="$(sed -n '2s/^# launcher-image: //p' "$ROLLBACK_SET")"
+        if [[ -n "$UNATT_IMAGE" ]]; then
+            image_state="$(unattended_image check "$RUNTIME_DIR" "$UNATT_IMAGE")" \
+                || unattended_die stopped "restore the original private copy and resume" "the saved launcher copy is missing or changed"
+            if [[ "$image_state" == ready ]] && ! unattended_reserve_recovery; then
+                image_state=rollback
+            fi
+        elif [[ -e "$RUNTIME_DIR/launcher-rollback" ]]; then
+            unattended_die stopped "restore the original rollback record and resume" "the launcher copy has no proof"
+        fi
         UNATT_ROLLBACK_CACHE="$(sed -n '2s/^# uv-cache-dir: //p' "$ROLLBACK_SET")"
         [[ -z "$UNATT_ROLLBACK_CACHE" || "$UNATT_ROLLBACK_CACHE" == /* ]] \
             || unattended_die stopped "restore the recorded rollback cache path and resume" "the rollback cache path is invalid"
@@ -1410,23 +1401,20 @@ print(s.get("phase", "missing"), proof, s.get("captured_boot", ""))')
 
     unattended_step launcher_install
     echo "Installing $LAUNCHER_REQUIREMENT into the stopped launcher..."
-    if unattended_install_launcher --refresh-package exomem \
+    if [[ "$image_state" == ready ]] && unattended_install_launcher --refresh-package exomem \
         && installed="$(evermatter_installed_version "$VENV_PYTHON" -I || true)" \
         && evermatter_assert_install_applied "$LAUNCHER_REQUIREMENT" "$UNATT_ROLLBACK_VERSION" "$installed" "$SERVING_VERSION"; then
+        unattended_release_reserve || return 1
         unattended_record_launcher_install --forward-install "$installed" \
             || unattended_die stopped "" "the installed launcher's identity could not be recorded"
         unattended_start_and_verify
     else
         echo "Launcher install failed; reinstalling ${UNATT_ROLLBACK_VERSION:-the recorded set} from the local cache, offline..." >&2
+        unattended_release_reserve || return 1
         unattended_step launcher_install_rollback
-        (
-            if [[ -n "$UNATT_ROLLBACK_CACHE" ]]; then
-                export UV_CACHE_DIR="$UNATT_ROLLBACK_CACHE"
-            fi
-            unattended_install_rollback "$VENV_PYTHON" "$ROLLBACK_SET" --offline
-        ) >/dev/null \
-            || unattended_die stopped "read the install error in the journal (journalctl --user -u $(unattended_unit_name)); when the package index or the uv cache answers again, run: $(unattended_resume_command). Or restore the launcher by hand from $ROLLBACK_SET, as docs/managed-service-upgrades.md describes" \
-                "the launcher install failed and the offline reinstall of ${UNATT_ROLLBACK_VERSION:-the recorded set} failed too"
+        unattended_install_rollback >/dev/null \
+            || unattended_die stopped "check the private rollback set as docs/managed-service-upgrades.md describes, then run: $(unattended_resume_command)" \
+                "the launcher install failed and offline recovery of ${UNATT_ROLLBACK_VERSION:-the recorded set} failed too"
         UNATT_RESTORED_VERSION="$(evermatter_installed_version "$VENV_PYTHON" -I || true)"
         [[ -n "$UNATT_RESTORED_VERSION" && "$UNATT_RESTORED_VERSION" == "$UNATT_ROLLBACK_VERSION" ]] \
             || unattended_die stopped "restore the recorded launcher and resume" "the restored launcher version could not be verified"
@@ -1446,7 +1434,7 @@ unattended_run() {
     UNATT_ACTIVE=1
     UNATT_STEP="start"; UNATT_UNIT_STATE="unchanged"; UNATT_NEXT=""; UNATT_TRIGGERS=""
     [[ "$RESUME_STOPPED_TRANSITION" == 0 ]] || UNATT_UNIT_STATE="stopped"
-    UNATT_REFRESHED=0; UNATT_ROLLBACK_LOCK=""; UNATT_ROLLBACK_VERSION=""; UNATT_ROLLBACK_CACHE=""; UNATT_RESTORED_VERSION=""; UNATT_WARM=""
+    UNATT_REFRESHED=0; UNATT_IMAGE=""; UNATT_ROLLBACK_VERSION=""; UNATT_ROLLBACK_CACHE=""; UNATT_RESTORED_VERSION=""; UNATT_WARM=""
     UNATT_SCRATCH=""; UNATT_BACKUP_SCRATCH=""; UNATT_MAIN_PID=0; UNATT_RECEIPT_OPEN=0; UNATT_LAUNCHER_LOCK=""; UNATT_LAUNCHER_LOCK_READ=0
     UNATT_STARTED_MAIN=0; UNATT_VERIFIED_WORKER=""
     UNATT_OPERATOR_FD=""; UNATT_STOP_FD=""; UNATT_STOP_ATTEMPT=""; UNATT_STOP_BINDING=""
@@ -1463,6 +1451,9 @@ unattended_run() {
     trap unattended_exit EXIT
     trap 'unattended_signalled TERM 143' TERM
     trap 'unattended_signalled INT 130' INT
+    if [[ "$RESUME_STOPPED_TRANSITION" == 1 ]]; then
+        unattended_lock_operator && unattended_release_reserve || die "could not release the reserved recovery space"
+    fi
     unattended_report running || die "the report could not be written to $RUNTIME_DIR"
     UNATT_SCRATCH="$(mktemp -d "$RUNTIME_DIR/unattended.XXXXXX")"
 

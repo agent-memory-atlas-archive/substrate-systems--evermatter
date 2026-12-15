@@ -1,0 +1,188 @@
+"""Private offline rollback for a managed Linux launcher. Called only by the protected refresh."""
+
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+def require(condition: bool, message: str) -> None:
+    if not condition:
+        raise ValueError(message)
+
+
+def flush(directory: Path) -> None:
+    fd = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def exchange(left: Path, right: Path) -> None:
+    # Two renames could leave the launcher missing, including the interpreter that runs resume.
+    libc = ctypes.CDLL(None, use_errno=True)
+    at_fdcwd, rename_exchange = -100, 2
+    if libc.renameat2(at_fdcwd, os.fsencode(left), at_fdcwd, os.fsencode(right), rename_exchange):
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
+def check_layout(root: Path, runtime: Path, protected: list[Path]) -> None:
+    require(root.is_absolute() and root.resolve(strict=True) == root, "expected a real launcher directory")
+    config = root / "pyvenv.cfg"
+    require(config.is_file(), "expected a launcher virtual environment")
+    for line in config.read_text().splitlines():
+        key, _, value = line.partition("=")
+        if key.strip().lower() == "include-system-site-packages":
+            require(value.strip().lower() == "false", "external system packages in the launcher")
+    require(root.stat().st_dev == runtime.stat().st_dev, "launcher and runtime need the same filesystem")
+    require(not any(p.resolve().is_relative_to(root) for p in [runtime, *protected]), "shared launcher directory")
+    check_mounts(root)
+
+
+def check_mounts(root: Path) -> None:
+    # st_dev alone misses bind mounts of other directories on this volume.
+    for entry in Path("/proc/self/mountinfo").read_bytes().splitlines():
+        mount = entry.split()[4]
+        for byte in (32, 9, 10, 92):
+            mount = mount.replace(b"\\" + b"%03o" % byte, bytes([byte]))
+        require(not Path(os.fsdecode(mount)).is_relative_to(root), "mount inside the launcher")
+
+
+def entries(root: Path):
+    with os.scandir(root) as listing:
+        for entry in sorted(listing, key=lambda e: e.name):
+            path = Path(entry.path)
+            if entry.is_dir(follow_symlinks=False):
+                yield from entries(path)
+            yield path, entry.stat(follow_symlinks=False)
+
+
+def capacity(root: Path, runtime: Path) -> tuple[int, int]:
+    block = os.statvfs(runtime).f_frsize
+    blocks, count = 1, 1
+    for _, info in entries(root):
+        require(stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode),
+                "special file in the launcher")
+        blocks += 1 + (info.st_size + block - 1) // block
+        count += 1
+    return blocks, count
+
+
+def check_space(runtime: Path, size: tuple[int, int], copies: int) -> None:
+    free = os.statvfs(runtime)
+    blocks, count = size
+    # Btrfs allocates inodes dynamically and reports zero for both the total and available counts.
+    inodes_fit = free.f_files == 0 or free.f_favail >= count * copies
+    require(free.f_bavail >= blocks * copies and inodes_fit,
+            "insufficient space for launcher rollback and live writes")
+
+
+def digest(root: Path, *, sync: bool = False) -> str:
+    result = hashlib.sha256(str(root.stat().st_mode).encode() + b"\0")
+    interpreter = (root / "bin/python").resolve(strict=True)
+    for path, info in entries(root):
+        relative = path.relative_to(root)
+        result.update(os.fsencode(relative) + b"\0" + str(info.st_mode).encode() + b"\0")
+        if stat.S_ISREG(info.st_mode):
+            with path.open("rb") as stream:
+                result.update(hashlib.file_digest(stream, "sha256").digest())
+                if sync:
+                    os.fsync(stream.fileno())
+        elif stat.S_ISDIR(info.st_mode):
+            if sync:
+                flush(path)
+        else:
+            require(stat.S_ISLNK(info.st_mode), "special file in the launcher")
+            target = path.resolve(strict=True)
+            require(target.is_relative_to(root) or (relative.parent == Path("bin") and target == interpreter),
+                    "external package link in the launcher")
+            result.update(os.fsencode(os.readlink(path)) + b"\0")
+    if sync:
+        flush(root)
+    return result.hexdigest()
+
+
+def snapshot(root: Path, image: Path) -> str:
+    with tempfile.TemporaryDirectory(dir=image.parent) as first, tempfile.TemporaryDirectory(dir=image.parent) as second:
+        exchange(Path(first), Path(second))
+    size = capacity(root, image.parent)
+    check_space(image.parent, size, 2)
+    subprocess.run(["cp", "-a", "--reflink=auto", "--", root, image], check=True)
+    check_space(image.parent, size, 1)
+    original = digest(root)
+    require(digest(image, sync=True) == original, "launcher changed during the copy")
+    flush(image.parent)
+    # Device numbers can change across a reboot. Both names must still be on the same filesystem.
+    return f"{root.stat().st_ino} {image.stat().st_ino} {original}"
+
+
+def recover(root: Path, image: Path, proof: str, *, restore: bool) -> str:
+    original, saved, expected = proof.split()
+    require(original != saved and not image.is_symlink() and image.is_dir(), "missing private launcher copy")
+    pair = str(root.stat().st_ino), str(image.stat().st_ino)
+    if pair == (original, saved):
+        require(digest(image) == expected, "damaged private launcher copy")
+        if not restore:
+            return "ready"
+        exchange(root, image)
+    else:
+        require(pair == (saved, original), "launcher identity changed")
+    flush(root.parent)
+    flush(image.parent)
+    require(digest(root) == expected, "restored launcher differs from the saved copy")
+    return "restored"
+
+
+def main() -> None:
+    action, python, backup, *args = sys.argv[1:]
+    root = Path(python).parents[1]
+    image = Path(backup)
+    if action == "clear":
+        # A stray directory with the same name is never part of this transition.
+        record = image.parent / "unattended-rollback.txt"
+        header = record.read_text().splitlines()[1]
+        require(header.startswith("# launcher-image: "), "unrecognized launcher copy")
+        first, second, _ = header.removeprefix("# launcher-image: ").split()
+        require({str(root.lstat().st_ino), str(image.lstat().st_ino)} == {first, second},
+                "unrecognized launcher copy")
+        check_mounts(image.resolve(strict=True))
+        shutil.rmtree(image)
+        return
+    if action == "publish":
+        runtime = Path(args[0])
+        record = image.parent / "unattended-rollback.txt"
+        proof = record.read_text().splitlines()[1].removeprefix("# launcher-image: ")
+        require(recover(root, image, proof, restore=False) == "ready", "launcher changed before stop")
+        require(digest(root) == proof.split()[2], "launcher changed before stop")
+        with record.open("rb") as stream:
+            os.fsync(stream.fileno())
+        record.rename(runtime / record.name)
+        image.rename(runtime / image.name)
+        flush(image.parent)
+        flush(runtime)
+        return
+    if action == "prepare":
+        require(Path(python).parent == root / "bin", "expected the managed launcher in bin")
+        check_layout(root, image.parent, list(map(Path, args)))
+        for name in (image.name, "launcher-recovery-space", "unattended-rollback.txt"):
+            destination = image.parent.parent / name
+            require(not any(Path(p).resolve().is_relative_to(destination) for p in args),
+                    "managed data inside the reserved recovery paths")
+        print(snapshot(root, image))
+    else:
+        proof, *protected = args
+        check_layout(root, image.parent, list(map(Path, protected)))
+        print(recover(root, image, proof, restore=action == "restore"))
+
+
+if __name__ == "__main__":
+    main()

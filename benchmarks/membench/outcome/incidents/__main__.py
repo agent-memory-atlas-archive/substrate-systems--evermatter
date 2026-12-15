@@ -1949,7 +1949,12 @@ def seed_unit(
         record["capture_disposition"] = arm_side("capture_disposition", case["capture_disposition"])
     record["claude_md_written"] = instruction
     seeded = arm_side(
-        "seed", str(vault), str(work), *(() if instruction else ("--no-instruction",)), stdin=json.dumps(case.get("seed"))
+        "seed",
+        str(vault),
+        str(work),
+        *(() if instruction else ("--no-instruction",)),
+        *(("--level", case["prominence"]) if "prominence" in case else ()),
+        stdin=json.dumps(case.get("seed")),
     )
     if case.get("seed_dirs"):
         # The shared copier lays each folder's pages into the vault in listed order.

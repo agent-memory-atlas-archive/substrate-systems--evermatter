@@ -13187,7 +13187,10 @@ def _query_meaning(
                 # Published collection manifests can be indexed outside store_pages.
                 summary = view._summaries([anchor]).get(anchor, {})
                 stored_fields = summary.get("frontmatter_yaml")
-                fields = vault_module.yaml_safe_load(stored_fields) if isinstance(stored_fields, str) else None
+                fields = (
+                    vault_module.yaml_safe_load(stored_fields)
+                    if isinstance(stored_fields, str) else None
+                )
             else:
                 fields = None
             if isinstance(fields, Mapping):

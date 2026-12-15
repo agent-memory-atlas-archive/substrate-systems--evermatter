@@ -342,6 +342,7 @@ unattended_exit() {
         fi
     fi
     unattended_unlock_stop
+    [[ -z "$UNATT_SCRATCH" ]] || rm -rf -- "$UNATT_SCRATCH"
     unattended_unlock_operator
     if [[ "$status" == "$UNATTENDED_DEFER_STATUS" && "$UNATT_DEFERRED" == 1 ]]; then
         unattended_report deferred || echo "upgrade: the unattended report could not be written to $RUNTIME_DIR" >&2
@@ -349,7 +350,6 @@ unattended_exit() {
         [[ -n "$UNATT_DETAIL" ]] || UNATT_DETAIL="the script ended with status $status"
         unattended_report failed || echo "upgrade: the unattended report could not be written to $RUNTIME_DIR" >&2
     fi
-    [[ -z "$UNATT_SCRATCH" ]] || rm -rf -- "$UNATT_SCRATCH"
     [[ -z "$UNATT_BACKUP_SCRATCH" ]] || rm -rf -- "$UNATT_BACKUP_SCRATCH"
     exit "$status"
 }
@@ -630,6 +630,11 @@ unattended_preconditions() {
             "the serving release, or the dependency lock its artifact carries, does not resolve as a launcher install: $LAUNCHER_REQUIREMENT"
 
     unattended_step precondition:offline_rollback_install
+    unattended_lock_operator || unattended_die unchanged "retry after the other managed operation finishes" \
+        "another managed operator holds the unit binding"
+    unattended_read_unit_stop || unattended_die unknown "inspect the recorded managed operation" "could not read the stop reservation"
+    unattended_require_fresh_stop
+    unattended_clear_rollback || unattended_die unchanged "" "could not clear the previous rollback set"
     UNATT_ROLLBACK_VERSION="$(evermatter_installed_version "$VENV_PYTHON" -I || true)"
     unattended_prepare_rollback || unattended_die unchanged \
         "check free space and the launcher directory in the journal, then retry the upgrade" \
@@ -665,10 +670,12 @@ unattended_read_rollback() {
     [[ -z "$UNATT_ROLLBACK_CACHE" || "$UNATT_ROLLBACK_CACHE" == /* ]]
 }
 
-unattended_freeze() {
-    # A failed forward install may have exhausted or lost its shared cache.
-    TMPDIR="$UNATT_SCRATCH" uv pip freeze --no-cache --python "$1" | LC_ALL=C sort
-}
+unattended_freeze() (
+    # Inventory must survive the loss of the mirror settings and the shared cache.
+    local key
+    for key in "${!UV_@}"; do unset "$key"; done
+    TMPDIR="$UNATT_SCRATCH" uv pip freeze --no-config --no-cache --offline --python "$1" | LC_ALL=C sort
+)
 
 unattended_check_packages() {
     local python="$1" freeze="$2"
@@ -860,6 +867,15 @@ unattended_observe_worker_generation() {
     local supervisor="$1" current
     current="$(managed_status 2>/dev/null)" || return 1
     unattended_verify_unit_binding "$supervisor" "$current" "" --worker-generation
+}
+
+unattended_require_fresh_stop() {
+    [[ ! -e "$TRANSITION_RECEIPT" && ! -L "$TRANSITION_RECEIPT" && \
+        ! -e "$LEGACY_TRANSITION_RECEIPT" && ! -L "$LEGACY_TRANSITION_RECEIPT" ]] \
+        || unattended_die unchanged "finish the recorded refresh with: $(unattended_resume_command)" \
+            "an earlier launcher refresh needs recovery"
+    [[ -z "$UNATT_STOP_ATTEMPT" ]] || unattended_die unknown "finish the recorded stop with: $(unattended_resume_command)" \
+        "a protected stop is already recorded"
 }
 
 unattended_lock_operator() {
@@ -1079,7 +1095,22 @@ sys.exit(0 if same and s.get("launcher_python") == sys.argv[3] else 1)' \
 }
 
 unattended_supersede_ready_replacement() {
+    local state
     unattended_verify_ready_replacement || return $?
+    if [[ -z "$UNATT_STOP_ATTEMPT" && ( -s "$ROLLBACK_SET" || -e "$RUNTIME_DIR/$UNATT_IMAGE_NAME" ) ]]; then
+        unattended_read_rollback || return 1
+        if [[ -n "$UNATT_IMAGE" ]]; then
+            state="$(unattended_image observe "$RUNTIME_DIR" "$UNATT_IMAGE")" || return 1
+            if [[ "$state" == restored ]]; then
+                unattended_check_packages "$VENV_PYTHON" "$ROLLBACK_SET" &&
+                    [[ "$(unattended_observe_worker_generation "$UNATT_VERIFIED_SUPERVISOR")" == "$UNATT_VERIFIED_WORKER" ]] &&
+                    unattended_verify_unit_launcher "$UNATT_VERIFIED_SUPERVISOR" &&
+                    unattended_record_launcher_install --rollback-install "$UNATT_ROLLBACK_VERSION" || return 1
+                UNATT_RESTORED_VERSION="$UNATT_ROLLBACK_VERSION"
+                unattended_finish_rollback_refresh || return 1
+            fi
+        fi
+    fi
     evermatter_update_transition_receipt "$UNATT_HELPER" "$TRANSITION_RECEIPT" "$SERVICE_ID" "$BINDING_PATH" \
         "$MANAGED_STATE_ROOT" "$VAULT" "$PORT" superseded || return 1
     unattended_finish_superseded_stop
@@ -1253,9 +1284,9 @@ sys.exit(0 if same and proof["digest"] == sys.argv[5] else 1)' \
 
 unattended_finish_rollback_refresh() {
     evermatter_update_transition_receipt "$UNATT_HELPER" "$TRANSITION_RECEIPT" "$SERVICE_ID" "$BINDING_PATH" \
-        "$MANAGED_STATE_ROOT" "$VAULT" "$PORT" accepted
+        "$MANAGED_STATE_ROOT" "$VAULT" "$PORT" accepted || return 1
     evermatter_clear_transition_receipt "$UNATT_HELPER" "$TRANSITION_RECEIPT" "$SERVICE_ID" "$BINDING_PATH" \
-        "$MANAGED_STATE_ROOT" "$VAULT" "$PORT"
+        "$MANAGED_STATE_ROOT" "$VAULT" "$PORT" || return 1
     UNATT_RECEIPT_OPEN=0
     unattended_clear_rollback || return 1
     UNATT_STEP="launcher_install"
@@ -1374,12 +1405,7 @@ unattended_maintenance() {
     unattended_read_unit_stop || unattended_die unknown "finish the recorded managed operation before refreshing the launcher" \
         "could not verify the current unit stop reservation"
     if [[ "$mode" == "fresh" ]]; then
-        [[ ! -e "$TRANSITION_RECEIPT" && ! -L "$TRANSITION_RECEIPT" && \
-            ! -e "$LEGACY_TRANSITION_RECEIPT" && ! -L "$LEGACY_TRANSITION_RECEIPT" ]] \
-            || unattended_die unchanged "finish the recorded refresh with: $(unattended_resume_command)" \
-                "an earlier launcher refresh needs recovery"
-        [[ -z "$UNATT_STOP_ATTEMPT" ]] || unattended_die unknown "finish the recorded stop with: $(unattended_resume_command)" \
-            "a protected stop is already recorded"
+        unattended_require_fresh_stop
         current="$(managed_status)" && json_get "$current" '
 import sys
 active = s.get("active") or {}
@@ -1415,7 +1441,6 @@ sys.exit(0 if ready and same else 1)' "$ACTIVE_PYTHON" "$SERVING_VERSION" \
     if [[ "$mode" == "fresh" ]]; then
         # Kept beside the runtime records, not in the scratch directory, so a resume can still roll back. Its
         # first line records the launcher's release, which the resume reads back below.
-        unattended_clear_rollback || unattended_die unchanged "" "could not clear the previous rollback set"
         unattended_image publish "$UNATT_SCRATCH" "$RUNTIME_DIR" && unattended_reserve_recovery \
             || unattended_die unchanged "check space in the managed runtime and retry" "could not save the launcher rollback set"
         evermatter_create_transition_receipt "$VENV_PYTHON" "$TRANSITION_RECEIPT" "$SERVICE_ID" "$BINDING_PATH" \
@@ -1512,7 +1537,7 @@ print(s.get("phase", "missing"), proof, s.get("captured_boot", ""))')
             || unattended_die stopped "" "the installed launcher's identity could not be recorded"
         unattended_start_and_verify
     else
-        echo "Launcher install failed; reinstalling ${UNATT_ROLLBACK_VERSION:-the recorded set} from the local cache, offline..." >&2
+        echo "Launcher install failed; reinstalling ${UNATT_ROLLBACK_VERSION:-the recorded set} from the local rollback set, offline..." >&2
         unattended_release_reserve || return 1
         unattended_step launcher_install_rollback
         unattended_install_rollback >/dev/null \

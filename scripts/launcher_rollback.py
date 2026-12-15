@@ -138,13 +138,42 @@ def digest(root: Path, *, sync: bool = False, caches: list[Path] | None = None) 
     return installed.hexdigest() + "." + generated.hexdigest()
 
 
+def copy_identity(root: Path, image: Path) -> str:
+    return " ".join(str(p.lstat().st_ino) for p in (root, image.parent, image))
+
+
+def reclaim_copies(root: Path, image: Path, protected: list[Path]) -> None:
+    # The operator lock excludes other preparations. A matching name alone never proves ownership.
+    for scratch in image.parent.parent.glob("unattended.??????"):
+        if scratch.is_symlink() or not scratch.is_dir() or scratch.stat().st_uid != os.getuid():
+            continue
+        marker, old = scratch / "copy-owner", scratch / image.name
+        if marker.is_symlink() or not marker.is_file() or old.is_symlink() or not old.is_dir():
+            continue
+        if marker.read_text() != copy_identity(root, old):
+            continue
+        directory = old.resolve(strict=True)
+        require(not any(p.resolve().is_relative_to(directory) for p in [root, *protected]),
+                "managed data inside an abandoned launcher copy")
+        check_mounts(directory)
+        shutil.rmtree(old)
+        marker.unlink()
+
+
 def snapshot(root: Path, image: Path) -> str:
     # A writable environment can have a read-only parent or share st_dev across bind mounts.
     with tempfile.TemporaryDirectory(dir=root.parent) as first, tempfile.TemporaryDirectory(dir=image.parent.parent) as second:
         exchange(Path(first), Path(second))
     size = capacity(root, image.parent)
     check_space(image.parent, size, 2)
-    subprocess.run(["cp", "-a", "--reflink=auto", "--", root, image], check=True)
+    image.mkdir(mode=0o700)
+    with (image.parent / "copy-owner").open("x") as marker:
+        marker.write(copy_identity(root, image))
+        marker.flush()
+        os.fsync(marker.fileno())
+    flush(image.parent)
+    flush(image.parent.parent)
+    subprocess.run(["cp", "-aT", "--reflink=auto", "--", root, image], check=True)
     # A relative .pth entry can disappear when relocated. Python silently skips a missing path.
     for directory in (root, image):
         subprocess.run([directory / "bin/python", "-I", "-B", "-S", __file__, "imports"], check=True)
@@ -156,7 +185,7 @@ def snapshot(root: Path, image: Path) -> str:
     return f"{root.stat().st_ino} {image.stat().st_ino} {original}"
 
 
-def recover(root: Path, image: Path, proof: str, *, restore: bool) -> str:
+def recover(root: Path, image: Path, proof: str, *, restore: bool, serving: bool = False) -> str:
     original, saved, expected = proof.split()
     require(original != saved and not image.is_symlink() and image.is_dir(), "missing private launcher copy")
     pair = str(root.stat().st_ino), str(image.stat().st_ino)
@@ -173,6 +202,9 @@ def recover(root: Path, image: Path, proof: str, *, restore: bool) -> str:
     actual = digest(root, caches=caches)
     if actual != expected:
         require(actual.partition(".")[0] == expected.partition(".")[0], "restored launcher differs from the saved copy")
+        if serving:
+            # A reboot can start the restored launcher before the script records the exchange.
+            return "restored"
         # Never execute changed cache bytes. Only the stopped, verified source tree can rebuild them.
         for path in caches:
             path.unlink()
@@ -244,11 +276,12 @@ def main() -> None:
             destination = image.parent.parent / name
             require(not any(Path(p).resolve().is_relative_to(destination) for p in args),
                     "managed data inside the reserved recovery paths")
+        reclaim_copies(root, image, list(map(Path, args)))
         print(snapshot(root, image))
     else:
         proof, *protected = args
         check_layout(root, image.parent, list(map(Path, protected)))
-        print(recover(root, image, proof, restore=action == "restore"))
+        print(recover(root, image, proof, restore=action == "restore", serving=action == "observe"))
 
 
 if __name__ == "__main__":

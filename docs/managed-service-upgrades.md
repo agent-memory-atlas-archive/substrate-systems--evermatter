@@ -355,8 +355,9 @@ the script checks the restored files and package list again.
 It reads settings through the active worker before loading launcher packages. If a failed start changed the
 bytecode cache, the script clears the caches that Python can rebuild from verified source files.
 If recovery reports a changed copy,
-restore the original copy and record before you resume. The package index and shared cache
-can change without affecting this restore.
+restore the original copy and record before you resume. The restore works even if the package index, mirror settings and shared cache disappear.
+If a reboot starts the restored launcher, resume verifies it in place and reports the failed install.
+The next fresh refresh discards abandoned copies only after verifying ownership.
 
 Only older transitions with a freeze alone need the shared cache. Resume uses the recorded
 cache path when present and reinstalls that package list offline.

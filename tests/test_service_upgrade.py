@@ -1173,7 +1173,7 @@ def test_rollback_restores_the_installed_set_after_its_mirror_disappears(tmp_pat
     scratch.mkdir(parents=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith("UV_")}
     env.update(
-        UV_CACHE_DIR=str(tmp_path / "cache"), UV_NO_CONFIG="1", UV_NO_INDEX="1",
+        UV_CACHE_DIR=str(tmp_path / "cache"), UV_CONFIG_FILE=str(mirror / "uv.toml"), UV_NO_INDEX="1",
         VENV_PYTHON=str(launcher), ACTIVE_PYTHON=sys.executable, SCRIPT_DIR=str(ROOT / "scripts"),
         RUNTIME_DIR=str(runtime), UNATT_SCRATCH=str(scratch), UNATT_ROLLBACK_VERSION="9.9.9",
         ROLLBACK_SET=str(runtime / "unattended-rollback.txt"), PROFILE="lean",
@@ -1186,6 +1186,7 @@ def test_rollback_restores_the_installed_set_after_its_mirror_disappears(tmp_pat
         return run("bash", "-ec", 'set -o pipefail; source "$SCRIPT_DIR/_service-common.sh"; '
                    'source "$SCRIPT_DIR/_unattended-upgrade.sh"; ' + script)
 
+    (mirror / "uv.toml").write_text("offline = true\n")
     run("uv", "venv", "--python", sys.executable, launcher.parents[1])
     run("uv", "pip", "install", "--python", launcher, "--find-links", mirror, "--find-links", wheels,
         "exomem", "local-dep", "fixture-dep")
@@ -1207,6 +1208,7 @@ def test_rollback_restores_the_installed_set_after_its_mirror_disappears(tmp_pat
     # Even initializing the forward cache now fails.
     (tmp_path / "cache").touch()
     rollback("unattended_install_rollback")
+    del env["UV_CONFIG_FILE"]
     (tmp_path / "cache").unlink()
     assert run("uv", "pip", "freeze", "--python", launcher) == original
     assert build.read_bytes() == b"original" and not extra.exists()

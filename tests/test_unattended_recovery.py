@@ -580,15 +580,16 @@ def test_a_reboot_after_dispatch_recovers_the_stop_even_if_the_pid_was_reused(tm
     assert len(world.lines("protected stop dispatch")) == 1
 
 
-@pytest.mark.parametrize("interruption", ["dispatch", "proved_stop", "starting", "retirement"])
+@pytest.mark.parametrize("interruption", ["dispatch", "proved_stop", "starting", "retirement", "exchanged"])
 def test_reboot_retires_the_stop_while_the_replacement_keeps_serving(tmp_path, interruption, monkeypatch):
     require_posix_executable_scripts()
     world = _world(tmp_path)
+    (tmp_path / "launcher/startup.py").write_text("value = 1")
     world.set(
         kill_after_protected_dispatch=interruption in {"dispatch", "retirement"},
         kill_after_clearing_stop_intent=interruption == "proved_stop",
-        kill_before_receipt_phase="started" if interruption == "starting" else None,
-        install_fails=interruption == "starting",
+        kill_before_receipt_phase={"starting": "started", "exchanged": "installed"}.get(interruption),
+        install_fails=interruption in {"starting", "exchanged"},
     )
     assert world.run("--refresh-launcher").returncode != 0
     install_calls = world.lines("uv pip install")
@@ -616,6 +617,10 @@ def test_reboot_retires_the_stop_while_the_replacement_keeps_serving(tmp_path, i
         # Older receipts did not record the successful rollback installation.
         del receipt["rollback_install"]
         world.receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+    cache = tmp_path / "launcher/__pycache__/startup.cpython-313.pyc"
+    if interruption in {"exchanged", "starting"}:
+        cache.parent.mkdir()
+        cache.write_bytes(b"generated")
     resumed = world.run(*resume)
     if interruption == "retirement":
         assert resumed.returncode != 0
@@ -629,10 +634,15 @@ def test_reboot_retires_the_stop_while_the_replacement_keeps_serving(tmp_path, i
         world.set(kill_after_clearing_stop_intent=False)
         resumed = world.run(*resume)
 
-    assert resumed.returncode == 0, resumed.stderr + resumed.stdout
+    if interruption in {"exchanged", "starting"}:
+        assert resumed.returncode != 0 and world.report()["outcome"] == "failed"
+        assert world.report()["restored_version"] == LAUNCHER_VERSION and world.report()["unit_state"] == "serving"
+        assert cache.read_bytes() == b"generated"
+    else:
+        assert resumed.returncode == 0, resumed.stderr + resumed.stdout
+        assert world.report()["step"] == "maintenance:stop_superseded"
     assert world.state()["service"]["pid"] == supervisor and not world.stopped()
     assert not intent_path.exists() and world.receipt() is None
-    assert world.report()["step"] == "maintenance:stop_superseded"
     assert len(world.lines("protected stop dispatch")) == 1
     assert world.lines("uv pip install") == install_calls and world.state()["starts"] == starts
     assert "Staging a managed release" not in resumed.stdout

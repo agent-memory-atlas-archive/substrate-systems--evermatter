@@ -1504,7 +1504,8 @@ def test_the_report_is_owner_only_whether_the_run_completes_or_fails(tmp_path: P
     assert completed.report()["outcome"] == "completed" and failed.report()["outcome"] == "failed"
 
 
-def test_a_run_killed_mid_way_leaves_a_running_report_that_names_the_step_it_reached(tmp_path: Path) -> None:
+@pytest.mark.parametrize("step", ["warm_wait", "precondition:quiet_ingress"])
+def test_a_run_killed_mid_way_leaves_a_running_report_that_names_the_step_it_reached(tmp_path: Path, step: str) -> None:
     """A run that dies without writing its end must not look like the last success. Fails when the report of the
     previous run survives a run that never finished, or when the report still names the run's first step."""
     require_posix_executable_scripts()
@@ -1517,13 +1518,15 @@ def test_a_run_killed_mid_way_leaves_a_running_report_that_names_the_step_it_rea
     process = subprocess.Popen(
         ["bash", str(UPGRADE_SH), "--cli-sync", "never", "--unattended"],
         cwd=ROOT,
-        env={**world.env, "EVERMATTER_UNATTENDED_RUN": "exomem"},
+        env={**world.env, "EVERMATTER_UNATTENDED_RUN": "exomem",
+             **({"EVERMATTER_UNATTENDED_QUIET_READS": "1000", "EVERMATTER_UNATTENDED_QUIET_WINDOW": "60"}
+                if step != "warm_wait" else {})},
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
     try:
         deadline = time.monotonic() + 60
-        while world.report()["step"] != "warm_wait":
+        while world.report()["step"] != step:
             assert time.monotonic() < deadline and process.poll() is None, "the run never reached its warm wait"
             time.sleep(0.05)
     finally:
@@ -1531,7 +1534,15 @@ def test_a_run_killed_mid_way_leaves_a_running_report_that_names_the_step_it_rea
         process.wait()
 
     report = world.report()
-    assert report["outcome"] == "running" and report["step"] == "warm_wait"
+    assert report["outcome"] == "running" and report["step"] == step
+    if step != "warm_wait":
+        [abandoned] = world.runtime.glob("unattended.*/launcher-rollback")
+        unrelated = world.runtime / "unattended.abcdef/launcher-rollback"
+        unrelated.mkdir(parents=True)
+        world.set(ready={"retrieval": {"state": "ready", "repair": {"phase": "idle"}}, "matrix_warm": {"state": "ready"}})
+        retried = world.run("--refresh-launcher")
+        assert retried.returncode == 0, retried.stderr
+        assert not abandoned.exists() and unrelated.exists()
 
 
 def test_the_shell_names_only_repair_phases_that_readiness_reports() -> None:

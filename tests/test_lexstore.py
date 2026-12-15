@@ -2674,7 +2674,8 @@ def test_page_signatures_match_the_per_row_read(tmp_path):
             conn.execute("UPDATE pages SET content_hash = NULL WHERE path = 'Knowledge Base/it''s.md'")
             conn.executemany(
                 "INSERT INTO pages(path, content_hash, mtime_ns, in_kb, in_vault) VALUES (?, ?, ?, 1, 1)",
-                ((f"Knowledge Base/page-{i}.md", "a" * 64, i) for i in range(80)),
+                # The cursor must advance within a group of pages saved at the same time.
+                ((f"Knowledge Base/page-{i}.md", "a" * 64, 42) for i in range(80)),
             )
         conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 4096)
         for col in ("in_vault", "in_kb"):

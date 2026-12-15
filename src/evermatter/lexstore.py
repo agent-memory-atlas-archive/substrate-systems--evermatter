@@ -15430,15 +15430,17 @@ class LexicalStore:
 
         # Each sqlite3 step releases the GIL. Seek through the caller's snapshot in batches so a busy
         # thread cannot stall each row, and a large scope never needs to fit in one SQLite value.
-        source = lexical_source(conn, "pages_by_rowid")
-        select = (f"SELECT rowid, path, content_hash, mtime_ns FROM {source} "
-                  f"WHERE {col} = 1 AND content_hash IS NOT NULL AND rowid {{}} ? ORDER BY rowid LIMIT ?")
+        # Both scope indexes order equal timestamps by rowid. A rowid-only scan visits unrelated pages.
+        source = lexical_source(conn, "pages")
+        select = (f"SELECT mtime_ns, rowid, path, content_hash FROM {source} "
+                  f"WHERE {col} = 1 AND content_hash IS NOT NULL")
         signatures = {}
         after = None
         size = 4096
         while True:
-            sql = select.format(">=" if after is None else ">")
-            bounds = (-1 << 63 if after is None else after, size)
+            seek = " AND (mtime_ns, rowid) > (?, ?)" if after is not None else ""
+            sql = select + seek + " ORDER BY mtime_ns, rowid LIMIT ?"
+            bounds = (*after, size) if after is not None else (size,)
             try:
                 # Even a single row can exceed SQLITE_LIMIT_LENGTH once its path is JSON-escaped.
                 rows = (packed.rows(conn, sql, bounds, 4, plain_prefix=4) if size > 1
@@ -15448,11 +15450,12 @@ class LexicalStore:
                     raise
                 size //= 2
                 continue
-            for _, path, digest, mtime_ns in rows:
+            for mtime_ns, _, path, digest in rows:
                 signatures[sys.intern(path)] = (digest, mtime_ns)
             if len(rows) < size:
                 return signatures
-            after = max(row[0] for row in rows)
+            # The packed reader can return the batch in any order.
+            after = max((mtime_ns, rowid) for mtime_ns, rowid, _, _ in rows)
 
     def _generation_signatures(
         self, col: str, generation: tuple, read: Callable[[], dict[str, tuple]]

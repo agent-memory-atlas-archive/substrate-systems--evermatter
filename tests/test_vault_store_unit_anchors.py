@@ -1994,6 +1994,40 @@ def test_a_relocation_cannot_offer_a_token_for_a_readonly_destination(served, wr
             )
 
 
+def test_a_move_refuses_colliding_referrers_before_issuing_a_token(served, writer):  # noqa: F811
+    _games_pages(writer, rule_on_profile=True)
+    twins = ("Knowledge Base/Notes/Journal.md", "Knowledge Base/Notes/journal.md")
+    incoming = b"# Journal\n\nSee [[Games#^coop]].\n"
+    write.commit(writer, write.StoreChange(
+        write.Origin.OUTSIDE_EDITOR, "Import the journal files.",
+        puts=tuple(write.PagePut(path, incoming) for path in twins),
+    ))
+    with principal.library_scope(), pytest.raises(OpError, match="batch destinations collide"):
+        commands.op_observe_memory(
+            served, _GAMES_LOG, operation="move", unit_ref=context_refs.vault_ref(_RULES_PAGE) + "#coop",
+            reason="Keep rules in the log.", validate_only=True,
+        )
+    assert all(stored_body(served, path) == incoming for path in twins)
+
+
+def test_an_incomplete_same_page_embed_asks_for_approval_of_the_operation(served, writer):  # noqa: F811
+    source = b"---\ntitle: Games\ntype: profile\nstatus: draft\n---\n\n# Games\n\n"
+    source += b"- [rule] Use a timer.\n\nTake a break between matches.\n"
+    write.commit(writer, write.StoreChange(
+        write.Origin.GOVERNED, "Save the game rules.", puts=(write.PagePut(_RULES_PAGE, source),),
+    ))
+    with principal.library_scope():
+        [unit] = semantic_index.selected_parent_index_state(served, _RULES_PAGE).document.units
+        preview = commands.op_observe_memory(
+            served, _RULES_PAGE, operation="embed", unit_ref=unit.unit_ref,
+            reason="Quote the rule at the end of the page.", validate_only=True,
+        )
+    assert preview["pages"] == [] and preview["pages_complete"] is False
+    assert "when `pages_complete` is false" in preview["semantic"]["next_action"]
+    assert "approves the operation" in preview["semantic"]["next_action"]
+    assert preview["transition_token"] and stored_body(served, _RULES_PAGE) == source
+
+
 def test_an_embed_commits_its_anchor_through_a_detached_projection(served, writer, tmp_path):  # noqa: F811
     home = "Knowledge Base/Notes/Weather.md"
     original = (
@@ -2158,6 +2192,7 @@ def test_public_embed_preview_releases_only_admitted_changes(stored, monkeypatch
         assert not {"transition_token", "semantic", "unit_ref", "embed"}.intersection(preview)
     else:
         assert home in {page["path"] for page in preview["pages"]}
+        assert "when `pages_complete` is false" in preview["semantic"]["next_action"]
         assert preview["transition_token"]
 
 

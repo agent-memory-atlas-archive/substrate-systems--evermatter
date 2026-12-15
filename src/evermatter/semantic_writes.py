@@ -1948,12 +1948,20 @@ def _existing_applicability(
 PROFILE_PREVIEW_REQUIRED = "PROFILE_PREVIEW_REQUIRED"
 # The proof shows the preview happened, not that the owner agreed, so the preview says when its proof may be used.
 def profile_preview_next_action(
-    proof: str = "`review` set to this preview's `review_token`", call: str = "the same call",
+    proof: str = "`review` set to this preview's `review_token`", call: str = "the same call", *,
+    relocation: bool = False,
 ) -> str:
     """What a profile preview tells the agent; `call` names the call that commits and `proof` the argument it takes."""
+    show = "Show the owner the resulting lines."
+    confirmation = "the owner confirms these exact lines"
+    if relocation:
+        # The terminal release check can still reduce the preview after this instruction is built.
+        show = "Show the owner the preview. Say that some changes are missing when `pages_complete` is false."
+        confirmation = ("the owner confirms the shown lines when `pages_complete` is true, or approves the operation "
+                        "with that limitation when it is false")
     return (
-        f"This changes a profile page. Show the owner the resulting lines. Send {call} with {proof} only after "
-        "the owner confirms these exact lines, or when the owner's latest message asked for this profile change. A "
+        f"This changes a profile page. {show} Send {call} with {proof} only after {confirmation}, "
+        "or when the owner's latest message asked for this profile change. A "
         "preference the owner only states is not that request: use it in your answer and offer the line."
     )
 

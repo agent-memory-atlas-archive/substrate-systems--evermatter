@@ -246,9 +246,9 @@ def relocation_preview(
     root: Path, reply: dict, preflight: semantic_writes.ExistingPreflight, shown: Iterable[tuple[str, str, str]], *,
     home: str, referrers: Collection[str] = (), complete: bool = True,
 ) -> dict:
-    """An embed's or a move's preview reply: the lines it would write, and the token that commits exactly them.
+    """An embed's or a move's visible edits and a token that binds the full write plan.
 
-    `complete` is False when a page the caller cannot see is written too, so `pages` never reads as the whole change.
+    `complete` is False when planning has already omitted a diff row.
     """
     from . import capabilities
 
@@ -256,8 +256,13 @@ def relocation_preview(
     # The visible diff may omit referrers. Check every proposed page before offering a token.
     plan = preflight.relationship_plan
     assert plan is not None
+    writes = [*plan.writes, preflight.primary_write(root)]
     try:
-        batch.validate_write_access(root, [*plan.writes, preflight.primary_write(root)])
+        vault._require_distinct_destinations(writes)
+    except vault.PathGuardError as error:
+        raise OpError(error.code, error.reason, "Give the colliding pages different names, then preview again.") from error
+    try:
+        batch.validate_write_access(root, writes)
     except (OSError, ValueError) as error:
         raise OpError(
             "UNIT_PAGE_NOT_WRITABLE",
@@ -273,6 +278,7 @@ def relocation_preview(
             semantic_writes.profile_preview_next_action(
                 "`transition_token` set to this preview's `transition_token`",
                 "the same operation and arguments to manage_memory" if public else "the same call without validate_only",
+                relocation=True,
             ),
         )
         semantic.pop("review_token", None)

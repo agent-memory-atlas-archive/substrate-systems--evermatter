@@ -4069,9 +4069,9 @@ def _identity_guarded_delta_source(root: Path, rel_path: str) -> str | None:
             and access.access_tier(root, rel_path) == access.TIER_READ_WRITE
         )
         code = (
-            "ACTIVATION_MANIFEST_PAGE_UNREADABLE"
+            activation_manifest.MANIFEST_PAGE_UNREADABLE
             if governed_writable
-            else "IDENTITY_CENSUS_PAGE_UNREADABLE"
+            else activation_manifest.CENSUS_PAGE_UNREADABLE
         )
         raise activation_manifest.ActivationManifestError(
             code,
@@ -5587,8 +5587,9 @@ def build_corpus_context_with_census(
         if cache is not None:
             # Which saves still decide collection views again, and why, as the desktop reads it.
             log.info(
-                "semantic corpus admission views_decided=%d kept_hits=%d last_drop=%s kept_key=%s",
-                cache.view_decisions - decided[0], cache.view_hits - decided[1], cache.last_drop, cache.kept_key_digest,
+                "semantic corpus admission views_decided=%d kept_hits=%d last_drop=%s last_whole_drop=%s kept_key=%s",
+                cache.view_decisions - decided[0], cache.view_hits - decided[1], cache.last_drop,
+                cache.last_whole_drop, cache.kept_key_digest,
             )
         withheld = frozenset() if admitted is None else frozenset(context.pages) - admitted
         report["withheld"] = len(withheld)
@@ -5699,6 +5700,7 @@ def build_corpus_context_with_census(
                 writer_visibility=view,
                 resolver_source=context,
                 activation_census=context.activation_census,
+                withheld=withheld,
             )
             if patched is not None:
                 return patched
@@ -6340,7 +6342,7 @@ def _read_loose_page(root: Path, rel_path: str, disk_path: Path) -> str | None:
             and access.access_tier(root, rel_path) == access.TIER_READ_WRITE
         ):
             raise activation_manifest.ActivationManifestError(
-                "ACTIVATION_MANIFEST_PAGE_UNREADABLE",
+                activation_manifest.MANIFEST_PAGE_UNREADABLE,
                 f"could not read governed semantic page {disk_path}: {error}",
             ) from error
         return None
@@ -6352,8 +6354,9 @@ def _read_corpus_source(root: Path, path: Path) -> str:
     return vault.read_guarded_text(root, path)[0]
 
 
-#: The codes of a refusal that names a Markdown page the census cannot read as UTF-8 text.
-UNREADABLE_PAGE_CODES = frozenset({"ACTIVATION_MANIFEST_PAGE_UNREADABLE", "IDENTITY_CENSUS_PAGE_UNREADABLE"})
+UNREADABLE_PAGE_CODES = frozenset(
+    {activation_manifest.MANIFEST_PAGE_UNREADABLE, activation_manifest.CENSUS_PAGE_UNREADABLE}
+)
 
 
 def _unreadable_identity_page(
@@ -6361,10 +6364,10 @@ def _unreadable_identity_page(
 ) -> activation_manifest.ActivationManifestError:
     """The refusal for a page that the identity census admits and cannot read."""
     code = (
-        "ACTIVATION_MANIFEST_PAGE_UNREADABLE"
+        activation_manifest.MANIFEST_PAGE_UNREADABLE
         if activation.is_managed_governed_path(root, path)
         and access.access_tier(root, rel) == access.TIER_READ_WRITE
-        else "IDENTITY_CENSUS_PAGE_UNREADABLE"
+        else activation_manifest.CENSUS_PAGE_UNREADABLE
     )
     return activation_manifest.ActivationManifestError(
         code,
@@ -6697,29 +6700,38 @@ def _context_with_page_delta(
     resolver_source: SemanticCorpusContext | None = None,
     activation_census: activation_manifest.ActivationCensus | None = None,
     prior_claims: Any = None,
+    withheld: frozenset[str] = frozenset(),
 ) -> SemanticCorpusContext | None:
     """The corpus of `pages` from `base` by re-deriving only what `delta` reaches.
 
     `delta` lists the paths whose state was added, replaced or removed.
     `resolver_source` is a context that already holds the resolver of `pages`;
     without it the resolver is patched from `base`. `prior_claims`, when given,
-    are the claims the links of `pages` resolve prior paths by. Returns None, and
-    the caller derives the whole corpus, whenever locality is not provable.
+    are the claims the links of `pages` resolve prior paths by. `withheld` names the
+    paths that `pages` holds as raw states, which a restricted caller's build keeps
+    for pages it may not see. Returns None, and the caller derives the whole corpus,
+    whenever locality is not provable; the reason goes to the debug log.
     """
     old = base.pages
     delta = tuple(path for path in delta if old.get(path) is not pages.get(path))
     if len(delta) > _PAGE_DELTA_LIMIT:
+        log.debug("page delta declined: %d changed pages exceed the limit", len(delta))
         return None
     if (registry.core_version, registry.extension_hash) != (
         base.registry.core_version, base.registry.extension_hash,
     ):
+        log.debug("page delta declined: the registry differs from the base's")
         return None
     for path in delta:
         before, after = old.get(path), pages.get(path)
-        if before is not None and after is not None and (
+        # A withheld page's raw state carries the structural parse's registry hashes, never the selection's that
+        # its enriched state has. The delta re-derives the page and every fact that targets it with `registry`
+        # below, so the hash difference cannot make a stale fact survive.
+        if path not in withheld and before is not None and after is not None and (
             before.relation_registry_hash != after.relation_registry_hash
             or before.language_registry_hash != after.language_registry_hash
         ):
+            log.debug("page delta declined: a changed page was parsed under other registries")
             return None
 
     ordered = pages if all(path in old for path in delta) and all(
@@ -6821,6 +6833,7 @@ def _context_with_page_delta(
                 affected.add(page.path)
                 stale_authors.add(page.path)
     if len(affected) > max(_PAGE_DELTA_LIMIT, len(pages) // 2):
+        log.debug("page delta declined: %d re-derived pages exceed the limit", len(affected))
         return None
     candidate_facts = _derive_relation_facts(
         base.vault_root,

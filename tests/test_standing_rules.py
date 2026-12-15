@@ -328,10 +328,14 @@ def test_a_rule_a_finding_replaced_on_its_page_is_not_served_as_in_force(vault: 
 def test_a_stored_replacement_spelled_in_the_stored_scheme_retires_its_rule(vault: Path, maps: pytest.MonkeyPatch) -> None:
     """In store mode a replacement lives only as a stored edge whose refs use the stored scheme; matched raw, it never
     retired the old rule, so both rules read as in force."""
-    from evermatter import context_refs, lifecycle_statuses, relation_registry, unit_edges
+    from evermatter import (
+        context_refs,
+        context_views,
+        lifecycle_statuses,
+        relation_registry,
+        unit_edges,
+    )
     from evermatter.vault_store import mode
-
-    from evermatter import context_views
 
     page = _schedule(vault, (
         "Glaze firing schedule for the kiln.\n\n"

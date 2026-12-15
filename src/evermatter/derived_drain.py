@@ -947,6 +947,9 @@ class DerivedDrain:
 
     def _run(self) -> None:
         interval = IDLE_POLL_SECONDS
+        # The stranded-batch wait doubles in its own variable: doubling the shared wait met the
+        # idle and busy values on the way and restarted the backoff before it reached its cap.
+        backoff = 0.0
         try:
             while not self._stop.is_set():
                 self._wake.wait(timeout=interval)
@@ -997,17 +1000,13 @@ class DerivedDrain:
                     interval = 0.0
                     continue
                 if pending and processed:
+                    backoff = 0.0
                     interval = RETRY_SECONDS
                 elif pending:
-                    # A busy pass leaves the wait at zero, and doubling zero stays zero: without the floor a
-                    # stranded batch keeps the drain taking the boundary pass after pass.
-                    interval = min(
-                        MAX_RETRY_SECONDS,
-                        RETRY_SECONDS
-                        if interval >= IDLE_POLL_SECONDS or interval < RETRY_SECONDS
-                        else interval * 2,
-                    )
+                    backoff = min(MAX_RETRY_SECONDS, backoff * 2) if backoff else RETRY_SECONDS
+                    interval = backoff
                 else:
+                    backoff = 0.0
                     interval = IDLE_POLL_SECONDS
         finally:
             with _LOCK:

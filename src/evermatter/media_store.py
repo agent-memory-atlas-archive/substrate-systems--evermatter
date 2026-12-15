@@ -1420,8 +1420,10 @@ def _offload_candidates(vault: Path, *, limit: int | None = None) -> Iterator[Or
         if snapshot is not None:
             yield snapshot
     # A flagged page holds no binding row, yet its original may still resolve as the walk resolves it (a companion
-    # with a malformed recovery reference does). Each pass reads every flagged page, which costs only their number.
-    for companion_rel in media_bindings.flagged_companions(root):
+    # with a malformed recovery reference does). The pass that ends a rotation reads every flagged page, so a
+    # limited pass stays within its limit and each rotation still reaches them.
+    rotation_ended = limit is None or examined < limit
+    for companion_rel in media_bindings.flagged_companions(root) if rotation_ended else ():
         sidecar = root / companion_rel
         if not sidecar.is_relative_to(managed) or any(
                 part in VAULT_SCAN_SKIP_DIRS for part in sidecar.parent.relative_to(managed).parts):
@@ -1431,7 +1433,7 @@ def _offload_candidates(vault: Path, *, limit: int | None = None) -> Iterator[Or
             yield snapshot
     if limit is not None:
         # A short page ended the projection; a full one may leave rows, which the next pass reads.
-        resume = after if examined >= limit else ""
+        resume = "" if rotation_ended else after
         if resume != start:
             MediaJobStore(root, create=False).set_offload_scan_cursor(resume)
 

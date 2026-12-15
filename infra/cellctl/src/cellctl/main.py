@@ -376,6 +376,9 @@ def build_cluster_config() -> ClusterConfig:
     upload_all_cells = json.loads(os.environ.get("CELLCTL_UPLOAD_ALL_CELLS", "false"))
     if not isinstance(upload_all_cells, bool):
         raise ValueError("upload all-cells switch must be a JSON boolean")
+    workspace_claim_cell_ids = json.loads(os.environ.get("CELLCTL_WORKSPACE_CLAIM_CELL_IDS", "[]"))
+    if not isinstance(workspace_claim_cell_ids, list):
+        raise ValueError("workspace claim cell IDs must be a JSON array")
     upload_session_cell_ids = json.loads(os.environ.get("CELLCTL_UPLOAD_SESSION_CELL_IDS", "[]"))
     if not isinstance(upload_session_cell_ids, list):
         raise ValueError("upload session cell IDs must be a JSON array")
@@ -465,6 +468,8 @@ def build_cluster_config() -> ClusterConfig:
         upload_session_cell_ids=tuple(upload_session_cell_ids),
         upload_session_max_bytes=upload_session_max_bytes,
         upload_public_key=os.environ.get("CELLCTL_UPLOAD_PUBLIC_KEY", ""),
+        workspace_claim_cell_ids=tuple(workspace_claim_cell_ids),
+        membership_public_key=os.environ.get("CELLCTL_MEMBERSHIP_PUBLIC_KEY", ""),
         proof_next_public_key=os.environ.get("CELLCTL_PROOF_NEXT_PUBLIC_KEY", ""),
         grant_public_key=os.environ.get("CELLCTL_GRANT_PUBLIC_KEY", ""),
         grant_next_public_key=os.environ.get("CELLCTL_GRANT_NEXT_PUBLIC_KEY", ""),

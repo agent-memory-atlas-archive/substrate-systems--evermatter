@@ -16,7 +16,7 @@ from .. import activation_manifest, find_corpus, reserved_paths, state_migration
 from .. import structured_collections as collections
 from ..cli_ops import target_unavailable
 from ..kbdir import managed_join, managed_split
-from . import companions, membership, policy
+from . import companions, membership, policy, workspace_authority
 from .decisions import Decision, decide
 from .principal import OWNER_AUDIENCE, ClientBinding, RequestPrincipal
 
@@ -72,8 +72,13 @@ class Snapshot:
 
     def _denied_scopes(self, who: RequestPrincipal) -> frozenset[str]:
         # Private to `ceiling`: a reader that built a ceiling from this alone would drop the caller's read view.
+        # It holds the client entry's scopes and every walled scope but the work context's matter.
         if who.administrative_ingress:
             return frozenset()
+        return self.configured_denied(who) | workspace_authority.walled(who)
+
+    def configured_denied(self, who: RequestPrincipal) -> frozenset[str]:
+        """The scopes that `who`'s client entry denies, or the default; the walls of its context are not among them."""
         if who.resolved and who.client_binding is not None and who.origin_session is not None:
             for binding, denied in self.clients:
                 if binding == who.client_binding:
@@ -81,11 +86,11 @@ class Snapshot:
         return self.default_denied_scope_ids
 
     def writable_scopes(self, who: RequestPrincipal) -> frozenset[str]:
-        """The scopes the matched client entry lets `who` write; none without an entry."""
+        """The scopes the matched client entry lets `who` write, less the walls of its work context; none without an entry."""
         if who.resolved and who.client_binding is not None and who.origin_session is not None:
             for binding, writable in self.writable:
                 if binding == who.client_binding:
-                    return writable
+                    return writable - workspace_authority.walled(who)
         return frozenset()
 
 
@@ -342,7 +347,11 @@ def ceiling(root: Path, who: RequestPrincipal, compiled: policy.Policy | None = 
     if current is not None and not isinstance(current, Snapshot):
         # Anything else would deny nothing, so a wrong value would admit every page.
         raise TypeError(f"connector ceiling needs a Snapshot or None, not {type(current).__name__}")
-    denied = current._denied_scopes(who) if current is not None else frozenset()
+    if current is not None:
+        denied = current._denied_scopes(who)
+    else:
+        # Without a connector configuration, a member's work context is still walled off from every other matter.
+        denied = frozenset() if who.administrative_ingress else workspace_authority.walled(who)
     if not view or who.read_view is None:
         return Ceiling(denied)
     from . import read_view
@@ -354,10 +363,10 @@ def ceiling(root: Path, who: RequestPrincipal, compiled: policy.Policy | None = 
     return Ceiling(denied, scope_id)
 
 
-def _principal_identity(who: RequestPrincipal, current: Snapshot | None) -> tuple:
-    # The read view sits before the revision, which readers take as the last element.
+def _principal_identity(who: RequestPrincipal, current: Snapshot | None, *, binding: bool = True) -> tuple:
+    # The read view and the workspace authority's parts sit before the revision, which readers take as the last element.
     return (who.client_binding, who.origin_session, who.administrative_ingress, who.read_view,
-            current.revision if current is not None else None)
+            *workspace_authority.identity(who, binding=binding), current.revision if current is not None else None)
 
 
 def cache_identity(root: Path, who: RequestPrincipal, compiled: policy.Policy | None = None) -> tuple:
@@ -371,7 +380,8 @@ def release_view(root: Path, who: RequestPrincipal) -> tuple[tuple, bool]:
         open_ceiling = not ceiling(root, who, current=current).restricts
     except ReadViewUndeclared:
         open_ceiling = False
-    return _principal_identity(who, current), open_ceiling
+    # A member, or the owner of a workspace with other members, never takes the whole-corpus release.
+    return _principal_identity(who, current, binding=False), open_ceiling and not workspace_authority.restricted(who)
 
 
 def ceiling_identity(root: Path, who: RequestPrincipal) -> tuple | None:
@@ -404,6 +414,10 @@ def admission_identity(root: Path, who: RequestPrincipal, compiled: policy.Polic
 
 
 def unrestricted(root: Path, who: RequestPrincipal, *, report_unreadable: bool = False) -> bool:
+    # A workspace member, or the owner of a workspace with other members, has no connector ceiling to arm, yet
+    # must never take a whole-corpus shortcut: other members' private memory stays hidden from it.
+    if workspace_authority.restricted(who):
+        return False
     try:
         return not ceiling(root, who).restricts
     except BoundaryUnavailable:
@@ -675,15 +689,16 @@ def write_ceiling(root: Path, who: RequestPrincipal) -> WriteCeiling | None:
     """The one definition of a restricted writer: `None` when the boundary does not confine `who`.
 
     A restricted writer is a non-owner under a non-empty policy, or any caller,
-    the owner included, whose connector entry denies a scope. Administrative ingress, an
-    unfenced owner client and every caller on a vault with an empty policy and no connector
-    configuration are not. Writable scopes come only from the host configuration.
+    the owner included, whose connector entry or work context's walls deny a scope. Administrative
+    ingress, an unfenced owner client and every caller on a vault with an empty policy and no connector
+    configuration are not. Writable scopes come only from the host configuration, less the walls.
     """
     if who.administrative_ingress:
         return None
     current = snapshot(root)
     non_owner = who.audience_id != OWNER_AUDIENCE
-    if current is None and not non_owner:
+    # A context behind a wall writes as a fenced owner does: the walls alone never leave a writer unconfined.
+    if current is None and not non_owner and not workspace_authority.walled(who):
         return None
     compiled = policy.load(root)
     # The caller's own ceiling without its read view: a view only narrows a write, by a second check after this one.

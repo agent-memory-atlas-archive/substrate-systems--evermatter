@@ -44,7 +44,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Literal, get_args
@@ -62,6 +62,7 @@ from . import (
     write_intake_access,
 )
 from .cli_ops import OpError
+from .governance import workspace_authority, workspace_members
 from .governance.principal import RequestPrincipal
 
 if TYPE_CHECKING:
@@ -666,6 +667,8 @@ def principal_record(principal: RequestPrincipal | None) -> dict[str, Any] | Non
             if origin is not None
             else None
         ),
+        # The replay acts for the same member, so the membership fence and the member's keys see its actor.
+        **({"workspace_member": asdict(member)} if (member := principal.workspace_member) is not None else {}),
     }
 
 
@@ -694,6 +697,10 @@ def restore_principal(record: Mapping[str, Any]) -> Any:
                 session_id=origin["session_id"], generation=origin["generation"], audience=origin["audience"]
             )
             if isinstance(origin, Mapping)
+            else None
+        ),
+        workspace_member=(
+            principal_module.WorkspaceMember(**member) if isinstance(member := record.get("workspace_member"), Mapping)
             else None
         ),
     )
@@ -2235,6 +2242,9 @@ def _replay(vault_root: Path, claim: _Claim, *, stop: threading.Event | None = N
             raise OpError("INTAKE_COMMAND_UNKNOWN", f"no command named {claim.command}",
                           "Send the save again through a current tool.")
         principal = stack.enter_context(replay_scope(claim.principal))
+        # A member whom a revision removed after the save was queued fails with nothing written; a transient
+        # membership refusal keeps the save queued (below).
+        workspace_authority.require_member(principal)
         login = login_state(principal)
         if login is auth_sessions.OriginLogin.UNREADABLE:
             return (QUEUED, LOGIN_UNREADABLE)
@@ -2292,6 +2302,9 @@ def _replay(vault_root: Path, claim: _Claim, *, stop: threading.Event | None = N
         proved_retry = replay.proved_retry_refusal is not None and any(
             cause is replay.proved_retry_refusal for cause in mutation_journal._causes(error)
         )
+        if code in workspace_members.TRANSIENT:
+            # The fence refuses before any commit; a cell behind its revision or one failed read may admit it later.
+            return (QUEUED, code)
         if code in RETRY_REFUSALS:
             if code in UNCERTAIN_REFUSALS:
                 # Before the replay closes: its work may still commit late, and must find the mark.

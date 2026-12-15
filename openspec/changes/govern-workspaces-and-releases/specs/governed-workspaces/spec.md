@@ -13,7 +13,8 @@ or refuse the cross-boundary switch.
 
 - **WHEN** an agent that read private material enters a different tenant
 - **THEN** the new context cannot read or reuse prior messages, outputs, or skills
-- **AND** the same connection can select the new workspace from a clean authorised context
+- **AND** a trusted embedded product's connection can select the new workspace from a clean authorised context
+- **AND** a direct client reaches the new workspace through that workspace's own connector
 
 #### Scenario: A member can separately access both matters
 
@@ -26,19 +27,30 @@ or refuse the cross-boundary switch.
 - **WHEN** a member with access to two matters switches across their configured isolation wall
 - **THEN** the second context cannot use retained messages, tool results, or loaded skills from the first matter
 
+#### Scenario: A direct connector cannot prove a clean context
+
+- **WHEN** a client without a trusted context binding asks to use a workspace other than the one its grant names
+- **THEN** Evermatter refuses the request and the grant stays bound to its configured workspace
+- **AND** the member can reach the other workspace through a separate connection
+
+#### Scenario: Two members use the same context identifier
+
+- **WHEN** two members of one workspace declare the same context identifier and one of them selects a walled matter
+- **THEN** the other member's requests cannot use that matter selection
+
 ### Requirement: One connection resolves a verified workspace
 
 Evermatter SHALL identify the actor, client, and active workspace through
-verified authority. A connection MAY serve multiple authorised workspaces.
-A request SHALL bind to one workspace or to an explicitly authorised
-transfer. If selection is ambiguous, Evermatter SHALL ask the caller to
-select from authorised workspaces before accessing their content. The
-choices SHALL be bounded and paged. An invalid binding SHALL fail without
-routing to another vault.
+verified authority. A trusted context supplier's connection MAY serve
+several authorised workspaces; a direct connection SHALL serve the one
+chosen when it connected. A request SHALL bind to one workspace or an
+authorised transfer. An ambiguous selection SHALL return a bounded page of
+authorised choices before any content. An invalid binding SHALL fail
+without routing to another vault.
 
 #### Scenario: An account belongs to two workspaces
 
-- **WHEN** a signed-in member switches from one workspace to another using the same connection
+- **WHEN** a member switches from one workspace to another through a trusted embedded product's connection
 - **THEN** the next request uses the selected workspace's authority, policy, and data
 - **AND** a cached result from the prior workspace cannot answer it
 - **AND** other conversations on the connection retain their own authorised selections
@@ -53,6 +65,22 @@ routing to another vault.
 
 - **WHEN** an integration claims a workspace outside the actor's current authority
 - **THEN** Evermatter refuses the request without revealing that workspace's existence or content
+
+#### Scenario: An embedded product acts for a member
+
+- **WHEN** a registered product presents its own credential and a member's token
+- **THEN** Evermatter takes the actor from the verified member token
+- **AND** the product reaches only the workspaces that the member can use
+
+#### Scenario: A product presents a token issued to another client
+
+- **WHEN** a registered product presents a member token that was issued to a different client
+- **THEN** Evermatter refuses the request and returns no content
+
+#### Scenario: A request names no member on a members' cell
+
+- **WHEN** a cell that serves members receives a request with no signed actor, or with only the cell bearer
+- **THEN** the cell refuses the request instead of serving it as the workspace owner
 
 ### Requirement: Vault owners can configure visibility within their authority
 
@@ -94,6 +122,29 @@ remain pending until the serving vault confirms enforcement.
 - **THEN** the pending write cannot commit under the superseded membership
 - **AND** the same order applies to sealing a release
 
+#### Scenario: An owner invites a member into an existing personal workspace
+
+- **WHEN** a membership revision names a second member for a workspace that was not provisioned for members
+- **THEN** the cell refuses the revision
+- **AND** the owner's existing memory stays unavailable to the invited person
+
+#### Scenario: A revision arrives for another workspace
+
+- **WHEN** a cell receives a signed revision that names another tenant or cell, or that fails its signature check
+- **THEN** the cell refuses the revision and keeps its current membership
+
+#### Scenario: A member leaves a workspace
+
+- **WHEN** the workspace commits a revision that removes a member
+- **THEN** no member can read the removed member's private memory
+- **AND** the removed member's shared contributions stay available to members
+- **AND** a tenant administrator can reassign or delete that memory through governed operations
+
+#### Scenario: Another member changes while a write is pending
+
+- **WHEN** a revision changes a different member while a member's write is pending
+- **THEN** that write commits under the member's unchanged membership
+
 ### Requirement: Private memory shares only permitted workspace context
 
 Evermatter SHALL support canonical workspace material that eligible members
@@ -114,6 +165,18 @@ outcomes SHALL be excluded from strict-workspace routes.
 - **WHEN** a member belongs to the firm but is excluded from a matter
 - **THEN** recall, graph traversal, methods, writes, exports and delegated jobs apply that exclusion
 
+#### Scenario: Two members send the same command through one client
+
+- **WHEN** two members of one workspace send the same mutation with the same retry key through one client
+- **THEN** each member gets their own write and their own result
+- **AND** neither member receives the other's recorded result
+
+#### Scenario: Hidden content would change keyword ranking
+
+- **WHEN** two workspaces differ only in content that a member cannot access
+- **THEN** that member's keyword results arrive in the same order in both workspaces
+- **AND** this holds when the inaccessible content is another member's private memory, a walled matter or a denied scope
+
 ### Requirement: Incomplete workspace results identify missing coverage
 
 A request that cannot verify its coverage SHALL report incomplete or
@@ -129,20 +192,23 @@ unavailable with equivalent results for different hidden contents.
 
 ### Requirement: A permitted release publishes only the approved lesson
 
-A transfer SHALL require source policy to permit export, a scoped approval
-for the exact representation and destination audience, and destination
-policy to permit import. The approval SHALL bind source versions,
-destination, audience, purpose, and content fingerprint. The receiving
-policy SHALL govern the published item within the approved audience and
-purpose. The release SHALL give no access
-to the source or its metadata. Policy MAY disable transfers in either
-direction.
+A transfer SHALL require source policy to permit export, a one-transfer
+approval of the exact representation for a destination and purpose, and a
+destination import permission. The approval SHALL bind source versions and
+the content fingerprint. The item SHALL land where the permission names.
+The release SHALL give no access to the source or its metadata. Policy MAY
+disable transfers in either direction.
 
 #### Scenario: A reviewer clears a general lesson for another workspace
 
 - **WHEN** an authorised reviewer approves a derived lesson for a named destination and its import rules admit it
-- **THEN** one destination item is published with the approved representation and audience
+- **THEN** one destination item is published with the approved representation, in the scope and audience that the destination's import permission names
 - **AND** the recipients cannot resolve protected source identifiers or discover hidden source metadata
+
+#### Scenario: An approval releases once
+
+- **WHEN** a second transfer, or a transfer to another destination, uses an approval
+- **THEN** the source refuses to seal it
 
 #### Scenario: Policy forbids all export through the boundary
 
@@ -177,4 +243,4 @@ destination item and use current authority to report its outcome.
 
 - **WHEN** the authorised request retries the exact release after a lost receipt
 - **THEN** Evermatter reports the original outcome without publishing a second copy
-- **AND** any later distribution is limited by the approval and current policy
+- **AND** later distribution follows the destination's current policy

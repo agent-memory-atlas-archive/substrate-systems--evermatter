@@ -17,7 +17,7 @@ import shlex
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, replace
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -1601,7 +1601,7 @@ def prepare_upload(
                     raise _unavailable()
             expires = now + ttl
             private_state.write_record(store, key, {
-                "principal": asdict(who), "binding": binding,
+                "principal": who.as_claim(), "binding": binding,
                 "deployment": artifact_recovery.deployment(vault_root),
                 "expires": expires, "lane": lane,
                 "expected_sha256": expected, "max_bytes": limit,

@@ -153,6 +153,7 @@ _SCOPE_ALLOWED_FIELDS = frozenset(
         "default_deny",
         "residual",
         "serves_view",
+        "walled",
         *_SCOPE_SELECTOR_FIELDS,
     }
 )
@@ -287,6 +288,10 @@ class Scope:
     #: The read view whose membership this scope declares (`read_view.SERVED`), or None. A policy
     #: holds at most one scope per view, and the scope's selectors decide the view's pages.
     serves_view: str | None = None
+    #: When true, the scope is a matter behind a wall: a workspace member's work context reads at most one
+    #: walled scope, the matter it selected, and none before it selects one. A request without a member
+    #: is not subject to it (see `workspace_authority`).
+    walled: bool = False
     paths: tuple[str, ...] = ()
     projects: tuple[str, ...] = ()
     tags: tuple[str, ...] = ()
@@ -381,6 +386,15 @@ class Policy:
     def class_scope_ids(self) -> frozenset[str]:
         """The class scopes: those that select an item by its effective sensitivity classes."""
         return frozenset(key for key, scope in self.scopes.items() if scope.sensitivity)
+
+    @property
+    def default_closed(self) -> bool:
+        """True when no object is open by default: a residual scope exists and every scope denies its unnamed audiences.
+
+        A cell may hold a second member only under such a policy; an open policy shows a new member every
+        object that carries no private owner. A property of the compiled policy, never a flag.
+        """
+        return self.residual_scope_id is not None and all(scope.default_deny for scope in self.scopes.values())
 
     @property
     def blocked(self) -> bool:
@@ -821,11 +835,11 @@ def canonical_compiled_bytes(policy: Policy) -> bytes:
     value = {
         "schema": "exomem.compiled-policy/v1",
         "fingerprint": policy.fingerprint,
-        # `residual`, `serves_view` and `sensitivity` join the bytes only when set, so a policy authored before
-        # the field existed keeps the authority bytes its stored digest was taken over.
+        # `residual`, `serves_view`, `walled` and `sensitivity` join the bytes only when set, so a policy
+        # authored before the field existed keeps the authority bytes its stored digest was taken over.
         "scopes": [
             {key: value for key, value in dataclasses.asdict(scope).items()
-             if key not in {"residual", "serves_view", SENSITIVITY_SELECTOR} or value}
+             if key not in {"residual", "serves_view", "walled", SENSITIVITY_SELECTOR} or value}
             for _scope_id, scope in sorted(policy.scopes.items())
         ],
         "rules": [dataclasses.asdict(rule) for rule in policy.rules],
@@ -2573,6 +2587,14 @@ def _parse_scope(data: dict[str, Any], rel: str) -> tuple[Scope | None, list[dic
                     f"serves_view must name a read view this release serves: {', '.join(SERVED)}",
                 )
             )
+    # Presence-checked for the reason `default_deny` is: a mistyped wall must refuse the compile,
+    # never leave a matter readable beside another one.
+    walled = False
+    if "walled" in data:
+        if isinstance(data["walled"], bool):
+            walled = data["walled"]
+        else:
+            findings.append(_finding("invalid_field", f"{rel}:walled", "walled must be a boolean"))
 
     if doc_id is None:
         return None, findings
@@ -2585,6 +2607,7 @@ def _parse_scope(data: dict[str, Any], rel: str) -> tuple[Scope | None, list[dic
         default_deny=default_deny,
         residual=residual,
         serves_view=serves_view,
+        walled=walled,
         paths=_as_str_tuple(data.get("paths"), rel, "paths", findings),
         projects=_as_str_tuple(data.get("projects"), rel, "projects", findings),
         tags=_as_str_tuple(data.get("tags"), rel, "tags", findings),

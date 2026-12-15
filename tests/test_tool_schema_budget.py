@@ -160,7 +160,11 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 # fewer words, so memory_settings grew 23 B and the total and its ceiling hold.
 # Domain packs share the read and write tools; `media.attach_readings` joined the write door's enum on 2026-12-13
 # (keep-originals-exact-to-the-agent), 18 B. The total rounds the merged wire, 39,703 bytes, up to 10.
-TOTAL_BUDGET = 39_710
+# `memory_settings.matter` and `memory_settings.close_context`, a workspace member's choice of the walled matter a
+# conversation works in and a product's close of its conversation, added 203 B on 2026-12-11
+# (govern-workspaces-and-releases); the total, 39,911 bytes after the merge with the domain packs, and the
+# `memory_settings` ceiling round the measured wire up to 10.
+TOTAL_BUDGET = 39_920
 
 #: Per-tool ceilings for the tools that discovery lists.
 TOOL_CEILINGS: dict[str, int] = {
@@ -193,7 +197,7 @@ TOOL_CEILINGS: dict[str, int] = {
     # (add-domain-packs): 2,897 B.
     # `media.attach_readings` joined it (keep-originals-exact-to-the-agent): 2,921 B.
     "manage_memory": 2930,
-    "memory_settings": 1030,
+    "memory_settings": 1230,
     "query_plan_items": 1050,
     # `options` names `query`, the typed version-1 query that a derived collection also answers, added 32 B on
     # 2026-11-25 (legacy arguments on a derived collection).

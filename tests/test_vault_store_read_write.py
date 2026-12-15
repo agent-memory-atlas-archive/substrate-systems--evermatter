@@ -89,13 +89,14 @@ def test_stranded_receipt_waits_for_current_store_rows_then_retires_despite_stal
     from evermatter import derived_receipts, index_sync, pending_recall
     from evermatter.vault_store import derivation
 
+    # A proven deletion leaves no stored body. An outside editor can then recreate the file.
     original = "# Gamma\n\nOriginal text.\n"
     (stored / NEW).write_text(original)
     delta._publish_change(
         stored,
         batch_id="prior-save",
         generation="prior",
-        changes=((NEW, original, original + "An earlier change.\n", None),),
+        changes=((NEW, original, None, None),),
     )
     edited = b"# Gamma\n\nChanged outside the store.\n"
     (stored / NEW).write_bytes(edited)

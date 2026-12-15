@@ -11677,6 +11677,7 @@ def op_process_media(
     operation: ProcessMediaOperation = "process",
     language: str | None = None,
     multilingual: bool = False,
+    languages: list[str] | None = None,
     store: str | None = None,
     diarize: bool | None = None,
     binary_sha256: str | None = None,
@@ -11714,7 +11715,10 @@ def op_process_media(
         path: Governed KB media path; omit for bounded all-media work. Attach-speech and rename-speakers take one recording.
         paths: 1-32 unique governed paths, not for status.
         language: Speech language code; omit to detect.
-        multilingual: Detect language per window (slower).
+        multilingual: Detect language per window (slower), when the languages are unknown; for known languages use `languages`.
+        languages: Process or reprocess a recording that switches between two or more languages: the codes it holds.
+            Each long stretch is read in its own language; short phrases keep the language around them. Not with `language` or `multilingual`.
+            Only the faster-whisper engine reads a set; another engine refuses the call.
         store: Replicate only: the name of a store the vault declares.
         diarize: Request or skip speaker labels on selected audio or video. Omit to keep the item's preference.
         binary_sha256: Attach-speech and attach-readings: SHA-256 of the original, as its Source records it.
@@ -11748,7 +11752,7 @@ def op_process_media(
     if readings or retract or reader is not None:
         raise OpError("READINGS_ARGUMENTS", "readings, retract and reader belong to attach-readings")
     if operation in {"attach-speech", "rename-speakers"}:
-        if any(value is not None for value in (paths, language, store, diarize, tracks)) or multilingual:
+        if any(value is not None for value in (paths, language, languages, store, diarize, tracks)) or multilingual:
             raise OpError("MEDIA_SPEECH_ARGUMENTS", f"{operation} takes one path and its own fields only")
         return _speech_media(
             vault_root, operation, path=path, binary_sha256=binary_sha256, binary_size=binary_size,
@@ -11769,18 +11773,30 @@ def op_process_media(
         raise OpError("STORE_NOT_APPLICABLE", "store applies to replicate only")
     if operation == "reprocess" and path is None and paths is None:
         raise OpError("MEDIA_PATH_REQUIRED", "reprocess needs the path or paths of the media to extract again")
+    from .extract import LANGUAGE_SET_SEPARATOR
+
+    # One route per declaration: a set is `languages`, never a list in `language`.
+    if language is not None and LANGUAGE_SET_SEPARATOR in language:
+        raise OpError("INVALID_LANGUAGE", "language takes one code; give two or more codes as languages")
     try:
-        language, mode = media_processing.declared_language(language, multilingual)
+        language, mode = media_processing.declared_language(language, multilingual, languages)
     except media_processing.MediaProcessingError as error:
         raise OpError(error.code, error.reason) from error
-    multilingual = mode == LANGUAGE_MODE_MULTILINGUAL
+    # A set travels as its codes in `language`; only the bare mode carries no language.
+    multilingual = mode == LANGUAGE_MODE_MULTILINGUAL and language is None
+    # Refused here, before a job is queued: an engine that reads one language per file would fail every job.
+    if mode == LANGUAGE_MODE_MULTILINGUAL and language is not None:
+        from .extract import MultilingualUnsupported, configured_engine, reads_language_sets
+
+        if not reads_language_sets():
+            raise OpError("LANGUAGES_UNSUPPORTED", str(MultilingualUnsupported(configured_engine())))
     if mode is not None and operation not in {"process", "reprocess"}:
         raise OpError(
-            "LANGUAGE_NOT_APPLICABLE", "language and multilingual apply to process and reprocess only"
+            "LANGUAGE_NOT_APPLICABLE", "language, languages and multilingual apply to process and reprocess only"
         )
     if mode is not None and path is None and paths is None:
         raise OpError(
-            "MEDIA_PATH_REQUIRED", "a language or multilingual mode needs the path or paths of the media it applies to"
+            "MEDIA_PATH_REQUIRED", "a language, a set of languages or the multilingual mode needs the path or paths of the media it applies to"
         )
     if operation == "status":
         # Reads only, so there is no batch to scope.
@@ -12327,9 +12343,9 @@ def _media_remediation(code: str) -> str:
     if code == "UNSUPPORTED_MEDIA":
         return "Select a supported governed media artifact."
     if code == "INVALID_LANGUAGE":
-        return "Give the language as the short alphabetic code the speech model uses, or omit it."
+        return "Give each language as the short alphabetic code the speech model uses, or omit it."
     if code == "LANGUAGE_NOT_APPLICABLE":
-        return "Omit the language and the multilingual mode, or select audio or video media."
+        return "Omit the language, the languages and the multilingual mode, or select audio or video media."
     if code == "DIARIZE_NOT_APPLICABLE":
         return "Select audio or video with process or reprocess, or omit the speaker-label choice."
     if code == "TRANSCRIPT_COMPLETE":

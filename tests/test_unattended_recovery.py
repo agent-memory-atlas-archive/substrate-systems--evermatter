@@ -26,14 +26,20 @@ from test_unattended_install import (
 from evermatter import doctor as doctor_module
 
 
-def test_a_launcher_with_a_pin_only_its_own_index_serves_proves_and_runs_its_rollback(tmp_path: Path) -> None:
-    """A release lock pins the CUDA torch build from its own index, and a freeze keeps no source. Fails when the
-    frozen set leaves that index out: the offline proof then refuses every later upgrade, and a failed install
-    cannot reinstall the old launcher."""
+@pytest.mark.parametrize("extension", ["toml", "txt"])
+def test_rollback_uses_the_old_lock_even_after_an_interrupted_install(tmp_path: Path, extension: str) -> None:
+    """A failed refresh can replace the launcher lock. A frozen version alone loses the artifact source."""
     require_posix_executable_scripts()
-    world = _world(tmp_path)
-    world.set(lock_indexes=["https://packages.example.test/whl/cuda"], install_fails=True)
-    result = world.run("--unattended")
+    lock = tmp_path / f"pylock.standard.{extension}"
+    lock.write_text("old lock")
+    world = _world(
+        tmp_path, launcher_release_lock=str(lock), install_fails=True, cache_pruned=True,
+        rollback_install_fails=True,
+    )
+    assert world.run("--refresh-launcher").returncode != 0 and world.stopped()
+    lock.write_text("replacement lock")
+    world.set(rollback_install_fails=False)
+    result = world.run("--refresh-launcher", "--resume-stopped-transition")
 
     assert result.returncode != 0
     report = world.report()
@@ -50,8 +56,7 @@ def test_a_failed_launcher_install_is_rolled_back_offline_and_the_old_launcher_s
     result = world.run("--unattended")
 
     assert result.returncode != 0
-    (rollback,) = world.lines("uv pip install --offline --python " + str(tmp_path / "launcher" / "bin" / "python"))
-    assert "-r " in rollback
+    assert world.lines("rollback cache ")
     assert world.state()["launcher_version"] == LAUNCHER_VERSION
     assert world.state()["starts"] == 1 and world.state()["service"]["state"] == "active"
     report = world.report()

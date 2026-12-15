@@ -303,14 +303,12 @@ exits 1.
 4. The unit's main process is the only listener on its port.
 5. No full lexical repair is running.
 6. The launcher can install the serving release and its profile dependencies (`uv pip install --dry-run`).
-7. The launcher's frozen package set installs from the local uv cache with `uv pip install
-   --offline` into a throwaway venv under the run's scratch directory, which the script then
-   deletes. The venv needs disk for the launcher's packages. The frozen set also names each
-   package index beside PyPI that the launcher's own release lock reads, so a package that
-   only its own index serves, such as a CUDA build of torch, reinstalls too. When the cache
-   lacks the set, the script installs it once online through the same cache, then repeats
-   the offline proof. A failure here means the rollback would not work, so the run does not
-   stop the unit.
+7. The script rebuilds the launcher offline in a temporary environment and compares the
+   installed packages with the original set. It uses the launcher's own dependency lock,
+   then installs any remaining packages at their frozen versions. A launcher without a lock
+   uses its entire frozen set. If the cache lacks a package, the script refills it once
+   online and repeats the offline check in a fresh environment. A failed check leaves the
+   unit running.
 8. A new vault backup completes with no findings. The script uses the active worker's
    interpreter and reads `EVERMATTER_VAULT_PATH` and `EVERMATTER_STATE_ROOT` from `service.env`.
    It also reads `EVERMATTER_VAULT_BACKUP_CONFIG` there and falls back to the invoking
@@ -344,12 +342,19 @@ the lexical repair, then for a settle window, and records the warm state as `unk
 The window, `EVERMATTER_UNATTENDED_SETTLE`, has a floor value that no measurement set. Size it
 from a rehearsal on a large vault before you rely on it.
 
-When the launcher install fails, the script reinstalls the frozen set with `uv pip install
---offline`, starts the unit and verifies it. To restore the launcher by hand from the rollback
-set, run `UV_CACHE_DIR=<cache> uv pip install --offline --python <launcher python> -r
-unattended-rollback.txt --index-strategy unsafe-best-match`, where `<cache>` is the path on the
-set's second line. The report names the failed install and the
-version restored. A failed reinstall leaves the unit stopped. A failed start or check
+When the launcher install fails, the script restores the old launcher offline, starts the
+unit and verifies it. The report names the failed install and the restored version.
+A failed reinstall leaves the unit stopped.
+
+To restore the launcher by hand, use its runtime directory. Set `UV_CACHE_DIR` to the
+path on the second line of `unattended-rollback.txt` if present.
+
+1. If the third line names a lock, verify its SHA-256 digest against the saved `pylock.rollback.<extension>` file.
+2. For a TOML lock, run `uv pip install --offline --python <launcher-python> -r pylock.rollback.toml`.
+3. For a text lock, run `uv pip install --offline --require-hashes --python <launcher-python> -r pylock.rollback.txt`.
+4. Run `uv pip install --offline --no-deps --python <launcher-python> -r unattended-rollback.txt` to restore the remaining packages.
+
+The launcher now holds the recorded release. A failed start or check
 stops the proved replacement through protected grace. The report says `stopped` after
 exit proof and shows `serving` or `unknown` when the run cannot prove a safe stop.
 

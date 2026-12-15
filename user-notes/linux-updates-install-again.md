@@ -1,4 +1,4 @@
 ---
-title: Automatic updates install again on Linux
+title: Automatic updates on Linux
 ---
-Automatic updates of Evermatter on a Linux computer install again, instead of stopping before they start.
+Evermatter can now download missing packages before an automatic update so it can restore your previous version if the update fails.

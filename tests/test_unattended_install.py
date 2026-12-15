@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import json
 import os
-import shlex
 import stat
 import subprocess
 import sys
@@ -169,15 +168,6 @@ def curl(args):
     return 0
 
 
-def _reads_the_lock_indexes(args):
-    """Whether a frozen-set install reads every index that the launcher's release lock pins from."""
-    frozen = Path(args[args.index("-r") + 1]).read_text().splitlines()
-    return all(
-        f"--extra-index-url {index}" in frozen and "unsafe-best-match" in args
-        for index in CONFIG.get("lock_indexes", ())
-    )
-
-
 def uv(args):
     trace("uv " + " ".join(args))
     if "UV_DEFAULT_INDEX" in os.environ:
@@ -187,7 +177,11 @@ def uv(args):
         print(os.environ.get("UV_CACHE_DIR") or ROOT / "uv-cache")
         return 0
     if args[:2] == ["pip", "freeze"]:
-        print(f"exomem=={state['launcher_version']}\nanyio==4.0")
+        python = Path(args[args.index("--python") + 1])
+        if "rollback-proof" in python.parts:
+            print(python.with_name("packages").read_text(), end="")
+        else:
+            print(f"exomem=={state['launcher_version']}\nanyio==4.0")
         return 0
     if args[:1] == ["venv"]:
         target = Path(args[-1])
@@ -200,27 +194,47 @@ def uv(args):
     if "--dry-run" in args:
         return 1 if CONFIG.get("dry_run_fails") else 0
     python = args[args.index("--python") + 1]
-    if "--no-deps" in args and python != CONFIG["launcher_python"]:
-        return 0  # The release alone, into a scratch venv that reads its lock.
-    if "-r" in args and not _reads_the_lock_indexes(args):
-        return 1  # A pin that only its own index serves does not resolve from PyPI.
-    if "--offline" in args:
-        if python == CONFIG["launcher_python"]:
-            trace("rollback cache " + os.environ.get("UV_CACHE_DIR", ""))
-            if CONFIG.get("rollback_install_fails"):
+    if "rollback-proof" in Path(python).parts or "--offline" in args:
+        restore = python == CONFIG["launcher_python"]
+        if "--index-strategy" in args:
+            return 1  # The rollback must retain the user's index policy.
+        if restore and "--offline" not in args:
+            return 1
+        if "--offline" in args and not restore:
+            trace("offline proof")
+            if CONFIG.get("offline_proof_fails") or CONFIG.get("cache_pruned") and not state.get("cache_refilled"):
                 return 1
-            frozen = Path(args[args.index("-r") + 1]).read_text().splitlines()
+        if "--offline" not in args:
+            state["cache_refilled"] = True
+            save(state)
+        if "--requirements" in args:
+            lock = Path(args[args.index("--requirements") + 1])
+            if lock.read_text() != "old lock" or (lock.suffix == ".txt" and "--require-hashes" not in args):
+                return 1
+            if restore:
+                state["old_lock_restored"] = True
+                save(state)
+            else:
+                Path(python).with_name("packages").write_text("anyio==4.0\n")
+            return 0
+        frozen = Path(args[args.index("-r") + 1]).read_text().splitlines()
+        if CONFIG.get("launcher_release_lock") and ("anyio==4.0" in frozen or "--no-deps" not in args):
+            return 1
+        if restore:
+            trace("rollback cache " + os.environ.get("UV_CACHE_DIR", ""))
+            if CONFIG.get("rollback_install_fails") or (
+                CONFIG.get("launcher_release_lock") and not state.get("old_lock_restored")
+            ):
+                return 1
             state["launcher_version"] = next(line for line in frozen if line.startswith("exomem==")).split("==")[1]
             save(state)
-            return 0
-        if CONFIG.get("cache_pruned") and not state.get("cache_refilled"):
-            return 1
-        return 1 if CONFIG.get("offline_proof_fails") else 0
-    if "rollback-proof" in python:
-        # An online install of the frozen set into the proof venv: uv stores what it fetches in the cache.
-        state["cache_refilled"] = True
-        save(state)
+        else:
+            with Path(python).with_name("packages").open("a") as out:
+                for line in frozen:
+                    print(line, file=out)
         return 0
+    if "--no-deps" in args and python != CONFIG["launcher_python"]:
+        return 0  # The release alone, into a scratch venv that reads its lock.
     if "--requirements" in args:
         return 0 if args[args.index("--requirements") + 1] == CONFIG["release_lock"] else 1
     if CONFIG.get("install_fails"):
@@ -273,9 +287,6 @@ def launcher_or_active(which, args):
             if result.returncode == 0:
                 os.kill(os.getppid(), signal.SIGKILL)
             return result.returncode
-    if args[:1] == ["-I"] and args[1].endswith("install_info.py") and args[2] == "--indexes":
-        print("\n".join(CONFIG.get("lock_indexes", ())))
-        return 0
     if args[:1] == ["-I"] and args[1].endswith("install_info.py"):
         # The serving worker can carry another lock than the artifact a refresh installs.
         print(CONFIG.get(f"{which}_release_lock", CONFIG.get("release_lock", "")))
@@ -632,6 +643,7 @@ def _world(tmp_path: Path, *, backup_configured: bool = True, **options: object)
         "protected_stop": True,
         "cold_start_floor": 3,
         "launcher_python": str(launcher),
+        "launcher_release_lock": "",
         "launcher_version": LAUNCHER_VERSION,
         "active_version": SERVING_VERSION,
         "status": status,
@@ -1085,14 +1097,7 @@ def test_the_throwaway_venv_of_the_offline_proof_is_deleted(tmp_path: Path) -> N
     assert venv_calls, "the offline proof builds a real throwaway venv"
     assert str(world.runtime / "unattended.") in venv_calls[0]
     assert not list(world.runtime.glob("unattended.*"))
-    next_step = world.report()["next_step"]
-    assert f"cd {shlex.quote(str(ROOT))} &&" in next_step
-    assert f"uv pip freeze --python {world.config['launcher_python']}" in next_step
-    cache = shlex.quote(str(ROOT / ".uv-cache"))
-    assert (
-        f"UV_CACHE_DIR={cache} uv pip install --index-strategy unsafe-best-match"
-        ' --python "$cache_proof/rollback-proof/bin/python"'
-    ) in next_step
+    assert world.report()["next_step"] and world.stops() == []
 
 
 def test_a_pruned_uv_cache_is_refilled_before_the_offline_proof(tmp_path: Path) -> None:
@@ -1103,7 +1108,7 @@ def test_a_pruned_uv_cache_is_refilled_before_the_offline_proof(tmp_path: Path) 
     world.run("--unattended", env={"UV_CACHE_DIR": ".uv-cache"})
 
     assert world.lines("backup run"), "the run went on to the next precondition"
-    assert len(world.lines("uv pip install --offline --python " + str(world.runtime))) == 2
+    assert world.state()["cache_refilled"] and len(world.lines("offline proof")) == 2
 
 
 # --- The trigger: a newer release whose supervisor modules differ -------------------------------------------------

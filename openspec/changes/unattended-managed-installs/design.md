@@ -90,7 +90,7 @@ So the stop runs only when every check below passes. The requirement "An unatten
 5. The unit's main PID is the only listener on the service port.
 6. No full lexical repair is running.
 7. A dry-run install of the serving release into the launcher resolves (`uv pip install --dry-run`).
-8. The rollback install works offline. The run freezes the launcher's current package set, installs it with `uv pip install --offline` into a throwaway venv under the run's own scratch directory, then deletes that venv. A dry run would prove nothing: the launcher already holds those versions, so uv never reads the cache. The frozen set also names each index beside PyPI that the launcher's own release lock reads, because a freeze keeps no source. When the shared cache lacks the set, the run installs it once online through the same cache and repeats the offline proof. A failed install means no stop.
+8. The rollback install works offline. The script copies the installed launcher's own release lock before stopping the unit. It installs the lock in an empty environment and freezes the remaining packages separately. A launcher without a lock uses the entire frozen set. The rebuilt package list must match the launcher's original list. A cache miss triggers one online refill with the configured sources and a new offline proof. The script keeps the lock and its digest alongside the rollback set for resume. A failed proof leaves the unit running.
 9. The backup of D4 succeeds and verifies.
 10. Ingress is quiet: consecutive status reads over a bounded window show active 0 and queued 0. Otherwise the run stops nothing.
 

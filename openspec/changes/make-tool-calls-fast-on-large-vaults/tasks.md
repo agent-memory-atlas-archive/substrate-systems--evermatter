@@ -27,6 +27,8 @@
 
 - [ ] 3.3 The store thread's corpus advance tries the corpus lock without blocking, and leaves the corpus to its next reader when another thread holds it (D2).
 - [ ] 3.4 Find why the yields of the matrix load and the working-set and query-resolver warm-ups did not hold them back while requests ran, and fix the cause. Give media eviction a yield hook (Context, cost 4).
+- [x] 3.5 Reuse the resident corpus's current maps for the writer's shared resolver after a store commit (D2).
+      Verify: `test_the_writers_shared_resolver_after_a_commit_reads_no_page_of_the_vault` passes.
 
 ## 4. Measure and decide
 

@@ -10,7 +10,7 @@ On a large vault, a read tool call can miss its latency bar, and a save can wait
 - Give each read tool a CPU budget, and bring lexical scoring, the semantic masks and session-start context within it. Use array operations, integer ids and caches that survive writes. Native code is used only for a loop that a profile shows cannot be expressed that way.
 - The store thread does not wait for a resolver build: it waits for the resolver lock only up to a short bound, and a lock wait no longer shrinks later derivation batches.
 - Fold the catalogue from the store's changed-page log, not the whole vault.
-- Leave the query resolver's whole-vault warm-up as it is for now. Its wait on the read paths is measured first, and a follow-up builds it off its lock only if that wait matters.
+- After a store commit, let writers and warm-ups reuse the current resident maps when callers require no checkpoint. Measure reader waits before moving the fallback build outside the lock.
 - Make the sweep compare each file's stat, taken by the walk, with the version that it last hashed. It skips the per-file open and observation when the two match. A version within the settling window is never trusted, and a daily full-hash pass stays.
 - Make a busy boundary in the sweep's final media step non-fatal, so the pass keeps its follow-up work.
 - Measure, per thread, how much time holds the interpreter lock. Move bulk computation to a separate process only for a Python-bound job that the measurement names. File hashing and embedding inference already release the lock, so moving them alone would not free it. The measurement names the holders, and any work that writes stays with the single writer.

@@ -1177,3 +1177,14 @@ def test_only_a_coding_client_session_is_seeded_with_the_learning_instruction(
         **session,
     )
     assert seeded["instruction"] is written
+
+
+def test_a_run_is_refused_when_the_interpreter_lacks_an_arms_declared_dependency(tmp_path: Path) -> None:
+    # A stale interpreter broke read_page mid-run on 2026-12-15 and the failures read as product behaviour.
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname = "arm"\nversion = "0"\n'
+        'dependencies = ["pytest", "a-package-no-interpreter-has>=1", "another-one; python_version < \'3.0\'"]\n',
+        encoding="utf-8",
+    )
+
+    assert incidents.missing_dependencies(tmp_path) == ["a-package-no-interpreter-has>=1"]

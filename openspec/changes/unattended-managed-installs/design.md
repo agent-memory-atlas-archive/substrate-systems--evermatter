@@ -89,7 +89,7 @@ So the stop runs only when every check below passes. The requirement "An unatten
 4. `status.active.python` differs from the launcher, and its release directory is intact.
 5. The unit's main PID is the only listener on the service port.
 6. No full lexical repair is running.
-7. The serving release resolves against the launcher. Its requested profile installs into the separate release probe before the stop.
+7. A dry-run install of the serving release into the launcher resolves (`uv pip install --dry-run`).
 8. The installer rebuilds the launcher's complete package set offline from the private cache described below. A failed proof leaves the unit running.
 9. The backup of D4 succeeds and verifies.
 10. Ingress is quiet: consecutive status reads over a bounded window show active 0 and queued 0. Otherwise the run stops nothing.
@@ -120,7 +120,7 @@ A freeze loses the wheel source. Even an exact pin from the original index can s
 1. Check that the launcher has a dedicated virtual environment and a stable base interpreter.
 2. Exclude the worker, vault, state, service configuration and runtime from that directory.
 3. Prove atomic directory exchange on the same filesystem with two disposable directories.
-4. Check free blocks and inodes for the copy, the staged profile and live writes.
+4. Check free blocks and inodes before copying. Allocate a private recovery reserve before the stop.
 5. Copy the environment into private scratch. Use copy-on-write where available and independent copies otherwise.
 6. Compare the original and copied trees by relative path, type, permissions, link target and file content.
 7. Verify the copied interpreter, complete freeze and launcher version offline.
@@ -128,11 +128,11 @@ A freeze loses the wheel source. Even an exact pin from the original index can s
 9. Publish the copy, tree digest, directory identity, version and freeze in the private runtime.
 10. Flush the record and both parent directories before recording the stop.
 
-Use the existing release probe for the forward install. Install the selected profile there with the same release, lock and bytecode settings. This fills the package cache while the service runs. A failed stage stops nothing. Remove the probe on exit.
+Keep the existing forward dry run. The new preflight makes no package download or full profile install. Its only large write is the copy. Count the launcher's entries and round each file up to filesystem blocks, including independent copies of hard links. Allow for directory entries and filesystem metadata. Require room for the copy, the recovery reserve and another launcher of headroom for ongoing writes. Recheck that headroom after copying and clean up incomplete copies on failure.
 
-Measure the complete staged profile, including dependencies, even when both existing environments are lean. Round each entry up to filesystem blocks and count its inode. Before copying, require space for an independent launcher copy, a second staged profile for the forward install and another environment for live writes. Size the last reserve from the larger of the staged profile and launcher. Recheck the remaining reserves after copying. Clean up incomplete copies on failure.
+The dry run proves resolution only. A larger incoming profile can exhaust disk space after the stop. Treat that as a failed forward install. Protect recovery independently of the size of the incoming profile. Preallocate space for the receipt and report in the private runtime, including spare directory entries for temporary files. Release it before recording a forward success or starting offline rollback. On explicit resume release it before the first runtime write. Recreate it before retrying a forward install. If that fails, restore offline. The exchange needs no second copy. Test a larger profile failing with a full volume. The old launcher must still start and the failure must remain visible.
 
-Staging consumes scratch and cache space as any managed install does. The check covers the extra rollback copy and the measured forward profile. It cannot bound concurrent writes or later cache changes. Test an incoming profile larger than both installed environments. Insufficient remaining space must prevent the stop.
+This reserve protects the recovery writes on the runtime volume. It cannot cover arbitrary concurrent writes, other volumes or a service that requires extra space to start. D8 reports a failed restart.
 
 Preserve internal links and the base interpreter binding. Refuse unsupported external package links, special files and nested mounts. Never share writable file inodes with the launcher or uv. Keep the copy until the transition closes. Insufficient space, unsupported layouts and failed checks leave the service running. The cost is a sequential read and up to one extra environment on disk during a refresh.
 

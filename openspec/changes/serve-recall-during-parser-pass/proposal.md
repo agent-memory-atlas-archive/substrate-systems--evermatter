@@ -1,8 +1,8 @@
 ## Why
 
-A release that raises `semantic_index.PARSER_VERSION` makes the store derive every stored page again. Until that pass reaches the last page, every search refuses with `RETRIEVAL_INDEX_WARMING` and recall abstains as unavailable. The refusal assumed the pass is short. On a large vault it runs for hours, so recall is down for hours after an otherwise successful install (incident observed 2026-12-15). Readiness reports nothing during that time, so the installer and the supervisor report success.
+A release that raises `semantic_index.PARSER_VERSION` makes the store derive every stored page again. Until that pass reaches the last page, search refuses with `RETRIEVAL_INDEX_WARMING` and recall reports that memory is unavailable. Readiness gives the installer and supervisor no indication of the outage. The incident on 2026-12-15 exposed this gap.
 
-A parser pass is an eventually consistent state: the pass walks pages in path order and never drops one. The store already serves rows with a notice during a schema or access-policy pass. Only the parser pass refuses.
+A parser pass walks pages in path order and preserves the page content. Readers can use that content while the pass updates the derived rows.
 
 Two further causes make the outage long. Each 32-page batch of the pass rereads every page's path and title and rebuilds the link resolver, so the cost of the whole pass grows with the square of the page count. And the parser version also restarts the pass for changes that alter no semantic unit, such as a new admission-facts version.
 
@@ -12,7 +12,7 @@ Two further causes make the outage long. Each 32-page batch of the pass rereads 
 - While the pass runs, nothing reads as exact. A unit filter, a unit lookup, a unit-edge total and a semantic count report partial or unknown, never an exact empty answer or zero.
 - Decision reads keep their refusal. Unit reference checks on edits, unit moves and corrections, and vocabulary usage counts that can remove a category still refuse until the pass finishes.
 - `/health/ready` reports the pass in `retrieval.parser_pass` with its progress. It adds no retrieval state and no reason, so `status`, takeover and every reader of the closed state set keep their meaning. The unattended upgrade prints the pass and finishes.
-- The registry pass reuses the resident link resolver across its batches, so the cost of one batch no longer grows with the vault.
+- The registry pass reuses the resident link resolver across batches. Search and readiness read progress from the cursor that the worker commits.
 - This change amends the scenario "A parser upgrade never becomes an exact empty answer" of the active change `make-epistemic-language-dynamic` to the partial-not-exact contract.
 
 ## Capabilities

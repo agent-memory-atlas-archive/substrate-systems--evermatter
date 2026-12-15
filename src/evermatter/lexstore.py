@@ -1382,6 +1382,13 @@ def _eligibility_predicate(
     if not eligibility.has_unit_axis:
         return sql, params
     unit_sql, unit_params = _eligibility_sql(conn, eligibility.expr, unit_missing=False, labels=labels)
+    from . import semantic_index
+    from .vault_store import read as store_read
+
+    if store_read.parser_pass_serving(conn):
+        # A stale unit cannot qualify its page for a unit filter. The independent page predicate still applies.
+        unit_sql = f"u.parser_version IS ? AND ({unit_sql})"
+        unit_params = [semantic_index.PARSER_VERSION, *unit_params]
     return (
         f"({sql}) OR EXISTS(SELECT 1 FROM {lexical_source(conn, 'semantic_units')} u "
         f"WHERE u.parent_path = p.path AND u.{scope_column} = 1 AND ({unit_sql}) IS NOT 0)",
@@ -1985,7 +1992,7 @@ class _SelectedUnits:
     answer unavailable (`require_complete`), never exact-empty. While a registry
     pass records a newer parser, a page whose stored summary is complete but of the
     earlier parser is not unavailable: it answers as a page hit and its units are
-    left out (`AdmittedParents.parser_stale`).
+    left out by `AdmittedParents`.
     """
 
     def __init__(

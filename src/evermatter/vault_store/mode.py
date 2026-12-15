@@ -283,10 +283,9 @@ def status(vault_root: Path) -> dict:
     ``owner_schema`` is ``behind`` while the store lacks derived objects that this build adds, which
     the registry pass creates and fills (``registry`` is then ``unknown``), else ``current``.
     ``parser_version`` names the completed full-pass parser input; ``required_parser_version``
-    names this build's parser input. While they differ, a registry pass derives the stored pages again and
-    ``parser_pass`` says so: its ``state`` (``running`` or ``current``) and, while running, the pages it
-    has derived (``pages_done``) of the pages it derives in all (``pages_total``). Search and recall
-    serve meanwhile and carry a notice.
+    names this build's parser input. ``parser_pass`` reports ``running`` during a compatible upgrade,
+    ``current`` when the versions match, and ``unknown`` otherwise. A running pass reports
+    ``pages_done`` and ``pages_total`` when the last batch covers this revision.
     ``unowned_rows_as_of`` is when the importer's last complete sweep began to read the files that
     the store does not own, whose rows are as fresh as that sweep (None when no sweep is recorded).
     ``derived`` says whether the search, identity and graph rows follow every committed page
@@ -395,11 +394,10 @@ def _store_figures(vault_root: Path) -> dict:
         # Counted at this call, from the stored case keys, as of their last refresh (``case_twin_figure``).
         twins = case_twin_figure(reader) if "store_path_keys" in present else UNKNOWN
         lineage = sensitivity_lineage.figures(reader)
-        # The pass that records the running parser: ``running`` with the pages it has derived and the pages it
-        # derives in all, else ``current`` with no figures.
+        # Status already reports the two parser versions at the top level.
         parser_pass = {
             key: value
-            for key, value in read.ParserPass.of(registry, lambda: rederive.progress(reader)).figures().items()
+            for key, value in read.ParserPass.of(registry, reader, revision).figures().items()
             if key in ("state", "pages_done", "pages_total")
         }
     return {

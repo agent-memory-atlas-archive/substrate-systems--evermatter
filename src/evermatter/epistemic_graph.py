@@ -13399,8 +13399,8 @@ def stored_family_edges(
 
     if conn is None:
         raise find_module.RetrievalIndexWarming(site="relation_graph")
-    # Reads as exact (a dimension's membership, its counts): its callers report the edges unknown during a pass.
-    store_read.require_current_parser(conn, exact=True)
+    # Search filters and display can use partial edges. A decision outside that scope still needs complete rows.
+    store_read.require_current_parser(conn)
     generation = store_read.derived_registry(conn)
     # A partial projection can turn a negative predicate into a false complete
     # answer; only its dependent read waits.
@@ -13458,6 +13458,9 @@ def stored_family_edges(
     view.admit(authors)
     view.prefetch(authors)
     authors = {path for path in authors if view.allowed(path)}
+    if view.parents.parser_pass:
+        # This also covers body links, which otherwise bypass the unit interpretation in GraphView.edge.
+        authors = {path for path in authors if view.parent(path) is not None}
     rows = [_edge_row_to_dict(row) for row in conn.execute(
         f"SELECT {EDGE_COLUMNS} FROM {edges} e "
         f"WHERE e.source_path IN (SELECT value FROM json_each(?)) AND {relation}{edge_cut}",
@@ -17380,6 +17383,9 @@ def _current_unit_parent_paths(
     current_seeds: list[dict[str, Any]] = []
     drift_counts: dict[str, int] = {}
     for rel in candidates:
+        if view.parents.parser_pass and view.parent(rel) is None:
+            # A reference from an earlier parser cannot seed an exact match, even if the current bytes still parse.
+            continue
         resolved = _current_page_unit(
             view.vault_root,
             rel,

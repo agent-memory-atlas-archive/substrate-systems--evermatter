@@ -820,8 +820,8 @@ class AdmittedParents:
     interpreted for this operation. `unavailable` holds the admitted pages
     whose selected coverage is incomplete here. While a registry pass records
     the running parser (`parser_pass`), a page whose complete summary predates
-    that parser is no incompleteness: it goes in `parser_stale`, is never
-    interpreted, and answers only as a page hit.
+    that parser answers only as a page hit. Leave it out of both the
+    interpreted parents and the incomplete pages.
     """
 
     def __init__(
@@ -836,7 +836,6 @@ class AdmittedParents:
     ) -> None:
         self.interpretations = interpretations
         self.unavailable: set[str] = set()
-        self.parser_stale: set[str] = set()
         #: Whether a registry pass is still recording the running parser, which this operation serves through.
         self.parser_pass = parser_pass
         self._load = load
@@ -898,12 +897,11 @@ class AdmittedParents:
             summary = self._stored.pop(path, None)
             # The pass has not re-derived this page: its units belong to an earlier parser and its identity
             # may differ from the current parse, so no unit of it is returned and none is re-parsed here.
-            if (
-                self.parser_pass and summary is not None and summary.get("structural_complete")
-                and summary.get("parser_version") != PARSER_VERSION
-            ):
-                self.parser_stale.add(path)
-            else:
+            earlier = (
+                self.parser_pass and summary is not None and summary.get("structural_complete") is True
+                and type(summary.get("parser_version")) is int and 0 < summary["parser_version"] < PARSER_VERSION
+            )
+            if not earlier:
                 try:
                     if summary is not None:
                         selected = self.interpretations.parent(path, summary)

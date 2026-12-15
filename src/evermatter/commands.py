@@ -2868,7 +2868,9 @@ def _store_registry_lag(vault_root: Path, restricted: bool | None = None) -> dic
         return None
     if restricted is None:
         restricted = egress_module.caller_restricted(vault_root)
-    return {"notice": found["notice"]} if restricted else found
+    if restricted:
+        found.pop("lag", None)
+    return found
 
 
 def _reads_one_store_snapshot(operation: _Tool) -> _Tool:
@@ -3597,11 +3599,9 @@ def op_find(
     if restricted:
         # Whether any lane matched is decided over the whole corpus.
         failed = [component for component in failed if component != "keyword"]
-    from .vault_store import read as store_read
-
-    if store_read.request_parser_pass(vault_root) is not None:
-        # The answer reads the rows of a pass that has not reached every page: it names that, as it names a lane that failed.
-        failed = [*failed, store_read.PARSER_PASS_LANE]
+    if registry_lag:
+        # Keep simultaneous lane failures when the registry notice marks a parser pass.
+        failed = [*failed, *registry_lag.pop("degraded", ())]
     degraded_marker: list[str] | None = sorted(set(failed)) if failed else None
     # Advisory, and present only when the budget actually cost the caller
     # something: a block that always appeared would be a response-shape change
@@ -7720,7 +7720,7 @@ def _agent_search_reply(result: list | dict, *, internals: bool) -> dict:
     for timings or an explanation asked to see retrieval internals, so those raw blocks stay
     beside them.
     """
-    from .vault_store.read import PARSER_PASS_LANE
+    from .vault_store.read import PARSER_PASS_LANE, PARSER_PASS_SUMMARY
 
     envelope = {"hits": result} if isinstance(result, list) else dict(result)
     hits = [
@@ -7760,6 +7760,9 @@ def _agent_search_reply(result: list | dict, *, internals: bool) -> dict:
         # Each requested group leads with its label and counts, which the hit count repeats.
         grouped = dimension_display_module.outcome(groups)
         summary = f"{summary} {grouped}" if dimension_check else grouped
+    if during_parser_pass:
+        # Agents can quote just the summary, including on a follow-up that returns a single hit.
+        summary = f"{PARSER_PASS_SUMMARY} {summary}"
     reply: dict[str, Any] = {
         "user_summary": summary,
         "hits": hits,
@@ -9442,6 +9445,8 @@ def read_memory_stored(
         pending_write_refs: Up to five refs from your earlier saves. The reply lists only those still
             waiting; a ref it leaves out may be saved or failed, so read that ref to check.
     """
+    from .vault_store import read as store_read
+
     relationships_requested = relationship_limit is not None or relationship_after is not None
     if relationships_requested and unit_ref is None:
         raise ValueError("UNIT_REFERENCE_REQUIRED: relationship pagination requires an exact unit reference")
@@ -9455,9 +9460,10 @@ def read_memory_stored(
                 "INVALID_VIEW_READ_OPTIONS: a brief read cannot be combined with "
                 "unit_ref, frontmatter_only, include_history, links, include_raw, units, or offset"
             )
-        return _with_registry_lag(vault_root, topic_brief_module.read(
-            vault_root, path, continuation=continuation, purpose=purpose
-        ))
+        with store_read.request_snapshot(vault_root), store_read.serving_answers():
+            return _with_registry_lag(vault_root, topic_brief_module.read(
+                vault_root, path, continuation=continuation, purpose=purpose
+            ))
     # A derived view is not a page: it is dispatched before any identifier resolves. It takes
     # `purpose` as an argument, the one the terminal guard decides it under (`egress.postfilter`).
     if context_views_module.in_view_namespace(path):
@@ -9466,9 +9472,10 @@ def read_memory_stored(
                 "INVALID_VIEW_READ_OPTIONS: a derived view cannot be combined with "
                 "unit_ref, frontmatter_only, include_history, links, include_raw, or offset"
             )
-        return _with_registry_lag(vault_root, _in_emitted_scheme(context_views_module.read_view(
-            vault_root, path, continuation=continuation, purpose=purpose
-        )))
+        with store_read.request_snapshot(vault_root), store_read.serving_answers():
+            return _with_registry_lag(vault_root, _in_emitted_scheme(context_views_module.read_view(
+                vault_root, path, continuation=continuation, purpose=purpose
+            )))
     # `purpose` is a per-call leaf parameter, not a surface property: layer it
     # onto the bound principal so the release decisions taken inside `op_get`
     # (which has no `purpose` parameter of its own) see the declared purpose.
@@ -9563,7 +9570,6 @@ def read_memory_stored(
             )
         return out
     path = page_names_module.resolve_page(vault_root, path, serve_stale=True)
-    from .vault_store import read as store_read
 
     with store_read.request_snapshot(vault_root) if expand_embeds else nullcontext():
         result = op_get(

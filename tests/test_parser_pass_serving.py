@@ -13,6 +13,7 @@ import time
 from types import SimpleNamespace
 
 import pytest
+from test_context_catalogue import _built
 from test_managed_collections_migration import coordinator_url  # noqa: F401
 from test_vault_store_migration import ALPHA, BETA, vault  # noqa: F401
 from test_vault_store_read_write import stored, writer  # noqa: F401
@@ -26,6 +27,8 @@ from evermatter import (
     semantic_index,
     semantic_language_registry,
     semantic_writes,
+    unit_edges,
+    viewer_map,
 )
 from evermatter.cli_ops import OpError
 from evermatter.governance import principal
@@ -41,7 +44,10 @@ SECRET = "Knowledge Base/Notes/Secret/Quiet.md"
 ALPHA_BODY = b"# Alpha\n\n## Claim\n- id: first\n\nThe beacon is lit.\n"
 BETA_BODY = b"# Beta\n\nSee [[Alpha#first]].\n"
 #: The only page that uses the `constraint` category, so a count that skips it reads zero.
-LATE_BODY = b"# Zulu\n\n## Claim\n- id: signal\n\nThe harbour signal is steady.\n\n## Rules\n\n- [constraint] Keep the lamp lit. ^lamp\n"
+LATE_BODY = (
+    b"---\ntitle: Harbour Signal\ntags: [hub]\n---\n# Harbour Signal\n\n"
+    b"## Claim\n- id: signal\n\nThe harbour signal is steady.\n\n## Rules\n\n- [constraint] Keep the lamp lit. ^lamp\n"
+)
 SECRET_BODY = b"# Quiet\n\n## Claim\n\nThe harbour signal code is hidden.\n"
 #: What the earlier parser stored for the late page's unit: a key, a kind and a text that the current parse never yields.
 DROPPED_UNIT = ALPHA_BODY.replace(b"- id: first\n", b"").decode()
@@ -111,6 +117,7 @@ def test_the_owner_searches_and_recalls_through_a_pass_and_the_notice_ends_with_
     parser, and the answer must say that it may be incomplete, until the pass records the parser."""
     scene = pass_halfway
     root = scene.root
+    _built(root).close()
     started = time.perf_counter()
     during = search(root)
     serving_seconds = time.perf_counter() - started
@@ -126,17 +133,29 @@ def test_the_owner_searches_and_recalls_through_a_pass_and_the_notice_ends_with_
     by_words = ask(root, result_level="unit")
     assert STALE_UNIT not in str(by_words["hits"]) and STALE_TEXT not in str(by_words["hits"])
     by_kind = ask(root, query="", result_level="unit", filters={"unit.kind": {"$eq": STALE_KIND}})
-    assert by_kind["hits"] == [] and by_kind["user_summary"] == "Found no matches so far."
+    assert by_kind["hits"] == [] and "no matches so far" in by_kind["user_summary"]
+    assert "may be incomplete" in by_kind["user_summary"]
     assert "re-reading stored pages" in by_kind["notice"]
+    pages = ask(root, query="", result_level="page", filters={"unit.kind": {"$eq": STALE_KIND}})
+    assert pages["hits"] == [] and "notice" in pages
+    by_dimension = ask(root, query="", result_level="unit", filters={"unit.dimension": {"$eq": "attribution"}})
+    assert "notice" in by_dimension and STALE_UNIT not in str(by_dimension["hits"])
     # A page the pass did reach serves its units under the current parse.
     reached = ask(root, query="", result_level="unit", filters={"unit.kind": {"$eq": "claim"}})
     assert {hit["parent_path"] for hit in reached["hits"]} == {ALPHA}
 
     with read.request_snapshot(root), read.serving_answers():
         assert lexstore.get_store(root).heading_unit_counts(["claim"]) is None, "a count over unreached pages is unknown"
+    assert unit_edges.relationship_page(root, LATE, "missing").total is None
+    graph = viewer_map.op_viewer_map(root)
+    assert graph["state"] == "partial" and graph["counts"]["eligible_edges"] is None
+    assert read.PARSER_PASS_LANE in graph["degraded"]
 
-    recalled = commands.op_activate_context(root, turn="the harbour signal")
+    recalled = commands.op_activate_context(root, turn="What does Harbour Signal say?")
     assert recalled["abstained"] is False
+    assert any(item.get("ref") == LATE for item in recalled["turn_slice"]["items"]), recalled["turn_slice"]
+    assert read.PARSER_PASS_LANE in recalled["degraded"]
+    assert "may be incomplete" in recalled["user_summary"]
     assert "re-reading stored pages" in recalled["notice"]
     assert recalled["lag"]["pages_done"] == lag["pages_done"]
     assert recalled["generation"]["store_registry"] == "unknown", "recall names the pass in its own diagnostics"
@@ -184,6 +203,7 @@ def test_a_restricted_caller_is_served_through_a_pass_without_the_pages_its_poli
     assert {hit["path"] for hit in found["hits"]} == {LATE}
     assert SECRET not in str(asked["hits"]) and SECRET not in str(recalled)
     assert found["degraded"] == [read.PARSER_PASS_LANE]
+    assert "may be incomplete" in asked["user_summary"]
     for answer in (found, asked, recalled):
         assert "re-reading stored pages" in answer["notice"]
         assert "lag" not in answer, "a restricted caller is shown no figure of the vault's writes or pages"

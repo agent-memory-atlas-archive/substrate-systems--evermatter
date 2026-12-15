@@ -127,6 +127,14 @@ class Registry:
     parser_behind: bool = False
     owner_schema_version: int | None = None
 
+    @property
+    def serving_upgrade(self) -> bool:
+        """Only a known earlier parser on a compatible schema qualifies for partial answers."""
+        return (
+            not self.owner_schema_behind and self.parser_version is not None
+            and 0 < self.parser_version < semantic_index.PARSER_VERSION
+        )
+
 
 def is_overlay_source(
     root: Path, rel: str, *, overlays: Callable[[], frozenset[str] | None] | None = None
@@ -407,7 +415,13 @@ def settle(root: Path, writer) -> str:
     with writer.handle.transaction() as tx:
         if registry.owner_schema_behind:
             _create_owner_objects(tx, root)
-        target, found = _resume(tx, target, registry.state)
+        cursor = _cursor(tx)
+        # An overlay pass restarts when its target moves. An upgrade pins its initial target:
+        # otherwise each page commit would restart the walk before it could finish.
+        if cursor and (registry.state == mode.UNKNOWN or cursor["target"] == target):
+            target, found = cursor["target"], cursor["after"]
+        else:
+            cursor, found = None, ""
         paths = [
             row[0]
             for row in tx.execute(
@@ -445,7 +459,20 @@ def settle(root: Path, writer) -> str:
             tx.execute("DELETE FROM store_meta WHERE key = ?", (PASS,))
             outcome = DONE
         else:
-            _set(tx, PASS, json.dumps({"target": target, "after": paths[-1], **_generation()}))
+            following = {"target": target, "after": paths[-1], **_generation()}
+            if registry.parser_behind:
+                # The cursor and its counts commit together. No search or readiness probe scans the catalogue.
+                done, total = _counts(cursor, revision)
+                if done is None or total is None:
+                    # Only the first batch or an intervening commit can change the walk's domain.
+                    done, total = tx.execute(
+                        f"SELECT SUM(path <= ?), COUNT(*) FROM ({_page_domain(tx)} ORDER BY path)",
+                        (paths[-1],),
+                    ).fetchone()
+                else:
+                    done += len(paths)
+                following.update(revision=revision + 1, pages_done=done, pages_total=total)
+            _set(tx, PASS, json.dumps(following))
             outcome = ADVANCED
         after = vault_triple(tx, revision + 1)
     # After the commit, as a drain does: a rolled-back batch leaves the catalogue where it stood. A batch
@@ -458,7 +485,7 @@ def settle(root: Path, writer) -> str:
 
 
 def _page_domain(conn: Connection, where: str = "") -> str:
-    """The pages a pass derives, as one statement over ``path`` that ``settle`` and ``progress`` both read.
+    """The pages a pass derives, as one statement over ``path`` for the walk and its count.
 
     Published unowned rows need the same generation, and the importer still discovers unseen files.
     ``where`` filters each source, so a batch reads only the paths after its cursor.
@@ -467,28 +494,18 @@ def _page_domain(conn: Connection, where: str = "") -> str:
     return " UNION ".join(f"SELECT path FROM {source} {where}".rstrip() for source in sources)
 
 
-def progress(conn: Connection) -> tuple[int, int]:
-    """How many of the pass's pages it has derived, and how many it derives in all, at this snapshot.
+def _counts(cursor: dict | None, revision: int) -> tuple[int | None, int | None]:
+    """An intervening commit can add or remove paths on either side of the cursor."""
+    if cursor and cursor.get("revision") == revision:
+        done, total = cursor.get("pages_done"), cursor.get("pages_total")
+        if type(done) is int and type(total) is int and 0 <= done <= total:
+            return done, total
+    return None, None
 
-    Pages at or before the saved cursor were derived under this generation; a missing, unreadable or
-    older cursor counts none, as ``_resume`` restarts the pass. The total covers the pages that a
-    page commit adds meanwhile, so it can grow. A pass that has ended has no cursor: read this only
-    while a pass is owed (``Registry.parser_behind``).
-    """
-    row = conn.execute("SELECT value FROM store_meta WHERE key = ?", (PASS,)).fetchone()
-    cursor = None
-    if row is not None:
-        try:
-            recorded = json.loads(row[0])
-            if all(recorded.get(key) == value for key, value in _generation().items()):
-                cursor = str(recorded["after"])
-        except (ValueError, KeyError, TypeError, AttributeError):
-            pass  # an unreadable cursor counts as none done, as ``_resume`` starts such a pass over
-    done, total = conn.execute(
-        # Paths sort as the batch's ORDER BY sorts them (the default BINARY collation), so ``<=`` is "at or before".
-        f"SELECT COALESCE(SUM(path <= ?1), 0), COUNT(*) FROM ({_page_domain(conn)})", (cursor,)
-    ).fetchone()
-    return int(done), int(total)
+
+def progress(conn: Connection, revision: int) -> tuple[int | None, int | None]:
+    """Read the last committed batch's figures, unknown until a batch covers this revision."""
+    return _counts(_cursor(conn), revision)
 
 
 def _create_owner_objects(tx: Connection, root: Path) -> None:
@@ -562,29 +579,19 @@ def _due(conn: Connection, root: Path) -> tuple[str, Registry]:
     return (WAITING if waiting_on(conn, root) else READY), registry
 
 
-def _resume(tx: Connection, target: int, state: str) -> tuple[int, str]:
-    """The target of this batch's pass and the path after which it continues.
-
-    A pass for a rebuild starts over at a new target, because the pages before its cursor were
-    derived from an overlay that has changed since. A pass for an unknown state keeps the target it
-    began with: the head moves with every commit, a page committed meanwhile is derived by the
-    overlay it was committed under, and an overlay commit sets its own revision, which this pass
-    does not reflect. Restarting at each head would never finish on a vault that is written to.
-    A different or missing owner or parser generation restarts: earlier pages lack the required rows.
-    """
+def _cursor(tx: Connection) -> dict | None:
+    """Only a cursor from this derivation generation can attest the pages before it."""
     row = tx.execute("SELECT value FROM store_meta WHERE key = ?", (PASS,)).fetchone()
     if row is not None:
         try:
             recorded = json.loads(row[0])
-            pinned = int(recorded["target"])
-            # Only this derivation generation can attest pages before a saved cursor.
-            if all(recorded.get(key) == value for key, value in _generation().items()) and (
-                pinned == target or state == mode.UNKNOWN
-            ):
-                return pinned, str(recorded["after"])
+            if (isinstance(recorded, dict) and isinstance(recorded.get("after"), str)
+                    and all(recorded.get(key) == value for key, value in _generation().items())):
+                recorded["target"] = int(recorded["target"])
+                return recorded
         except (ValueError, KeyError, TypeError):
-            pass  # an unreadable cursor starts the pass over: it costs time, never correctness
-    return target, ""
+            pass  # An unreadable cursor starts the pass over.
+    return None
 
 
 def _generation() -> dict[str, int]:

@@ -18,5 +18,5 @@
 
 - [x] 4.1 Outcome test on a real store with a pass halfway and a stale unit row that differs from the current parse. Cover search, recall, filters, counts, a restricted caller, decision reads and readiness, then the finished pass.
 - [x] 4.2 Update the existing tests that asserted the refusal.
-- [ ] 4.3 Real-model check: recall turns against a store halfway through a pass.
-- [ ] 4.4 Live: after the release installs, readiness shows the pass as current and recall answers. Observe a running pass at the next parser bump.
+- [x] 4.3 Check that an agent answers and mentions incomplete results on recall turns against a store partway through a pass.
+- [ ] 4.4 Verify a running pass on a disposable store or at the next parser upgrade. After installation, check readiness, recall and the canary.

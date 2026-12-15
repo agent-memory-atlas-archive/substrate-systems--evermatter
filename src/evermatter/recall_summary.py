@@ -466,8 +466,13 @@ def _any_unchanged(packet: Mapping[str, Any]) -> bool:
 
 def attach(packet: dict[str, Any], *, empty_turn: bool = False) -> None:
     """Set `user_summary` and `limits` on the final packet, on every door."""
+    from .vault_store.read import PARSER_PASS_LANE, PARSER_PASS_SUMMARY
+
     limits = _limits(packet, empty_turn=empty_turn)
-    packet["user_summary"] = _user_summary(packet, limits, empty_turn=empty_turn)
+    summary = _user_summary(packet, limits, empty_turn=empty_turn)
+    if PARSER_PASS_LANE in (packet.get("degraded") or ()):
+        summary = f"{PARSER_PASS_SUMMARY} {summary}"
+    packet["user_summary"] = summary
     if limits:
         packet["limits"] = limits
 

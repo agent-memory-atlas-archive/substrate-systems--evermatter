@@ -2,7 +2,7 @@
 
 ### Requirement: Answer reads serve during a parser pass
 
-A parser pass SHALL be treated as an eventually consistent state, not as an unavailable index. While the stored parser version differs from the running one, answer reads SHALL serve the rows of their snapshot and SHALL NOT refuse for that reason alone. Answer reads are search, recall and activation, and page and graph reads for display. Each such answer SHALL carry the registry notice, the pass's progress and a `parser_pass` degraded marker.
+While a compatible store upgrades from an earlier parser, answer reads SHALL serve their snapshot and SHALL NOT refuse for the upgrade alone. Answer reads include search, recall, activation, and page and graph reads for display. Each answer SHALL carry the registry notice. Diagnostics SHALL mark the answer as degraded with `parser_pass` and report progress when available and permitted.
 
 #### Scenario: Search answers during a parser pass
 
@@ -51,7 +51,7 @@ During a parser pass, release decisions SHALL keep reading admission facts only 
 
 ### Requirement: A registry pass batch costs work in proportion to its own pages
 
-The registry pass SHALL reuse the resident link resolver from one batch to the next. A batch SHALL NOT reread every stored page's path and title. A commit that changes the vault triple between two batches SHALL make the next batch rebuild the resolver, so no batch derives links from a stale resolver.
+The registry pass SHALL reuse the resident link resolver while it matches the transaction's vault triple. A batch with a matching resolver SHALL NOT reread every page's path and title. If a commit changes the triple without updating the resolver, the next batch SHALL rebuild the resolver before it derives links.
 
 #### Scenario: A multi-batch pass builds the resolver once
 

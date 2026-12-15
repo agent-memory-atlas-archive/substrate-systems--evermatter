@@ -1175,9 +1175,10 @@ def test_parser_upgrade_rederives_stored_units_before_reporting_current(
         assert ask("no matching words")["hits"] == []  # Cache a legitimate miss before the upgrade.
         monkeypatch.setattr(semantic_index, "PARSER_VERSION", future)
 
+        assert mode.status(stored)["parser_pass"] == {"state": "running", "pages_done": None, "pages_total": None}
         for query in ("no matching words", ""):
             during = ask(query)
-            assert during["hits"] == [] and during["user_summary"] == "Found no matches so far."
+            assert during["hits"] == [] and "no matches so far" in during["user_summary"]
             assert "re-reading stored pages" in during["notice"]
         assert initial["parser_version"] == initial["required_parser_version"] == previous
         assert rederive.pending(upgrading.connection, stored) == rederive.READY
@@ -1197,6 +1198,8 @@ def test_parser_upgrade_rederives_stored_units_before_reporting_current(
         assert status["owner_schema"] == "current"
         assert status["parser_version"] == previous
         assert status["required_parser_version"] == future
+        progress = status["parser_pass"]
+        assert progress["pages_done"] == prefix < progress["pages_total"]
         reached = ask()
         assert len(reached["hits"]) == 2 and "re-reading stored pages" in reached["notice"]
         first = json.loads(rows(stored, "SELECT value FROM store_meta WHERE key = ?", rederive.PASS)[0][0])
@@ -1208,6 +1211,8 @@ def test_parser_upgrade_rederives_stored_units_before_reporting_current(
             write.PagePut(after_cursor, b"# Zulu\n\n## Claim\n\nA later note.\n"),
         ), deletes=(write.PageDelete(BETA),)))
         project(upgrading, stored)
+        # A commit on both sides of the cursor invalidates both counts until the next batch.
+        assert mode.status(stored)["parser_pass"] == {"state": "running", "pages_done": None, "pages_total": None}
         commit_policy(upgrading, stored, READ_ONLY_NOTES)
         project(upgrading, stored)
         first_revision = rows(stored, "SELECT revision FROM unit_revisions WHERE parent_path = ?", ALPHA)
@@ -1217,6 +1222,9 @@ def test_parser_upgrade_rederives_stored_units_before_reporting_current(
         resumed = json.loads(rows(stored, "SELECT value FROM store_meta WHERE key = ?", rederive.PASS)[0][0])
         assert resumed["after"] > first["after"]
         assert resumed["target"] == first["target"]
+        recounted = mode.status(stored)["parser_pass"]
+        assert recounted["pages_done"] > progress["pages_done"]
+        assert recounted["pages_total"] > progress["pages_total"]
         assert rows(stored, "SELECT revision FROM unit_revisions WHERE parent_path = ?", ALPHA) == first_revision
         monkeypatch.setattr(rederive, "BATCH_PAGES", 32)
         settle_to_the_end(stored, restarted, limit=200)

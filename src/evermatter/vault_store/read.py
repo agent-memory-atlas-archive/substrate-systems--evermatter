@@ -857,7 +857,7 @@ def parser_pass_serving(conn: Connection) -> bool:
     if not _SERVING_ANSWERS.get():
         return False
     registry = derived_registry(conn)
-    return registry is not None and registry.parser_behind
+    return registry is not None and registry.serving_upgrade
 
 
 def parser_withheld(conn: Connection, *, exact: bool = False) -> bool:
@@ -868,14 +868,14 @@ def parser_withheld(conn: Connection, *, exact: bool = False) -> bool:
     has not reached could change: it is withheld until the pass ends, or reports its own unknown.
     """
     registry = derived_registry(conn)
-    return registry is not None and registry.parser_behind and (exact or not _SERVING_ANSWERS.get())
+    return registry is not None and registry.parser_behind and (
+        exact or not _SERVING_ANSWERS.get() or not registry.serving_upgrade
+    )
 
 
 def require_current_parser(conn: Connection, *, exact: bool = False) -> None:
     """Withhold dependent answers until every stored page has current parser inputs.
 
-    Partial parser rows can falsely exclude live units. A wrong refusal delays only semantic
-    readers until the existing background pass finishes; raw pages and complete links remain usable.
     A request that answers (`serving_answers`) reads through the pass and reports what it cannot know;
     an `exact` read, whose result decides a write or reads as complete, refuses until the pass ends.
     """
@@ -932,8 +932,8 @@ PASS_UNKNOWN = "unknown"
 class ParserPass:
     """Where the registry pass that records the running parser stands, as readiness and status show it.
 
-    ``pages_done`` and ``pages_total`` count the pass's pages while it is ``running`` and are None
-    otherwise, never zero. ``recorded_parser`` is the parser version of the last completed pass, None
+    ``pages_done`` and ``pages_total`` count the pass's pages when a batch covers this revision.
+    Otherwise both are None. ``recorded_parser`` is the parser version of the last completed pass, None
     when the store records none or could not be read.
     """
 
@@ -944,12 +944,16 @@ class ParserPass:
     recorded_parser: int | None
 
     @classmethod
-    def of(cls, registry, count: Callable[[], tuple[int, int]]) -> ParserPass:
-        """The pass that ``registry`` (a ``rederive.Registry``) shows; ``count`` gives its (done, total) when one runs."""
+    def of(cls, registry, conn: Connection, revision: int) -> ParserPass:
+        """Read the cursor only while the registry owes a parser pass."""
+        from . import rederive
+
         required = semantic_index.PARSER_VERSION
         if not registry.parser_behind:
             return cls(PASS_CURRENT, None, None, required, registry.parser_version)
-        done, total = count()
+        if not registry.serving_upgrade:
+            return cls(PASS_UNKNOWN, None, None, required, registry.parser_version)
+        done, total = rederive.progress(conn, revision)
         return cls(PASS_RUNNING, done, total, required, registry.parser_version)
 
     def figures(self) -> dict[str, int | str | None]:
@@ -963,27 +967,12 @@ class ParserPass:
         }
 
 
-#: The pass's figures at the revision that a root's reader last counted them: the count walks every page
-#: path, so one request or probe per store revision pays for it. A batch moves the revision.
-_PASS_FIGURES: dict[Path, tuple[int, tuple[int, int]]] = {}
-
-
-def _parser_pass(root: Path, view: StoreSnapshot) -> ParserPass:
-    """The parser pass at this snapshot, worked out once per snapshot."""
-    from . import rederive
-
-    required = semantic_index.PARSER_VERSION
-    key = ("parser_pass", required)
-    found = view.memo.get(key)
-    if found is None:
-        def counted() -> tuple[int, int]:
-            kept = _PASS_FIGURES.get(root)
-            if kept is None or kept[0] != view.revision:
-                kept = _PASS_FIGURES[root] = (view.revision, rederive.progress(view.connection))
-            return kept[1]
-
-        found = view.memo[key] = ParserPass.of(derived_registry(view.connection), counted)
-    return found
+def _parser_pass(view: StoreSnapshot) -> ParserPass:
+    """Share the progress from this snapshot's cursor across the request."""
+    key = ("parser_pass", semantic_index.PARSER_VERSION)
+    if key not in view.memo:
+        view.memo[key] = ParserPass.of(derived_registry(view.connection), view.connection, view.revision)
+    return view.memo[key]
 
 
 def readiness(vault_root: Path) -> StoreReadiness:
@@ -1009,7 +998,7 @@ def readiness(vault_root: Path) -> StoreReadiness:
                 pending,
                 failed,
                 oldest,
-                _parser_pass(root, view),
+                _parser_pass(view),
             )
         return found
 
@@ -1059,6 +1048,7 @@ _UNKNOWN_NOTICE = (
 )
 #: The sentence while the pass re-reads stored pages for a newer parser. It leads with the outcome, so an
 #: agent repeats it as is; the pass's figures go in ``lag``, and a restricted caller gets this sentence alone.
+PARSER_PASS_SUMMARY = "These results may be incomplete."
 _PARSER_PASS_NOTICE = (
     "Evermatter is re-reading stored pages after an update, so some results may be missing until it finishes."
 )
@@ -1102,7 +1092,10 @@ def registry_notice(state: StoreReadiness) -> dict | None:
     if running:
         figures = state.parser_pass.figures()
         lag.update({key: figures[key] for key in ("pages_done", "pages_total", "required_parser", "recorded_parser")})
-    return {"notice": " ".join(sentences), "lag": lag}
+    notice = {"notice": " ".join(sentences), "lag": lag}
+    if running:
+        notice["degraded"] = [PARSER_PASS_LANE]
+    return notice
 
 
 def request_registry_notice(vault_root: Path) -> dict | None:
@@ -1129,17 +1122,11 @@ def parser_pass_now(vault_root: Path) -> ParserPass | None:
         return None
     try:
         with snapshot(root) as view:
-            return _parser_pass(root, view)
+            return _parser_pass(view)
     except connection.CollectionStoreError as error:
         if error.code != NOT_ACTIVE:
             raise
         return None  # the records stopped saying store mode: the request read files
-
-
-def request_parser_pass(vault_root: Path) -> ParserPass | None:
-    """The running parser pass at this request's snapshot, or None when none runs."""
-    found = parser_pass_now(vault_root)
-    return found if found is not None and found.state == PASS_RUNNING else None
 
 
 def scope_triple(vault_root: Path, scope: str) -> tuple[int, int, str]:

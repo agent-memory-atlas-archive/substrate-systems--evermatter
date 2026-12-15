@@ -24,6 +24,7 @@ names that choice, the vault's size and the background load, each with its reaso
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -471,14 +472,18 @@ class Timings:
     def __init__(self):
         self.lock = threading.Lock()
         self.values = defaultdict(list)
+        #: The calling thread's CPU time of each duration in `values`, in the same order: wall minus CPU is waiting.
+        self.cpu = defaultdict(list)
         #: The same durations by the stage of the thread that spent them, so a report can give a stage's share.
         self.staged = defaultdict(lambda: defaultdict(float))
         #: Tape outcomes (`recorded`, `hit`, `miss`) by stage and operation: what the replay answered, per request kind.
         self.tape = defaultdict(lambda: defaultdict(lambda: defaultdict(int)))
 
-    def add(self, name, milliseconds):
+    def add(self, name, milliseconds, cpu_milliseconds=None):
         with self.lock:
             self.values[name].append(milliseconds)
+            if cpu_milliseconds is not None:
+                self.cpu[name].append(cpu_milliseconds)
             self.staged[name][getattr(THREAD, "stage", "background")] += milliseconds
 
     def count_tape(self, operation, outcome):
@@ -488,11 +493,11 @@ class Timings:
 
     def wrap(self, name, function):
         def timed(*args, **kwargs):
-            started = time.perf_counter()
+            started, cpu = time.perf_counter(), time.thread_time()
             try:
                 return function(*args, **kwargs)
             finally:
-                self.add(name, (time.perf_counter() - started) * 1000)
+                self.add(name, (time.perf_counter() - started) * 1000, (time.thread_time() - cpu) * 1000)
 
         return timed
 
@@ -521,6 +526,322 @@ class TimedEngine:
         return self._timings.wrap("index." + name, attribute) if name in INDEX_OPERATIONS else attribute
 
 
+class AdmissionProbe:
+    """Which route each admitted-set build takes, what it decides live and receipts, and what its row fills cost.
+
+    The design of a cross-request admission reuse needs these before it picks a mechanism: whether the build serves
+    from the caller's page cut, from published verdicts or decides every candidate live, and whether its time is
+    decisions or waits on another request's row fill. Every patch calls through to the function it replaces with the
+    same arguments, so the build decides, receipts and caches as it does unpatched. Counters attribute to the calling
+    thread: a decision that the collection store answers on its own thread shows as the caller's wall, not its CPU.
+    """
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.local = threading.local()
+        #: One row per admitted-set build, in the order they finished.
+        self.calls = []
+        #: Row fill time by (stage, whether inside a build, function): calls, fills, wall and thread CPU.
+        self.fills = defaultdict(lambda: {"calls": 0, "filled": 0, "wall_ms": 0.0, "cpu_ms": 0.0})
+        #: `_bounded_fill` by (stage, whether inside a build, the function that holds it): wait and hold, wall and CPU.
+        self.waits = defaultdict(lambda: {
+            "entries": 0, "deadlines": 0, "wait_ms": 0.0, "wait_cpu_ms": 0.0, "hold_ms": 0.0, "hold_cpu_ms": 0.0,
+        })
+        self.restore = []
+
+    def _call(self):
+        return getattr(self.local, "call", None)
+
+    def _stack(self):
+        stack = getattr(self.local, "stack", None)
+        if stack is None:
+            stack = self.local.stack = []
+        return stack
+
+    def _patch(self, owner, name, replacement):
+        self.restore.append((owner, name, owner.__dict__[name] if isinstance(owner, type) else getattr(owner, name)))
+        setattr(owner, name, replacement)
+
+    def install(self):
+        import contextlib
+        import functools
+
+        from evermatter import lexstore, published_admission
+        from evermatter.governance import egress
+
+        probe = self
+        store = lexstore.LexicalStore
+
+        def count(key, wall=None, cpu=None):
+            row = probe._call()
+            if row is not None:
+                row[key] = row.get(key, 0) + 1
+                if wall is not None:
+                    row[key + "_ms"] = row.get(key + "_ms", 0.0) + wall
+                    row[key + "_cpu_ms"] = row.get(key + "_cpu_ms", 0.0) + cpu
+
+        admitted = store._request_admitted_paths
+
+        def request_admitted_paths(self, conn, context, scope="kb"):
+            from evermatter.collection_store.preview import bound_writer
+
+            row = {"stage": getattr(THREAD, "stage", "background"), "scope": scope,
+                   "visible": type(context.visible).__name__, "caller_release": bool(context.caller_release),
+                   "route": None, "candidates": None}
+            outer, probe.local.call = probe._call(), row
+            started, cpu = time.perf_counter(), time.thread_time()
+            failed = None
+            try:
+                return admitted(self, conn, context, scope)
+            except BaseException as failure:
+                failed = failure
+                raise
+            finally:
+                row["wall_ms"] = (time.perf_counter() - started) * 1000
+                row["cpu_ms"] = (time.thread_time() - cpu) * 1000
+                probe.local.call = outer
+                row["route"] = ("raised:" + type(failed).__name__ if failed is not None
+                                else "A_page_cut" if row.get("cut")
+                                else "B_published" if row.get("published_plan")
+                                else "C_live" if row.get("live_loop")
+                                else "reused_within_request")
+                writer = bound_writer(self.vault_root)
+                row["writer_bound"] = writer is not None
+                row["writer_operation"] = None if writer is None else getattr(writer, "_operation", None) is not None
+                if context.generation is not None:
+                    # The snapshot part of the build's key: equal digests on consecutive builds mean no revision moved.
+                    row["snapshot"] = hashlib.blake2b(repr(context.generation[4:]).encode(), digest_size=6).hexdigest()
+                if failed is None:
+                    # After the build, outside its timing: the basis that decides whether the store cut may serve.
+                    began = time.perf_counter()
+                    try:
+                        basis = egress.release_basis(self.vault_root, purpose=context.release_purpose)
+                        row["release_basis"] = {"withheld": basis.withheld, "filtering": basis.filtering}
+                    except (Exception, request_budget_exhausted()) as failure:  # noqa: BLE001 - the probe never fails a request
+                        row["release_basis"] = {"error": type(failure).__name__}
+                    row["release_basis_probe_ms"] = (time.perf_counter() - began) * 1000
+                with probe.lock:
+                    probe.calls.append(row)
+
+        released_cut = lexstore._released_cut
+
+        def _released_cut(*args, **kwargs):
+            cut = released_cut(*args, **kwargs)
+            row = probe._call()
+            if row is not None:
+                row["cut"] = row.get("cut", False) or cut is not None
+            return cut
+
+        deciding = lexstore.deciding
+
+        @contextlib.contextmanager
+        def probed_deciding(*args, **kwargs):
+            row = probe._call()
+            live = row is not None and not getattr(probe.local, "publishing", False)
+            if live:
+                row["live_loop"] = True
+                probe.local.loop, started, cpu = True, time.perf_counter(), time.thread_time()
+            try:
+                with deciding(*args, **kwargs) as scope:
+                    yield scope
+            finally:
+                if live:
+                    probe.local.loop = False
+                    row["live_loop_ms"] = row.get("live_loop_ms", 0.0) + (time.perf_counter() - started) * 1000
+                    row["live_loop_cpu_ms"] = row.get("live_loop_cpu_ms", 0.0) + (time.thread_time() - cpu) * 1000
+
+        published_plan = store._published_plan
+
+        def _published_plan(self, *args, **kwargs):
+            plan = published_plan(self, *args, **kwargs)
+            row = probe._call()
+            if row is not None:
+                row["published_plan"] = True
+                row["published_missing"] = len(plan.missing)
+            return plan
+
+        publish_verdicts = store._publish_verdicts
+
+        def _publish_verdicts(self, *args, **kwargs):
+            probe.local.publishing = True
+            try:
+                return publish_verdicts(self, *args, **kwargs)
+            finally:
+                probe.local.publishing = False
+
+        def filling(name, original):
+            def filled(self, *args, **kwargs):
+                frame = {"name": name, "filled": False}
+                stack = probe._stack()
+                stack.append(frame)
+                started, cpu = time.perf_counter(), time.thread_time()
+                try:
+                    result = original(self, *args, **kwargs)
+                    if name == "_snapshot_recall_rows":
+                        row = probe._call()
+                        if row is not None:
+                            row["candidates"] = len(result.carry_candidates)
+                            row["outside_carry"] = len(result.outside_carry)
+                    return result
+                finally:
+                    stack.pop()
+                    wall, used = (time.perf_counter() - started) * 1000, (time.thread_time() - cpu) * 1000
+                    inside = probe._call() is not None
+                    count(name, wall, used)
+                    with probe.lock:
+                        entry = probe.fills[(getattr(THREAD, "stage", "background"), inside, name)]
+                        entry["calls"] += 1
+                        entry["filled"] += frame["filled"]
+                        entry["wall_ms"] += wall
+                        entry["cpu_ms"] += used
+
+            return filled
+
+        bounded_fill = lexstore._bounded_fill
+
+        @contextlib.contextmanager
+        def _bounded_fill(fill, conn):
+            stack = probe._stack()
+            holder = stack[-1]["name"] if stack else "other"
+            if stack:
+                stack[-1]["filled"] = True
+            key = (getattr(THREAD, "stage", "background"), probe._call() is not None, holder)
+            started, cpu = time.perf_counter(), time.thread_time()
+            entered = False
+            try:
+                with bounded_fill(fill, conn):
+                    entered = True
+                    held, held_cpu = time.perf_counter(), time.thread_time()
+                    try:
+                        yield
+                    finally:
+                        ended, ended_cpu = time.perf_counter(), time.thread_time()
+                        with probe.lock:
+                            entry = probe.waits[key]
+                            entry["entries"] += 1
+                            entry["wait_ms"] += (held - started) * 1000
+                            entry["wait_cpu_ms"] += (held_cpu - cpu) * 1000
+                            entry["hold_ms"] += (ended - held) * 1000
+                            entry["hold_cpu_ms"] += (ended_cpu - held_cpu) * 1000
+                        count("fill_wait", (held - started) * 1000, (held_cpu - cpu) * 1000)
+            finally:
+                if not entered:
+                    # The wait stopped at the request's deadline (or failed) before the fill was held.
+                    with probe.lock:
+                        entry = probe.waits[key]
+                        entry["deadlines"] += 1
+                        entry["wait_ms"] += (time.perf_counter() - started) * 1000
+                        entry["wait_cpu_ms"] += (time.thread_time() - cpu) * 1000
+
+        def counting(name, original):
+            @functools.wraps(original)
+            def counted(*args, **kwargs):
+                row = probe._call()
+                if row is None:
+                    return original(*args, **kwargs)
+                depth = getattr(probe.local, name, 0)
+                setattr(probe.local, name, depth + 1)
+                started, cpu = time.perf_counter(), time.thread_time()
+                try:
+                    return original(*args, **kwargs)
+                finally:
+                    setattr(probe.local, name, depth)
+                    if depth == 0:
+                        count(name, (time.perf_counter() - started) * 1000, (time.thread_time() - cpu) * 1000)
+                    else:
+                        count(name + "_nested")
+
+            return counted
+
+        def visible_counter(original):
+            def __call__(self, path):
+                row = probe._call()
+                if row is not None:
+                    row["visible_calls"] = row.get("visible_calls", 0) + 1
+                    if getattr(probe.local, "loop", False):
+                        row["visible_calls_in_live_loop"] = row.get("visible_calls_in_live_loop", 0) + 1
+                return original(self, path)
+
+            return __call__
+
+        self._patch(store, "_request_admitted_paths", request_admitted_paths)
+        self._patch(store, "_published_plan", _published_plan)
+        self._patch(store, "_publish_verdicts", _publish_verdicts)
+        for name in ("_snapshot_recall_rows", "_catalogue_rows"):
+            self._patch(store, name, filling(name, store.__dict__[name]))
+        self._patch(lexstore, "_released_cut", _released_cut)
+        self._patch(lexstore, "deciding", probed_deciding)
+        self._patch(lexstore, "_bounded_fill", _bounded_fill)
+        for name in ("_decide_path", "_outcome_for_decision", "_record_outcome", "_receipt_bytes"):
+            self._patch(egress, name, counting(name, getattr(egress, name)))
+        for owner in (published_admission.AdmittedPredicate, egress.ReaderView):
+            self._patch(owner, "__call__", visible_counter(owner.__dict__["__call__"]))
+
+    def uninstall(self):
+        while self.restore:
+            owner, name, original = self.restore.pop()
+            setattr(owner, name, original)
+
+    def report(self):
+        """The builds by caller, each figure per build, and the row fills and fill waits by stage."""
+        with self.lock:
+            calls, fills, waits = list(self.calls), dict(self.fills), dict(self.waits)
+        by_caller = {}
+        for stage in sorted({row["stage"] for row in calls}):
+            rows = [row for row in calls if row["stage"] == stage]
+            built = [row for row in rows if row["route"] != "reused_within_request"]
+
+            def per_build(key, rows=built):
+                return [row.get(key, 0) for row in rows]
+
+            by_caller[stage] = {
+                "builds": len(rows),
+                "routes": {route: sum(row["route"] == route for row in rows) for route in {row["route"] for row in rows}},
+                "visible": sorted({row["visible"] for row in rows}),
+                "caller_release": sorted({row["caller_release"] for row in rows}),
+                "writer_bound": sorted({row["writer_bound"] for row in rows}),
+                "writer_operation": sorted({str(row["writer_operation"]) for row in rows}),
+                "release_basis": sorted({json.dumps(row.get("release_basis"), sort_keys=True) for row in rows}),
+                "distinct_snapshots": len({row.get("snapshot") for row in rows}),
+                "candidates_per_build": per_build("candidates"),
+                "visible_calls_per_build": per_build("visible_calls"),
+                "decide_path_calls_per_build": per_build("_decide_path"),
+                "outcome_for_decision_calls_per_build": per_build("_outcome_for_decision"),
+                "record_outcome_calls_per_build": per_build("_record_outcome"),
+                "receipt_bytes_calls_per_build": per_build("_receipt_bytes"),
+                "wall_ms_per_build": per_build("wall_ms"),
+                "cpu_ms_per_build": per_build("cpu_ms"),
+                "live_loop_ms_per_build": per_build("live_loop_ms"),
+                "live_loop_cpu_ms_per_build": per_build("live_loop_cpu_ms"),
+                "decide_path_ms_per_build": per_build("_decide_path_ms"),
+                "decide_path_cpu_ms_per_build": per_build("_decide_path_cpu_ms"),
+                "outcome_ms_per_build": per_build("_outcome_for_decision_ms"),
+                "recall_rows_ms_per_build": per_build("_snapshot_recall_rows_ms"),
+                "recall_rows_cpu_ms_per_build": per_build("_snapshot_recall_rows_cpu_ms"),
+                "fill_wait_ms_per_build": per_build("fill_wait_ms"),
+                "fill_wait_cpu_ms_per_build": per_build("fill_wait_cpu_ms"),
+            }
+        return {
+            "by_caller": by_caller,
+            "builds": calls,
+            "row_fills": [
+                {"stage": stage, "inside_build": inside, "function": name, **figures}
+                for (stage, inside, name), figures in sorted(fills.items(), key=lambda item: repr(item[0]))
+            ],
+            "fill_waits": [
+                {"stage": stage, "inside_build": inside, "holder": holder, **figures}
+                for (stage, inside, holder), figures in sorted(waits.items(), key=lambda item: repr(item[0]))
+            ],
+            "note": "thread CPU is the calling thread's; a decision the store thread answers shows as wall only",
+        }
+
+
+def request_budget_exhausted():
+    from evermatter import request_budget
+
+    return request_budget.ReadBudgetExhausted
+
+
 def rss_mb():
     with open("/proc/self/status") as status:
         for line in status:
@@ -535,6 +856,7 @@ def run_arm(root, output, kind, seconds, pages):
     from evermatter.vault_store import projector
 
     timings = Timings()
+    probe = AdmissionProbe()
     real_engine_for = read_engine.engine_for
     withheld = withheld_paths(pages)
     tombstoned = {linked_page(number, pages=pages)[0] for number in TOMBSTONED}
@@ -664,6 +986,8 @@ def run_arm(root, output, kind, seconds, pages):
             read_engine.engine_for = lambda vault: TimedEngine(real_engine_for(vault), timings)
             for name, original in originals.items():
                 setattr(lexstore.LexicalStore, name, timings.wrap("admitted_build." + name, original))
+            # Outermost, so its post-build release-basis read stays out of the `admitted_build` timings.
+            probe.install()
             cpu_before, began = time.process_time(), time.perf_counter()
             threads = [
                 threading.Thread(target=foreground, args=(stage, function), daemon=True)
@@ -685,6 +1009,7 @@ def run_arm(root, output, kind, seconds, pages):
             wall = time.perf_counter() - began
             cpu = time.process_time() - cpu_before
         finally:
+            probe.uninstall()
             read_engine.engine_for = real_engine_for
             for name, original in originals.items():
                 setattr(lexstore.LexicalStore, name, original)
@@ -692,7 +1017,10 @@ def run_arm(root, output, kind, seconds, pages):
     requests = sum(row["requests"] for row in stages.values())
     tape_by_stage = {stage: {op: dict(outcomes) for op, outcomes in ops.items()} for stage, ops in timings.tape.items()}
     operations = {
-        name.removeprefix("index."): {"calls": len(values), "p50_ms": percentile(values, 50), "p95_ms": percentile(values, 95)}
+        name.removeprefix("index."): {
+            "calls": len(values), "p50_ms": percentile(values, 50), "p95_ms": percentile(values, 95),
+            "cpu_total_ms": sum(timings.cpu[name]), "cpu_p95_ms": percentile(timings.cpu[name], 95),
+        }
         for name, values in timings.values.items() if name.startswith("index.")
     }
     report = {
@@ -705,10 +1033,13 @@ def run_arm(root, output, kind, seconds, pages):
         "admitted_set_build_ms": {
             name.removeprefix("admitted_build."): {
                 "calls": len(values), "total_ms": sum(values), "p95_ms": percentile(values, 95),
+                "cpu_total_ms": sum(timings.cpu[name]), "cpu_p95_ms": percentile(timings.cpu[name], 95),
                 "by_stage_total_ms": dict(timings.staged[name]),
             }
             for name, values in timings.values.items() if name.startswith("admitted_build.")
         },
+        # Which route each build took, what it decided live and receipted, and its row fills and fill waits.
+        "admission_probe": probe.report(),
         "peak_rss_mb": peak["mb"],
         "python_cpu_ms_per_request": cpu * 1000 / requests if requests else None,
         "second_decision_rejections": None,

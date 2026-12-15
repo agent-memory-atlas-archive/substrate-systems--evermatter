@@ -76,7 +76,7 @@ The walk already `lstat`s each owned entry (`OwnedFile.stat`). The sweep keeps a
 1. **The versions match.** The sweep skips the file's open and observation. It still checks the path against the store's known hashes and held deletes, so a stored change and a pending delete are still found.
 2. **The versions differ, or the path has no recorded version.** The sweep observes and hashes the file as today.
 
-The sweep uses `vault.generation_can_bind_bytes` and checks the walk's version against the held read. Both timestamps must predate the hash by more than the settling window. If the walk lacks a reliable change time, as on Windows, the sweep hashes the file on every pass.
+The sweep keeps a held version only when both timestamps predate the hash by more than `vault.GENERATION_RACY_WINDOW_NS`. If the walk lacks reliable change time, as on Windows, the sweep opens every file. For binaries, the open handle supplies a native change time. A matching held version lets the sweep reuse the hash without streaming the binary again.
 
 The record lives in memory, so the first pass after each start hashes everything. The importer still hashes on every file event. A full-hash pass runs once a day and yields to requests between files.
 

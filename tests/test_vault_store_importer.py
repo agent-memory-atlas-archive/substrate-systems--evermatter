@@ -1556,16 +1556,33 @@ def test_a_sweep_that_trusts_a_files_version_still_settles_a_lost_page_and_a_hel
 
 
 def test_a_sweep_rereads_files_when_the_walk_cannot_witness_change_time(stored, importing, opened, monkeypatch):
-    """A same-size edit with restored mtime can otherwise escape a sweep after a missed file event."""
+    """Only the handle can prove a binary unchanged. Reopening it need not stream all its bytes."""
     monkeypatch.setattr(importer.vault, "STAT_GENERATION_TRUSTED", False)
     monkeypatch.setattr(importer.vault, "GENERATION_RACY_WINDOW_NS", 0)
     monkeypatch.setattr(importer.edit_back, "SETTLE_SECONDS", 0)
+    binary = stored / DIAGRAM
+    reads = []
+    digest = hashlib.file_digest
+
+    def counting(stream, *args, **kwargs):
+        if os.path.samefile(stream.fileno(), binary):
+            reads.append(1)
+        return digest(stream, *args, **kwargs)
+
+    monkeypatch.setattr(hashlib, "file_digest", counting)
     importing.sweep()
+    assert reads
+    reads.clear()
     opened.clear()
 
     importing.sweep()
 
     assert owned_paths(stored) <= set(opened)
+    assert not reads
+    original = binary.stat()
+    binary.write_bytes(bytes([DIAGRAM_BYTES[0] ^ 0xFF]) + DIAGRAM_BYTES[1:])
+    os.utime(binary, ns=(original.st_atime_ns, original.st_mtime_ns))
+    assert importing.sweep().imported == [DIAGRAM]
 
 
 def test_a_sweep_hashes_again_a_file_written_within_the_settling_window_of_its_hash(

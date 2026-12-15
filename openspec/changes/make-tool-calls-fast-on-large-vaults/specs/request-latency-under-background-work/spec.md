@@ -28,12 +28,13 @@ A store-thread commit hook SHALL wait for the resolver lock only up to a short b
 
 ### Requirement: The sweep re-reads only what moved
 
-The periodic store sweep SHALL skip opening a file when its walk matches the version that it last recorded. It SHALL record a version only if the walk reports reliable change time and the held read matches the walk. Both modification time and change time SHALL predate the hash by more than the settling window. The sweep SHALL still compare every path with the store's known hashes and held deletes. It SHALL hash all files at least once a day.
+The sweep SHALL skip opening a file only when the walk reliably matches its last held version. Both modification and change time SHALL predate the hash by more than the settling window. The sweep SHALL check every path against known hashes and held deletes. It SHALL hash every file at least once a day.
 
 #### Scenario: Creation time cannot reveal an edit
 
 - **WHEN** the walk reports creation time in place of change time
-- **THEN** the sweep hashes the file on every pass
+- **THEN** the sweep opens the file on every pass
+- **AND** an ordinary pass reuses a binary's hash only when its open handle confirms the recorded version
 
 #### Scenario: An unchanged page is not opened
 
@@ -64,9 +65,7 @@ A busy vault boundary in the sweep's media recovery SHALL leave that step's work
 
 ### Requirement: The catalogue advance folds only the changed pages
 
-In store mode, the context catalogue's advance SHALL fold the pages that the store's change log names since its last fold, including deleted and moved pages. It SHALL fall back to a whole-vault fold, and log the trigger, when the log cannot name the changed pages, when more pages changed than its limit, when the registry, the overlay, the policy or the store lineage changed, or when the catalogue's tags are not yet filled.
-
-The managed service SHALL advance the store catalogue in the vault's background job. That job SHALL publish the audit point only after it commits the rows. It SHALL refresh membership when the graph changes, even when the change log names no page.
+In store mode, the vault's background job SHALL fold logged changes, including moves and deletes, and refresh membership on graph changes. It SHALL publish the audit point after committing the rows. It SHALL fold the whole vault and log why if the log is incomplete or over limit, tags are missing, or the registry, overlay, policy or store lineage changes.
 
 #### Scenario: A request holds an older snapshot
 

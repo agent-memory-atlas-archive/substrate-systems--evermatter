@@ -1,6 +1,6 @@
 ## 1. Sweep (first release)
 
-- [x] 1.1 The sweep skips unchanged files only if the walk and held read agree on a stable version with reliable change time. It still checks known hashes and held deletes. Ownership reads the layout once per pass. A daily full-hash pass yields to requests (D4).
+- [x] 1.1 The sweep skips opening unchanged files only if the walk reliably matches the held version. Otherwise the sweep can check a binary's version through its handle. It still checks known hashes and held deletes. Ownership reads the layout once per pass. A daily full-hash pass yields to requests (D4).
       Verify: `test_a_sweep_rereads_files_when_the_walk_cannot_witness_change_time` covers an unreliable walk.
       Verify: `test_a_sweep_opens_no_file_whose_walk_shows_the_version_it_hashed_before`, `test_a_sweep_that_trusts_a_files_version_still_settles_a_lost_page_and_a_held_delete`, `test_a_sweep_hashes_again_a_file_written_within_the_settling_window_of_its_hash` and `test_a_full_hash_pass_opens_every_file_whatever_its_version_shows` pass.
 - [x] 1.2 A busy boundary in the sweep's media step leaves its offloads for the next run, and the pass completes its follow-up (D5).

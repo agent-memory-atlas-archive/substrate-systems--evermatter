@@ -1726,19 +1726,23 @@ def observe(
     rel: str,
     *,
     keep_body: bool = False,
+    trusted: tuple[held_fs.FileVersion, str] | None = None,
 ) -> OnDisk | None:
     """The file at ``rel`` with its hash, or None when no file is there.
 
     The hash is streamed, so a file of any size costs no memory. With ``keep_body`` the bytes come
-    too, unless the file is above ``HELD_BODY_LIMIT``. A refusal other than absence raises
-    ``HeldFsError``: a symlink, an unreadable folder or a name that differs only by case is not
-    something to judge, and the intent stays queued.
+    too, unless the file is above ``HELD_BODY_LIMIT``. A caller that hashed a version before passes
+    it as ``trusted`` with that hash, and a file that still shows that exact version is not read
+    again. A refusal other than absence raises ``HeldFsError``: a symlink, an unreadable folder or
+    a name that differs only by case is not something to judge, and the intent stays queued.
     """
 
     def read_file(file: held_fs.HeldFile) -> OnDisk:
         version = file.version()
         body = None
-        if keep_body and version.size <= HELD_BODY_LIMIT:
+        if trusted is not None and trusted[0] == version and not keep_body:
+            digest = trusted[1]
+        elif keep_body and version.size <= HELD_BODY_LIMIT:
             body = filesystem.read(file, max_bytes=HELD_BODY_LIMIT).require()
             digest = hashlib.sha256(body).hexdigest()
         else:

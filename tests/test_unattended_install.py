@@ -169,6 +169,15 @@ def curl(args):
     return 0
 
 
+def _reads_the_lock_indexes(args):
+    """Whether a frozen-set install reads every index that the launcher's release lock pins from."""
+    frozen = Path(args[args.index("-r") + 1]).read_text().splitlines()
+    return all(
+        f"--extra-index-url {index}" in frozen and "unsafe-best-match" in args
+        for index in CONFIG.get("lock_indexes", ())
+    )
+
+
 def uv(args):
     trace("uv " + " ".join(args))
     if "UV_DEFAULT_INDEX" in os.environ:
@@ -193,6 +202,8 @@ def uv(args):
     python = args[args.index("--python") + 1]
     if "--no-deps" in args and python != CONFIG["launcher_python"]:
         return 0  # The release alone, into a scratch venv that reads its lock.
+    if "-r" in args and not _reads_the_lock_indexes(args):
+        return 1  # A pin that only its own index serves does not resolve from PyPI.
     if "--offline" in args:
         if python == CONFIG["launcher_python"]:
             trace("rollback cache " + os.environ.get("UV_CACHE_DIR", ""))
@@ -262,6 +273,9 @@ def launcher_or_active(which, args):
             if result.returncode == 0:
                 os.kill(os.getppid(), signal.SIGKILL)
             return result.returncode
+    if args[:1] == ["-I"] and args[1].endswith("install_info.py") and args[2] == "--indexes":
+        print("\n".join(CONFIG.get("lock_indexes", ())))
+        return 0
     if args[:1] == ["-I"] and args[1].endswith("install_info.py"):
         # The serving worker can carry another lock than the artifact a refresh installs.
         print(CONFIG.get(f"{which}_release_lock", CONFIG.get("release_lock", "")))
@@ -1075,7 +1089,10 @@ def test_the_throwaway_venv_of_the_offline_proof_is_deleted(tmp_path: Path) -> N
     assert f"cd {shlex.quote(str(ROOT))} &&" in next_step
     assert f"uv pip freeze --python {world.config['launcher_python']}" in next_step
     cache = shlex.quote(str(ROOT / ".uv-cache"))
-    assert f'UV_CACHE_DIR={cache} uv pip install --python "$cache_proof/rollback-proof/bin/python"' in next_step
+    assert (
+        f"UV_CACHE_DIR={cache} uv pip install --index-strategy unsafe-best-match"
+        ' --python "$cache_proof/rollback-proof/bin/python"'
+    ) in next_step
 
 
 def test_a_pruned_uv_cache_is_refilled_before_the_offline_proof(tmp_path: Path) -> None:
@@ -1279,6 +1296,21 @@ def test_cgroup_exit_proof_rejects_filesystem_errors(tmp_path: Path, failure: st
 
 
 # --- The refresh fails ---------------------------------------------------------------------------------------------
+
+
+def test_a_launcher_with_a_pin_only_its_own_index_serves_proves_and_runs_its_rollback(tmp_path: Path) -> None:
+    """A release lock pins the CUDA torch build from its own index, and a freeze keeps no source. Fails when the
+    frozen set leaves that index out: the offline proof then refuses every later upgrade, and a failed install
+    cannot reinstall the old launcher."""
+    require_posix_executable_scripts()
+    world = _world(tmp_path)
+    world.set(lock_indexes=["https://packages.example.test/whl/cuda"], install_fails=True)
+    result = world.run("--unattended")
+
+    assert result.returncode != 0
+    report = world.report()
+    assert report["step"] == "launcher_install" and report["restored_version"] == LAUNCHER_VERSION
+    assert world.state()["service"]["state"] == "active"
 
 
 def test_a_failed_launcher_install_is_rolled_back_offline_and_the_old_launcher_serves(tmp_path: Path) -> None:

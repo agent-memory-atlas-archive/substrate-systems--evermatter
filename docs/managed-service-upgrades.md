@@ -305,8 +305,12 @@ exits 1.
 6. The launcher can install the serving release and its profile dependencies (`uv pip install --dry-run`).
 7. The launcher's frozen package set installs from the local uv cache with `uv pip install
    --offline` into a throwaway venv under the run's scratch directory, which the script then
-   deletes. The venv needs disk for the launcher's packages. A failure here means the
-   rollback would not work, so the run does not stop the unit.
+   deletes. The venv needs disk for the launcher's packages. The frozen set also names each
+   package index beside PyPI that the launcher's own release lock reads, so a package that
+   only its own index serves, such as a CUDA build of torch, reinstalls too. When the cache
+   lacks the set, the script installs it once online through the same cache, then repeats
+   the offline proof. A failure here means the rollback would not work, so the run does not
+   stop the unit.
 8. A new vault backup completes with no findings. The script uses the active worker's
    interpreter and reads `EVERMATTER_VAULT_PATH` and `EVERMATTER_STATE_ROOT` from `service.env`.
    It also reads `EVERMATTER_VAULT_BACKUP_CONFIG` there and falls back to the invoking

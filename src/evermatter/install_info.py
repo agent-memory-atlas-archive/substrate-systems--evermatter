@@ -14,6 +14,7 @@ import os
 import stat
 import subprocess
 import sys
+import tomllib
 from importlib.metadata import Distribution, PackageNotFoundError, distribution
 from pathlib import Path
 from typing import Any, Literal
@@ -342,6 +343,23 @@ def release_lock(profile: str, uv: str = "uv") -> Path | None:
     return found.get("toml")
 
 
+def lock_indexes(lock: Path | None) -> list[str]:
+    """The package indexes other than PyPI that a pylock names for its pins, in lock order.
+
+    A freeze keeps no source, so a frozen set reinstalls a pin that only its own index serves
+    (the CUDA torch build) only when the install also reads that index. A hashed export names
+    no index: it suits a mirror that serves every pin, which needs no extra index.
+    """
+    if lock is None or lock.suffix != ".toml":
+        return []
+    indexes: list[str] = []
+    for package in tomllib.loads(lock.read_text(encoding="utf-8")).get("packages", ()):
+        index = package.get("index")
+        if index and urlsplit(index).hostname != "pypi.org" and index not in indexes:
+            indexes.append(index)
+    return indexes
+
+
 def _uv(uv: str, *arguments: str) -> subprocess.CompletedProcess[str]:
     # The probes judge this interpreter, the one the install targets.
     return subprocess.run(
@@ -380,4 +398,8 @@ def _resolves(uv: str, lock: Path) -> bool:
 if __name__ == "__main__":
     # Run the operator's probe in the target interpreter, which can predate lock support.
     # The caller names the uv it installs with, when that is not the one on PATH.
-    print(release_lock(sys.argv[1], *sys.argv[2:3]) or "")
+    if sys.argv[1] == "--indexes":
+        # The installed release's own lock: the indexes a frozen rollback set must read.
+        print("\n".join(lock_indexes(release_lock(sys.argv[2], *sys.argv[3:4]))))
+    else:
+        print(release_lock(sys.argv[1], *sys.argv[2:3]) or "")

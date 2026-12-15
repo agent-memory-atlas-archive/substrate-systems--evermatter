@@ -613,7 +613,8 @@ unattended_preconditions() {
     # A shared cache is pruned by other tools. When the set is gone, one online install of the same frozen set
     # refills it; the offline proof then runs again in a fresh venv, so the rollback still rests on the cache alone.
     if ! { [[ -n "$UNATT_ROLLBACK_VERSION" ]] \
-        && uv pip freeze --python "$VENV_PYTHON" >"$freeze" 2>/dev/null \
+        && unattended_rollback_indexes >"$freeze" \
+        && uv pip freeze --python "$VENV_PYTHON" >>"$freeze" 2>/dev/null \
         && { unattended_offline_rollback_proof "$freeze" \
             || { echo "The uv cache lacks the launcher's package set; refilling it from the package index..." \
                 && unattended_refill_rollback_cache "$freeze" \
@@ -624,11 +625,12 @@ unattended_preconditions() {
         rollback_next='Use the same uv settings as the upgrade. Run this while online, then retry the upgrade. '
         rollback_next+="cd $repo_directory && "
         rollback_next+='cache_proof="$(mktemp -d)" && '
-        rollback_next+="uv pip freeze --python $launcher_python > "
+        rollback_next+="{ $launcher_python -I src/evermatter/install_info.py --indexes $PROFILE | sed 's/^/--extra-index-url /' && "
+        rollback_next+="uv pip freeze --python $launcher_python; } > "
         rollback_next+='"$cache_proof/freeze.txt" && '
         rollback_next+="uv venv --python $launcher_python "
         rollback_next+='"$cache_proof/rollback-proof" && '
-        rollback_next+="${cache_setting}"'uv pip install --python "$cache_proof/rollback-proof/bin/python" -r "$cache_proof/freeze.txt"'
+        rollback_next+="${cache_setting}"'uv pip install --index-strategy unsafe-best-match --python "$cache_proof/rollback-proof/bin/python" -r "$cache_proof/freeze.txt"'
         unattended_die unchanged "$rollback_next" "the launcher's package set does not install offline from the uv cache"
     fi
     rm -rf -- "$UNATT_SCRATCH/rollback-proof"
@@ -637,11 +639,24 @@ unattended_preconditions() {
     unattended_quiet
 }
 
+# The indexes beside PyPI that the launcher's own release lock reads, as requirements-file lines that open the
+# frozen set. A freeze keeps no source, and a pin that only its own index serves (the CUDA torch build) resolves
+# only through that index. A launcher without a lock, or whose lock cannot be read, adds none: the proof decides.
+unattended_rollback_indexes() {
+    local indexes
+    indexes="$("$VENV_PYTHON" -I "$EXOMEM_INSTALL_INFO_TOOL" --indexes "$PROFILE" 2>/dev/null)" || return 0
+    [[ -z "$indexes" ]] || sed 's/^/--extra-index-url /' <<<"$indexes"
+}
+
+# Every install of the frozen set takes a pin from whichever index serves that exact version. The default stops
+# at the first index that lists a name, and the CUDA index also lists common packages at other versions.
+UNATT_ROLLBACK_INDEX_STRATEGY=(--index-strategy unsafe-best-match)
+
 # Install the frozen launcher set into a fresh throwaway venv from the rollback cache alone.
 unattended_offline_rollback_proof() {
     rm -rf -- "$UNATT_SCRATCH/rollback-proof"
     uv venv --python "$VENV_PYTHON" "$UNATT_SCRATCH/rollback-proof" >/dev/null 2>&1 \
-        && UV_CACHE_DIR="$UNATT_ROLLBACK_CACHE" uv pip install --offline \
+        && UV_CACHE_DIR="$UNATT_ROLLBACK_CACHE" uv pip install --offline "${UNATT_ROLLBACK_INDEX_STRATEGY[@]}" \
             --python "$UNATT_SCRATCH/rollback-proof/bin/python" -r "$1" >/dev/null 2>&1
 }
 
@@ -649,7 +664,7 @@ unattended_offline_rollback_proof() {
 unattended_refill_rollback_cache() {
     rm -rf -- "$UNATT_SCRATCH/rollback-proof"
     uv venv --python "$VENV_PYTHON" "$UNATT_SCRATCH/rollback-proof" >/dev/null 2>&1 \
-        && UV_CACHE_DIR="$UNATT_ROLLBACK_CACHE" uv pip install \
+        && UV_CACHE_DIR="$UNATT_ROLLBACK_CACHE" uv pip install "${UNATT_ROLLBACK_INDEX_STRATEGY[@]}" \
             --python "$UNATT_SCRATCH/rollback-proof/bin/python" -r "$1" >/dev/null 2>&1
 }
 
@@ -1389,7 +1404,8 @@ print(s.get("phase", "missing"), proof, s.get("captured_boot", ""))')
             if [[ -n "$UNATT_ROLLBACK_CACHE" ]]; then
                 export UV_CACHE_DIR="$UNATT_ROLLBACK_CACHE"
             fi
-            uv pip install --offline --python "$VENV_PYTHON" -r "$ROLLBACK_SET" --compile-bytecode
+            uv pip install --offline "${UNATT_ROLLBACK_INDEX_STRATEGY[@]}" --python "$VENV_PYTHON" -r "$ROLLBACK_SET" \
+                --compile-bytecode
         ) >/dev/null \
             || unattended_die stopped "read the install error in the journal (journalctl --user -u $(unattended_unit_name)); when the package index or the uv cache answers again, run: $(unattended_resume_command). Or restore the launcher by hand from $ROLLBACK_SET, as docs/managed-service-upgrades.md describes" \
                 "the launcher install failed and the offline reinstall of ${UNATT_ROLLBACK_VERSION:-the recorded set} failed too"

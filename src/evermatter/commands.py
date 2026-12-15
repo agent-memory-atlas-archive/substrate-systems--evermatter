@@ -35,9 +35,27 @@ from functools import partial, wraps
 from importlib.metadata import PackageNotFoundError
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
-from typing import Annotated, Any, Literal, NamedTuple, NotRequired, TypeVar, cast, get_args
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    Literal,
+    NamedTuple,
+    NotRequired,
+    TypeVar,
+    cast,
+    get_args,
+)
 
-from pydantic import ConfigDict, Field, StrictInt, StringConstraints, WithJsonSchema
+from pydantic import (
+    BeforeValidator,
+    ConfigDict,
+    Field,
+    StrictInt,
+    StringConstraints,
+    WithJsonSchema,
+)
+from pydantic_core import PydanticCustomError
 from typing_extensions import TypedDict
 
 from . import activation_conventions as activation_conventions_module
@@ -104,6 +122,7 @@ from . import find as find_module
 from . import foreground_priority as foreground_priority_module
 from . import freshness as freshness_module
 from . import get_page as get_page_module
+from . import guarded_notes as guarded_notes_module
 from . import held_operation as held_operation_module
 from . import hook_cadence_carrier as hook_cadence_carrier_module
 from . import import_filing as import_filing_module
@@ -142,6 +161,7 @@ from . import provenance as provenance_module
 from . import public_tools as public_tools_module
 from . import query_data as query_data_module
 from . import readiness as readiness_module
+from . import readings_schema as readings_schema_module
 from . import recall_timing as recall_timing_module
 from . import reconcile as reconcile_module
 from . import record_memory as record_memory_module
@@ -220,6 +240,7 @@ from .governance import policy as governance_policy_module
 from .governance import principal as principal_module
 from .governance import projection_runtime as projection_runtime_module
 from .governance import projection_timing as projection_timing_module
+from .governance import read_view as read_view_module
 from .governance import tool as governance_tool_module
 from .kbdir import (
     is_in_managed_root,
@@ -240,6 +261,9 @@ from .vault import (
     resolve_under_vault,
 )
 from .viewer_map import op_viewer_map
+
+if TYPE_CHECKING:
+    from . import media_readings
 
 log = logging.getLogger(__name__)
 
@@ -2554,9 +2578,7 @@ def op_bootstrap(
     due_block: dict | None = None
     due_unavailable = False
     budget = request_budget_module.current()
-    check = request_budget_module.current_checkpoint()
-    if check is None and budget is not None:
-        check = request_budget_module.ReadCheckpoint(budget)
+    check = request_budget_module.nearest_checkpoint()
     try:
         from . import due_state as due_state_module
 
@@ -2768,6 +2790,7 @@ def _require_supported_projected_find_request(
     graph_enrich: bool,
     include_timings: bool,
     explain: bool,
+    temporal: bool = True,
 ) -> None:
     """Refuse v4 features that do not yet have a projected implementation."""
 
@@ -2803,6 +2826,7 @@ def _require_supported_projected_find_request(
         or pack
         or graph_enrich
         or explain
+        or not temporal
     ):
         raise projection_runtime_module.ProjectionRuntimeUnavailable(
             "governed projected retrieval is unavailable"
@@ -2902,6 +2926,7 @@ def op_find(
     include_timings: bool = False,
     explain: bool = False,
     purpose: str | None = None,
+    temporal: bool = True,
 ) -> list[RetrievalHit] | FindEnvelope:
     """Search / find / look up / query / retrieve / recall pages in the Evermatter vault: notes, sources, insights, failures, patterns, experiments, entities. Hybrid semantic + keyword search, read-only. Deterministic entity cues may add an abstention-aware `referents` envelope block without changing hits. Filters are AND'd; tag/project lists are OR'd within.
 
@@ -3068,6 +3093,8 @@ def op_find(
             deterministic (a purpose-conditioned allowance does not fire), not
             a wildcard. Never affects ranking, and never enters the recall
             cache key.
+        temporal: When True (default), a query that reads as temporal adds a
+            recency lane and boost; False ranks it as any other query.
 
     Returns:
         With pack off (default): a list of {path, type, scope, title, updated,
@@ -3150,6 +3177,7 @@ def op_find(
             graph_enrich=graph_enrich,
             include_timings=include_timings,
             explain=explain,
+            temporal=temporal,
         )
     auto_rerank = rerank is None and find_module.auto_rerank_allowed_by_policy()
     # Everything computed from pages before any is decided is content, not a
@@ -3320,6 +3348,7 @@ def op_find(
                 prefer_active=prefer_active,
                 prefer_used=prefer_used,
                 widen_outside_kb=widen_outside_kb,
+                temporal=temporal,
                 timings=timings,
                 degraded_out=degraded,
                 failed_out=failed,
@@ -3474,12 +3503,18 @@ def op_find(
             withheld_paths=release.withheld_paths,
         )
         if restricted:
+            # Under a read view the vector lane admits inside selection, so no withheld page holds a
+            # candidate position and a vector search keeps its cosine (design D12 of the read views).
+            kept = ("vector_score",) if (
+                mode == "vector" and principal_module.effective_principal().read_view is not None
+            ) else ()
             for hit in hit_dicts:
                 signals = hit.get("signals")
                 if not isinstance(signals, dict):
                     continue
                 for name in _PRE_ADMISSION_SIGNALS:
-                    signals.pop(name, None)
+                    if name not in kept:
+                        signals.pop(name, None)
                 if not signals:
                     hit.pop("signals", None)
         if projection_runtime is None:
@@ -3932,12 +3967,19 @@ def op_fetch(
         # As in `op_get`: the absent branch's own NOT_FOUND, or the owner's notice that an import is finishing.
         raise _withheld_page_refusal(vault_root, id, page.path)
     body_for_text = str(released.get("body", ""))
+    released_frontmatter = released.get("frontmatter") or {}
+    # Imported here: the readings reader loads the media stack, which a bare import of this module must not.
+    from . import media_readings
+
+    served = media_readings.served_body(body_for_text, released_frontmatter)
     # Below full disclosure the ladder caps what may be rendered: `annotate_page`
     # has already bounded the body at L5, so honour that ceiling rather than
     # re-expanding it from `page.body`.
-    text_out, truncated = _bounded_text(body_for_text, max_chars)
-    metadata = _frontmatter_metadata(page.path, released.get("frontmatter") or {})
-    metadata.update(_string_metadata(truncated=truncated))
+    text_out, truncated = _bounded_text(body_for_text if served is None else served, max_chars)
+    metadata = _frontmatter_metadata(page.path, released_frontmatter)
+    metadata.update(_string_metadata(
+        truncated=truncated, readings_note=None if served is None else media_readings.LEFT_OUT,
+    ))
     query_log.log_get_call(
         read_path=page.path,
         frontmatter_only=False,
@@ -6857,8 +6899,19 @@ def op_move_file(
             fields=fields,
         )
     except move_file_module.MoveFileError as e:
-        raise ValueError(f"{e.code}: {e.reason}") from e
+        raise _refusal_with_diagnostics(e.code, e.reason, e.diagnostics) from e
     return result.as_dict()
+
+
+def _refusal_with_diagnostics(code: str, reason: str, diagnostics: str) -> Exception:
+    """A move refusal as the error a client reads: the reason leads, and the support code behind it
+    (`diagnostics`) travels as a field of its own, never in the message. A refusal without one stays the
+    "CODE: reason" text."""
+    if diagnostics:
+        from .cli_ops import OpError
+
+        return OpError(code, reason, details={"diagnostics": diagnostics})
+    return ValueError(f"{code}: {reason}")
 
 
 _FOLDER_DELETE_REFUSAL = (
@@ -7425,6 +7478,7 @@ def op_ask_memory(
     explain: bool = False,
     purpose: str | None = None,
     pending_write_refs: list[str] | None = None,
+    temporal: bool = True,
 ) -> _RecallOutput:
     """Search compiled knowledge and originals for an evidence gap.
 
@@ -7470,7 +7524,13 @@ def op_ask_memory(
         purpose: Declared purpose; governance may widen or narrow visibility.
         pending_write_refs: Up to five refs from your earlier saves. The reply lists only those still
             waiting; a ref it leaves out may be saved or failed, so read that ref to check.
+        temporal: Let a query that reads as temporal add recency ranking.
     """
+    if principal_module.effective_principal().read_view is not None and (continuation is not None or deep):
+        # A continuation token and a packed context do not bind a view yet.
+        raise read_view_module.unsupported(
+            "search_memory", reason="search_memory does not accept more or deep under a read view"
+        )
     if result_level == "passage":
         from . import passage_evidence
 
@@ -7516,6 +7576,7 @@ def op_ask_memory(
                 include_timings=include_timings,
                 explain=explain,
                 purpose=purpose,
+                temporal=temporal,
             )
         from . import read_next_action
 
@@ -9124,6 +9185,36 @@ def _source_of_part(vault_root: Path, path: str) -> str:
     return source.relative_to(vault_root).as_posix()
 
 
+#: The fields of a read that name the whole stored page; a read that serves part of it drops them, so it can
+#: never guard a write of the whole body.
+_WHOLE_PAGE_ONLY = ("content_hash", "evidence_version")
+#: A read without the readings block also drops the page's id, which names the version read (`page_ids.page_id`).
+_WHOLE_PAGE_NAMES = (*_WHOLE_PAGE_ONLY, "id")
+
+
+def _without_readings(result: dict) -> dict:
+    """A default read of a media Source page, without its readings block (`media_readings.served_body`).
+
+    `include_raw` returns the block, and a view of the image lists the readings of each part it shows. Without the
+    block the body is part of the page, so the read drops what names the whole page, as a window does.
+    """
+    body, frontmatter = result.get("body"), result.get("frontmatter")
+    # A window holds only extracted text, where a block-shaped snippet is that text.
+    if not (isinstance(body, str) and isinstance(frontmatter, dict)) or "window" in result:
+        return result
+    # Imported here: the readings reader loads the media stack, which a bare import of this module must not.
+    from . import media_readings
+
+    kept = media_readings.served_body(body, frontmatter)
+    if kept is None:
+        return result
+    return {
+        **{key: value for key, value in result.items() if key not in _WHOLE_PAGE_NAMES},
+        "body": kept,
+        "readings_note": media_readings.LEFT_OUT,
+    }
+
+
 def _window_extracted_text(vault_root: Path, result: dict, offset: int | None) -> dict:
     """Return one window of a long Source's extracted text instead of its whole body.
 
@@ -9192,9 +9283,8 @@ def _window_extracted_text(vault_root: Path, result: dict, offset: int | None) -
         raise ValueError(
             "PART_MISSING: part of the extracted text is missing; reconcile the vault to rebuild it"
         ) from error
-    whole_page_only = ("content_hash", "evidence_version")
     return {
-        **{key: value for key, value in result.items() if key not in whole_page_only},
+        **{key: value for key, value in result.items() if key not in _WHOLE_PAGE_ONLY},
         "body": window.text,
         "body_truncated": True,
         "window": {
@@ -9506,6 +9596,9 @@ def op_read_memory(vault_root: Path, *args: Any, **kwargs: Any) -> dict:
         # An acquisition ref names a fetch job, not a page: the read reports its state and never waits for it.
         return link_acquisition.read_reply(vault_root, path, principal_module.effective_principal())
     result = read_memory_stored(vault_root, *args, **kwargs)
+    if not (options.get("frontmatter_only") or options.get("include_raw")):
+        # Here, not in `read_memory_stored`: its internal readers, as compiled history, need the whole page's hash.
+        result = _without_readings(result)
     # The citations are decided under the purpose the read declared, as the page itself was.
     with principal_module.declared_purpose_scope(options.get("purpose")):
         result = _with_cited_by(vault_root, result, frontmatter_only=bool(options.get("frontmatter_only")))
@@ -11548,7 +11641,7 @@ def op_transfer_artifact(
 
 
 ProcessMediaOperation = Literal[
-    "process", "status", "retry", "reprocess", "replicate", "attach-speech", "rename-speakers"
+    "process", "status", "retry", "reprocess", "replicate", "attach-speech", "rename-speakers", "attach-readings"
 ]
 
 
@@ -11559,6 +11652,7 @@ def op_process_media(
     operation: ProcessMediaOperation = "process",
     language: str | None = None,
     multilingual: bool = False,
+    languages: list[str] | None = None,
     store: str | None = None,
     diarize: bool | None = None,
     binary_sha256: str | None = None,
@@ -11571,8 +11665,11 @@ def op_process_media(
     replace_labelled: bool = False,
     renames: speech_attach_schema_module.Renames | None = None,
     tracks: speech_attach_schema_module.Tracks | None = None,
+    readings: readings_schema_module.Readings = (),
+    retract: readings_schema_module.Retract = (),
+    reader: readings_schema_module.Reader | None = None,
 ) -> dict:
-    """Check governed media; retry after remediation; extract again; replicate originals; attach speech.
+    """Check governed media; retry after remediation; extract again; replicate originals; attach speech or readings.
 
     Status reads; other operations change extraction state. Extraction normally runs
     automatically. Reprocess keeps the old text on a prior page. Replicate (owner
@@ -11585,24 +11682,33 @@ def op_process_media(
     changes the speaker labels of one recording to the names a person gave; it keeps no voice.
     Process or reprocess with `tracks` declares which audio streams or channels of one recording are
     separate microphones; the recording keeps the declaration, and each line of its transcript names its track.
+    Attach-readings saves text that a client or a person read in regions of one image, with the original's
+    SHA-256 and size; search finds it beside the text, and no longer the OCR words it covers. A reading revises an earlier
+    one by id, and retract withdraws readings from search while the page keeps them.
 
     Args:
         path: Governed KB media path; omit for bounded all-media work. Attach-speech and rename-speakers take one recording.
         paths: 1-32 unique governed paths, not for status.
         language: Speech language code; omit to detect.
-        multilingual: Detect language per window (slower).
+        multilingual: Detect language per window (slower), when the languages are unknown; for known languages use `languages`.
+        languages: Process or reprocess a recording that switches between two or more languages: the codes it holds.
+            Each long stretch is read in its own language; short phrases keep the language around them. Not with `language` or `multilingual`.
+            Only the faster-whisper engine reads a set; another engine refuses the call.
         store: Replicate only: the name of a store the vault declares.
         diarize: Request or skip speaker labels on selected audio or video. Omit to keep the item's preference.
-        binary_sha256: Attach-speech: SHA-256 of the recording's original, as its Source records it.
-        binary_size: Attach-speech: byte size of the recording's original.
+        binary_sha256: Attach-speech and attach-readings: SHA-256 of the original, as its Source records it.
+        binary_size: Attach-speech and attach-readings: byte size of the original.
         segments: Attach-speech: the transcribed speech.
         turns: Attach-speech: who spoke when; omit when the result has no speakers.
-        engine: Attach-speech: the engine and model that produced the result.
+        engine: Attach-speech and attach-readings: the engine and model that produced the result, or what a person used.
         asr: Attach-speech: facts the engine reported (language and speech seconds).
         names: Attach-speech: names for labels of `turns`.
         replace_labelled: Attach-speech: replace a result that has speaker labels or names; the old one stays on a prior page.
         renames: Rename-speakers: each label as the page shows it, mapped to a person's name.
         tracks: Process or reprocess one recording: its separate microphones, each with a name and its audio stream or channel.
+        readings: Attach-readings: text read from regions of the image.
+        retract: Attach-readings: ids of readings to withdraw from search.
+        reader: Attach-readings: client or person.
     """
     from . import due_state as due_state_module
     from . import media_processing
@@ -11610,8 +11716,18 @@ def op_process_media(
     from .cli_ops import OpError
 
     validate_process_media_operation(operation)
+    if operation == readings_schema_module.ATTACH_READINGS_OPERATION:
+        if any(value is not None for value in (paths, language, store, diarize, tracks, segments, asr, renames)) \
+                or multilingual or turns or names or replace_labelled:
+            raise OpError("READINGS_ARGUMENTS", f"{operation} takes one path and its own fields only")
+        return _readings_media(
+            vault_root, path=path, binary_sha256=binary_sha256, binary_size=binary_size, readings=readings,
+            retract=retract, engine=engine, reader=reader,
+        )
+    if readings or retract or reader is not None:
+        raise OpError("READINGS_ARGUMENTS", "readings, retract and reader belong to attach-readings")
     if operation in {"attach-speech", "rename-speakers"}:
-        if any(value is not None for value in (paths, language, store, diarize, tracks)) or multilingual:
+        if any(value is not None for value in (paths, language, languages, store, diarize, tracks)) or multilingual:
             raise OpError("MEDIA_SPEECH_ARGUMENTS", f"{operation} takes one path and its own fields only")
         return _speech_media(
             vault_root, operation, path=path, binary_sha256=binary_sha256, binary_size=binary_size,
@@ -11632,18 +11748,30 @@ def op_process_media(
         raise OpError("STORE_NOT_APPLICABLE", "store applies to replicate only")
     if operation == "reprocess" and path is None and paths is None:
         raise OpError("MEDIA_PATH_REQUIRED", "reprocess needs the path or paths of the media to extract again")
+    from .extract import LANGUAGE_SET_SEPARATOR
+
+    # One route per declaration: a set is `languages`, never a list in `language`.
+    if language is not None and LANGUAGE_SET_SEPARATOR in language:
+        raise OpError("INVALID_LANGUAGE", "language takes one code; give two or more codes as languages")
     try:
-        language, mode = media_processing.declared_language(language, multilingual)
+        language, mode = media_processing.declared_language(language, multilingual, languages)
     except media_processing.MediaProcessingError as error:
         raise OpError(error.code, error.reason) from error
-    multilingual = mode == LANGUAGE_MODE_MULTILINGUAL
+    # A set travels as its codes in `language`; only the bare mode carries no language.
+    multilingual = mode == LANGUAGE_MODE_MULTILINGUAL and language is None
+    # Refused here, before a job is queued: an engine that reads one language per file would fail every job.
+    if mode == LANGUAGE_MODE_MULTILINGUAL and language is not None:
+        from .extract import MultilingualUnsupported, configured_engine, reads_language_sets
+
+        if not reads_language_sets():
+            raise OpError("LANGUAGES_UNSUPPORTED", str(MultilingualUnsupported(configured_engine())))
     if mode is not None and operation not in {"process", "reprocess"}:
         raise OpError(
-            "LANGUAGE_NOT_APPLICABLE", "language and multilingual apply to process and reprocess only"
+            "LANGUAGE_NOT_APPLICABLE", "language, languages and multilingual apply to process and reprocess only"
         )
     if mode is not None and path is None and paths is None:
         raise OpError(
-            "MEDIA_PATH_REQUIRED", "a language or multilingual mode needs the path or paths of the media it applies to"
+            "MEDIA_PATH_REQUIRED", "a language, a set of languages or the multilingual mode needs the path or paths of the media it applies to"
         )
     if operation == "status":
         # Reads only, so there is no batch to scope.
@@ -11734,19 +11862,9 @@ def _speech_media(
     from . import due_state as due_state_module
     from . import media_processing, speaker_rename, speech_attach
     from .cli_ops import OpError
-    from .writer_lease import active_manager, active_mutation_request_id
 
     vault_root = Path(vault_root).resolve()
-    manager = active_manager()
-
-    def commit_guard():
-        return manager.mutation_guard(
-            vault_root,
-            request_id=active_mutation_request_id(),
-            operation=f"process_media_{operation}_commit",
-            holder_kind="command",
-        )
-
+    commit_guard = _media_commit_guard(vault_root, operation)
     attaching = operation == speech_attach_schema_module.ATTACH_OPERATION
     # The door's per-operation row lists the same fields; a direct caller is held to the required ones here.
     required = (
@@ -11766,6 +11884,61 @@ def _speech_media(
                 )
             else:
                 result = speaker_rename.rename(vault_root, path, renames, commit_guard=commit_guard)
+    except media_processing.MediaProcessingError as error:
+        raise OpError(error.code, error.reason) from error
+    if result["outcome"] == "unchanged":
+        # A repeat wrote nothing, so it settles as a reuse instead of waiting for a commit that will not come.
+        result = mutation_terminal_module.as_reused(result)
+    return _carrying_batch_advisories(vault_root, result)
+
+
+def _media_commit_guard(vault_root: Path, operation: str):
+    """The mutation guard that one media page commit takes, and no wider boundary."""
+    from .writer_lease import active_manager, active_mutation_request_id
+
+    manager = active_manager()
+
+    def commit_guard():
+        return manager.mutation_guard(
+            vault_root,
+            request_id=active_mutation_request_id(),
+            operation=f"process_media_{operation}_commit",
+            holder_kind="command",
+        )
+
+    return commit_guard
+
+
+def _readings_media(
+    vault_root: Path,
+    *,
+    path: str | None,
+    binary_sha256: str | None,
+    binary_size: int | None,
+    readings: Any,
+    retract: Any,
+    engine: str | None,
+    reader: str | None,
+) -> dict:
+    """Attach readings to one image's Source; the page commits under the mutation guard alone, and a repeat writes nothing."""
+    from . import due_state as due_state_module
+    from . import media_processing, readings_attach
+    from .cli_ops import OpError
+
+    vault_root = Path(vault_root).resolve()
+    operation = readings_schema_module.ATTACH_READINGS_OPERATION
+    # The door's per-operation row lists the same fields; a direct caller is held to the required ones here.
+    required = {"path": path, "binary_sha256": binary_sha256, "binary_size": binary_size, "engine": engine, "reader": reader}
+    missing = [name for name, value in required.items() if value is None]
+    if missing:
+        raise OpError("READINGS_ARGUMENTS", f"{operation} needs {', '.join(missing)}")
+    try:
+        with due_state_module.batch_scope(vault_root):
+            result = readings_attach.attach(
+                vault_root, path, binary_sha256=binary_sha256, binary_size=binary_size, readings=list(readings or ()),
+                retract=list(retract or ()), engine=engine, reader=reader,
+                commit_guard=_media_commit_guard(vault_root, operation),
+            )
     except media_processing.MediaProcessingError as error:
         raise OpError(error.code, error.reason) from error
     if result["outcome"] == "unchanged":
@@ -12145,9 +12318,9 @@ def _media_remediation(code: str) -> str:
     if code == "UNSUPPORTED_MEDIA":
         return "Select a supported governed media artifact."
     if code == "INVALID_LANGUAGE":
-        return "Give the language as the short alphabetic code the speech model uses, or omit it."
+        return "Give each language as the short alphabetic code the speech model uses, or omit it."
     if code == "LANGUAGE_NOT_APPLICABLE":
-        return "Omit the language and the multilingual mode, or select audio or video media."
+        return "Omit the language, the languages and the multilingual mode, or select audio or video media."
     if code == "DIARIZE_NOT_APPLICABLE":
         return "Select audio or video with process or reprocess, or omit the speaker-label choice."
     if code == "TRANSCRIPT_COMPLETE":
@@ -12163,6 +12336,24 @@ def _media_remediation(code: str) -> str:
     return "Inspect the media artifact and retry processing."
 
 
+def _tile_pairs(value: Any) -> Any:
+    """The read's own refusal for a malformed `tile`, so the type check names the accepted form.
+
+    A bare type error ("Input should be a valid list") does not say what a tile pair is or where the grid
+    comes from; the image read's own rule does, and it is the one rule for both.
+    """
+    from . import image_view
+
+    try:
+        image_view.resolve_tiles(value)
+    except image_view.ImageViewError as error:
+        raise PydanticCustomError("tile_pairs", "{reason}", {"reason": error.reason}) from None
+    return value
+
+
+_TilePairs = Annotated[list[list[int]] | None, BeforeValidator(_tile_pairs)]
+
+
 def op_read_media(
     vault_root: Path,
     path: str | None = None,
@@ -12174,7 +12365,7 @@ def op_read_media(
     max_side: int | Literal["original"] | None = None,
     region: list[float] | None = None,
     rotate: Literal[90, 180, 270] | None = None,
-    tile: list[list[int]] | None = None,
+    tile: _TilePairs = None,
     tile_side: int | None = None,
 ) -> fastmcp_types.ToolResult:
     """Show images, sampled video frames or a stored preview inline (MCP only).
@@ -12267,8 +12458,11 @@ def _show_images(
     except artifact_recovery.RecoveryUnavailable as error:
         # The custody refusal stays content-free: missing, changed and withheld look the same.
         raise ValueError(f"ORIGINAL_UNAVAILABLE: {selected[0] if len(selected) == 1 else 'an image'} cannot be shown; check the path, or retry if the server was busy") from error
+    pages: dict[str, media_readings.PageReadings | None] = {}
+    result, images = _fit_reply_text(
+        result, [_shown_image_entry(vault_root, item, pages) for item in result.images], image_view.limits().call_bytes,
+    )
     shown = result.images
-    images = [_shown_image_entry(vault_root, item) for item in shown]
     cause = "ran out of request time" if result.not_shown_reason == "time" else "did not fit in this call"
     # A tile call names one image; the time can run out before its first tile, so name it from the request.
     shown_path = shown[0].path if shown else selected[0]
@@ -12282,9 +12476,7 @@ def _show_images(
     meta = {
         "outcome": outcome,
         "images": images,
-        "note": "Models may shrink a large image again; for exact detail, show tiles of its tile_grid, which are "
-        "the original's pixels at full scale. The stored original is unchanged; for the file itself, use "
-        "transfer_artifact operation=download.",
+        "note": image_view.delivery_note(image_view.limits(), shown_path if len(selected) == 1 else "<path>"),
     }
     if region is not None:
         meta["region"] = list(region)
@@ -12304,9 +12496,10 @@ def _show_images(
     if result.grid_bound is not None and result.call_bytes is not None and result.grid_bound > result.call_bytes:
         # Tiling a whole original this large takes several calls of the conversation's budget: the file is the
         # delivery for a whole original.
-        link = _original_link(vault_root, shown_path)
+        link = image_view.original_link(vault_root, shown_path)
         meta["whole_original"] = image_view.whole_original_warning(
-            shown_path, "the whole original", result.grid_bound, result.call_bytes, link=link is not None,
+            shown_path, "the whole original", result.grid_bound, result.call_bytes,
+            link=None if link is None else "original_link",
         )
         if link is not None:
             meta["original_link"] = link
@@ -12317,8 +12510,48 @@ def _show_images(
     )
 
 
-def _shown_image_entry(vault_root: Path, item) -> dict:
-    """What one shown image is of: its original, the box and scale, its codecs, and whether it is exact."""
+def _fit_reply_text(result, images: list[dict], call_bytes: int):
+    """Leave out the last images until the readings the entries carry, sent twice, fit with the images in the call's bytes.
+
+    The call fills its bytes with images alone, and `call_bytes` already leaves the room that the reply's fixed text
+    needs. But each image entry also repeats the readings that overlap it, and the reply sends its text as content and
+    as structured content. A page with many readings would otherwise push a call that was full of images past the
+    client's ceiling and drop its connection. One image always stays.
+    """
+    from . import image_view
+
+    kept = len(images)
+    wire = [image_view.wire_bytes(item.data) for item in result.images]
+    # The structured copy is the readings' JSON; the text block holds that JSON as a string, which the wire escapes again.
+    text = [
+        len((once := json.dumps(entry.get("readings", []), ensure_ascii=False)).encode())
+        + len(json.dumps(once, ensure_ascii=False).encode())
+        for entry in images
+    ]
+    while kept > 1 and sum(wire[:kept]) + sum(text[:kept]) > call_bytes:
+        kept -= 1
+    if kept == len(images):
+        return result, images
+    left = result.images[kept:]
+    if left[0].part.tile is not None:
+        skipped = tuple(
+            image_view.SkippedTile(item.part.tile, item.part.box, image_view.wire_bytes(item.data), True) for item in left
+        )
+        return replace(
+            result, images=result.images[:kept], tiles_not_shown=skipped + result.tiles_not_shown,
+            not_shown_reason=result.not_shown_reason or "size",
+        ), images[:kept]
+    return replace(
+        result, images=result.images[:kept], not_shown=[item.path for item in left] + result.not_shown,
+        not_shown_reason=result.not_shown_reason or "size",
+    ), images[:kept]
+
+
+def _shown_image_entry(vault_root: Path, item, pages: dict[str, media_readings.PageReadings | None]) -> dict:
+    """What one shown image is of: its original, the box and scale, its codecs, whether it is exact, and its readings.
+
+    `pages` holds each Source page this call has read, so the tiles of one image read their page once.
+    """
     from . import image_view
 
     part = item.part
@@ -12347,10 +12580,31 @@ def _shown_image_entry(vault_root: Path, item) -> dict:
     if part.shrunk:
         # The client's per-image limit cut the view below the size asked for: link the original.
         entry["shrunk_to_fit"] = True
-        link = _original_link(vault_root, item.path)
+        link = image_view.original_link(vault_root, item.path)
         if link is not None:
             entry["original_link"] = link
+    entry.update(_shown_readings(vault_root, item, pages))
     return entry
+
+
+def _shown_readings(vault_root: Path, item, pages: dict[str, media_readings.PageReadings | None]) -> dict:
+    """The readings of the original that overlap the shown part; an unreadable page says so, never 'no readings'.
+
+    `pages` keeps each page's readings, read once for every tile of its image that the call shows."""
+    from . import media_processing, media_readings, originals
+
+    if item.path not in pages:
+        try:
+            state = originals.original_state(vault_root, item.path)
+            content = media_processing._read_sidecar_text(Path(vault_root).resolve(), state.sidecar_path)  # noqa: SLF001 - the one reader that confines a sidecar to the vault
+        except (OSError, ValueError, media_processing.MediaProcessingError):
+            pages[item.path] = None
+        else:
+            pages[item.path] = media_readings.PageReadings(content)
+    readings = pages[item.path]
+    if readings is None:
+        return {"readings": [], "readings_state": "unavailable"}
+    return readings.shown(item.original_sha256, item.part.box, item.original_pixels)
 
 
 def _tile_outcome(shown, result, cause: str) -> str:
@@ -12368,17 +12622,6 @@ def _tile_left_out(item) -> dict:
     entry = {"tile": list(item.tile), "source_box": list(item.box)}
     entry["measured_wire_bytes" if item.measured else "bound_wire_bytes"] = item.wire_bytes
     return entry
-
-
-def _original_link(vault_root: Path, path: str) -> str | None:
-    """The original's short HTTPS download link, or None when none can be minted."""
-    from . import artifact_recovery
-
-    try:
-        https = artifact_recovery.prepare(vault_root, path).get("deliveries", {}).get("https")
-    except ValueError:  # Includes RecoveryUnavailable: a refused or unsigned original gets no link.
-        https = None
-    return https["url"] if https else None
 
 
 def _review_question_submission(path: Any, query: Any, family: Any) -> bool:
@@ -13854,7 +14097,19 @@ def op_connect_memory(
             if not value
         ]
         if missing:
-            raise ValueError("INVALID_LINK: create-entity requires " + ", ".join(missing))
+            named = ", ".join(missing)
+            message = f"create-entity requires {named}."
+            if not entity_type:
+                # The registry that this creation would select, so the list names the types it accepts.
+                instance = link_module.entity_instance(
+                    vault_root, project=project, tags=tags, registry_scope=registry_scope
+                )
+                active = entity_types_module.load_entity_types(vault_root, registry_scope=instance).active_ids
+                message += " The active entity types are " + ", ".join(active) + "."
+            from .cli_ops import OpError
+
+            # The code's default remediation points at a command line; this one says what to add.
+            raise OpError("MISSING_ARGUMENT", message, remediation=f"Add {named} and call again.")
         return op_link(
             vault_root,
             entity_type=entity_type or "",
@@ -16431,7 +16686,7 @@ def op_reclassify_source(
             preview_digest=preview_digest,
         )
     except reclassify_module.ReclassifyError as error:
-        raise ValueError(f"{error.code}: {error.reason}") from error
+        raise _refusal_with_diagnostics(error.code, error.reason, error.diagnostics) from error
     return result.as_dict()
 
 
@@ -16467,7 +16722,7 @@ def op_propose_reclassification(
             preview_run_id=preview_run_id, cursor=cursor,
         )
     except reclassify_source.ReclassifyError as error:
-        raise ValueError(f"{error.code}: {error.reason}") from error
+        raise _refusal_with_diagnostics(error.code, error.reason, error.diagnostics) from error
 
 
 def op_revert_reclassification(
@@ -16489,7 +16744,7 @@ def op_revert_reclassification(
     try:
         result = reclassify_module.revert(vault_root, path=path, reason=reason)
     except reclassify_module.ReclassifyError as error:
-        raise ValueError(f"{error.code}: {error.reason}") from error
+        raise _refusal_with_diagnostics(error.code, error.reason, error.diagnostics) from error
     return result.as_dict()
 
 
@@ -17192,7 +17447,8 @@ def validate_process_media_operation(operation: Any) -> None:
 
         raise OpError(
             "INVALID_MEDIA_OPERATION",
-            "process_media operation must be process, status, retry, reprocess, replicate, attach-speech, or rename-speakers",
+            "process_media operation must be process, status, retry, reprocess, replicate, attach-speech, "
+            "rename-speakers, or attach-readings",
         )
 
 
@@ -17335,7 +17591,7 @@ def invocation_is_read_only(command: Command, kwargs: dict[str, Any]) -> bool:
         if isinstance(operation, dict):
             return operation.get("validate_only") is True
         return False
-    if command.name in {"remember", "replace_memory"}:
+    if command.name in {"remember", "replace_memory", "create_guarded_note", "supersede_guarded_note"}:
         # A validate-only remember builds and returns an immutable draft and
         # writes nothing (note() returns its preflight before any commit), so
         # it needs neither writer authority nor the mutation boundary. Any
@@ -17704,7 +17960,7 @@ def _observation_argument_refusal(vault_root: Path, arguments: Mapping[str, Any]
 
 
 def _note_type_value_refusal(
-    vault_root: Path, arguments: Mapping[str, Any], budget: Any
+    vault_root: Path, arguments: Mapping[str, Any], budget: Any, *, basis: note_types.Basis | None = None
 ) -> Exception | None:
     """The refusal a save's note type gets from the vault's registry, or None.
 
@@ -17714,7 +17970,7 @@ def _note_type_value_refusal(
     """
     if (note_type := arguments.get("note_type")) is None:
         return None
-    basis = note_types.Basis(vault_root)
+    basis = basis or note_types.Basis(vault_root)
     resolution = basis.resolve(note_type)
     try:
         definition = resolution.require()
@@ -17725,6 +17981,71 @@ def _note_type_value_refusal(
         return None
     # The commit's own error for this refusal (`note._validate`), so the busy reply names the same field.
     return ValueError(_leaf_error_message(note_module.NoteError("INVALID_NOTE", ["note_type"], refusal)))
+
+
+def _new_note_refusal(
+    operation: Callable[..., Any],
+    profile_refusal: Callable[[Path, str, Mapping[str, Any], note_types.Basis], None],
+    *,
+    profile_first: bool,
+) -> Callable[[Path, Mapping[str, Any], Any], Exception | None]:
+    """The check before queueing for a save that writes a new note: the note type itself, the fields that the
+    type requires (`note.type_field_refusal`), and the save's profile refusal, in the order its commit runs them."""
+
+    def refusal_of(vault_root: Path, arguments: Mapping[str, Any], budget: Any) -> Exception | None:
+        basis = note_types.Basis(vault_root)
+        if (refusal := _note_type_value_refusal(vault_root, arguments, budget, basis=basis)) is not None:
+            return refusal
+        leaf = _arguments_with_defaults(operation, arguments)
+        note_type = leaf["note_type"]
+        try:
+            definition = basis.resolve(note_type).require()
+        except note_types.NoteTypeUnavailable:
+            return None
+
+        def fields() -> Any:
+            return note_module.type_field_refusal(
+                note_type, definition, project=leaf["project"], domain=leaf["domain"], medium=leaf["medium"],
+                started=leaf["started"], duration=leaf["duration"], severity=leaf["severity"],
+                pattern_type=leaf["pattern_type"],
+            )
+
+        def profile() -> Any:
+            try:
+                profile_refusal(vault_root, note_type, leaf, basis)
+            except semantic_writes_module.SemanticWriteError as error:
+                return note_module.semantic_note_error(error)
+            return None
+
+        checks = (profile, fields) if profile_first else (fields, profile)
+        refusal = next((found for check in checks if (found := check()) is not None), None)
+        return None if refusal is None else ValueError(_leaf_error_message(refusal))
+
+    return refusal_of
+
+
+def _unreviewed_profile_refusal(
+    vault_root: Path, note_type: str, leaf: Mapping[str, Any], basis: note_types.Basis
+) -> None:
+    """A new profile note's commit refuses it without the hash of its preview (`note.note`)."""
+    if not leaf["validate_only"]:
+        semantic_writes_module.require_profile_preview(
+            vault_root, note_type, previewed=leaf["draft_hash"] is not None, basis=basis, step="create",
+        )
+
+
+def _profile_successor_refusal(
+    vault_root: Path, note_type: str, leaf: Mapping[str, Any], basis: note_types.Basis
+) -> None:
+    """A replacement's commit refuses a profile predecessor or successor, before its fields (`replace.replace`)."""
+    semantic_writes_module.refuse_profile_supersession(
+        vault_root, replace_module.predecessor_type(vault_root, leaf.get("old_path") or ""), note_type, basis=basis,
+    )
+
+
+#: A `remember` commit validates the fields first; a replacement refuses a profile first.
+_note_value_refusal = _new_note_refusal(op_remember, _unreviewed_profile_refusal, profile_first=False)
+_replacement_value_refusal = _new_note_refusal(op_replace_memory, _profile_successor_refusal, profile_first=True)
 
 
 def _preview_remember(vault_root: Path, arguments: Mapping[str, Any]) -> None:
@@ -18050,14 +18371,47 @@ def refusal_before_waiting(command: Command, vault_root: Path, arguments: Mappin
 _DECLARED_REFUSAL_SECONDS = 0.5
 
 
+def _unreviewed_profile_observation_refusal(
+    vault_root: Path, arguments: Mapping[str, Any], _budget: Any,
+) -> Exception | None:
+    """The `PROFILE_PREVIEW_REQUIRED` refusal that an observation's commit gives a profile page, or None.
+
+    A commit that changes a profile page needs the transition token of its preview (`require_profile_preview`,
+    which `semantic_writes.preflight_existing` runs). This reads only a page that the call names by the path
+    of a file; a title or a unit reference can name another page once an earlier save lands. The page's type and the
+    registry that selects the profile type are what `declared_refusal_before_queueing` guards.
+    """
+    leaf = _arguments_with_defaults(op_observe_memory, arguments)
+    path = str(leaf["path"] or "").strip()
+    if (
+        leaf["unit_ref"] or leaf["transition_token"] or leaf["validate_only"] or leaf["operation"] == "validate"
+        or not page_names_module.names_file(vault_root, path)
+    ):
+        return None
+    try:
+        rel = page_names_module.resolve_reference(vault_root, path)
+        source, _guard = vault.read_guarded_text(vault_root, vault_root / rel)
+        page_type = vault.parse_frontmatter(source)[0].get("type")
+        semantic_writes_module.require_profile_preview(
+            vault_root, page_type, previewed=False,
+            step=observe_memory_module.profile_preview_step(str(leaf["operation"]).strip().lower()),
+        )
+    except semantic_writes_module.SemanticWriteError as error:
+        return observe_memory_module.ObserveMemoryError(error.code, error.reason).leaf_error()
+    except Exception:  # noqa: BLE001 - a page that cannot be named or read is the commit's to judge
+        return None
+    return None
+
+
 #: The busy check of each command whose saves carry values that a collection declares: each reads the
 #: declaration within the budget it is given and answers the refusal its own commit would give, or None.
 _DECLARED_VALUE_REFUSALS = MappingProxyType({
     operation_entries.RECORDS.command: record_memory_module.value_refusal,
     operation_entries.PLANS.command: plan_memory_module.value_refusal,
     # The registry's own command names whose `note_type` argument the declared check resolves.
-    "remember": _note_type_value_refusal,  # nosemgrep: ep-word-dict -- a registered command name.
-    "replace_memory": _note_type_value_refusal,  # nosemgrep: ep-word-dict -- a registered command name.
+    "remember": _note_value_refusal,  # nosemgrep: ep-word-dict -- a registered command name.
+    "replace_memory": _replacement_value_refusal,  # nosemgrep: ep-word-dict -- a registered command name.
+    "observe_memory": _unreviewed_profile_observation_refusal,  # nosemgrep: ep-word-dict -- a registered command name.
 })
 
 
@@ -18136,13 +18490,108 @@ def _edit_memory_source_refusal(vault_root: Path, arguments: Mapping[str, Any], 
     return _edited_source_refusal(vault_root, arguments, lambda error: ValueError(_leaf_error_message(error)))
 
 
-def _observation_source_refusal(vault_root: Path, arguments: Mapping[str, Any], _budget: Any) -> Exception | None:
+def _unknown_target_page_refusal(
+    vault_root: Path,
+    raw: str,
+    budget: Any,
+    *,
+    field: str,
+    open_target: Callable[[Path, str], object],
+    refusal_for: Callable[[Exception, str], Exception],
+) -> Exception | None:
+    """The refusal that a commit gives a target page that the vault does not hold, or None.
+
+    The commit resolves the name as a title, then opens the page (`open_target`, the commit's own step, which
+    raises an error whose `code` is `NOT_FOUND` or `OLD_NOT_FOUND` for a missing page); this runs those same two
+    steps against the resident title index, which it never builds. A save that may make the page appear
+    (`Command.creates_no_page` unset), open now or accepted before this one queues, leaves the check to the
+    replay; a queue of observations does not. The refusal names the nearest titles (`page_names.near_titles`),
+    so the caller can send the right one: `refusal_for` builds the commit's own error from the missing page's
+    error and that remediation.
+    """
+    from . import save_answer, write_intake
+
+    if not raw or memory_refs_module.names_reference(raw) or page_names_module.names_file(vault_root, raw):
+        return None
+    marker = write_intake.declaration_mark(vault_root, seconds=budget.remaining())
+    if marker is None or any(entry.creates_page for entry in save_answer.others_in_flight()):
+        return None
+    missing = None
+    near: list[tuple[str, str]] = []
+    scanned_all = True
+    try:
+        with request_budget_module.checking(request_budget_module.ReadCheckpoint(budget)):
+            resolver = find_module.writer_resolver_snapshot(vault_root, allow_disk=False)
+            if resolver is None:
+                return None
+            resolved = page_names_module.resolve_page(
+                vault_root, raw, prefer=page_names_module.prefer_editable, field=field, resolver_for=lambda: resolver,
+            )
+            try:
+                open_target(vault_root, resolved)
+            except Exception as error:  # noqa: BLE001 - only a missing page is refused here; the commit judges any other
+                if getattr(error, "code", None) in {"NOT_FOUND", "OLD_NOT_FOUND"}:
+                    missing = error
+            if missing is not None:
+                # Half of what the call has left, so the scan never spends the budget that the refusal itself needs.
+                near, scanned_all = page_names_module.near_titles(
+                    vault_root, resolver, raw,
+                    budget_s=min(page_names_module.RESEMBLANCE_BUDGET_S, budget.remaining() / 2),
+                )
+    except Exception:  # noqa: BLE001 - any other refusal, or a read past the budget, is the commit's to give
+        return None
+    if missing is None:
+        return None
+    if budget.remaining() <= 0 or any(entry.creates_page for entry in save_answer.others_in_flight()):
+        return None
+    if write_intake.page_created_since(vault_root, marker, seconds=budget.remaining()) is not False:
+        return None
+    if near:
+        # The public tool shape names a page by its title everywhere, so a storage path would be the one place it leaks.
+        by_title = capabilities_module.shows_links_by_title()
+        listed = "; ".join(f"\u201c{title}\u201d" if by_title else f"\u201c{title}\u201d ({path})" for title, path in near)
+        remediation = f"No note has that title or path. The closest are {listed}. Send the call again with one of them."
+    else:
+        remediation = (
+            "No note has that title or path, and no close title was found"
+            + ("" if scanned_all else " among the titles checked in time")
+            + ". Find the note with "
+            f"{capabilities_module.active_tools_text('find')}, or create it with "
+            f"{capabilities_module.active_tools_text('remember')}, then send the call again."
+        )
+    return refusal_for(missing, remediation)
+
+
+def _unknown_observed_page_refusal(vault_root: Path, arguments: Mapping[str, Any], budget: Any) -> Exception | None:
+    """The `NOT_FOUND` refusal that an observation's commit gives a page that the vault does not hold, or None."""
+
+    def refusal_for(error: Exception, remediation: str) -> Exception:
+        refusal = observe_memory_module.page_refusal(error)
+        refusal.remediation = remediation
+        return refusal.leaf_error()
+
+    return _unknown_target_page_refusal(
+        vault_root, str(arguments.get("path") or "").strip(), budget, field="path",
+        open_target=edit_module.admitted_target, refusal_for=refusal_for,
+    )
+
+
+def _unknown_predecessor_refusal(vault_root: Path, arguments: Mapping[str, Any], budget: Any) -> Exception | None:
+    """The `OLD_NOT_FOUND` refusal that a replacement's commit gives a predecessor that the vault does not hold, or None."""
+    return _unknown_target_page_refusal(
+        vault_root, str(arguments.get("old_path") or "").strip(), budget, field="old_path",
+        open_target=replace_module.require_predecessor_page,
+        refusal_for=lambda error, remediation: ValueError(f"{_leaf_error_message(error)} Remediation: {remediation}"),
+    )
+
+
+def _observation_source_refusal(vault_root: Path, arguments: Mapping[str, Any], budget: Any) -> Exception | None:
     # A unit reference can move the observation to the page that holds the unit, which an earlier save can change.
     if arguments.get("unit_ref"):
         return None
     return _edited_source_refusal(
         vault_root, arguments, lambda error: observe_memory_module.page_refusal(error).leaf_error(),
-    )
+    ) or _unknown_observed_page_refusal(vault_root, arguments, budget)
 
 
 #: The busy check of each command whose commit refuses its target page or file for what the vault already
@@ -18151,6 +18600,7 @@ _TARGET_REFUSALS = MappingProxyType({
     "preserve_evidence": _taken_evidence_name_refusal,  # nosemgrep: ep-word-dict -- a registered command name.
     "edit_memory": _edit_memory_source_refusal,  # nosemgrep: ep-word-dict -- a registered command name.
     "observe_memory": _observation_source_refusal,  # nosemgrep: ep-word-dict -- a registered command name.
+    "replace_memory": _unknown_predecessor_refusal,  # nosemgrep: ep-word-dict -- a registered command name.
 })
 
 
@@ -18476,7 +18926,8 @@ _PRODUCT_SPEC: tuple[tuple, ...] = (
         _MCRC,
         ("search", "find"),
         {"public_title": "Search saved knowledge", "preferred_name": "search_memory", "surface": "primary", "actions": ("ask",), "first_run_safe": True,
-         "mcp_meta": {capabilities_module.SERVICE_CAPABILITIES_META_KEY: ("passage_results",)}},
+         # Its page search accepts a read view; `op_ask_memory` refuses its continuation and packed context under one.
+         "mcp_meta": {capabilities_module.SERVICE_CAPABILITIES_META_KEY: ("passage_results", read_view_module.FEATURE)}},
     ),
     (
         "activate_context",
@@ -18560,7 +19011,8 @@ _PRODUCT_SPEC: tuple[tuple, ...] = (
         "path",
         _MCRC,
         ("observe_memory",),
-        {"public_title": "Check or edit a note entry", "surface": "primary", "actions": ("update", "save"), "first_run_safe": False},
+        {"public_title": "Check or edit a note entry", "surface": "primary", "actions": ("update", "save"), "first_run_safe": False,
+         "creates_no_page": True},
     ),
     (
         "replace_memory",
@@ -18572,6 +19024,42 @@ _PRODUCT_SPEC: tuple[tuple, ...] = (
         _MCRC,
         ("replace",),
         {"public_title": "Supersede a knowledge note", "preferred_name": "supersede_note", "surface": "primary", "actions": ("update",), "first_run_safe": False},
+    ),
+    (
+        "read_guarded_note",
+        guarded_notes_module.op_read_guarded_note,
+        1, False, False, None, _MCRC, ("get",),
+        # A direct read by path, as read_memory is: a restricted caller's refusal waits for the same floor.
+        {"public_title": "Read a note for a guarded write", "surface": "service", "actions": (), "first_run_safe": True,
+         "restricted_refusal_floor": True,
+         "mcp_meta": {capabilities_module.SERVICE_CAPABILITIES_META_KEY: (guarded_notes_module.FEATURE, read_view_module.FEATURE)}},
+    ),
+    (
+        "create_guarded_note",
+        guarded_notes_module.op_create_guarded_note,
+        1, True, False, None, _MCRC, (),
+        {"public_title": "Create a note from a previewed draft", "surface": "service", "actions": ("save",), "first_run_safe": False,
+         "mcp_meta": {capabilities_module.SERVICE_CAPABILITIES_META_KEY: (guarded_notes_module.FEATURE, read_view_module.FEATURE)}, "leaf_reply": True,
+         "admit_before_replay": guarded_notes_module.admit_create_target,
+         "recover_reply": guarded_notes_module.recover_create_reply},
+    ),
+    (
+        "supersede_guarded_note",
+        guarded_notes_module.op_supersede_guarded_note,
+        1, True, False, None, _MCRC, (),
+        {"public_title": "Supersede the note version you read", "surface": "service", "actions": ("update",), "first_run_safe": False,
+         "mcp_meta": {capabilities_module.SERVICE_CAPABILITIES_META_KEY: (guarded_notes_module.FEATURE, read_view_module.FEATURE)}, "leaf_reply": True,
+         "admit_before_replay": guarded_notes_module.admit_supersede_target,
+         "recover_reply": guarded_notes_module.recover_supersede_reply},
+    ),
+    (
+        "set_guarded_note_status",
+        guarded_notes_module.op_set_guarded_note_status,
+        1, True, False, None, _MCRC, (),
+        {"public_title": "Set the status of the note version you read", "surface": "service", "actions": ("update",), "first_run_safe": False,
+         "mcp_meta": {capabilities_module.SERVICE_CAPABILITIES_META_KEY: (guarded_notes_module.FEATURE, read_view_module.FEATURE)}, "leaf_reply": True,
+         "admit_before_replay": guarded_notes_module.admit_status_change,
+         "recover_reply": guarded_notes_module.recover_status_reply},
     ),
     (
         "reserve_source_capture",
@@ -19079,6 +19567,11 @@ def _build_product_commands() -> tuple[Command, ...]:
             if writes and meta.get("executor", "cell") == "cell"
             else None
         )
+        # A service write whose reply is a closed contract returns exactly its leaf's fields: the compact
+        # projection would drop them, so the caller gets no detail level to choose.
+        fixed_reply = response_detail is not None and bool(meta.get("leaf_reply", False))
+        if fixed_reply:
+            response_detail = "legacy"
         if name == "edit_memory":
             edit_parameters = inspect.signature(leaf).parameters
             params = tuple(
@@ -19086,7 +19579,7 @@ def _build_product_commands() -> tuple[Command, ...]:
                 for param in params
                 if edit_parameters[param.name].kind is not inspect.Parameter.VAR_KEYWORD
             )
-        if response_detail is not None:
+        if response_detail is not None and not fixed_reply:
             response_detail_help = (
                 "Success detail: full (default), compact, or legacy."
                 if response_detail == "full"
@@ -19195,8 +19688,12 @@ def _build_product_commands() -> tuple[Command, ...]:
                 busy_intake=name in _BUSY_INTAKE_COMMANDS,
                 receipted_intake=registered is not None and any(entry.receipted for entry in registered.entries),
                 sets_any_frontmatter_field=bool(meta.get("sets_any_frontmatter_field", False)),
+                creates_no_page=bool(meta.get("creates_no_page", False)),
                 takes_upload=bool(meta.get("takes_upload", False)),
                 prepare_arguments=meta.get("prepare_arguments"),
+                admit_before_replay=meta.get("admit_before_replay"),
+                leaf_reply=fixed_reply,
+                recover_reply=meta.get("recover_reply"),
             )
         )
     return tuple(cmds)

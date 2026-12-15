@@ -468,6 +468,7 @@ def build_row(
     client_capabilities: Sequence[str] | None = None,
     client_extensions: Sequence[str] | None = None,
     cpu_sample: Mapping[str, Any] | None = None,
+    refusal_holder: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Assemble one complete, self-hashing ledger row."""
     from .cloud_cell import canonical_app_id
@@ -590,6 +591,10 @@ def build_row(
     if sample is not None and not content_private_logging_enabled():
         # Thread names are runtime text, so a hosted or cloud row never carries them.
         row["cpu_sample"] = sample
+    if (holder := _clip_refusal_holder(refusal_holder)) is not None:
+        # What held the store when a busy refusal fired. Absent on every other row, so a row from
+        # before this field keeps the shape it was hashed with.
+        row["refusal_holder"] = holder
     from .activation_result import project_block
 
     observation = project_block(activation_result)
@@ -673,8 +678,8 @@ def _clip_span_fields(fields: object) -> dict[str, int]:
         return {}
     shaped: dict[str, int] = {}
     for key in sorted(str(name) for name in fields):
-        measurements = len(shaped.keys() - call_spans.CPU_FIELDS)
-        if key not in call_spans.CPU_FIELDS and measurements >= _MAX_SPAN_FIELDS:
+        measurements = len(shaped.keys() - call_spans.METADATA_FIELDS)
+        if key not in call_spans.METADATA_FIELDS and measurements >= _MAX_SPAN_FIELDS:
             continue
         if not _SPAN_FIELD_KEY.match(key):
             continue
@@ -760,6 +765,39 @@ def _clip_budget(budget: Mapping[str, Any] | None) -> dict[str, Any] | None:
         "remaining_ms": remaining_ms,
         "skipped": stages("skipped"),
         "truncated": stages("truncated"),
+    }
+
+
+def _clip_refusal_holder(holder: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """The holder of a busy refusal (`mutation_journal.refusal_holder`), rebuilt key by key.
+
+    Like `_clip_budget`, a row is hashed, so an unexpected key from a caller cannot reach it.
+    A label is a name of a store turn, a call site or a lock operation, never a path or an argument.
+    """
+    if not holder:
+        return None
+
+    def label(key: str) -> str | None:
+        value = holder.get(key)
+        return _clip(value) if isinstance(value, str) and value else None
+
+    def number(key: str) -> float | int | None:
+        value = holder.get(key)
+        return value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+    def count(key: str) -> int | None:
+        value = holder.get(key)
+        return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+    return {
+        "source": label("source"),
+        "holder_kind": label("holder_kind"),
+        "operation": label("operation"),
+        "held_ms": number("held_ms"),
+        **({"command": label("command")} if "command" in holder else {}),
+        **({"queued_requests": count("queued_requests")} if "queued_requests" in holder else {}),
+        **({"wait": label("wait")} if "wait" in holder else {}),
+        **({"cause": label("cause")} if "cause" in holder else {}),
     }
 
 
@@ -875,6 +913,7 @@ def record_call(
     protocol_version: str | None = None,
     client_capabilities: Sequence[str] | None = None,
     client_extensions: Sequence[str] | None = None,
+    refusal_holder: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | None:
     """Append exactly one ledger row. Never raises into the call path.
 
@@ -925,6 +964,7 @@ def record_call(
                 client_capabilities=client_capabilities,
                 client_extensions=client_extensions,
                 cpu_sample=facts["cpu_sample"],
+                refusal_holder=refusal_holder,
             )
             append_row(row, path=path)
             _state.update(sequence=row["sequence"], prev_hash=row["row_hash"])

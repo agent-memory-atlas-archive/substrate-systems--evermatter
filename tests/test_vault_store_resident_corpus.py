@@ -678,6 +678,62 @@ def test_a_save_that_names_its_page_by_title_reads_no_page_of_the_vault(
     assert builds == [], "the save read every page of the vault to find the page its title names"
 
 
+def test_an_edit_after_a_new_file_the_store_does_not_own_reads_no_page_of_the_vault(
+    warm, writer, monkeypatch  # noqa: F811
+):
+    """Defect that this guards: a file that the store does not own, written after the corpus was warmed,
+    failed the writer's disk proof, so the next edit rebuilt the writer's resolver from every stored page
+    on the store thread. The resident corpus advances by that file instead. The edit's link to the file
+    and the file's link to a stored page resolve as a build from nothing resolves them."""
+    worker_writes(monkeypatch)
+    path = create(warm, "Probe page")
+    atlas = "Reference/Tide Atlas.md"
+    keep_file(warm, atlas, "---\ntitle: The tide atlas\n---\n# The tide atlas\n\nIt charts [[Probe page]].\n")
+    builds = count_resolver_builds(monkeypatch)
+
+    commands.op_edit_memory(
+        warm, path=path, why="cite the atlas",
+        operation={
+            "kind": "replace_string", "old_string": "Revision 0",
+            "new_string": "Revision 1, charted in [[The tide atlas]],",
+        },
+    )
+
+    assert builds == [], "the edit rebuilt the writer's resolver from every page of the vault"
+    with read.snapshot(warm) as view:
+        assert "[[Reference/Tide Atlas" in view.page(path).body.decode()
+    resident = semantic_contract.current_store_writer_resolver(warm)
+    assert resident is not None, "the corpus did not stay resident"
+    assert maps(resident) == maps(vault_module.WikilinkResolver(warm))
+    assert vault_module.normalize_wikilink("Probe page", warm, resolver=resident)[0] == path.removesuffix(".md")
+    context, walks = resident_build(warm, monkeypatch)
+    assert walks == 0, "the reader walked the vault, so the advance left the corpus behind"
+    assert context.pages[atlas].title == "The tide atlas"
+    assert context.as_dict() == full_build(warm, monkeypatch).as_dict()
+
+
+def test_the_writers_shared_resolver_after_a_commit_reads_no_page_of_the_vault(
+    warm, writer, monkeypatch  # noqa: F811
+):
+    """Defect that this guards: the writer's shared resolver is keyed on the store revision that every commit
+    moves, so after every save its next caller (a writer, or the query-resolver warm-up beside requests) read
+    every page of the vault again. It now takes the resident corpus's maps, which equal a build from the store."""
+    worker_writes(monkeypatch)
+    first = create(warm, "Probe page")
+    find.shared_resolver(warm)
+    builds = count_resolver_builds(monkeypatch)
+
+    second = create(warm, "Second probe")
+    edit(warm, first)
+    move(warm, second)
+    shared = find.shared_resolver(warm)
+
+    assert builds == [], "a commit left the writer's resolver to a whole-vault rebuild"
+    built = vault_module.WikilinkResolver(warm)
+    assert maps(shared) == maps(built)
+    assert shared.link_index == built.link_index
+
+
 def twin_pages(writer):
     """Two pages that share one title."""
     for folder in ("Notes", "Insights"):

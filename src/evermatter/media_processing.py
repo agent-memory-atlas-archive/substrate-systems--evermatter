@@ -14,7 +14,7 @@ import re
 import stat
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -1519,27 +1519,34 @@ def _enqueue(
 _LANGUAGE_CODE_RE = re.compile(r"[a-z]{2,16}")
 
 
-def declared_language(language: str | None, multilingual: bool) -> tuple[str | None, str | None]:
-    """The speech language or mode a request declares, as the job stores it: `(code, mode)`.
+def declared_language(
+    language: str | None, multilingual: bool, languages: Sequence[str] | None = None
+) -> tuple[str | None, str | None]:
+    """The speech language, set of languages or mode a request declares, as the job stores it: `(language, mode)`.
 
-    A request gives one language code or the multilingual mode, never both. It declares
-    nothing when both are empty, and the mode is then None.
+    A request gives one language code, a set of codes (`languages`) or the multilingual mode, never two of
+    them. A queued job's stored set returns here as `language` with its codes separated by commas. A set of one code is a language. A set of two or
+    more is stored as its codes separated by commas, with the multilingual mode, and this function returns
+    the same pair when given it again. It declares nothing when everything is empty, and the mode is then None.
     """
     from . import extract
 
-    hint = extract.language_code(language)
-    if hint is not None and multilingual:
+    codes = extract.language_codes(language)
+    if (codes and (multilingual or languages)) or (languages and multilingual):
         raise MediaProcessingError(
             "LANGUAGE_MODE_CONFLICT",
-            "give either one language code or the multilingual mode, not both",
+            "give one language code, a set of language codes or the multilingual mode, not more than one of them",
         )
-    if hint is not None and _LANGUAGE_CODE_RE.fullmatch(hint) is None:
+    codes = codes or extract.language_codes(languages)
+    if any(_LANGUAGE_CODE_RE.fullmatch(code) is None for code in codes):
         raise MediaProcessingError(
-            "INVALID_LANGUAGE", "language must be a short alphabetic code, as the speech model names it"
+            "INVALID_LANGUAGE", "each language must be a short alphabetic code, as the speech model names it"
         )
+    if len(codes) >= 2:
+        return extract.LANGUAGE_SET_SEPARATOR.join(codes), LANGUAGE_MODE_MULTILINGUAL
     if multilingual:
         return None, LANGUAGE_MODE_MULTILINGUAL
-    return (hint, LANGUAGE_MODE_SINGLE) if hint is not None else (None, None)
+    return (codes[0], LANGUAGE_MODE_SINGLE) if codes else (None, None)
 
 
 def reprocess_media(
@@ -1907,6 +1914,8 @@ def _render_pending_sidecar(
     provenance: _BinaryProvenance,
     original: str | None,
 ) -> str:
+    from . import media_readings, transcript_links
+
     preserve = _preserve_module()
     existing_id: str | None = None
     preserved_notes: str | None = None
@@ -1938,9 +1947,10 @@ def _render_pending_sidecar(
                 if unread == original:
                     return unread
             return render(provenance)
-        preserved_notes = _preservable_notes(
-            body if raw_frontmatter is not None else original
-        )
+        # The readings block moves as it stands (`media_readings.carried`); as notes, its history would be searched.
+        page_text = body if raw_frontmatter is not None else original
+        kept = media_readings.without_block(page_text, frontmatter)
+        preserved_notes = _preservable_notes(page_text if kept is None else kept)
 
     tree, scope, category = preserve.artifact_location(provenance.relative_path)
     rendered = preserve._render_sidecar(
@@ -1963,12 +1973,13 @@ def _render_pending_sidecar(
     if existing_id is not None:
         rendered = preserve._set_frontmatter_field(rendered, *memory_refs.identity_entry(existing_id))
     if original is not None:
-        rendered = preserve.set_diarize_pin(rendered, preserve.diarize_pin(original))
-        # The tracks are a declaration, not an extraction fact: new bytes keep them, as an upload does.
-        rendered = preserve.keep_speech_tracks_pin(rendered, original)
+        # The label choice, the declared tracks and the pinned language are requests, not extraction facts:
+        # new bytes keep them, as an upload does.
+        rendered = preserve.keep_speech_pins(rendered, original)
         from . import transcript_links
 
         rendered = transcript_links.with_kept_links(rendered, original)
+        rendered = media_readings.carried(rendered, original)
     rendered = _set_fields(rendered, _pending_fields(provenance))
     if preserved_notes:
         rendered = (

@@ -4694,6 +4694,8 @@ def with_unsettled_writes(vault_root: Path, result: Any, *, scopes: tuple[str, .
     who = effective_principal()
     if who is not None and who.verified_authorization_session is not None:
         return result
+    if who is not None and who.read_view is not None:
+        return result  # The block names saves that the view does not hold.
     scopes = scopes or _unsettled_scopes(who)
     if not scopes:
         return result
@@ -4988,6 +4990,33 @@ def declaration_mark(vault_root: Path, *, seconds: float, guard_sensitive: bool 
     last, *first_open = row
     marker = min((int(seq) for seq in first_open if seq is not None), default=int(last) + 1)
     return None if guard_sensitive and marker <= last else marker
+
+
+def page_created_since(vault_root: Path, marker: int, *, seconds: float) -> bool | None:
+    """Whether a save at or after `marker`, in whatever state it is now, may have made a page appear; None where unknown.
+
+    `marker` is `declaration_mark`'s. The saves from it to the last one assigned are read, at most
+    `_DECLARATION_SCAN_ROWS`, and one counts unless its command declares `creates_no_page`. A missing `seq` in
+    that run is a save that was withdrawn, pruned or moved, so the answer is unknown, as for
+    `declaration_pages_changed_since`.
+    """
+    rows = _declaration_query(
+        vault_root, seconds,
+        "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'intake'), 0), i.seq, i.command "
+        "FROM (SELECT 1) LEFT JOIN intake i ON i.seq >= ? ORDER BY i.seq LIMIT ?",
+        (marker, _DECLARATION_SCAN_ROWS + 1), empty=(), all_rows=True,
+    )
+    if rows is None:
+        return None
+    if not rows:  # no store was ever written, so nothing was accepted
+        return False
+    last = rows[0][0]
+    saves = [(seq, name) for _last, seq, name in rows if seq is not None]
+    if len(saves) > _DECLARATION_SCAN_ROWS or [seq for seq, _name in saves] != list(range(marker, last + 1)):
+        return None
+    return any(
+        (command := command_named(name)) is None or not command.creates_no_page for _seq, name in saves
+    )
 
 
 def declaration_changed_since(

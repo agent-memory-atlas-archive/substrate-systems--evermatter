@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import copy
 import datetime as dt
+import hashlib
 import json
 from contextlib import nullcontext
 from datetime import UTC, datetime
@@ -300,6 +301,18 @@ SAMPLES = {
         "content": "## Observations\n\n- [finding] The lantern burns until dawn.\n",
         "draft_id": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
     },
+    "read_guarded_note": {"path": CLAIM},
+    "create_guarded_note": {
+        "validate_only": True, "title": "Lantern Watch", "slug": "lantern-watch",
+        "text": "## Observations\n\n- [finding] Trim the wick at dusk.\n",
+        "draft_id": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+    },
+    "supersede_guarded_note": {
+        "validate_only": True, "path": CLAIM, "expected_hash": "$hash", "note_type": "insight",
+        "title": "Lantern Claim Guarded", "slug": "lantern-claim-guarded",
+        "text": "## Observations\n\n- [finding] The lantern burns until first light.\n",
+        "draft_id": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+    },
 }
 
 # Path-only raw authorizers cannot resolve a tag scope without parsing. These command
@@ -310,6 +323,7 @@ PATH_POLICY_SAMPLES = frozenset({
     "get_video_frames", "read_media", "process_media", "episode_memory",
     "record_memory", "plan_memory",
     "remember", "edit_memory", "replace_memory", "review_memory:compilation",
+    "read_guarded_note", "create_guarded_note", "supersede_guarded_note",
 })
 
 # These protocol errors are legitimate local reads of unavailable media/control-plane state.
@@ -648,6 +662,9 @@ def prepare_sample(root, monkeypatch, request, sample):
         # A published advisory result names the claim page and that page's fingerprint.
         receipt, _fingerprint = prepare_advisory_custody(root, batch_id="b-surface", target_rel=CLAIM)
         arguments["ref"] = derived_receipts.advisory_result_ref(root, receipt)
+    if arguments.get("expected_hash") == "$hash":
+        # A guarded supersede binds to the version that the shared pages wrote above.
+        arguments["expected_hash"] = hashlib.sha256((root / arguments["path"]).read_bytes()).hexdigest()
     command = READ_INVOCATIONS[sample]
     assert commands.invocation_is_read_only(command, arguments)
     return command, arguments, source_schema
@@ -656,6 +673,25 @@ def prepare_sample(root, monkeypatch, request, sample):
 #: The violation of a read that reads a protected table of the store outside a governed or trusted view (D9,
 #: `store_guard`).
 PROTECTED_READ = "protected read outside a governed or trusted view"
+
+
+def store_read_violations(events):
+    violations = []
+    if events["page_io"]:
+        violations.append("page filesystem read")
+    if events["sidecars"]:
+        violations.append("sidecar connection")
+    if len(events["snapshots"]) != 1:
+        violations.append(f"snapshots={len(events['snapshots'])}")
+    if set(events["snapshot_threads"]) != set(events["request_threads"]):
+        violations.append("off-thread snapshot")
+    if events["machinery"]:
+        violations.append("file-mode machinery")
+    if events["checkpoints"]:
+        violations.append("file-mode graph checkpoint read")
+    if events["protected_reads"]:
+        violations.append(PROTECTED_READ)
+    return violations
 
 
 #: Each registered read that still breaks the store-mode read contract, why, and the only violations
@@ -823,23 +859,9 @@ def test_each_registered_read_uses_the_store(vault, monkeypatch, record_property
                     raw, inbound_links=links, graph_root=vault,
                     prospective_relationships=sample == "observe_memory:supersede" and caller == "owner",
                 )
-            violations = []
+            violations = store_read_violations(events)
             if actual != expected[caller]:
-                violations.append("answer differs")
-            if events["page_io"]:
-                violations.append("page filesystem read")
-            if events["sidecars"]:
-                violations.append("sidecar connection")
-            if len(events["snapshots"]) != 1:
-                violations.append(f"snapshots={len(events['snapshots'])}")
-            if set(events["snapshot_threads"]) != set(events["request_threads"]):
-                violations.append("off-thread snapshot")
-            if events["machinery"]:
-                violations.append("file-mode machinery")
-            if events["checkpoints"]:
-                violations.append("file-mode graph checkpoint read")
-            if events["protected_reads"]:
-                violations.append(PROTECTED_READ)
+                violations.insert(0, "answer differs")
             observations.append({
                 "caller": caller, "damage": damage, "violations": violations,
                 "events": events, "file_answer": before[caller], "expected_answer": expected[caller],

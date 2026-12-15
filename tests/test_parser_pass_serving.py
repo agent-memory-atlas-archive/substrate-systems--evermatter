@@ -31,7 +31,6 @@ from test_vault_store_rederive import project, rows, settle_to_the_end, store_wr
 from evermatter import (
     commands,
     lexstore,
-    runtime_readiness,
     semantic_index,
     semantic_language_registry,
     semantic_writes,
@@ -144,7 +143,7 @@ async def readiness_probes():
             scope = _scope("GET", target="/health/ready", headers=[(b"host", b"127.0.0.1")])
             scope["client"] = (peer, 12345)
             response = await _call(ingress, scope=scope)
-            probes.append(json.loads(_body(response))["retrieval"]["parser_pass"])
+            probes.append(json.loads(_body(response)))
         return probes
 
 
@@ -208,10 +207,12 @@ def test_the_owner_searches_and_recalls_through_a_pass_and_the_notice_ends_with_
     assert read.PARSER_PASS_LANE in recalled["degraded"]
     assert "may be incomplete" in recalled["user_summary"]
     assert "re-reading stored pages" in recalled["notice"]
+    assert "Recent changes may not be searchable yet." not in recalled.get("limits", [])
     assert recalled["lag"]["pages_done"] == lag["pages_done"]
     assert recalled["generation"]["store_registry"] == "unknown", "recall names the pass in its own diagnostics"
 
     page = commands.read_memory_stored(root, path=LATE, units=True)
+    assert page["user_summary"].startswith("These results may be incomplete.")
     assert page["units"] == {"status": "unavailable"}
     assert read.PARSER_PASS_LANE in page["degraded"]
     missing = commands.read_memory_stored(root, path=ALPHA, unit_ref="Alpha#absent")
@@ -220,10 +221,11 @@ def test_the_owner_searches_and_recalls_through_a_pass_and_the_notice_ends_with_
     assert unreached["status"] == "unavailable" and "unit" not in unreached
     current_unit = commands.read_memory_stored(root, path=ALPHA, units=True)["units"][0]["unit_ref"]
     found = commands.read_memory_stored(root, path=ALPHA, unit_ref=current_unit)
-    assert found["status"] == "found"
+    assert found["status"] == "found" and "re-reading stored pages" in found["user_summary"]
 
     monkeypatch.setenv("EVERMATTER_VAULT_PATH", str(root))
-    snapshot = runtime_readiness.runtime_readiness(mcp_tool_surface_sha256="a" * 64)
+    remote, snapshot = asyncio.run(readiness_probes())
+    assert remote["retrieval"]["parser_pass"] == {"state": "running"}
     assert snapshot["retrieval"]["parser_pass"] == {
         "state": "running", "pages_done": lag["pages_done"], "pages_total": lag["pages_total"],
         "required_parser": scene.previous + 1, "recorded_parser": scene.previous,
@@ -231,9 +233,6 @@ def test_the_owner_searches_and_recalls_through_a_pass_and_the_notice_ends_with_
     assert mode.status(root)["parser_pass"] == {
         "state": "running", "pages_done": lag["pages_done"], "pages_total": lag["pages_total"],
     }
-    remote, local = asyncio.run(readiness_probes())
-    assert remote == {"state": "running"}
-    assert local == snapshot["retrieval"]["parser_pass"]
 
     finish_the_pass(scene, monkeypatch)
     started = time.perf_counter()
@@ -251,7 +250,7 @@ def test_the_owner_searches_and_recalls_through_a_pass_and_the_notice_ends_with_
     settled_units = ask(root, query="", result_level="unit", filters={"unit.kind": {"$eq": "claim"}})["hits"]
     assert {hit["parent_path"] for hit in settled_units} >= {ALPHA, LATE}
     assert rows(root, "SELECT unit_ref FROM semantic_units WHERE parent_path = ? AND unit_ref = ?", LATE, STALE_UNIT) == []
-    settled = runtime_readiness.runtime_readiness(mcp_tool_surface_sha256="a" * 64)
+    _, settled = asyncio.run(readiness_probes())
     assert settled["retrieval"]["parser_pass"]["state"] == "current"
     for figure in ("status", "reasons"):
         assert settled[figure] == snapshot[figure], "a running pass changes no readiness verdict"
@@ -267,14 +266,28 @@ def test_a_restricted_caller_is_served_through_a_pass_without_the_pages_its_poli
         found = search(root)
         asked = ask(root)
         recalled = commands.op_activate_context(root, turn="the harbour signal")
+        page = commands.read_memory_stored(root, path=LATE)
 
     assert {hit["path"] for hit in found["hits"]} == {LATE}
     assert SECRET not in str(asked["hits"]) and SECRET not in str(recalled)
     assert found["degraded"] == [read.PARSER_PASS_LANE]
     assert "may be incomplete" in asked["user_summary"]
-    for answer in (found, asked, recalled):
+    for answer in (found, asked, recalled, page):
         assert "re-reading stored pages" in answer["notice"]
         assert "lag" not in answer, "a restricted caller is shown no figure of the vault's writes or pages"
+
+
+def test_a_published_collection_manifest_keeps_its_filtered_graph_during_a_pass(stored, monkeypatch):  # noqa: F811
+    """Records manifests have graph rows but are not owned by store_pages."""
+    manifest = "Knowledge Base/Records/Work/_collection.md"
+    assert rows(stored, "SELECT path FROM store_pages WHERE path = ?", manifest) == []
+    assert commands.op_graph_context(stored, path=manifest, kinds=["claim"])["available"]
+
+    monkeypatch.setattr(semantic_index, "PARSER_VERSION", semantic_index.PARSER_VERSION + 1)
+    answer = commands.op_graph_context(stored, path=manifest, kinds=["claim"])
+
+    assert answer["available"]
+    assert read.PARSER_PASS_LANE in answer["degraded"]
 
 
 def test_a_stale_parent_hint_cannot_choose_the_vocabulary_of_a_current_unit(vault, private_instances, monkeypatch):  # noqa: F811

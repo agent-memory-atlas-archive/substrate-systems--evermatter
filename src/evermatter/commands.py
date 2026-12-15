@@ -2876,6 +2876,13 @@ def _store_registry_lag(vault_root: Path, restricted: bool | None = None, *, par
     return found
 
 
+def _read_with_parser_notice(vault_root: Path, result: dict[str, Any]) -> dict[str, Any]:
+    notice = _store_registry_lag(vault_root, parser_only=True)
+    if notice is None:
+        return result
+    return {"user_summary": notice["notice"], **result, **notice}
+
+
 def _reads_one_store_snapshot(operation: _Tool) -> _Tool:
     """Run a recall tool in one store snapshot: its search and its release decisions then read one
     revision, and open one snapshot for the call instead of one per page. A vault that is not in
@@ -9609,7 +9616,7 @@ def read_memory_stored(
                 vault_root, path=page.path, unit_ref=unit_ref, limit=history_limit,
                 continuation=history_continuation,
             )
-        out.update(_store_registry_lag(vault_root, parser_only=True) or {})
+        out = _read_with_parser_notice(vault_root, out)
         if unit.status == "missing" and store_read.PARSER_PASS_LANE in out.get("degraded", ()):
             out["status"] = "unavailable"
         return out
@@ -9644,8 +9651,7 @@ def read_memory_stored(
         result["id"] = named_id
     if units:
         result["units"] = observe_memory_module.page_units(vault_root, result)
-    result.update(_store_registry_lag(vault_root, parser_only=True) or {})
-    return result
+    return _read_with_parser_notice(vault_root, result)
 
 
 # The read leaf an agent calls. Its own text is `read_memory_stored`'s, so the command's published

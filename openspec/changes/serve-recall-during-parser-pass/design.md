@@ -17,13 +17,13 @@ Search, recall, activation and display reads mark the request as an answer read.
 
 `AdmittedParents` skips complete summaries that predate the running parser. `require_complete` still raises for other incompleteness. The parent stays a page hit where the lane returns pages. Only current units can qualify the page for a unit filter. Interpreting candidates precedes the result limit, so parsing them again at query time would have no bound.
 
-A graph filter can still use the vocabulary of an explicit, admitted page anchor. The reader selects it from the page's stored frontmatter without interpreting old units. An old hint about a unit's parent cannot select the unit's vocabulary.
+A graph filter can still use the vocabulary of an explicit, admitted page anchor. The reader selects it from canonical frontmatter or the published frontmatter of an indexed collection manifest. It leaves out old units. An old hint about a unit's parent cannot select the unit's vocabulary.
 
 ### Nothing reads as exact
 
 An unreached page can contain the answer to an earlier question. During the pass, display groups omit marks and counts that depend on edges. Filters propagate unknown membership through negation when a family could supply the missing evidence. A current kind or row key can still prove membership. A decision checks the parser before it enumerates candidates, including when there are none.
 
-Search and recall summaries lead with the warning that results may be incomplete. Their diagnostics mark the `parser_pass`. Restricted callers receive the warning without the figures.
+Search, recall and direct page or unit read summaries lead with the warning that results may be incomplete while the parser re-reads pages. Their diagnostics mark the `parser_pass`. Restricted callers receive the warning without the figures.
 
 ### Access is unchanged
 
@@ -33,7 +33,7 @@ Release reads admission facts only at the current facts version, so a page whose
 
 The unauthenticated readiness route reports `retrieval.parser_pass.state` as `running`, `current` or `unknown`. A direct loopback probe also receives `pages_done`, `pages_total`, `required_parser` and `recorded_parser`. A managed worker serves those figures only when its supervisor proves the probe came from loopback. A remote probe or an older supervisor that sends no proof receives the state alone. The installer checks the promoted worker once and reports the figures when its probe receives them.
 
-The pass adds no retrieval state or reason. A reason would make the process unready. The upgrade wait, supervisor and cell monitoring each read a closed set of states.
+The pass adds no retrieval state or reason. A reason would make the process unready. The upgrade wait, supervisor and cell monitoring each read a closed set of states. A separate bounded read supplies parser diagnostics and reports `unknown` when it runs out of time. The readiness proof keeps its normal cache.
 
 The worker counts distinct paths on the first batch. Later batches add their page counts while the counts still match the store revision and lexical generation. An intervening write or a batch that drops an unowned path leaves the figures unknown for the rest of the pass. Readers and later batches do not recount the vault for progress.
 

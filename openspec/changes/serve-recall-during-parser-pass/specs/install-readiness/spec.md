@@ -10,6 +10,12 @@ During a parser upgrade, readiness SHALL report the state in `retrieval.parser_p
 - **THEN** readiness reports `retrieval.parser_pass.state` as `running` with both parser versions and counts from a valid cursor
 - **AND** `status`, `retrieval.state`, `admitted` and `reasons` are the same as without the pass
 
+#### Scenario: Parser diagnostics time out
+
+- **WHEN** a parser progress read exceeds its probe budget while the process is ready
+- **THEN** the probe reports the parser state as `unknown` and returns the ready verdict
+- **AND** later probes can reuse that readiness proof and obtain fresh parser diagnostics
+
 #### Scenario: A remote probe reaches the worker over loopback
 
 - **WHEN** the service manager forwards a remote probe over the worker's Unix socket
@@ -29,7 +35,7 @@ During a parser upgrade, readiness SHALL report the state in `retrieval.parser_p
 
 ### Requirement: An unattended upgrade does not wait for a parser pass
 
-An unattended upgrade SHALL report a running parser pass and any available progress. It SHALL finish without waiting for the pass.
+An unattended upgrade SHALL report the pass and any available progress when its promoted-worker probe shows a running pass. It SHALL finish without waiting for the pass.
 
 #### Scenario: An upgrade finishes during a parser pass
 

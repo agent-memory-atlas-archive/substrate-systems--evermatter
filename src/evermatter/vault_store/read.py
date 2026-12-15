@@ -1068,9 +1068,8 @@ _UNKNOWN_NOTICE = (
 )
 #: The sentence while the pass re-reads stored pages for a newer parser. It leads with the outcome, so an
 #: agent repeats it as is; the pass's figures go in ``lag``, and a restricted caller gets this sentence alone.
-PARSER_PASS_SUMMARY = "These results may be incomplete."
-_PARSER_PASS_NOTICE = (
-    "Evermatter is re-reading stored pages after an update, so some results may be missing until it finishes."
+PARSER_PASS_SUMMARY = (
+    "These results may be incomplete. Evermatter is re-reading stored pages after an update."
 )
 #: The sentence for a snapshot that holds pages whose rows the store thread has not derived yet.
 _DERIVED_BEHIND_NOTICE = (
@@ -1085,7 +1084,7 @@ def parser_notice(parser_pass: ParserPass | None) -> dict | None:
         return None
     figures = parser_pass.figures()
     figures.pop("state")
-    return {"notice": _PARSER_PASS_NOTICE, "lag": figures, "degraded": [PARSER_PASS_LANE]}
+    return {"notice": PARSER_PASS_SUMMARY, "lag": figures, "degraded": [PARSER_PASS_LANE]}
 
 
 def registry_notice(state: StoreReadiness) -> dict | None:

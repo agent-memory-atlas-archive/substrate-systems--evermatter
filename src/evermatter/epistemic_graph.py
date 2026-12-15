@@ -13183,6 +13183,14 @@ def _query_meaning(
             meta = snapshot.page_meta(anchor) if snapshot is not None else None
             if meta is not None:
                 fields = json.loads(meta.frontmatter_json or "{}")
+            elif anchor not in view.interrupted:
+                # Published collection manifests can be indexed outside store_pages.
+                summary = view._summaries([anchor]).get(anchor, {})
+                stored_fields = summary.get("frontmatter_yaml")
+                fields = vault_module.yaml_safe_load(stored_fields) if isinstance(stored_fields, str) else None
+            else:
+                fields = None
+            if isinstance(fields, Mapping):
                 definitions = view.interpretations.definitions(anchor, fields)
         if definitions is not None:
             return definitions.instance_id, definitions.snapshots

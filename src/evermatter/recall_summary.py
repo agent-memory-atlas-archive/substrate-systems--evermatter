@@ -289,6 +289,8 @@ def _agenda_plans(packet: Mapping[str, Any]) -> set[str] | None:
 
 
 def _limits(packet: Mapping[str, Any], *, empty_turn: bool = False) -> list[str]:
+    from .vault_store.read import PARSER_PASS_LANE
+
     entries = _missing_entries(packet)
     reasons = {str(e.get("reason") or "") for e in entries}
 
@@ -337,11 +339,16 @@ def _limits(packet: Mapping[str, Any], *, empty_turn: bool = False) -> list[str]
     )
 
     map_block = packet.get("map")
+    lag = packet.get("lag")
+    parser_pass = PARSER_PASS_LANE in (packet.get("degraded") or ())
+    # The parser warning already describes incomplete coverage of stored pages. Only other lag describes recent saves.
+    recent_writes_pending = lag and (
+        not parser_pass or isinstance(lag, Mapping) and (lag.get("derived_pending") or lag.get("derived_failed"))
+    )
     fired["stale"] = bool(
         (isinstance(generation, Mapping) and generation.get("index_stale"))
         or (isinstance(map_block, Mapping) and map_block.get("stale"))
-        # The store-registry lag notice means recent saves are not searchable yet.
-        or packet.get("lag")
+        or recent_writes_pending
     )
 
     slice_items = _items(packet.get("turn_slice"))

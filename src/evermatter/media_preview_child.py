@@ -72,8 +72,8 @@ def _answer(meta: dict, payload: bytes = b"") -> int:
     return 0
 
 
-def _view() -> int:
-    """Decode one image read as seekable stdin for `read_media`, answering with a bounded frame.
+def _view(*, box_download: bool = False) -> int:
+    """Decode one image as seekable stdin, answering with a bounded frame.
 
     argv: ``view <suffix> <request> <memory_limit> <deadline>``, where ``request`` is the
     `image_view.ViewRequest` as JSON. The original arrives on stdin exactly as the preview
@@ -113,7 +113,7 @@ def _view() -> int:
     source.seek(0)
 
     try:
-        rendered = image_view.render_view(source, suffix, request)
+        rendered = image_view.render_view(source, suffix, request, box_download=box_download)
     except Exception as error:
         frame = image_view.render_failure(error)
         if frame is None:
@@ -124,7 +124,7 @@ def _view() -> int:
 
 def main() -> int:
     if sys.argv[1] == "box":
-        return _view()
+        return _view(box_download=True)
     # Cloud requires both a bounded allocation and a real-time kill inside the child.
     if os.name != "posix":
         return 1

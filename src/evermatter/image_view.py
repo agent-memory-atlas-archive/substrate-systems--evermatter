@@ -856,10 +856,12 @@ def _exact_part(
 
 def _render(
     source: BinaryIO, suffix: str, request: ViewRequest, *, pixels_only: bool = False,
-    should_stop: Callable[[], bool] | None = None,
+    should_stop: Callable[[], bool] | None = None, box_download: bool = False,
 ) -> Rendered:
     region, side = request.region, request.side
     scaled = side is not None and not request.tiles
+    # A signed rectangle uses the full decode and PNG budgets. The square grid limits inline images and tiles.
+    rectangular_download = box_download and region is not None
     with image_codecs.open_image(source, suffix=suffix, max_pixels=MAX_DECODE_PIXELS) as opened:
         # The stored size and the header's facts, before a reduced-scale decode changes what they report.
         stored = opened.size
@@ -883,9 +885,8 @@ def _render(
         if scaled and region is None:
             over = decoded > MAX_DECODE_PIXELS
         else:
-            # At the original scale the cut is at most one tile, because a larger view is refused before any
-            # pixel loads.
-            over = _cut_over(opened.size, region, None if scaled else request.tile_side ** 2)
+            most = None if scaled or rectangular_download else request.tile_side ** 2
+            over = _cut_over(opened.size, region, most)
             smaller_helps = smaller_helps or decoded <= _region_decode_ceiling()  # a smaller region fits
         if over:
             raise _TooLarge(smaller_helps=smaller_helps)
@@ -901,7 +902,7 @@ def _render(
         left, top, right, bottom = box = _upright_box(region, original)
         if scaled:
             return Rendered(**facts_of, parts=(_scaled_part(opened, request, facts, box, pixels_only),))
-        if not request.tiles and (right - left > grid.side or bottom - top > grid.side):
+        if not request.tiles and not rectangular_download and (right - left > grid.side or bottom - top > grid.side):
             raise _NeedsTiles(grid, box, bits, extra)
         for tile in request.tiles:
             if tile[0] >= grid.columns or tile[1] >= grid.rows:
@@ -1022,12 +1023,13 @@ def render_preview(source: BinaryIO, suffix: str, *, max_side: int, inline_bytes
         return _render(source, suffix, request, pixels_only=True).parts[0].data
 
 
-def render_view(source: BinaryIO, suffix: str, request: ViewRequest) -> Rendered:
-    """The render the Cloud decode child runs. The parent's `_DECODE` serialises children, so the child
+def render_view(source: BinaryIO, suffix: str, request: ViewRequest, *, box_download: bool = False) -> Rendered:
+    """Render in the decode child. The parent's `_DECODE` serialises children, so the child
     takes no lock of its own; a tile call stops encoding at `request.stop_at`."""
     stop_at = request.stop_at
     return _render(
-        source, suffix, request, should_stop=None if stop_at is None else (lambda: time.monotonic() >= stop_at),
+        source, suffix, request, box_download=box_download,
+        should_stop=None if stop_at is None else (lambda: time.monotonic() >= stop_at),
     )
 
 
@@ -1737,7 +1739,7 @@ def box_fits(image: ShownImage, region: Region | None) -> bool:
 def derivative_request(derivative: dict) -> ViewRequest:
     """The view that a derivative grant's checked keys name: one region or one tile, at the original scale.
 
-    A browser gets the image within the renderer's memory budget. A region uses one cell, so it is never split.
+    A browser gets one image within the renderer's memory and PNG size limits.
     """
     rotate = derivative.get("rotation") or 0
     tile, region = derivative.get("tile"), derivative.get("region")
@@ -1748,10 +1750,7 @@ def derivative_request(derivative: dict) -> ViewRequest:
             grid_side=tile["side"], inline_bytes=browser_bytes,
         )
     if region is not None:
-        return ViewRequest(
-            side=None, region=Region(*region), rotate=rotate, tile_side=MAX_DECODE_PIXELS,
-            inline_bytes=browser_bytes,
-        )
+        return ViewRequest(side=None, region=Region(*region), rotate=rotate, inline_bytes=browser_bytes)
     raise ImageViewError("DERIVATIVE_NO_BOX", "a derivative link names a region or a tile of the original")
 
 

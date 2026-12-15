@@ -80,7 +80,22 @@ def _tile_view(mcp, client, *, rotate: int = 270):
     return original, path, entry
 
 
-@pytest.mark.parametrize("view", [_region_view, _tile_view], ids=["region", "tile"])
+def _wide_region_view(mcp, client):
+    from PIL import Image
+
+    # This rectangle fits the decoder and PNG budgets even though its long side exceeds a square tile.
+    scan = Image.new("RGBA", (16_000, 80), (155, 71, 20, 200))
+    scan.paste((50, 210, 111, 255), (7_500, 10, 15_950, 70))
+    out = io.BytesIO()
+    scan.save(out, format="PNG")
+    original = out.getvalue()
+    path = _upload(client, "scan.png", original, "image/png")
+    [entry] = _call(mcp, {"kind": "image", "path": path, "max_side": 512,
+                        "region": [0.025, 0, 0.95, 1], "rotate": 90}).structured_content["images"]
+    return original, path, entry
+
+
+@pytest.mark.parametrize("view", [_region_view, _tile_view, _wide_region_view], ids=["region", "tile", "wide-region"])
 def test_a_box_link_returns_the_exact_pixels_of_its_box(served, view):
     """The change's proof: a person who opens a region or tile link gets that box of the original, pixel for pixel,
     with what it is of. A link that served the whole file, another box, a resampled cut or an unturned one fails."""

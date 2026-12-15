@@ -11589,8 +11589,12 @@ def op_transfer_artifact(
             except (ValueError, OpError) as error:
                 # One refused page leaves the others deliverable; the reply names which one failed.
                 handoffs.append({"page": named, "error": {"message": str(error)}})
+        from . import artifact_recovery
         from . import upload_handoff as _upload_handoff
 
+        for handoff in handoffs:
+            if "deliveries" in handoff:
+                artifact_recovery.set_remaining_lifetimes(handoff["deliveries"])
         return {
             "outcome": _download_outcome(handoffs),
             "if_transfer_fails": _upload_handoff.TRANSFER_FAILURE,

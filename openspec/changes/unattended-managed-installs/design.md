@@ -156,6 +156,34 @@ Update the failed-refresh requirement, task 4.4 and the managed upgrade runbook 
 
 Prove the restore with real packages from different sources. Include an extra package and a changed profile. Remove the shared cache and indexes, replace a wheel with another build of the same version and leave an extra file. Verify the original contents and absence of the extra file. Interrupt recovery after exchange and resume it. A damaged copy must prevent startup.
 
+#### D4b. Establish the unit state before inspecting the launcher on resume
+
+An unavailable unit state says nothing about whether a replacement runs.
+Even reading the installed version can load stale startup bytecode.
+Keep the launcher's path as the unit identity. Use the independent worker for every status request during resume.
+Read its path from the existing active record with site initialization disabled.
+Require a separate worker environment as at preflight.
+
+Choose one path before reading the launcher version, revision or imports.
+
+1. For a stopped unit, prove stop authority, empty processes and listeners, and the original binding.
+   For an installed rollback, verify the restored copy and discard changed source-backed caches under D4a.
+   For an incomplete exchange, identify the two directories before deciding whether to finish the exchange.
+   Keep the existing forward-install and legacy receipt checks.
+2. Otherwise, obtain ready status through the worker interpreter. Match its release, runtime, launcher, port and worker to the receipt and unit.
+   Require a positive supervisor PID and prove the replacement through the existing independent unit and worker checks.
+   Check the listener and readiness. Only then inspect launcher imports and identity. Recheck the same generation before accepting it.
+   Never clean caches or start the unit on this path.
+3. If neither proof succeeds, report unknown state and leave the receipt, image and unit alone.
+   A transient manager failure costs the operator another resume attempt. It cannot authorize launching unchecked code.
+
+Use the same worker status path when retiring an obsolete stop or resuming cleanup.
+Keep the existing start and final readiness checks. Do not retry an installation merely to resolve an uncertain observation.
+
+Exercise a stopped rollback with a failed state lookup and a stale startup cache.
+Verify no launcher startup, no restart and an intact rollback receipt. Restore observation and resume successfully.
+Exercise the running replacement and previous-boot cases with the same status reader.
+
 ### D5. The maintenance as code
 
 The maintenance is the runbook's offline procedure, run by the script:

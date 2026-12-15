@@ -286,16 +286,20 @@ retry namespaces include the actor, the client, the workspace and the
 context. Two members who send the same command through one client get two
 writes.
 
-**Strict workspaces need the canonical store.** A file-mode vault reports
-strict routes as unavailable. Keyword ranking for a restricted reader uses the admitted-corpus
+**Strict workspaces need the canonical store.** A file-mode vault ranks a
+member's keywords over pages that the member's scopes deny. A cell therefore
+refuses a revision with a second member unless its vault is on the canonical
+store. A shared workspace whose vault returns to file mode reports every
+member request unavailable. Keyword ranking for a restricted reader uses the admitted-corpus
 statistics that the keyword store already keys by the admitted page set and
 builds incrementally. Hidden pages, other members' private pages, walled
 matters and denied scopes therefore cannot change the order of visible
 results. Each member has its own admitted set, so the scale fixture
 measures that build; totals kept per partition are an optimisation to add
 only if that measurement misses the gate. A route that cannot compute an
-admitted result reports unavailable. The tool surface contract data
-declares which tools support strict workspaces.
+admitted result reports unavailable. Every tool reads through the same
+admission path, so no tool declares its own strict support; the twin proof
+compares retrieval, graph, records, exports and media.
 
 **A release uses an export approval.** An export approval is a new policy
 kind, kept in its own policy tuple, so bridges never serve it. It names the

@@ -15,7 +15,7 @@
 
 - [ ] 2.1 Prove personal and enterprise first saves, one canonical shared item, and private, matter, and tenant exclusions on reads and writes.
 - [ ] 2.2 Compare twin workspaces across retrieval, graph, methods, records, exports, and media. Vary only the hidden corpora and verify equivalent authorised observations.
-- [ ] 2.3 Run the design’s launch-scale fixture and routing latency targets. Measure both vault modes against the existing find/recall and connector budgets. Verify incomplete coverage on both surfaces.
+- [ ] 2.3 Run the design’s launch-scale fixture and routing latency targets. Measure a personal vault in both vault modes and a shared workspace on the canonical store against the existing find/recall and connector budgets. Verify incomplete coverage on both surfaces.
 - [ ] 2.4 Keep private memory in each author's namespace across pages, collection rows, media, sources and their derived data. Prove that a search with 1,000 member partitions stays within the exact-category gate of the one-member fixture; that a removed member's private memory is visible to no member while their shared contributions stay; that an administrator can reassign or delete it; that write-path collision checks reveal no other member's paths; and that one member's private copy of a shared relation changes no source list, text or figure that another member sees.
 - [ ] 2.5 Rank a restricted reader's keywords from the admitted-corpus statistics. Prove twin workspaces return equal ranking order on armed and unarmed vaults, with the hidden part in another member's private memory, a walled matter or a denied scope, and add a 32-member concurrent keyword case to the 2.3 run.
 

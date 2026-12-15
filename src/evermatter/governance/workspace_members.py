@@ -6,9 +6,10 @@ state beside the vault. A request that carries a member (version 2 claims) resol
 never against the claim alone.
 
 One cell serves one tenant. The first revision binds the tenant; a later one for another tenant, another cell, or a
-number that is not newer is refused. A cell holds a second member only when it reads member claims and the vault's
-compiled policy is default-closed, because an unswitched cell acts as the owner for every request and an open policy
-shows a new member every object that carries no private owner.
+number that is not newer is refused. A cell holds a second member only when it reads member claims, the vault's
+compiled policy is default-closed and the vault is on the canonical store: an unswitched cell acts as the owner for
+every request, an open policy shows a new member every object that carries no private owner, and a file-mode vault
+ranks a member's keywords over pages that the member's scopes deny.
 """
 
 from __future__ import annotations
@@ -114,6 +115,25 @@ def policy_open() -> WorkspaceAccessUnavailable:
 
 def unreadable() -> WorkspaceAccessUnavailable:
     return WorkspaceAccessUnavailable(UNREADABLE, "This workspace's membership cannot be read, so it serves no content.")
+
+
+def needs_store() -> WorkspaceAccessUnavailable:
+    return WorkspaceAccessUnavailable(
+        "WORKSPACE_STORE_REQUIRED",
+        "This workspace has several members, but its vault is not on the canonical store, so it serves no content. "
+        "Run `evermatter store-mode migrate` on its cell.")
+
+
+def on_store(vault_root: Path) -> bool:
+    """Whether the vault serves from the canonical store, which a workspace of several members needs.
+
+    A file-mode vault ranks a member's keywords over pages that the member's scopes deny, so the order of the hits
+    that the member may read tells it that hidden pages exist. A store whose mode cannot be read serves no member.
+    """
+    from ..vault_store import mode
+
+    in_store, unreadable_reason = mode.store_mode_or_unreadable(vault_root)
+    return in_store and unreadable_reason is None
 
 
 @dataclass(frozen=True, slots=True)
@@ -279,10 +299,12 @@ def _install(vault_root: Path, incoming: Revision) -> dict[str, Any]:
         if incoming.revision <= stored.revision:
             raise RevisionRefused("MEMBERSHIP_REVISION_STALE", 409, "the revision is not newer than the applied one")
     if len(incoming.members) > 1:
-        if not cloud_origin.workspace_claims_enabled() or not policy.load(vault_root).default_closed:
+        if (not cloud_origin.workspace_claims_enabled() or not policy.load(vault_root).default_closed
+                or not on_store(vault_root)):
             raise RevisionRefused(
                 "MEMBERSHIP_SECOND_MEMBER_REFUSED", 409,
-                f"a second member needs {cloud_origin.WORKSPACE_CLAIMS_ENV} on and a default-closed policy")
+                f"a second member needs {cloud_origin.WORKSPACE_CLAIMS_ENV} on, a default-closed policy and a vault "
+                "on the canonical store")
     state_paths.ensure_vault_state_dir(vault_root)
     write_atomic(record_path(vault_root), incoming.stored())
     return incoming.receipt()

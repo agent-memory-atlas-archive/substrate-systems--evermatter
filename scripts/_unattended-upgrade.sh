@@ -692,7 +692,7 @@ unattended_prepare_rollback() {
 
 # Reserve blocks and inodes for the small receipt and report replacements even if uv fills the volume.
 unattended_reserve_identity() {
-    local reserve="$RUNTIME_DIR/$UNATT_RESERVE_NAME" ids proof
+    local reserve="$1" ids proof
     [[ -d "$reserve" && ! -L "$reserve" && -f "$reserve/blocks" && ! -L "$reserve/blocks" ]] || return 1
     ids="$(stat -c %i -- "$reserve" "$reserve/blocks")" || return 1
     proof="$(unattended_image_proof "$RUNTIME_DIR/$UNATT_RECORD_NAME")" && [[ -n "$proof" ]] || return 1
@@ -700,25 +700,26 @@ unattended_reserve_identity() {
 }
 
 unattended_reserve_recovery() {
-    local reserve="$RUNTIME_DIR/$UNATT_RESERVE_NAME" identity
-    mkdir -m 700 -- "$reserve" || return 1
-    # The directory and file reserve two inodes. Bind the allocation to both and the published copy.
-    if ! (set -C; : >"$reserve/blocks"); then
-        rmdir -- "$reserve"
-        return 1
-    fi
+    local staged="$UNATT_SCRATCH/$UNATT_RESERVE_NAME" reserve="$RUNTIME_DIR/$UNATT_RESERVE_NAME" identity
+    # Publish both inodes with their identity. A resume must never find a half-written allocation.
+    mkdir -m 700 -- "$staged" && : >"$staged/blocks" || return 1
+    identity="$(unattended_reserve_identity "$staged")" && printf '%s\n' "$identity" >"$staged/blocks" &&
+        sync "$staged/blocks" "$staged" && mv -Tn -- "$staged" "$reserve" && [[ ! -e "$staged" ]] || return 1
     UNATT_OWNS_RESERVE=1
-    identity="$(unattended_reserve_identity)" && printf '%s\n' "$identity" >"$reserve/blocks" &&
-        fallocate -l 1M "$reserve/blocks" && sync "$reserve/blocks" "$reserve" "$RUNTIME_DIR"
+    fallocate -l 1M "$reserve/blocks" && sync "$reserve/blocks" "$reserve" "$RUNTIME_DIR"
 }
 
 unattended_release_reserve() {
     local reserve="$RUNTIME_DIR/$UNATT_RESERVE_NAME" identity recorded
     [[ ! -L "$reserve" ]] || return 1
     if [[ -e "$reserve" ]]; then
-        identity="$(unattended_reserve_identity)" && IFS= read -r -n 512 recorded <"$reserve/blocks" &&
-            [[ "$recorded" == "$identity" ]] || return 1
-        rm -f -- "$reserve/blocks" && rmdir -- "$reserve" || return 1
+        if [[ -e "$reserve/blocks" || -L "$reserve/blocks" ]]; then
+            identity="$(unattended_reserve_identity "$reserve")" && IFS= read -r -n 512 recorded <"$reserve/blocks" &&
+                [[ "$recorded" == "$identity" ]] || return 1
+            rm -f -- "$reserve/blocks" || return 1
+        fi
+        # A previous attempt can die between unlink and rmdir. Never remove other directory contents.
+        rmdir -- "$reserve" || return 1
     fi
     UNATT_OWNS_RESERVE=0
 }
@@ -948,8 +949,11 @@ unattended_withdraw_unit_stop() {
             evermatter_clear_transition_receipt "$UNATT_HELPER" "$TRANSITION_RECEIPT" "$SERVICE_ID" "$BINDING_PATH" \
                 "$MANAGED_STATE_ROOT" "$VAULT" "$PORT" || return 1
             UNATT_RECEIPT_OPEN=0
-            unattended_clear_rollback || return 1
         fi
+    fi
+    if [[ "$UNATT_STOP_EXACT_WORKER" != True ]]; then
+        # Publication precedes the receipt. A fresh retry can withdraw before reading the active worker.
+        ACTIVE_PYTHON="${ACTIVE_PYTHON:-$VENV_PYTHON}" unattended_clear_rollback || return 1
     fi
     unattended_clear_unit_stop || return 1
     UNATT_STOP_ATTEMPT=""

@@ -18,6 +18,7 @@ from test_unattended_install import (
     ROOT,
     SERVING_VERSION,
     World,
+    _executable,
     _launcher_installs,
     _world,
     pytestmark as pytestmark,
@@ -759,6 +760,33 @@ def test_resume_recovers_a_stopped_install_after_the_start_receipt(tmp_path: Pat
     assert world.lines("uv pip install") == install_calls
     (stage,) = world.lines("managed operator")
     assert "--package-version 0.219.0" in stage
+
+
+def test_failed_space_allocation_retires_the_copy_before_the_next_preflight(tmp_path: Path) -> None:
+    require_posix_executable_scripts()
+    world = _world(tmp_path)
+    _executable(tmp_path / "bin/fallocate", "#!/bin/sh\nexit 1\n")
+
+    assert world.run("--refresh-launcher").returncode != 0
+    assert not world.stopped() and world.receipt() is None
+    assert "could not save the launcher rollback set" in world.report()["detail"]
+    assert not (world.runtime / "launcher-rollback").exists()
+    assert not (world.runtime / "unattended-rollback.txt").exists()
+    assert not (world.runtime / "launcher-recovery-space").exists()
+    assert not (world.runtime / "stop-intent.json").exists()
+
+
+def test_resume_finishes_releasing_space_after_the_allocation_was_unlinked(tmp_path: Path) -> None:
+    require_posix_executable_scripts()
+    world = _world(tmp_path, install_fails=True, rollback_install_fails=True)
+    assert world.run("--refresh-launcher").returncode != 0 and world.stopped()
+    reserve = world.runtime / "launcher-recovery-space"
+    reserve.mkdir()
+    world.set(rollback_install_fails=False)
+
+    assert world.run("--refresh-launcher", "--resume-stopped-transition").returncode != 0
+    assert world.report()["unit_state"] == "serving" and world.state()["starts"] == 1
+    assert not reserve.exists() and world.receipt() is None
 
 
 def test_a_rejected_systemd_transaction_withdraws_its_protected_stop(tmp_path: Path) -> None:

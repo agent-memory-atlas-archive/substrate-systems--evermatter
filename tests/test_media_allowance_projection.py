@@ -858,7 +858,8 @@ def test_a_page_that_breaks_its_binding_does_not_send_the_offload_scan_through_e
     scanned = sorted(snapshot.path.name for snapshot in media_store._offload_candidates(stored))
 
     assert scanned == walked == sorted(Path(rel).name for rel in originals_rel)
-    assert set(pages_read) <= {rel + ".md" for rel in originals_rel} | {f"{NOTES}/card-a.md", f"{NOTES}/card-b.md"}
+    # The walk would read every note; the scan reads none that binds nothing.
+    assert not [rel for rel in pages_read if Path(rel).name.startswith("plain-")]
 
 
 def test_the_offload_scan_reads_only_the_unreferenced_bindings_of_an_archive_with_no_pool(

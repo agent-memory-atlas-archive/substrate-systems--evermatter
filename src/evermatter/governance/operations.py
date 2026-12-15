@@ -45,6 +45,8 @@ HANDLER_STRATEGY_KEYS = frozenset(
         "grant_session",
         "grant_standing",
         "inspect",
+        "private_memory_commit",
+        "private_memory_preview",
         "vocabulary_status",
         "proposal",
         "revoke_session",
@@ -54,7 +56,9 @@ HANDLER_STRATEGY_KEYS = frozenset(
         "undo",
     }
 )
-_AUTHORIZATION_KEYS = frozenset({"inspect", "owner", "self_session", "token_session"})
+# `administrator` is a role of the workspace's membership revision (an owner or an administrator of the applied one),
+# which the handler rechecks under the writer lease; it is not a policy audience.
+_AUTHORIZATION_KEYS = frozenset({"administrator", "inspect", "owner", "self_session", "token_session"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,6 +209,22 @@ OPERATION_SPECS: Mapping[str, OperationSpec] = MappingProxyType(
                     journal_operation="commit_backfill_companion",
                     receipt_event="governance_companion_backfill",
                     recovery_policy="composite_companion",
+                ),
+            ),
+        ),
+        "private_memory": OperationSpec(
+            False,
+            "administrator",
+            authorization_exemption=True,
+            handler_key="private_memory_preview",
+            variants=(
+                OperationVariant(
+                    mode="commit",
+                    handler_key="private_memory_commit",
+                    authorization="administrator",
+                    authorization_affecting=False,
+                    journal_operation="commit_private_memory",
+                    destructive=True,
                 ),
             ),
         ),

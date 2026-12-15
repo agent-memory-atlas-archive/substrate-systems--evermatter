@@ -62,6 +62,11 @@ def actor_of(key: str) -> str:
     return key.partition(_MATTER_SEPARATOR)[0]
 
 
+def matter_of(key: str) -> str | None:
+    """The matter id that a key extends its actor with, or None for an actor's own key."""
+    return key.partition(_MATTER_SEPARATOR)[2] or None
+
+
 def folder(key: str, parent: str) -> str:
     """The namespace folder of `key` under `parent`, which is `<knowledge base>/<tree>`."""
     return f"{parent.rstrip('/')}/{SEGMENT}/{key}"
@@ -166,3 +171,62 @@ def _holds_a_file(folder: str) -> bool:
         if files:
             return True
     return False
+
+
+def held_by(root, actor: str) -> list[str]:
+    """Every path in a namespace of `actor` (its own key and each of its matter keys), as the vault holds them.
+
+    The caller binds the principal whose view it reads: a restricted member's view holds no other member's path.
+    """
+    from ..collection_store.connection import CollectionStoreError
+    from ..vault_store import read as store_read
+    from . import trusted_views
+
+    try:
+        with store_read.snapshot(root) as snap:
+            conn = snap.connection
+            expression = sql_key("path")
+            # `actor~` .. `actor~` + the last code point spans every matter key of the actor, in key order.
+            return sorted({
+                path
+                for source in (trusted_views.source(conn, "store_pages"), "store_binaries")
+                for (path,) in conn.execute(
+                    f"SELECT path FROM {source} WHERE {expression} = ? OR ({expression} >= ? AND {expression} < ?)",
+                    (actor, f"{actor}{_MATTER_SEPARATOR}", f"{actor}{_MATTER_SEPARATOR}\U0010ffff"))
+            })
+    except CollectionStoreError as error:
+        if error.code not in (store_read.NOT_ACTIVE, "COLLECTION_STORE_ABSENT"):
+            raise
+    return _folder_paths(root, actor)
+
+
+def _folder_paths(root, actor: str) -> list[str]:
+    """`held_by` for a vault whose pages are files: the files under each namespace folder of the actor."""
+    from .. import kbdir
+
+    prefix = kbdir.managed_join("")
+    base = Path(root) / prefix
+    found: list[str] = []
+    try:
+        with os.scandir(base) as trees:
+            tree_names = sorted(entry.name for entry in trees if entry.is_dir(follow_symlinks=False))
+    except FileNotFoundError:
+        return found
+    for tree in tree_names:
+        try:
+            with os.scandir(base / tree) as entries:
+                holders = sorted(entry.name for entry in entries
+                                 if entry.name.lower() == SEGMENT.lower() and entry.is_dir(follow_symlinks=False))
+            for holder in holders:
+                with os.scandir(base / tree / holder) as keyed:
+                    names = sorted(entry.name for entry in keyed if entry.is_dir(follow_symlinks=False))
+                for name in names:
+                    if actor_of(key_of(f"{SEGMENT}/{name}/x") or "") != actor:
+                        continue
+                    top = base / tree / holder / name
+                    for folder, _directories, files in os.walk(top):
+                        found.extend((Path(prefix) / tree / holder / name / Path(folder).relative_to(top) / name_)
+                                     .as_posix() for name_ in files)
+        except FileNotFoundError:
+            continue
+    return sorted(found)

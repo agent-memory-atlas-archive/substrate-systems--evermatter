@@ -12921,6 +12921,14 @@ def plan_log_entries(
         return LogWritePlan(())
     if not store_read.holds_file(vault_root, relative_posix(log_file, vault_root)):
         return LogWritePlan((), warning=f"{managed_join('log.md')} missing; skipped log entry")
+    # The shared log is read by every member, and an entry names its page: a page in a member's private namespace never
+    # reaches it, whoever writes the page (the owner moves and deletes a removed member's pages).
+    from .governance import private_namespace
+
+    planned = list(entries)
+    entries = [entry for entry in planned if private_namespace.key_of(entry.rel_path_no_ext) is None]
+    if planned and not entries:
+        return LogWritePlan(())
     current, live_guard = read_guarded_text(vault_root, log_file)
     updated = current
     for entry in entries:

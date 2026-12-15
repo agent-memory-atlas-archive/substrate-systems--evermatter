@@ -1247,11 +1247,12 @@ def _governance_rows():
         "suspend": ("rule_ids",), "resume": ("rule_ids",), "undo": ("proposal_id",),
         "declare": ("authorization_session", "purpose"),
         "backfill_companion": ("backfill_action", "companion_input", "proposal_id"),
+        "private_memory": ("private_action", "member", "to_member"),
         "session": ("session_action", "authorization_session", "ttl_seconds"),
     }
     if set(fields) != set(OPERATION_SPECS):
         raise RuntimeError("governance operation fields drifted from OPERATION_SPECS")
-    tools = {"inspect": "read_governance", "owner": "change_governance",
+    tools = {"inspect": "read_governance", "owner": "change_governance", "administrator": "change_governance",
              "token_session": "grant_session_access", "self_session": "change_session_access"}
     # Each owner write reports one verb; the inspect operations are reads and have none. The keys are
     # the closed operation names of OPERATION_SPECS, which the fields check above keeps in step.
@@ -1273,6 +1274,12 @@ def _governance_rows():
                 rows.append(_row(action, tools[variant.authorization], fields[action], kind=f"{action}-{variant.mode}",
                                  constraints=(_literal("scope", variant.mode, implied=True),), destructive=variant.destructive,
                                  verb=verbs[action]))
+        elif action == "private_memory":
+            # A preview reads and has no verb; a reassignment updates and a deletion discards.
+            for mode, mode_verb in (("preview", None), ("reassign", "updated"), ("delete", "discarded")):
+                rows.append(_row(action, "change_governance", fields[action], kind=f"private-memory-{mode}",
+                                 constraints=(_literal("private_action", mode, implied=True),),
+                                 destructive=mode == "delete", verb=mode_verb))
         elif action == "backfill_companion":
             for mode in ("preview", "commit"):
                 rows.append(_row(action, "change_governance", fields[action], kind=f"backfill-{mode}",

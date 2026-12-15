@@ -159,11 +159,12 @@ def delete_file(
     now: dt.datetime | None = None,
     validate_only: bool = False,
     expected_hash: str | None = None,
+    retire_private_memory: bool = False,
     _fold: Placement | None = None,
 ) -> DeleteFileResult | DeleteFileValidation:
     with ExitStack() as originals_context:
         try:
-            return _delete_file_local(vault_root, path=path, confirm=confirm, force_orphan=force_orphan, force_superseded=force_superseded, allow_curated=allow_curated, expected_dead_inbound=expected_dead_inbound, today=today, now=now, validate_only=validate_only, expected_hash=expected_hash, originals_context=originals_context, _fold=_fold)
+            return _delete_file_local(vault_root, path=path, confirm=confirm, force_orphan=force_orphan, force_superseded=force_superseded, allow_curated=allow_curated, expected_dead_inbound=expected_dead_inbound, today=today, now=now, validate_only=validate_only, expected_hash=expected_hash, retire_private_memory=retire_private_memory, originals_context=originals_context, _fold=_fold)
         except originals.RetirementUnconfirmed as error:
             raise DeleteFileError(code=error.code, reason=error.reason) from error
 
@@ -181,6 +182,7 @@ def _delete_file_local(
     now: dt.datetime | None = None,
     validate_only: bool = False,
     expected_hash: str | None = None,
+    retire_private_memory: bool = False,
     originals_context: ExitStack,
     _fold: Placement | None = None,
 ) -> DeleteFileResult | DeleteFileValidation:
@@ -293,7 +295,13 @@ def _delete_file_local(
     if (held := source_custody.erase_refusal_at(vault_root, rel_path)) is not None:
         raise DeleteFileError(*held)
     append_only = in_append_only_tree(rel_path)
-    # A fold is the only caller past this refusal: it proves identical bytes remain held elsewhere.
+    # A fold is the only other caller past this refusal: it proves identical bytes remain held elsewhere. An
+    # administrator's deletion of a removed member's private memory is the one other exception, and only for a path that
+    # lies in a member namespace: a removed member's captures cannot be superseded by anyone.
+    if retire_private_memory and append_only:
+        from .governance import private_namespace
+
+        append_only = append_only if private_namespace.key_of(rel_path) is None else None
     if append_only and _fold is None:
         raise DeleteFileError(
             code="APPEND_ONLY",

@@ -31,6 +31,7 @@ from .authorization_request import AuthorizationContextUnavailable
 AUDIENCE = "evermatter-membership-revision"
 RECORD_NAME = reserved_paths.MEMBERSHIP_REVISION_NAME
 OWNER_ROLE = "owner"
+ADMINISTRATOR_ROLE = "administrator"
 # The revision protocol fixes these roles and code implements each one (the owner role keeps the owner audience,
 # every other role is its own audience), so they are not a vocabulary a deployment edits.
 ROLES = ("owner", "administrator", "member")  # nosemgrep: ep-word-set -- the closed roles the revision protocol fixes.
@@ -74,6 +75,27 @@ def pending() -> WorkspaceAccessUnavailable:
 def removed() -> WorkspaceAccessUnavailable:
     return WorkspaceAccessUnavailable(
         "WORKSPACE_MEMBER_REMOVED", "This account is no longer a member of this workspace.")
+
+
+def administers(vault_root: Path, who: Any) -> bool:
+    """Whether `who` is the owner or an administrator of the workspace by the revision this cell holds now.
+
+    The one rule for operations that only a workspace's owner or administrators may run. A request with no member is
+    the owner of a cell that holds one member (`cloud_request_principal` refuses it otherwise). Raises `pending()` while
+    the requester's revision is newer than the applied one, and `removed()` for an actor the revision no longer lists.
+    """
+    from .principal import OWNER_AUDIENCE
+
+    member = who.workspace_member
+    if member is None:
+        return bool(who.resolved) and who.audience_id == OWNER_AUDIENCE
+    held = applied(vault_root)
+    if held is None or member.membership_revision > held.revision:
+        raise pending()
+    role = held.members.get(member.actor)
+    if role is None:
+        raise removed()
+    return role in (OWNER_ROLE, ADMINISTRATOR_ROLE)
 
 
 def needs_claims() -> WorkspaceAccessUnavailable:

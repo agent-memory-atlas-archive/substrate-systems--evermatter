@@ -17269,6 +17269,7 @@ _GovernanceOperation = Literal[
     "undo",
     "declare",
     "backfill_companion",
+    "private_memory",
     "session",
 ]
 if frozenset(_GovernanceOperation.__args__) != frozenset(governance_operations.OPERATION_SPECS):
@@ -17305,6 +17306,9 @@ def op_govern_memory(
     companion_input: dict[str, object] | None = None,
     vocabulary_request_id: str | None = None,
     raw_release: dict[str, object] | None = None,
+    private_action: Literal["preview", "reassign", "delete"] | None = None,
+    member: str | None = None,
+    to_member: str | None = None,
 ) -> dict:
     """Manage opt-in confidential access policy.
 
@@ -17330,6 +17334,9 @@ def op_govern_memory(
         companion_input: Version-1 artifact, companion, semantics and binding input.
         vocabulary_request_id: Pending additive request id (inspect via vocabulary-request).
         raw_release: Version-1 whole-artifact recipient surface/issuer, purpose and included-location acknowledgment; use grant, scope=standing, path and audience.
+        private_action: For private_memory: preview counts, reassign moves, delete removes a removed member's private memory.
+        member: The removed member's actor id.
+        to_member: Current member who receives a reassignment.
     """
     values = {
         "session_action": session_action,
@@ -17356,6 +17363,9 @@ def op_govern_memory(
         "companion_input": companion_input,
         "vocabulary_request_id": vocabulary_request_id,
         "raw_release": raw_release,
+        "private_action": private_action,
+        "member": member,
+        "to_member": to_member,
     }
     return governance_tool_module.op_govern_memory(
         vault_root,

@@ -164,7 +164,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 # conversation works in and a product's close of its conversation, added 203 B on 2026-12-11
 # (govern-workspaces-and-releases); the total, 39,911 bytes after the merge with the domain packs, and the
 # `memory_settings` ceiling round the measured wire up to 10.
-TOTAL_BUDGET = 39_920
+# The governance door's private-memory operation (preview, reassign or delete a removed member's private memory)
+# names `private_action`, `member` and `to_member` in manage_memory; the total, 40,019 bytes, and its ceiling round
+# the measured wire up to 10.
+TOTAL_BUDGET = 40_020
 
 #: Per-tool ceilings for the tools that discovery lists.
 TOOL_CEILINGS: dict[str, int] = {
@@ -196,7 +199,7 @@ TOOL_CEILINGS: dict[str, int] = {
     # `pack.install`, `pack.upgrade`, `pack.disable`, `pack.enable` and `pack.export` joined the write door
     # (add-domain-packs): 2,897 B.
     # `media.attach_readings` joined it (keep-originals-exact-to-the-agent): 2,921 B.
-    "manage_memory": 2930,
+    "manage_memory": 3030,
     "memory_settings": 1230,
     "query_plan_items": 1050,
     # `options` names `query`, the typed version-1 query that a derived collection also answers, added 32 B on

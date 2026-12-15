@@ -242,7 +242,7 @@ _GOVERNANCE_OPERATIONS = frozenset(
     _SELF_INSPECTION_OPERATIONS
     | _OWNER_OPERATIONS
     | _VOCABULARY_OPERATIONS
-    | {"grant", "revoke", "declare", "backfill_companion", "session"}
+    | {"grant", "revoke", "declare", "backfill_companion", "private_memory", "session"}
 )
 
 
@@ -295,6 +295,9 @@ def credential_rule(
         if arguments.get("backfill_action") in {"preview", "commit"}:
             return CredentialRule.NON_AUTHORIZING
         raise AuthorizationRouteUnclassified
+    if operation == "private_memory":
+        # The workspace role decides, and the handler checks it under the writer lease: no credential authorizes it.
+        return CredentialRule.NON_AUTHORIZING
     raise AuthorizationRouteUnclassified
 
 

@@ -54,6 +54,7 @@ from . import (
     graph_producer,
     membership,
     page_admission,
+    private_memory,
     projection_store,
     projections,
     receipts,
@@ -683,6 +684,9 @@ def _authorize_operation(
     """Apply the registry's coarse authorization before handler-specific bounds."""
     if selection.authorization == "owner":
         _require_owner(kwargs.get("principal"), vault_root=vault_root)
+    elif selection.authorization == "administrator":
+        # A fast refusal; the handler rechecks the role under the writer lease.
+        _private_memory_call(private_memory.require_administrator, vault_root, _principal(kwargs.get("principal")))
     elif selection.authorization in {"self_session", "token_session"}:
         who = _principal(kwargs.get("principal"))
         if who.verified_authorization_session is None:
@@ -5451,6 +5455,28 @@ def _backfill_payload(
     }
 
 
+def _private_memory_call(call: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Run one private-memory operation and answer its refusal as a governance error with the same code and reason."""
+    try:
+        return call(*args, **kwargs)
+    except private_memory.PrivateMemoryRefused as refusal:
+        raise GovernanceError(refusal.code, refusal.reason) from None
+
+
+def _private_memory_preview(vault_root: Path, **kwargs: Any) -> dict[str, Any]:
+    return _private_memory_call(
+        private_memory.preview, vault_root, _principal(kwargs.get("principal")), kwargs.get("member"),
+        kwargs.get("to_member"),
+    )
+
+
+def _private_memory_commit(vault_root: Path, **kwargs: Any) -> dict[str, Any]:
+    who = _principal(kwargs.get("principal"))
+    if kwargs.get("private_action") == private_memory.DELETE:
+        return _private_memory_call(private_memory.delete, vault_root, who, kwargs.get("member"))
+    return _private_memory_call(private_memory.reassign, vault_root, who, kwargs.get("member"), kwargs.get("to_member"))
+
+
 def _backfill_preview(vault_root: Path, **kwargs: Any) -> dict[str, Any]:
     _require_owner(kwargs.get("principal"), vault_root=vault_root)
     store.require_authoring_schema(
@@ -6658,6 +6684,14 @@ def _selected_variant(
             "INVALID_AUTHORIZATION_SESSION_ARGUMENTS",
             "session_action is valid only when operation is session",
         )
+    if operation == "private_memory":
+        action = kwargs.get("private_action")
+        if action not in private_memory.ACTIONS:
+            raise GovernanceError(
+                "INVALID_PRIVATE_MEMORY",
+                "private_action must be preview, reassign, or delete",
+            )
+        return select_operation(operation, None if action == private_memory.PREVIEW else "commit")
     if operation == "backfill_companion":
         action = kwargs.get("backfill_action")
         if action not in {"preview", "commit"}:
@@ -6904,6 +6938,8 @@ _HANDLER_STRATEGIES: Mapping[str, Any] = MappingProxyType(
         "backfill_companion_commit": _backfill_commit,
         "backfill_companion_preview": _backfill_preview,
         "inspect": _inspect,
+        "private_memory_commit": _private_memory_commit,
+        "private_memory_preview": _private_memory_preview,
         "vocabulary_status": _vocabulary_status,
         "proposal": _proposal,
         "commit": _commit,

@@ -516,6 +516,20 @@ def test_direct_restore_notice_rechecks_an_expiring_download_credential(deferred
 
 
 @codecs
+def test_direct_restore_notice_holds_when_the_vault_path_runs_through_a_symlink(
+        vault, deferred_recording, monkeypatch, tmp_path):
+    # The service takes its vault path as configured, unresolved, so a symlinked parent reaches the notice as given.
+    _, path, _, _ = deferred_recording
+    linked = tmp_path / "linked-parent"
+    linked.symlink_to(vault.parent, target_is_directory=True)
+    client = _served(linked / vault.name, monkeypatch)
+    token = upload_tokens.mint_bound("transport-secret", audience="owner")
+    response = client.get("/download", params={"path": path}, headers={"Authorization": f"Bearer {token}"})
+    assert response.status_code == 409, response.text
+    assert response.json()["code"] == "MEDIA_RESTORE_READ_ONLY"
+
+
+@codecs
 @pytest.mark.parametrize("loss", ["policy", "exclusion"])
 @pytest.mark.parametrize("ranged", [False, True])
 def test_restore_notice_rechecks_release_after_the_session_wait(vault, deferred_recording, monkeypatch, loss, ranged):

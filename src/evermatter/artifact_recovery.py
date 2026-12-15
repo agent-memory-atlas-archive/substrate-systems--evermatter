@@ -350,6 +350,9 @@ def restore_notice(root: Path, path: str, who, *, derived: bool = False,
     """Re-establish both the deferral and its release in a fresh scope. An uncertain original stays missing."""
     from .cli_ops import OpError
 
+    # The service keeps its configured vault path unresolved; the custody check compares resolved originals with it.
+    root = Path(root).resolve()
+
     def fresh():
         with request_scope(who):
             if binding_current is not None and not binding_current():

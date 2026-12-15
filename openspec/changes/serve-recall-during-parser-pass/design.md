@@ -31,11 +31,11 @@ Release reads admission facts only at the current facts version, so a page whose
 
 ### Readiness
 
-The unauthenticated readiness route reports `retrieval.parser_pass.state` as `running`, `current` or `unknown`. Only direct loopback probes also receive `pages_done`, `pages_total`, `required_parser` and `recorded_parser`. The managed ingress preserves the distinction when it forwards a remote probe over loopback. A remote monitor loses the figures and keeps the verdict. This avoids disclosing the vault size on a public route. The installer uses a local probe.
+The unauthenticated readiness route reports `retrieval.parser_pass.state` as `running`, `current` or `unknown`. A direct loopback probe also receives `pages_done`, `pages_total`, `required_parser` and `recorded_parser`. A managed worker serves those figures only when its supervisor proves the probe came from loopback. A remote probe or an older supervisor that sends no proof receives the state alone. The installer checks the promoted worker once and reports the figures when its probe receives them.
 
 The pass adds no retrieval state or reason. A reason would make the process unready. The upgrade wait, supervisor and cell monitoring each read a closed set of states.
 
-The worker counts the distinct paths in the walk on the first batch and after an intervening commit. Each subsequent batch adds its page count. The cursor holds both counts and the store revision in the same transaction. Readers use the counts only for that revision. This keeps catalogue scans off the request path and avoids reporting stale counts after a concurrent write.
+The worker counts distinct paths on the first batch. Later batches add their page counts while the counts still match the store revision and lexical generation. An intervening write or a batch that drops an unowned path leaves the figures unknown for the rest of the pass. Readers and later batches do not recount the vault for progress.
 
 ### Resolver reuse
 

@@ -43,6 +43,7 @@ from evermatter import (
 from evermatter.cli_ops import OpError
 from evermatter.governance import principal
 from evermatter.governance.principal import request_scope
+from evermatter.local_ingress import LocalIngressMiddleware
 from evermatter.service_ingress import ServiceIngress
 from evermatter.vault_store import mode, read, rederive, write
 from evermatter.vocabulary import registry as vocabulary_registry
@@ -106,18 +107,18 @@ def pass_halfway(stored, monkeypatch):  # noqa: F811
         before = SimpleNamespace(
             found={hit["path"] for hit in search(stored)["hits"]}, edit_refusal=refused.value.code,
             constraints=usage.categories(stored, snapshot).count("constraint"),
+            late_unit=commands.read_memory_stored(stored, path=LATE, units=True)["units"][0]["unit_ref"],
         )
         with bound.handle.transaction() as tx:
             through_alpha = tx.execute("SELECT COUNT(*) FROM store_pages WHERE path <= ?", (ALPHA,)).fetchone()[0]
-        monkeypatch.setattr(rederive, "BATCH_PAGES", through_alpha)
-        monkeypatch.setattr(semantic_index, "PARSER_VERSION", previous + 1)
-        assert rederive.settle(stored, bound) == rederive.ADVANCED
-        assert mode.status(stored)["parser_pass"]["state"] == "running"
-        with bound.handle.transaction() as tx:
             tx.execute(
                 "UPDATE semantic_units SET unit_ref = ?, content = ?, kind = ? WHERE parent_path = ? AND kind = 'claim'",
                 (STALE_UNIT, STALE_TEXT, STALE_KIND, LATE),
             )
+        monkeypatch.setattr(rederive, "BATCH_PAGES", through_alpha)
+        monkeypatch.setattr(semantic_index, "PARSER_VERSION", previous + 1)
+        assert rederive.settle(stored, bound) == rederive.ADVANCED
+        assert mode.status(stored)["parser_pass"]["state"] == "running"
         yield SimpleNamespace(root=stored, bound=bound, previous=previous, before=before)
 
 
@@ -128,11 +129,14 @@ def finish_the_pass(scene, monkeypatch):
 
 
 async def readiness_probes():
-    """A managed worker sees the same loopback peer for local and forwarded probes."""
+    """The Unix socket gives the worker no peer IP, so only the manager can prove origin."""
     app = FastMCP("readiness")
     server_assets.register_health_routes(app)
-    ingress = ServiceIngress()
-    transport = httpx.ASGITransport(app=app.http_app(transport="streamable-http"))
+    key = "fixture-manager"
+    ingress = ServiceIngress(ingress_key=key)
+    worker = LocalIngressMiddleware(app.http_app(transport="streamable-http"), proof_key=key)
+    # Uvicorn presents this shape for both requests when the manager forwards over its Unix socket.
+    transport = httpx.ASGITransport(app=worker, client=None)
     async with httpx.AsyncClient(transport=transport, base_url="http://worker") as client:
         ingress.resume(client)
         probes = []
@@ -207,6 +211,17 @@ def test_the_owner_searches_and_recalls_through_a_pass_and_the_notice_ends_with_
     assert recalled["lag"]["pages_done"] == lag["pages_done"]
     assert recalled["generation"]["store_registry"] == "unknown", "recall names the pass in its own diagnostics"
 
+    page = commands.read_memory_stored(root, path=LATE, units=True)
+    assert page["units"] == {"status": "unavailable"}
+    assert read.PARSER_PASS_LANE in page["degraded"]
+    missing = commands.read_memory_stored(root, path=ALPHA, unit_ref="Alpha#absent")
+    assert missing["status"] == "unavailable" and read.PARSER_PASS_LANE in missing["degraded"]
+    unreached = commands.read_memory_stored(root, path=LATE, unit_ref=scene.before.late_unit)
+    assert unreached["status"] == "unavailable" and "unit" not in unreached
+    current_unit = commands.read_memory_stored(root, path=ALPHA, units=True)["units"][0]["unit_ref"]
+    found = commands.read_memory_stored(root, path=ALPHA, unit_ref=current_unit)
+    assert found["status"] == "found"
+
     monkeypatch.setenv("EVERMATTER_VAULT_PATH", str(root))
     snapshot = runtime_readiness.runtime_readiness(mcp_tool_surface_sha256="a" * 64)
     assert snapshot["retrieval"]["parser_pass"] == {
@@ -230,6 +245,8 @@ def test_the_owner_searches_and_recalls_through_a_pass_and_the_notice_ends_with_
     assert not {"degraded", "notice", "lag"} & set(after)
     assert commands.op_graph_context(root, path=LATE, kinds=["claim"])["seeds"]
     assert "notice" not in commands.op_activate_context(root, turn="the harbour signal")
+    assert commands.read_memory_stored(root, path=ALPHA, unit_ref="Alpha#absent")["status"] == "missing"
+    assert isinstance(commands.read_memory_stored(root, path=LATE, units=True)["units"], list)
     assert {hit["path"] for hit in after["hits"]} == {LATE, SECRET}
     settled_units = ask(root, query="", result_level="unit", filters={"unit.kind": {"$eq": "claim"}})["hits"]
     assert {hit["parent_path"] for hit in settled_units} >= {ALPHA, LATE}

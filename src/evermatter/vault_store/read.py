@@ -860,6 +860,26 @@ def parser_pass_serving(conn: Connection) -> bool:
     return registry is not None and registry.serving_upgrade
 
 
+def parser_holds_units(vault_root: Path, path: str) -> bool:
+    """Whether an admitted page lacks a current parser stamp in this answer's snapshot."""
+    from ..lexstore import lexical_source
+
+    scope = _REQUEST.get()
+    if scope is None or scope.root != Path(vault_root):
+        return False
+    with snapshot(vault_root) as view:
+        conn = view.connection
+        if not parser_pass_serving(conn):
+            return False
+        row = conn.execute(
+            "SELECT json_extract(structure_json, '$.parser_version'), "
+            "json_extract(structure_json, '$.structural_complete') "
+            f"FROM {lexical_source(conn, 'pages')} WHERE path = ?",
+            (path,),
+        ).fetchone()
+        return row is None or tuple(row) != (semantic_index.PARSER_VERSION, 1)
+
+
 def parser_withheld(conn: Connection, *, exact: bool = False) -> bool:
     """Whether the snapshot's parser record differs from this build's and this read may not use its rows.
 
@@ -1059,6 +1079,15 @@ _DERIVED_BEHIND_NOTICE = (
 )
 
 
+def parser_notice(parser_pass: ParserPass | None) -> dict | None:
+    """The notice from the parser cursor alone, without checking any work queues."""
+    if parser_pass is None or parser_pass.state != PASS_RUNNING:
+        return None
+    figures = parser_pass.figures()
+    figures.pop("state")
+    return {"notice": _PARSER_PASS_NOTICE, "lag": figures, "degraded": [PARSER_PASS_LANE]}
+
+
 def registry_notice(state: StoreReadiness) -> dict | None:
     """The notice and lag figures for a reader to attach, or None when the registry is current.
 
@@ -1071,13 +1100,13 @@ def registry_notice(state: StoreReadiness) -> dict | None:
     behind = state.derived_pending or state.derived_failed
     if state.registry == rederive.CURRENT and not behind:
         return None
-    running = state.parser_pass is not None and state.parser_pass.state == PASS_RUNNING
+    parser = parser_notice(state.parser_pass)
     if state.registry == rederive.CURRENT:
         sentences = []
     elif state.registry == rederive.REBUILDING:
         sentences = [_REBUILDING_NOTICE]
     else:
-        sentences = [_PARSER_PASS_NOTICE if running else _UNKNOWN_NOTICE]
+        sentences = [parser["notice"] if parser is not None else _UNKNOWN_NOTICE]
     if behind:
         sentences.append(_DERIVED_BEHIND_NOTICE)
     lag = {
@@ -1089,12 +1118,10 @@ def registry_notice(state: StoreReadiness) -> dict | None:
         "derived_failed": state.derived_failed,
         "oldest_derivation_age_seconds": state.derived_oldest_seconds,
     }
-    if running:
-        figures = state.parser_pass.figures()
-        lag.update({key: figures[key] for key in ("pages_done", "pages_total", "required_parser", "recorded_parser")})
     notice = {"notice": " ".join(sentences), "lag": lag}
-    if running:
-        notice["degraded"] = [PARSER_PASS_LANE]
+    if parser is not None:
+        lag.update(parser["lag"])
+        notice["degraded"] = parser["degraded"]
     return notice
 
 
@@ -1154,9 +1181,9 @@ def vault_triple(conn: Connection, revision: int, *, indexed_pages: int | None =
     to match before it can reuse that catalogue.
     """
     if indexed_pages is not None:
-        row = conn.execute(_FREQUENCY_REVISION).fetchone()
-        if row is not None and row[0] is not None:
-            return _stamped_triple(indexed_pages, revision, row[0])
+        stamp = lexical_revision(conn)
+        if stamp is not None:
+            return _stamped_triple(indexed_pages, revision, stamp)
     return _triple(conn, _VAULT_PAGES, revision)
 
 
@@ -1174,6 +1201,12 @@ def _stamped_triple(count: int, revision: int, rows: str | None) -> tuple[int, i
 _FREQUENCY_REVISION = "SELECT value FROM meta WHERE key = 'frequency_revision'"
 _KB_PAGES = f"SELECT COUNT(*), ({_FREQUENCY_REVISION}) FROM {{pages}} WHERE in_kb = 1"
 _VAULT_PAGES = f"SELECT COUNT(*), ({_FREQUENCY_REVISION}) FROM {{pages}} WHERE in_vault = 1"
+
+
+def lexical_revision(conn: Connection) -> str | None:
+    """The lexical generation, including writes that do not advance the store revision."""
+    row = conn.execute(_FREQUENCY_REVISION).fetchone()
+    return row[0] if row is not None else None
 
 
 def recall_checkpoint(vault_root: Path, scope: str):

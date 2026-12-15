@@ -636,22 +636,27 @@ unattended_preconditions() {
 
 # A running parser pass re-reads the stored pages while recall answers, so the run reports it and never waits for it.
 unattended_report_parser_pass() {
-    [[ "$1" == running ]] || return 0
-    if [[ "$2" =~ ^[0-9]+$ && "$3" =~ ^[0-9]+$ ]]; then
-        echo "Parser pass: recall is answering; stored pages are being re-read ($2 of $3)."
+    local body summary state pages_done pages_total
+    body="$(unattended_readiness || true)"
+    [[ -n "$body" ]] || return 0
+    summary="$(json_get "$body" 'p=(s.get("retrieval") or {}).get("parser_pass") or {}; print(p.get("state", "unknown"), p.get("pages_done"), p.get("pages_total"))' 2>/dev/null)" || return 0
+    read -r state pages_done pages_total <<<"$summary"
+    [[ "$state" == running ]] || return 0
+    if [[ "$pages_done" =~ ^[0-9]+$ && "$pages_total" =~ ^[0-9]+$ ]]; then
+        echo "Parser pass: stored pages are being re-read ($pages_done of $pages_total)."
     else
-        echo "Parser pass: recall is answering; stored pages are being re-read."
+        echo "Parser pass: stored pages are being re-read."
     fi
 }
 
 # D6: wait until the catalogue repair and the embedding matrix warm have settled.
 unattended_wait_full_warm() {
-    local deadline=$((SECONDS + WARM_BUDGET)) body summary retrieval repair matrix left pause pass pages_done pages_total
+    local deadline=$((SECONDS + WARM_BUDGET)) body summary retrieval repair matrix left pause
     unattended_step warm_wait
     while (( SECONDS < deadline )); do
         body="$(unattended_readiness || true)"
-        if [[ -n "$body" ]] && summary="$(json_get "$body" 'r=s.get("retrieval") or {}; p=r.get("parser_pass") or {}; print(r.get("state", "none"), (r.get("repair") or {}).get("phase") or "idle", (s.get("matrix_warm") or {}).get("state", "absent"), p.get("state", "absent"), p.get("pages_done"), p.get("pages_total"))' 2>/dev/null)"; then
-            read -r retrieval repair matrix pass pages_done pages_total <<<"$summary"
+        if [[ -n "$body" ]] && summary="$(json_get "$body" 'r=s.get("retrieval") or {}; print(r.get("state", "none"), (r.get("repair") or {}).get("phase") or "idle", (s.get("matrix_warm") or {}).get("state", "absent"))' 2>/dev/null)"; then
+            read -r retrieval repair matrix <<<"$summary"
             # Wait while retrieval is not serving or a full repair runs, as while the matrix warm runs.
             if [[ "$retrieval" != ready && "$retrieval" != lagging ]] || unattended_full_repair "$repair"; then
                 matrix="running"
@@ -665,11 +670,9 @@ unattended_wait_full_warm() {
                     echo "Warm: this release reports no matrix warm state; settling for ${pause}s."
                     sleep "$pause"
                     UNATT_WARM="unknown"
-                    unattended_report_parser_pass "$pass" "$pages_done" "$pages_total"
                     return 0 ;;
                 *)
                     UNATT_WARM="$matrix"
-                    unattended_report_parser_pass "$pass" "$pages_done" "$pages_total"
                     return 0 ;;
             esac
         fi

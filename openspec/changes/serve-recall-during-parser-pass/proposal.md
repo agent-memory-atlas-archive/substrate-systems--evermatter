@@ -11,7 +11,7 @@ Two further causes make the outage long. Each 32-page batch of the pass rereads 
 - Search, recall and other answer reads serve the snapshot's rows during a parser pass. A parent whose stored summary predates the running parser returns as a page hit, and its units are left out, so a stale unit identity never surfaces. The answer carries the existing registry notice, the pass's progress and a `parser_pass` degraded marker.
 - While the pass runs, negative filters cannot rely on missing edges. An unread answer cannot make a question look open. Counts that depend on incomplete rows stay unknown.
 - Edits, unit moves, corrections and category removal check the parser before relying on any result, including an empty set of references.
-- `/health/ready` reports the pass state without changing the readiness verdict. Local probes also report progress. The unattended upgrade prints that progress and finishes.
+- `/health/ready` reports the pass state without changing the readiness verdict. Probes with proven loopback origin also receive progress when known. The unattended upgrade reports the pass and finishes.
 - The registry pass reuses the link resolver and its page count across batches. A refresh that preserves the paths and titles shares the existing maps.
 - This change amends the scenario "A parser upgrade never becomes an exact empty answer" of the active change `make-epistemic-language-dynamic` to the partial-not-exact contract.
 

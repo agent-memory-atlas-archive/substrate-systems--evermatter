@@ -40,7 +40,7 @@ from . import (
     resident_catalogue,
     sensitivity_lineage,
 )
-from .read import vault_triple
+from .read import lexical_revision, vault_triple
 
 _log = logging.getLogger(__name__)
 
@@ -429,6 +429,7 @@ def settle(root: Path, writer) -> str:
             )
         ]
         revision = tx.execute("SELECT revision FROM store_mode WHERE id = 1").fetchone()[0]
+        done, total = _counts(cursor, revision, lexical_revision(tx)) if registry.parser_behind else (None, None)
         # The batch starts from the catalogue resolver that the last batch or commit left (one per pass,
         # not one per batch) while the store still stands at that triple, and builds one when it does not.
         before = resident_catalogue.batch_start(root, tx, revision)
@@ -461,17 +462,22 @@ def settle(root: Path, writer) -> str:
         else:
             following = {"target": target, "after": paths[-1], **_generation()}
             if registry.parser_behind:
-                # The cursor and its counts commit together. No search or readiness probe scans the catalogue.
-                done, total = _counts(cursor, revision)
-                if done is None or total is None:
-                    # Only the first batch or an intervening commit can change the walk's domain.
+                if cursor is None:
+                    # Measure once. A concurrent write can invalidate the figures but must not force another scan.
                     done, total = tx.execute(
-                        f"SELECT SUM(path <= ?), COUNT(*) FROM ({_page_domain(tx)} ORDER BY path)",
+                        f"SELECT SUM(path <= ?), COUNT(*) FROM ({_page_domain(tx)})",
                         (paths[-1],),
                     ).fetchone()
-                else:
-                    done += len(paths)
-                following.update(revision=revision + 1, pages_done=done, pages_total=total)
+                elif done is not None:
+                    # A batch can drop its own unowned files. Check its bounded set after derivation.
+                    remaining = tx.execute(
+                        f"SELECT COUNT(*) FROM ({_page_domain(tx, 'WHERE path IN (SELECT value FROM json_each(?1))')})",
+                        (json.dumps(paths),),
+                    ).fetchone()[0]
+                    done = done + remaining if remaining == len(paths) else None
+                if done is not None:
+                    following.update(revision=revision + 1, lexical_revision=lexical_revision(tx),
+                                     pages_done=done, pages_total=total)
             _set(tx, PASS, json.dumps(following))
             outcome = ADVANCED
         # The resolver has one entry for every in-vault page. Counting that index per batch
@@ -499,9 +505,9 @@ def _page_domain(conn: Connection, where: str = "") -> str:
     return " UNION ".join(f"SELECT path FROM {source} {where}".rstrip() for source in sources)
 
 
-def _counts(cursor: dict | None, revision: int) -> tuple[int | None, int | None]:
-    """An intervening commit can add or remove paths on either side of the cursor."""
-    if cursor and cursor.get("revision") == revision:
+def _counts(cursor: dict | None, revision: int, stamp: str | None) -> tuple[int | None, int | None]:
+    """Progress describes only the store revision and lexical generation that recorded it."""
+    if cursor and stamp is not None and cursor.get("revision") == revision and cursor.get("lexical_revision") == stamp:
         done, total = cursor.get("pages_done"), cursor.get("pages_total")
         if type(done) is int and type(total) is int and 0 <= done <= total:
             return done, total
@@ -509,8 +515,8 @@ def _counts(cursor: dict | None, revision: int) -> tuple[int | None, int | None]
 
 
 def progress(conn: Connection, revision: int) -> tuple[int | None, int | None]:
-    """Read the last committed batch's figures, unknown until a batch covers this revision."""
-    return _counts(_cursor(conn), revision)
+    """Read the last committed batch's figures, unknown once the page domain may have changed."""
+    return _counts(_cursor(conn), revision, lexical_revision(conn))
 
 
 def _create_owner_objects(tx: Connection, root: Path) -> None:

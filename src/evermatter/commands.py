@@ -2853,7 +2853,7 @@ _PRE_ADMISSION_SIGNALS = (
 _Tool = TypeVar("_Tool", bound=Callable[..., Any])
 
 
-def _store_registry_lag(vault_root: Path, restricted: bool | None = None) -> dict | None:
+def _store_registry_lag(vault_root: Path, restricted: bool | None = None, *, parser_only: bool = False) -> dict | None:
     """The registry notice (``notice`` and ``lag``) that a store-mode reader's result carries, or None.
 
     A store-mode vault serves its search, graph and link rows while a registry pass re-derives them,
@@ -2863,7 +2863,10 @@ def _store_registry_lag(vault_root: Path, restricted: bool | None = None) -> dic
     """
     from .vault_store import read as store_read
 
-    found = store_read.request_registry_notice(vault_root)
+    found = (
+        store_read.parser_notice(store_read.parser_pass_now(vault_root)) if parser_only
+        else store_read.request_registry_notice(vault_root)
+    )
     if found is None:
         return None
     if restricted is None:
@@ -9340,6 +9343,8 @@ def _with_registry_lag(vault_root: Path, view: dict) -> dict:
 
 def _read_unit_page(vault_root: Path, resolved_path: str, unit_ref: str, *, resolve=None, probe=False):
     """Read a unit only from a fully released page. A probe never names a withheld target."""
+    from .vault_store import read as store_read
+
     try:
         prepared = get_page_module.prepare_page_read(vault_root, path=resolved_path)
     except get_page_module.GetError as e:
@@ -9391,12 +9396,14 @@ def _read_unit_page(vault_root: Path, resolved_path: str, unit_ref: str, *, reso
         frontmatter=released.get("frontmatter"),
         withheld_spans=withheld_spans,
         resolve=resolve,
+        parser_pending=store_read.parser_holds_units(vault_root, page.path),
     )
     if probe and unit.status in ("missing", "unavailable"):
         return None
     return page, released, unit
 
 
+@_reads_one_store_snapshot
 def read_memory_stored(
     vault_root: Path,
     path: str,
@@ -9496,6 +9503,7 @@ def read_memory_stored(
                 continuation=continuation,
                 follow_corrections=follow_corrections,
                 offset=offset,
+                units=units,
                 relationship_limit=relationship_limit,
                 relationship_after=relationship_after,
                 expand_embeds=expand_embeds,
@@ -9568,6 +9576,9 @@ def read_memory_stored(
                 vault_root, path=page.path, unit_ref=unit_ref, limit=history_limit,
                 continuation=history_continuation,
             )
+        out.update(_store_registry_lag(vault_root, parser_only=True) or {})
+        if unit.status == "missing" and store_read.PARSER_PASS_LANE in out.get("degraded", ()):
+            out["status"] = "unavailable"
         return out
     path = page_names_module.resolve_page(vault_root, path, serve_stale=True)
 
@@ -9600,6 +9611,7 @@ def read_memory_stored(
         result["id"] = named_id
     if units:
         result["units"] = observe_memory_module.page_units(vault_root, result)
+    result.update(_store_registry_lag(vault_root, parser_only=True) or {})
     return result
 
 

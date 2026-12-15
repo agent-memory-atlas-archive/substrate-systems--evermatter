@@ -848,6 +848,32 @@ def test_a_page_committed_between_two_batches_resolves_for_the_batches_that_foll
     }
 
 
+@pytest.mark.parametrize("change", ["commit", "unowned removal"])
+def test_parser_progress_becomes_unknown_when_the_page_set_may_change(stored, monkeypatch, change):  # noqa: F811
+    """A parser batch must neither publish the old total nor recount the vault for progress."""
+    paths = [f"Aa External/{number}.md" for number in range(3)]
+    for path in paths:
+        (stored / path).parent.mkdir(exist_ok=True)
+        (stored / path).write_text("# A published page\n", encoding="utf-8")
+    with store_writer(stored) as bound:
+        write.commit(bound, write.StoreChange(write.Origin.OUTSIDE_EDITOR, "publish", refresh=tuple(paths)))
+        monkeypatch.setattr(semantic_index, "PARSER_VERSION", semantic_index.PARSER_VERSION + 1)
+        monkeypatch.setattr(rederive, "BATCH_PAGES", 1)
+        assert rederive.settle(stored, bound) == rederive.ADVANCED
+        initial = read.parser_pass_now(stored)
+        assert initial.pages_done == 1 and initial.pages_total >= len(paths)
+        if change == "commit":
+            write.commit(bound, write.StoreChange(write.Origin.GOVERNED, "add a page", puts=(
+                write.PagePut(GAMMA, GAMMA_TEXT),
+            )))
+        else:
+            (stored / paths[1]).unlink()
+        assert rederive.settle(stored, bound) == rederive.ADVANCED
+        progress = read.parser_pass_now(stored)
+        assert progress.state == read.PASS_RUNNING
+        assert progress.pages_done is None and progress.pages_total is None
+
+
 def test_the_store_threads_tick_derives_one_batch_per_call_and_asks_to_come_back_at_once_until_done(
     stored, writer, monkeypatch  # noqa: F811
 ):
@@ -1225,7 +1251,7 @@ def test_parser_upgrade_rederives_stored_units_before_reporting_current(
             write.PagePut(after_cursor, b"# Zulu\n\n## Claim\n\nA later note.\n"),
         ), deletes=(write.PageDelete(BETA),)))
         project(upgrading, stored)
-        # A commit on both sides of the cursor invalidates both counts until the next batch.
+        # A commit on both sides of the cursor invalidates the counts for the rest of the pass.
         assert mode.status(stored)["parser_pass"] == {"state": "running", "pages_done": None, "pages_total": None}
         commit_policy(upgrading, stored, READ_ONLY_NOTES)
         project(upgrading, stored)
@@ -1236,9 +1262,7 @@ def test_parser_upgrade_rederives_stored_units_before_reporting_current(
         resumed = json.loads(rows(stored, "SELECT value FROM store_meta WHERE key = ?", rederive.PASS)[0][0])
         assert resumed["after"] > first["after"]
         assert resumed["target"] == first["target"]
-        recounted = mode.status(stored)["parser_pass"]
-        assert recounted["pages_done"] > progress["pages_done"]
-        assert recounted["pages_total"] > progress["pages_total"]
+        assert mode.status(stored)["parser_pass"] == {"state": "running", "pages_done": None, "pages_total": None}
         assert rows(stored, "SELECT revision FROM unit_revisions WHERE parent_path = ?", ALPHA) == first_revision
         monkeypatch.setattr(rederive, "BATCH_PAGES", 32)
         settle_to_the_end(stored, restarted, limit=200)

@@ -18,6 +18,7 @@ import time
 from collections import ChainMap, OrderedDict
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
+from concurrent.futures import Future
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -9509,15 +9510,15 @@ _RECALL_RESOLVER_BUILD_WAIT_SECONDS = 120.0
 #: follower waits briefly, then declines with `retry_after_ms` instead of
 #: either blocking or duplicating the leader's whole-vault walk.
 _RECALL_RESOLVER_FOLLOWER_WAIT_SECONDS = 3.0
-_RECALL_RESOLVER_REBUILDS: set[Path] = set()
+_RECALL_RESOLVER_REBUILDS: dict[Path, Future] = {}
 #: Vaults with a broad-resolver background build running; same lock as above.
-_QUERY_RESOLVER_REBUILDS: set[Path] = set()
+_QUERY_RESOLVER_REBUILDS: dict[Path, Future] = {}
 #: Vaults with an inbound-index background build running; same lock as above.
-_INBOUND_INDEX_REBUILDS: set[Path] = set()
-_TOMBSTONE_PROOF_REBUILDS: set[Path] = set()
+_INBOUND_INDEX_REBUILDS: dict[Path, Future] = {}
+_TOMBSTONE_PROOF_REBUILDS: dict[Path, Future] = {}
 #: Vaults with a background corpus warm running for a Records query's link index; same lock as above.
-_LINK_INDEX_WARMS: set[Path] = set()
-_STORE_CORPUS_WARMS: set[Path] = set()
+_LINK_INDEX_WARMS: dict[Path, Future] = {}
+_STORE_CORPUS_WARMS: dict[Path, Future] = {}
 
 
 def _follower_wait_seconds(*, allow_fallback: bool) -> float:
@@ -9588,26 +9589,18 @@ def _schedule_recall_resolver_rebuild(root: Path) -> None:
 
 
 def _schedule_query_resolver_rebuild(
-    root: Path, *, require_checkpoint: bool = False, deliver: Callable | None = None,
-) -> None:
-    """Start at most one background broad-resolver build per vault.
+    root: Path, *, require_checkpoint: bool = False, optional: bool = True,
+) -> Future | None:
+    """Share one background resolver build among all readers waiting for this vault."""
+    def build(root: Path):
+        # A cache that predates the watcher can match its digest but lacks its checkpoint.
+        watched = not find_corpus.store_serves(root) and freshness.is_live(root, "vault")
+        started = time.monotonic()
+        resolver = _get_query_resolver(root, require_checkpoint=require_checkpoint or watched)
+        return started, watched, resolver
 
-    The owner that restores the resolver a server's context pack borrowed and
-    found missing (`borrow_query_resolver`). Nothing else rebuilds a broad
-    resolver that was evicted or never primed, and the pack must not build it.
-    A waiting caller can take the worker's result even without a file watcher.
-    """
-    def build(root: Path) -> None:
-        resolver = _get_query_resolver(root, require_checkpoint=require_checkpoint)
-        if deliver is not None:
-            deliver(resolver)
-
-    _schedule_resolver_warm(
-        root,
-        _QUERY_RESOLVER_REBUILDS,
-        build,
-        "exomem-query-resolver-warm",
-        optional=deliver is None,
+    return _schedule_resolver_warm(
+        root, _QUERY_RESOLVER_REBUILDS, build, "exomem-query-resolver-warm", optional=optional,
     )
 
 
@@ -9655,7 +9648,7 @@ def schedule_link_index_warm(vault_root: Path) -> bool:
 
     return _schedule_resolver_warm(
         vault_root, _LINK_INDEX_WARMS, semantic_contract.warm_corpus_context, "exomem-link-index-warm",
-    )
+    ) is not None
 
 
 def schedule_store_corpus_warm(vault_root: Path, *, stop: threading.Event) -> bool:
@@ -9671,41 +9664,43 @@ def schedule_store_corpus_warm(vault_root: Path, *, stop: threading.Event) -> bo
         "exomem-store-corpus-warm",
         stop=stop,
         optional=False,
-    )
+    ) is not None
 
 
 def _schedule_resolver_warm(
     root: Path,
-    inflight: set[Path],
+    inflight: dict[Path, Future],
     build: Callable[[Path], object],
     thread_name: str,
     *,
     stop: threading.Event | None = None,
     optional: bool = True,
-) -> bool:
+) -> Future | None:
     """Run `build(root)` once on a daemon thread, unless one already runs in `inflight`.
 
-    Returns whether a build now runs for `root`.
+    Return the shared result, or None if no build could start.
     """
     if optional and os.environ.get("EVERMATTER_DISABLE_RESOLVER_WARM"):
-        return False
+        return None
     key = Path(root)
     with _RECALL_REBUILD_LOCK:
         if key in inflight:
-            return True
-        inflight.add(key)
+            return inflight[key]
+        result = inflight[key] = Future()
 
     def _run() -> None:
+        value = None
         try:
             with foreground_priority.bulk(stop=stop):
-                build(key)
+                value = build(key)
         except foreground_priority.BulkCancelled:
             return
         except Exception as error:  # noqa: BLE001 - a daemon must not escape
             log.warning("background rebuild skipped (%s)", error)
         finally:
             with _RECALL_REBUILD_LOCK:
-                inflight.discard(key)
+                inflight.pop(key)
+            result.set_result(value)
 
     # A literal thread name, like every other Evermatter thread: names reach the
     # log through `JsonLinesFormatter`, and hosted-cell redaction blanks a
@@ -9716,9 +9711,10 @@ def _schedule_resolver_warm(
         thread.start()
     except RuntimeError:
         with _RECALL_REBUILD_LOCK:
-            inflight.discard(key)
-        return False
-    return True
+            inflight.pop(key)
+        result.set_result(None)
+        return None
+    return result
 
 
 def await_recall_resolver_warm(timeout: float = 30.0) -> bool:
@@ -9867,26 +9863,33 @@ def borrow_query_resolver(
 def await_query_resolver_build(vault_root: Path, seconds: float):
     """Wait briefly for a current resolver. Only the worker may walk the vault to prove freshness."""
     root = Path(vault_root)
-    completed = []
-    deadline = time.monotonic() + max(0.0, float(seconds))
-    _schedule_query_resolver_rebuild(root, deliver=completed.append)
-    # The build runs as a bulk pass, which would otherwise park for this foreground thread while it waits.
-    with foreground_priority.awaiting_bulk():
-        while True:
-            with _RECALL_REBUILD_LOCK:
-                if root not in _QUERY_RESOLVER_REBUILDS:
-                    break
-            if time.monotonic() >= deadline:
+    requested = time.monotonic()
+    deadline = requested + seconds
+    # A caller that joined after an unwatched disk check began needs a fresh proof within the same wait.
+    for _attempt in range(2):
+        if time.monotonic() >= deadline:
+            return None
+        build = _schedule_query_resolver_rebuild(root, optional=False)
+        if build is None:
+            return None
+        # The worker would otherwise park for the foreground request waiting on it.
+        with foreground_priority.awaiting_bulk():
+            try:
+                result = build.result(timeout=max(0.0, deadline - time.monotonic()))
+            except TimeoutError:
                 return None
-            time.sleep(0.01)
-    if find_corpus.store_serves(root):
-        # A worker may have built at a different revision than the caller's pinned snapshot.
-        return borrow_query_resolver(root, schedule_rebuild=False)
-    live = freshness.preview_reference_generation(root)
-    if live is not None and live[1] is None and live[3] is None:
-        # Without a watcher, only this request's own disk check can vouch for the result.
-        return completed[0] if completed else None
-    return borrow_preview_resolver(root, schedule_rebuild=False)
+        if find_corpus.store_serves(root):
+            # The worker may have built at a different revision than the caller's pinned snapshot.
+            return borrow_query_resolver(root, schedule_rebuild=False)
+        live = freshness.preview_reference_generation(root)
+        if live is None or live[1] is not None or live[3] is not None:
+            return borrow_preview_resolver(root, schedule_rebuild=False)
+        if result is None:
+            return None
+        started, watched, resolver = result
+        if not watched and started >= requested:
+            return resolver
+    return None
 
 
 def writer_resolver_is_resident(vault_root: Path) -> bool:

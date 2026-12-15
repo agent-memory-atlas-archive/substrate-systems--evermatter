@@ -9,10 +9,10 @@ Two further causes make the outage long. Each 32-page batch of the pass rereads 
 ## What Changes
 
 - Search, recall and other answer reads serve the snapshot's rows during a parser pass. A parent whose stored summary predates the running parser returns as a page hit, and its units are left out, so a stale unit identity never surfaces. The answer carries the existing registry notice, the pass's progress and a `parser_pass` degraded marker.
-- While the pass runs, nothing reads as exact. A unit filter, a unit lookup, a unit-edge total and a semantic count report partial or unknown, never an exact empty answer or zero.
-- Decision reads keep their refusal. Unit reference checks on edits, unit moves and corrections, and vocabulary usage counts that can remove a category still refuse until the pass finishes.
-- `/health/ready` reports the pass in `retrieval.parser_pass` with its progress. It adds no retrieval state and no reason, so `status`, takeover and every reader of the closed state set keep their meaning. The unattended upgrade prints the pass and finishes.
-- The registry pass reuses the resident link resolver across batches. Search and readiness read progress from the cursor that the worker commits.
+- While the pass runs, negative filters cannot rely on missing edges. An unread answer cannot make a question look open. Counts that depend on incomplete rows stay unknown.
+- Edits, unit moves, corrections and category removal check the parser before relying on any result, including an empty set of references.
+- `/health/ready` reports the pass state without changing the readiness verdict. Local probes also report progress. The unattended upgrade prints that progress and finishes.
+- The registry pass reuses the resident link resolver across batches and shares its maps when a refresh preserves the paths and titles. The vault-wide checks of catalogue identity still cost work as the store grows.
 - This change amends the scenario "A parser upgrade never becomes an exact empty answer" of the active change `make-epistemic-language-dynamic` to the partial-not-exact contract.
 
 ## Capabilities

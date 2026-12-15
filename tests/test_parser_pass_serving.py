@@ -9,12 +9,17 @@ the real commands. The pass is driven one batch at a time, as the store thread's
 
 from __future__ import annotations
 
+import asyncio
+import json
 import time
 from types import SimpleNamespace
 
+import httpx
 import pytest
+from fastmcp import FastMCP
 from test_context_catalogue import _built
 from test_managed_collections_migration import coordinator_url  # noqa: F401
+from test_service_ingress import _body, _call, _scope
 from test_vault_store_migration import ALPHA, BETA, vault  # noqa: F401
 from test_vault_store_read_write import stored, writer  # noqa: F401
 from test_vault_store_readers import EXTERNAL, restrict_external
@@ -27,12 +32,15 @@ from evermatter import (
     semantic_index,
     semantic_language_registry,
     semantic_writes,
+    server_assets,
     unit_edges,
+    unit_moves,
     viewer_map,
 )
 from evermatter.cli_ops import OpError
 from evermatter.governance import principal
 from evermatter.governance.principal import request_scope
+from evermatter.service_ingress import ServiceIngress
 from evermatter.vault_store import mode, read, rederive, write
 from evermatter.vocabulary import registry as vocabulary_registry
 from evermatter.vocabulary import usage
@@ -41,8 +49,14 @@ from evermatter.vocabulary import usage
 LATE = "Knowledge Base/Notes/Zulu.md"
 #: Also after the cursor, and withheld from the external audience by the policy below.
 SECRET = "Knowledge Base/Notes/Secret/Quiet.md"
-ALPHA_BODY = b"# Alpha\n\n## Claim\n- id: first\n\nThe beacon is lit.\n"
-BETA_BODY = b"# Beta\n\nSee [[Alpha#first]].\n"
+ALPHA_BODY = (
+    b"# Alpha\n\n## Claim\n- id: first\n\nThe beacon is lit.\n"
+    b"\n## Open question\n- id: owner\n\nWho keeps watch?\n"
+)
+BETA_BODY = (
+    b"# Beta\n\nSee [[Alpha#first]].\n"
+    b"\n## Finding\n- relations: answers: [[Alpha#owner]]\n\nThe keeper watches.\n"
+)
 #: The only page that uses the `constraint` category, so a count that skips it reads zero.
 LATE_BODY = (
     b"---\ntitle: Harbour Signal\ntags: [hub]\n---\n# Harbour Signal\n\n"
@@ -110,6 +124,23 @@ def finish_the_pass(scene, monkeypatch):
     assert mode.status(scene.root)["parser_pass"] == {"state": "current", "pages_done": None, "pages_total": None}
 
 
+async def readiness_probes():
+    """A managed worker sees the same loopback peer for local and forwarded probes."""
+    app = FastMCP("readiness")
+    server_assets.register_health_routes(app)
+    ingress = ServiceIngress()
+    transport = httpx.ASGITransport(app=app.http_app(transport="streamable-http"))
+    async with httpx.AsyncClient(transport=transport, base_url="http://worker") as client:
+        ingress.resume(client)
+        probes = []
+        for peer in ("192.0.2.1", "127.0.0.1"):
+            scope = _scope("GET", target="/health/ready", headers=[(b"host", b"127.0.0.1")])
+            scope["client"] = (peer, 12345)
+            response = await _call(ingress, scope=scope)
+            probes.append(json.loads(_body(response))["retrieval"]["parser_pass"])
+        return probes
+
+
 def test_the_owner_searches_and_recalls_through_a_pass_and_the_notice_ends_with_it(
     pass_halfway, monkeypatch, capsys,
 ):
@@ -143,6 +174,16 @@ def test_the_owner_searches_and_recalls_through_a_pass_and_the_notice_ends_with_
     # A page the pass did reach serves its units under the current parse.
     reached = ask(root, query="", result_level="unit", filters={"unit.kind": {"$eq": "claim"}})
     assert {hit["parent_path"] for hit in reached["hits"]} == {ALPHA}
+    # The answer on Beta has not been re-read. Missing edges prove neither an open question nor a negative filter.
+    questions = ask(root, query="", result_level="unit", filters={"unit.dimension": {"$eq": "uncertainty"}})
+    [group] = questions["dimension_groups"]
+    assert questions["hits"] and group["edges"] == "unknown" and "open" not in group
+    for constraint in (
+        {"unit.dimension": {"$ne": "provenance"}},
+        {"$not": {"unit.dimension": {"$eq": "provenance"}}},
+    ):
+        excluded = ask(root, query="", result_level="unit", filters=constraint)
+        assert excluded["hits"] == [] and "notice" in excluded
 
     with read.request_snapshot(root), read.serving_answers():
         assert lexstore.get_store(root).heading_unit_counts(["claim"]) is None, "a count over unreached pages is unknown"
@@ -169,6 +210,9 @@ def test_the_owner_searches_and_recalls_through_a_pass_and_the_notice_ends_with_
     assert mode.status(root)["parser_pass"] == {
         "state": "running", "pages_done": lag["pages_done"], "pages_total": lag["pages_total"],
     }
+    remote, local = asyncio.run(readiness_probes())
+    assert remote == {"state": "running"}
+    assert local == snapshot["retrieval"]["parser_pass"]
 
     finish_the_pass(scene, monkeypatch)
     started = time.perf_counter()
@@ -220,9 +264,14 @@ def test_a_decision_is_refused_while_a_pass_runs_though_answers_are_served(pass_
 
     # Inside a request that answers, as a copied context of one would run it.
     with principal.library_scope(), read.serving_answers():
+        with pytest.raises(OpError) as move:
+            unit_moves.move(
+                root, path=BETA, unit_ref="Alpha#owner", expected_hash=None, expected_revision=None,
+                expected_fingerprint=None, reason="Keep the watch details together",
+            )
         with pytest.raises(OpError) as refused:
             semantic_writes.preflight_existing(root, path=ALPHA, after_source=DROPPED_UNIT, operation="edit")
         counted = usage.categories(root, snapshot)
 
-    assert refused.value.code == read.DERIVED_BEHIND
+    assert move.value.code == refused.value.code == read.DERIVED_BEHIND
     assert counted.count("constraint") is None, "a count over pages the pass has not reached is not zero"

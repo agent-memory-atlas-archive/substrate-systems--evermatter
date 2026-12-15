@@ -22,6 +22,7 @@ from starlette.responses import FileResponse, JSONResponse, RedirectResponse, Re
 
 from . import runtime_readiness as runtime_readiness_module
 from . import tool_surface as tool_surface_module
+from .service_ingress import READINESS_PATH, local_probe
 from .session_oauth import OAUTH_AUTHORIZATION_SCOPES, OAUTH_RESOURCE_SCOPES
 
 log = logging.getLogger(__name__)
@@ -104,8 +105,6 @@ HEALTH_SNAPSHOT_TTL_SECONDS = 60.0
 # A refresh in flight longer than this means a read is wedged (a hung
 # filesystem): /health then answers 503 instead of serving a stale 200.
 HEALTH_REFRESH_WEDGED_SECONDS = 120.0
-# The readiness route. A Cloud cell also serves it on its health-only port (`cloud_health`).
-READINESS_PATH = "/health/ready"
 # How long a ready proof answers `/health/ready` before a probe proves again.
 # A not-ready proof is never reused. The kubelet probes every 5 s, and each
 # proof costs a coordination thread, a catalogue open and a log-directory write.
@@ -363,7 +362,7 @@ def register_health_routes(
         )
 
     @mcp_app.custom_route(READINESS_PATH, methods=["GET"])
-    async def _runtime_ready(request: Request) -> JSONResponse:  # noqa: ARG001
+    async def _runtime_ready(request: Request) -> JSONResponse:
         """Content-free admission probe; liveness remains the separate /health route.
 
         A ready proof answers later probes for up to
@@ -396,6 +395,10 @@ def register_health_routes(
             # this handler has already answered.
             _keep_if_reusable(digest, token, started, snapshot)
         payload = dict(snapshot)
+        retrieval = payload.get("retrieval")
+        if isinstance(retrieval, dict) and "parser_pass" in retrieval and not local_probe(request.scope):
+            # Never change the shared proof. The installer reads its figures on a separate local request.
+            payload["retrieval"] = {**retrieval, "parser_pass": {"state": retrieval["parser_pass"]["state"]}}
         # This probe's own counters, whichever proof answers it.
         if "traffic" in payload:
             payload["traffic"] = dict(traffic)

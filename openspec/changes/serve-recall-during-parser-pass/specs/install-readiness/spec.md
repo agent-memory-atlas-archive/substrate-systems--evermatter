@@ -2,13 +2,19 @@
 
 ### Requirement: Readiness reports a running parser pass
 
-While the store's registry pass re-derives stored pages for a newer parser version, readiness SHALL report the pass in `retrieval.parser_pass` with its state, its progress and both parser versions. A running pass SHALL NOT change `status`, `retrieval.state`, `admitted`, `reasons` or takeover eligibility, because recall serves during the pass.
+During a parser upgrade, readiness SHALL report the pass state in `retrieval.parser_pass`. Direct loopback probes SHALL include progress and both parser versions. Remote probes SHALL receive the state alone. A running pass SHALL NOT change `status`, `retrieval.state`, `admitted`, `reasons` or takeover eligibility.
 
 #### Scenario: A running parser pass is reported without changing readiness
 
-- **WHEN** a ready process serves while its store re-derives pages for a newer parser version
+- **WHEN** a local installer probes a ready process during a parser upgrade
 - **THEN** readiness reports `retrieval.parser_pass.state` as `running` with the pages done, the pages in total and both parser versions
 - **AND** `status`, `retrieval.state`, `admitted` and `reasons` are the same as without the pass
+
+#### Scenario: A remote probe reaches the worker over loopback
+
+- **WHEN** the service manager forwards a remote readiness probe to its worker
+- **THEN** the parser block reports only the state
+- **AND** a later direct local probe can still read the figures
 
 #### Scenario: The cursor does not cover this revision
 

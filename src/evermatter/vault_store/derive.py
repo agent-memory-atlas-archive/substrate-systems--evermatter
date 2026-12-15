@@ -557,15 +557,24 @@ class _Derivation:
         )
         if before_resolver is None:
             before_resolver = vault.WikilinkResolver.from_entries(self.root, before.items())
-        resolver = before_resolver.fork()
-        resolver.on_entries_changed(delta.entries, delta.deleted)
-        if self.before_triple is not None:
-            after_rows = {**before, **dict(delta.entries)}
-            for rel in delta.deleted:
-                after_rows.pop(rel, None)
-            # A fork, so that the claims bound below stay with this transaction's graph and not the resident.
-            delta = replace(delta, catalogue=(after_rows, resolver))
-            resolver = resolver.fork()
+        if (
+            self.before_triple is not None and not self.written and not self.removed
+            and all(rel in before and before[rel] == title for rel, title in delta.entries)
+            and not any(rel in before for rel in delta.deleted)
+        ):
+            # A refresh with unchanged names can share the maps. Only the transaction's bound claims differ.
+            delta = replace(delta, catalogue=(before, before_resolver))
+            resolver = copy(before_resolver)
+        else:
+            resolver = before_resolver.fork()
+            resolver.on_entries_changed(delta.entries, delta.deleted)
+            if self.before_triple is not None:
+                after_rows = {**before, **dict(delta.entries)}
+                for rel in delta.deleted:
+                    after_rows.pop(rel, None)
+                # The transaction's graph must not bind claims on the resident resolver.
+                delta = replace(delta, catalogue=(after_rows, resolver))
+                resolver = resolver.fork()
         if self.priors:
             from .. import prior_claims
 

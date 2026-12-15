@@ -11111,7 +11111,6 @@ class EpistemicGraphIndex:
                         return None
                     # Decision read: `first_unit_referrer` decides whether an edit drops a referenced unit, and
                     # the display page sharing this reader reports lag (`UnitLinkPage`) instead of a partial list.
-                    store_read.require_current_parser(conn, exact=True)
                     view = GraphView(
                         self.vault_root, conn, keep=keep, resolver=resolver, check=check, exact=True,
                     )
@@ -13399,8 +13398,9 @@ def stored_family_edges(
 
     if conn is None:
         raise find_module.RetrievalIndexWarming(site="relation_graph")
-    # Search filters and display can use partial edges. A decision outside that scope still needs complete rows.
-    store_read.require_current_parser(conn)
+    # An omitted incoming answer can make a settled question look open. Display already handles unknown edges.
+    if store_read.parser_withheld(conn, exact=True):
+        raise find_module.RetrievalIndexWarming(site="relation_graph")
     generation = store_read.derived_registry(conn)
     # A partial projection can turn a negative predicate into a false complete
     # answer; only its dependent read waits.
@@ -13458,9 +13458,6 @@ def stored_family_edges(
     view.admit(authors)
     view.prefetch(authors)
     authors = {path for path in authors if view.allowed(path)}
-    if view.parents.parser_pass:
-        # This also covers body links, which otherwise bypass the unit interpretation in GraphView.edge.
-        authors = {path for path in authors if view.parent(path) is not None}
     rows = [_edge_row_to_dict(row) for row in conn.execute(
         f"SELECT {EDGE_COLUMNS} FROM {edges} e "
         f"WHERE e.source_path IN (SELECT value FROM json_each(?)) AND {relation}{edge_cut}",
@@ -17773,8 +17770,9 @@ class GraphView:
 
         self.vault_root = Path(vault_root)
         self.conn = conn
-        #: A view whose result decides a write: it refuses while a parser pass runs, even in a request that answers.
-        self.exact = exact
+        if exact:
+            # A write can rely on an empty iterator without ever visiting a parent or edge.
+            store_read.require_current_parser(conn, exact=True)
         self.parent_records = parent_records
         self.keep = keep
         self.seed_keep = seed_keep if seed_keep is not None else keep
@@ -17803,7 +17801,7 @@ class GraphView:
             allowed_many=admitted_many,
             interpretations=self.interpretations,
             admitted=admitted,
-            parser_pass=not exact and store_read.parser_pass_serving(conn),
+            parser_pass=store_read.parser_pass_serving(conn),
         )
         self._nodes: dict[str, dict[str, Any] | None] = {}
         self.reads_placeholders = reads_placeholders
@@ -17824,10 +17822,10 @@ class GraphView:
         self._family_target_proofs: dict[tuple[str, str], vault_module.WikilinkMatches] = {}
 
     def _require_current_parser(self) -> None:
-        """Every reader of this view calls it: an answer read serves through a pass, an `exact` view refuses."""
+        """Only answer reads can serve through a pass. Exact views already checked at construction."""
         from .vault_store import read as store_read
 
-        store_read.require_current_parser(self.conn, exact=self.exact)
+        store_read.require_current_parser(self.conn)
 
     def _summaries(self, paths: list[str]) -> dict[str, Mapping[str, Any]]:
         self._require_current_parser()  # answer read in a serving request (a decision view is `exact`)

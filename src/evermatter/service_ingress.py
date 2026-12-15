@@ -54,6 +54,7 @@ WORKER_KEEP_ALIVE_SECONDS = 30
 INGRESS_KEY_ENV = "EVERMATTER_INTERNAL_INGRESS_KEY"
 #: Set by `LocalListener` on the ASGI scope, which a client cannot write.
 LOCAL_INGRESS_SCOPE_KEY = "evermatter.local_ingress"
+READINESS_PATH = "/health/ready"
 
 _TRANSIT_HEADERS = frozenset({b"cf-ray", b"cf-connecting-ip"})
 #: Literal loopback only: `localhost` is a name /etc/hosts decides, and any
@@ -109,6 +110,16 @@ def local_refusal(scope: ASGIMessage) -> str | None:
     if not _local_path_allowed(raw_path):
         return "path"
     return None
+
+
+def local_probe(scope: ASGIMessage) -> bool:
+    """Only direct loopback probes may see the size of the store on the public readiness route."""
+    client = scope.get("client")
+    if not client or client[0] not in ("127.0.0.1", "::1") or local_refusal(scope) is not None:
+        return False
+    # A proxy can reach a loopback listener. Forwarding headers only remove detail, never grant it.
+    return not any(name.lower() in (b"forwarded", b"x-forwarded-for") for name, _ in scope.get("headers", ()))
+
 
 _HOP_HEADERS = frozenset(
     {
@@ -566,6 +577,9 @@ class ServiceIngress:
         target = raw_path + (b"?" + query if query else b"")
         url = client.base_url.copy_with(raw_path=target)
         headers = _request_headers(scope.get("headers") or [])
+        if scope.get("path") == READINESS_PATH and not local_probe(scope):
+            # The worker sees the manager's loopback connection. Preserve the remote origin without a client address.
+            headers.append((b"forwarded", b"for=unknown"))
         if scope.get(LOCAL_INGRESS_SCOPE_KEY) is True:
             headers.extend(self._local_stamp)
         body_complete = asyncio.Event()

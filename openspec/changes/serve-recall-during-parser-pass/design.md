@@ -19,7 +19,9 @@ Search, recall, activation and display reads mark the request as an answer read.
 
 ### Nothing reads as exact
 
-While the pass runs, an answer that a later page could change says so. Unit filters, unit lookups that find nothing, unit-edge totals and semantic counts report partial or unknown. Every answer carries the existing registry notice and a `parser_pass` degraded marker. A restricted caller gets the notice without the figures.
+An unreached page can contain the answer to an earlier question. During the pass, display groups omit marks and counts that depend on edges. Filters propagate unknown membership through negation when a family could supply the missing evidence. A current kind or row key can still prove membership. A decision checks the parser before it enumerates candidates, including when there are none.
+
+Search and recall summaries lead with the warning that results may be incomplete. Their diagnostics mark the `parser_pass`. Restricted callers receive the warning without the figures.
 
 ### Access is unchanged
 
@@ -27,13 +29,17 @@ Release reads admission facts only at the current facts version, so a page whose
 
 ### Readiness
 
-`retrieval.parser_pass` reports `state` (`running`, `current` or `unknown`), `pages_done`, `pages_total`, `required_parser` and `recorded_parser`. It adds no retrieval state and no reason, because a reason makes the process not ready, and the upgrade wait, the supervisor and cell monitoring each read a closed state set.
+The unauthenticated readiness route reports `retrieval.parser_pass.state` as `running`, `current` or `unknown`. Only direct loopback probes also receive `pages_done`, `pages_total`, `required_parser` and `recorded_parser`. The managed ingress preserves the distinction when it forwards a remote probe over loopback. A remote monitor loses the figures and keeps the verdict. This avoids disclosing the vault size on a public route. The installer uses a local probe.
+
+The pass adds no retrieval state or reason. A reason would make the process unready. The upgrade wait, supervisor and cell monitoring each read a closed set of states.
 
 The worker counts the distinct paths in the walk on the first batch and after an intervening commit. Each subsequent batch adds its page count. The cursor holds both counts and the store revision in the same transaction. Readers use the counts only for that revision. This keeps catalogue scans off the request path and avoids reporting stale counts after a concurrent write.
 
 ### Resolver reuse
 
-`rederive_pages` gives each batch its transaction's vault triple, so the derivation reuses the resident resolver and hands back its catalogue delta after the commit. A write that bypasses the commit changes the triple, so the next batch rebuilds instead of reusing a stale resolver.
+Each batch checks the vault triple in its transaction and publishes its catalogue after commit. If the triple changes without a matching catalogue update, the next batch rebuilds the resolver. A refresh with unchanged paths and titles shares the existing maps. Only the transaction binds its prior claims. A name change updates a private copy so a rollback cannot affect later batches.
+
+The triple still counts the indexed pages. Resolver reuse removes repeated construction and map copies for unchanged names. It does not bound the total cost of each batch or guarantee a response time.
 
 ## Risks
 

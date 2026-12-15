@@ -30,6 +30,12 @@ While a parser pass runs, an answer that a later page could change SHALL NOT rea
 - **THEN** the answer is marked partial and says that stored pages are still being re-read
 - **AND** a semantic count requested during the pass reads unknown
 
+#### Scenario: A page after the cursor answers a question before the cursor
+
+- **WHEN** a stored question has an incoming answer that the parser pass has yet to reach
+- **THEN** the display omits the open mark and the open count
+- **AND** a negative filter cannot match a unit solely because its incoming edges are incomplete
+
 ### Requirement: Decision reads refuse during a parser pass
 
 A check whose result decides a write SHALL keep refusing until the parser pass finishes. This covers whether an edit drops a referenced unit, a unit move or correction, and a usage count that can remove a category.
@@ -38,6 +44,11 @@ A check whose result decides a write SHALL keep refusing until the parser pass f
 
 - **WHEN** an edit during a pass would drop a unit that a stored reference names
 - **THEN** the edit is refused as before the pass
+
+#### Scenario: The old parser recorded no incoming references
+
+- **WHEN** a caller tries to move a unit during a parser upgrade
+- **THEN** the move refuses before an empty reference set can authorise it
 
 ### Requirement: Access stays current during a parser pass
 
@@ -49,9 +60,11 @@ During a parser pass, release decisions SHALL keep reading admission facts only 
 - **THEN** the answer carries the notice without the pass's figures
 - **AND** no page that the current admission facts withhold from that caller is returned
 
-### Requirement: A registry pass batch costs work in proportion to its own pages
+### Requirement: A registry pass reuses the link resolver across batches
 
 The registry pass SHALL reuse the resident link resolver while it matches the transaction's vault triple. A batch with a matching resolver SHALL NOT reread every page's path and title. If a commit changes the triple without updating the resolver, the next batch SHALL rebuild the resolver before it derives links.
+
+A refresh that preserves the catalogue's paths and titles SHALL reuse the resolver maps without copying the entire catalogue.
 
 #### Scenario: A multi-batch pass builds the resolver once
 

@@ -115,7 +115,8 @@ def _discovery_contract(mcp) -> dict[str, object]:
 def _track_pending_digest(sha256: str) -> bool:
     """Point an attestation that already awaits a refresh at SHA256; report whether it does."""
     plugin = json.loads(CHATGPT_PLUGIN_CONTRACT_PATH.read_text(encoding="utf-8"))
-    if not plugin.get("refresh_required"):
+    # A fingerprint back at the registered digest ends the refresh; only a person records that.
+    if not plugin.get("refresh_required") or plugin.get("registered_tool_surface_sha256") == sha256:
         return False
     plugin["pending_tool_surface_sha256"] = sha256
     records = plugin.get("records_pending_acceptance")
@@ -190,7 +191,7 @@ def main() -> None:
         print(f"kept the pending digest in {CHATGPT_PLUGIN_CONTRACT_PATH.relative_to(REPO_ROOT)} current")
     else:
         print(
-            f"{CHATGPT_PLUGIN_CONTRACT_PATH.relative_to(REPO_ROOT)} says registered, so it is unchanged. "
+            f"{CHATGPT_PLUGIN_CONTRACT_PATH.relative_to(REPO_ROOT)} awaits no refresh to this digest, so it is unchanged. "
             "If the digest above differs from its registered digest, record it as pending before "
             "release. After deployment and a verified connector refresh, promote only that verified "
             "digest to registered acceptance."

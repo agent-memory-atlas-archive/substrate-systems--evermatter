@@ -2,7 +2,7 @@
 
 ### Requirement: The tool-surface generator keeps an awaiting connector attestation current
 
-When the tool-surface generator writes a new fingerprint and the ChatGPT Personal Plugin attestation already awaits a refresh, the generator SHALL set the attestation's pending digest fields to that fingerprint. It SHALL NOT write the registered digest or verification evidence, and it SHALL NOT change an attestation that says registered.
+When the tool-surface generator writes a fingerprint that differs from the registered digest and the ChatGPT Personal Plugin attestation already awaits a refresh, the generator SHALL set the attestation's pending digest fields to that fingerprint. It SHALL NOT write the registered digest or verification evidence, and it SHALL NOT change an attestation that says registered.
 
 #### Scenario: A stale pending digest is repaired by regeneration
 

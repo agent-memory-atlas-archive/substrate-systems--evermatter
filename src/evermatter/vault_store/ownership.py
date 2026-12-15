@@ -48,6 +48,8 @@ class SkipReason(StrEnum):
     NOT_REGULAR = "not-regular"
     HARD_LINKED = "hard-linked"
     UNREADABLE = "unreadable"
+    #: A name that the vault's path rules refuse, such as a literal colon or a trailing dot: no door opens it.
+    UNSAFE_NAME = "unsafe-name"
 
 
 @dataclass(frozen=True, slots=True)
@@ -113,6 +115,14 @@ def _claimed(rel: str, managed: Managed | None = None) -> Ownership | None:
     if reserved.blocked:
         return Ownership.PAGE if reserved.descriptor_id in _STORE_FAMILIES else Ownership.NONE
     return None
+
+
+def _refused_name(rel: str, managed: Managed | None) -> bool:
+    """Whether the path rules refuse ``rel`` itself, below the managed root: no door opens such a file or folder."""
+    return (
+        _split(rel, managed) is not None
+        and reserved_paths.classify_logical(rel).disposition is reserved_paths.PathDisposition.INVALID
+    )
 
 
 def is_markdown(rel: str) -> bool:
@@ -341,9 +351,13 @@ def _walk(
                 yield from _walk(
                     Path(entry.path), rel, report, include_relations, managed, classified, on_listing, info
                 )
+            elif _refused_name(rel, managed):
+                report(Skipped(rel, SkipReason.UNSAFE_NAME))
             continue
         owner = Ownership.RELATIONS if relation_file else classified(rel)
         if owner is Ownership.NONE:
+            if _refused_name(rel, managed):
+                report(Skipped(rel, SkipReason.UNSAFE_NAME))
             continue
         if kind is EntryKind.REGULAR:
             yield OwnedFile(rel, owner, info)

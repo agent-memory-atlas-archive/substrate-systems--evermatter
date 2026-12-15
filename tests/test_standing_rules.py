@@ -310,6 +310,30 @@ def test_an_answering_relation_is_not_a_replacement(vault: Path, maps: pytest.Mo
     assert (item["text"], item["replaced"]) == (answer, None)
 
 
+def test_a_category_the_vault_marks_standing_through_the_governed_save_is_served(vault: Path, maps: pytest.MonkeyPatch) -> None:
+    """A vault records its rules under its own category; the block must read the trait, not the shipped names."""
+    from evermatter import commands, semantic_language_registry
+
+    rule = "Nobody fires the kiln alone after dark"
+    noted = "The kiln's lid hinge squeaks when it is hot"
+    _schedule(vault, f"Glaze firing schedule for the kiln.\n\n- [house_rule] {rule} ^alone\n\n- [observation] {noted} ^hinge\n")
+    with principal.library_scope():
+        current = commands.op_schema_memory(vault, subject="categories", operation="inspect")
+        saved = commands.op_schema_memory(
+            vault, subject="categories", operation="save",
+            proposal={"upsert": {"house_rule": {"description": "A rule the studio keeps.", "attributes": {"traits": ["standing"]}}}},
+            expected_hash=current["content_hash"], why="the studio's rules are recorded as house rules",
+        )
+    _ready(vault)
+
+    block = _activate(vault, turn=TURN, max_chars=8000)["standing_rules"]
+
+    assert saved.get("findings", []) == []
+    assert "house_rule" in semantic_language_registry.load_registry(vault).categories_with("standing")
+    # The undeclared category on the same page stays out.
+    assert [item["text"] for item in block["items"]] == [rule]
+
+
 # --------------------------------------------------------------------------- #
 # Placement, record and hook
 # --------------------------------------------------------------------------- #

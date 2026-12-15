@@ -1,7 +1,7 @@
 ## 1. Trait
 
-- [ ] 1.1 Add `standing` to `KIND_TRAITS` and give it to the categories `decision` and `constraint` and the kinds `decision` and `constraint` in the core packs.
-- [ ] 1.2 Test that a vault category declared `standing` by a reviewed save carries the trait, and that an undeclared category does not.
+- [x] 1.1 Add `standing` to `KIND_TRAITS` and give it to the categories `decision` and `constraint` and the kinds `decision` and `constraint` in the core packs. Evidence: `semantic_kinds.KIND_TRAITS`; `vocabulary/packs/core/kinds.yaml` and `categories.yaml`; `tests/test_semantic_language_registry.py::test_the_shipped_traits_sit_on_the_kinds_the_replaced_kind_sets_named`.
+- [x] 1.2 Test that a vault category declared `standing` by a reviewed save carries the trait, and that an undeclared category does not. Evidence: `tests/test_standing_rules.py::test_a_category_the_vault_marks_standing_through_the_governed_save_is_served`.
 
 ## 2. Block
 

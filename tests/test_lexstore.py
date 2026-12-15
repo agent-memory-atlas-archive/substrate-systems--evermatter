@@ -2662,7 +2662,7 @@ def test_present_invalid_companions_never_fall_back_to_legacy_fields(tmp_path, c
 
 
 def test_page_signatures_match_the_per_row_read(tmp_path):
-    """The one-step JSON read must return what a per-row read returns: same paths, hashes and exact mtimes."""
+    """A scope larger than SQLite's value limit must keep every path, hash and exact timestamp."""
     for rel in ("Knowledge Base/café ✓.md", "Knowledge Base/it's.md", "Knowledge Base/plain.md", "Notes/x.md"):
         _write_page(tmp_path, rel, "Signature body.")
     lexstore.ensure_fresh(tmp_path)
@@ -2672,6 +2672,11 @@ def test_page_signatures_match_the_per_row_read(tmp_path):
             conn.execute("UPDATE pages SET path = 'Knowledge Base/say \"hi\" \\ back.md' WHERE path = 'Knowledge Base/plain.md'")
             conn.execute("UPDATE pages SET mtime_ns = 1765432109876543219 WHERE path = 'Knowledge Base/café ✓.md'")
             conn.execute("UPDATE pages SET content_hash = NULL WHERE path = 'Knowledge Base/it''s.md'")
+            conn.executemany(
+                "INSERT INTO pages(path, content_hash, mtime_ns, in_kb, in_vault) VALUES (?, ?, ?, 1, 1)",
+                ((f"Knowledge Base/page-{i}.md", "a" * 64, i) for i in range(80)),
+            )
+        conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 4096)
         for col in ("in_vault", "in_kb"):
             reference = {
                 path: (digest, mtime_ns)

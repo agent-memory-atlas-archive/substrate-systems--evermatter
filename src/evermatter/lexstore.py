@@ -15426,13 +15426,33 @@ class LexicalStore:
 
         Paths are interned so the verdict maps of every caller share one string per page.
         """
-        # One step, not one per row: sqlite3 releases the GIL around every step, so a per-row read convoys
-        # behind busy threads. Every column is TEXT or INTEGER, so the JSON round trip keeps each value exact.
-        (rows,) = conn.execute(
-            "SELECT json_group_array(json_array(path, content_hash, mtime_ns)) "
-            f"FROM {lexical_source(conn, 'pages')} WHERE {col} = 1 AND content_hash IS NOT NULL"
-        ).fetchone()
-        return {sys.intern(path): (digest, mtime_ns) for path, digest, mtime_ns in json.loads(rows)}
+        from .query_engine import packed
+
+        # Each sqlite3 step releases the GIL. Seek through the caller's snapshot in batches so a busy
+        # thread cannot stall each row, and a large scope never needs to fit in one SQLite value.
+        source = lexical_source(conn, "pages_by_rowid")
+        select = (f"SELECT rowid, path, content_hash, mtime_ns FROM {source} "
+                  f"WHERE {col} = 1 AND content_hash IS NOT NULL AND rowid {{}} ? ORDER BY rowid LIMIT ?")
+        signatures = {}
+        after = None
+        size = 4096
+        while True:
+            sql = select.format(">=" if after is None else ">")
+            bounds = (-1 << 63 if after is None else after, size)
+            try:
+                # Even a single row can exceed SQLITE_LIMIT_LENGTH once its path is JSON-escaped.
+                rows = (packed.rows(conn, sql, bounds, 4, plain_prefix=4) if size > 1
+                        else conn.execute(sql, bounds).fetchall())
+            except sqlite3.Error as error:
+                if size == 1 or not packed.too_big(error):
+                    raise
+                size //= 2
+                continue
+            for _, path, digest, mtime_ns in rows:
+                signatures[sys.intern(path)] = (digest, mtime_ns)
+            if len(rows) < size:
+                return signatures
+            after = max(row[0] for row in rows)
 
     def _generation_signatures(
         self, col: str, generation: tuple, read: Callable[[], dict[str, tuple]]

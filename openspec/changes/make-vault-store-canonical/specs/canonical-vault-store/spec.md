@@ -758,7 +758,7 @@ The store SHALL key each stored page path and binary path with one fold: Unicode
 - **THEN** the commit is refused with `CASE_COLLISION`, naming `files` and `Files`
 
 ### Requirement: A governed commit refuses a case twin of a path it newly occupies
-A governed commit SHALL check each path it newly occupies (a created page, a moved page's destination, a new binary record, a moved binary's destination) and each folder spelling that one of them introduces. It SHALL refuse with `CASE_COLLISION` when a key equals that of another remaining spelling or of another new path of the commit. It SHALL NOT check an edit of an existing path. A case-only rename SHALL succeed.
+A governed commit SHALL check each new page or binary path, each move destination and each folder spelling that these introduce. The store SHALL refuse a matching key with a different spelling that remains or that the commit adds, except under “Both spellings of a split folder accept matching subfolders” and “A store that already holds case twins stays usable”. The refusal SHALL use `CASE_COLLISION`. The store SHALL skip edits to existing paths and allow case-only renames.
 
 #### Scenario: A create beside a page that differs only by case is refused
 - **WHEN** a governed commit creates `Notes/foo.md` while the store holds `Notes/Foo.md` (commit level)
@@ -780,9 +780,9 @@ A governed commit SHALL check each path it newly occupies (a created page, a mov
 - **AND** one commit that renames the folder `Garden` to `garden` with every page below it succeeds too
 
 ### Requirement: The case check's work does not grow with the store
-The case check SHALL read rows by key. For each new path it SHALL read the rows that share its key, and for each new folder spelling the rows below its key range. The work SHALL depend on the depth of each new path and never on the number of pages or binaries in the store.
+The case check SHALL read rows by key. For each new path it SHALL read the rows that share its key, and for each new folder spelling the rows below its key range. The work SHALL depend only on the new paths, their depth and the rows in those key ranges. Within an existing split the check MAY read every row under the matching subfolder spelling. Unrelated paths SHALL add no work.
 
-#### Scenario: A write costs the same on a larger store
+#### Scenario: A write costs the same when unrelated paths increase
 - **WHEN** one create in a new folder, then one move of a 200-page folder, run on a store of 300 paths and on a store of 10,200 paths, both holding that folder
 - **THEN** the check runs the same number of SQLite steps on both
 - **AND** each query of the check searches the key index
@@ -827,8 +827,18 @@ The store SHALL keep the keys in a side table with one row for each stored page 
 - **WHEN** a build that predates the table creates one page and deletes another, and a build with the table then starts on the store
 - **THEN** the store starts, keys the new page and drops the key of the deleted page before it serves a write
 
+### Requirement: Both spellings of a split folder accept matching subfolders
+The store SHALL allow an ordinary write or a merge to open a matching subfolder when only an ancestor differs in case. Both ancestor spellings SHALL already exist before the write. A difference in the subfolder name itself SHALL still count as a new split.
+
+#### Scenario: A merge opens a matching subfolder under an existing split
+- **WHEN** the store holds `Garden/a.md`, `garden/Trip/b.md` and `garden/Trip/c.md`
+- **AND** a governed move takes `garden/Trip/b.md` to `Garden/Trip/b.md`
+- **THEN** the move succeeds while `garden/Trip/c.md` remains
+- **AND** a new file under `Garden/Trip/` also passes the folder check
+- **AND** opening `Garden/TRIP/` instead fails with `CASE_COLLISION`
+
 ### Requirement: A store that already holds case twins stays usable
-A store that holds case twins SHALL start. A write into either existing spelling SHALL proceed, as SHALL a path-variants move into the canonical spelling and a commit that moves both spellings of a pair. A governed commit that adds a third spelling or a new full-path twin SHALL be refused. `store-mode status` and the doctor SHALL count the twins from the case keys as of their last refresh, naming the pairs and the fix. A store without keys SHALL read as not counted yet, not as a failure.
+A store with twins SHALL start and allow writes in either spelling, moves into the canonical spelling and commits that move both twins. It SHALL refuse a third spelling of the differing folder name or a new file twin. `store-mode status` and the doctor SHALL report the count as of the last key refresh, with the pairs and fix. Without keys they SHALL report an unknown count.
 
 #### Scenario: A store that already holds case twins starts and stays usable
 - **WHEN** a store that an older build wrote holds `x.md` beside `X.md` and `Garden/a.md` beside `garden/b.md`, all with no keys
@@ -1003,7 +1013,7 @@ The derivation SHALL compute the scope set with the unchanged membership evaluat
 
 ### Requirement: A scope set answers only under its currency proof
 
-A row SHALL answer a request only while its path and hash match the page at the request's snapshot, its epoch equals the request's epoch, which the request takes from the same basis that wrote the rows, over the resolved vault root, its parent hash matches the parent's current hash, and its path is not in the scope-set queue. Under a policy with a sensitivity selector, the further requirement on sensitivity proofs SHALL also hold. A stale row SHALL never answer.
+A row SHALL answer a request only while its path and hash match the page at the request's snapshot, its epoch equals the request's epoch, which the request takes from the same basis that wrote the rows, over the resolved vault root, its parent hash matches the parent's current hash, and its path is not in the scope-set queue. A stale row SHALL never answer.
 
 #### Scenario: A parent change re-derives its children
 
@@ -1017,31 +1027,25 @@ A row SHALL answer a request only while its path and hash match the page at the 
 - **THEN** the parent's derivation adds no child whose row was derived against those bytes to the scope-set queue
 - **AND** each child's row answers as it did before the pass
 
-### Requirement: A row under a sensitivity policy also proves its generation
+### Requirement: A change to a page's effective classes queues its row
 
-Under a policy with a sensitivity selector, a row SHALL answer only while its sensitivity generation equals the page's published generation and the page lies outside the pending lineage set.
+The store transaction that changes a page's effective sensitivity classes, as `derive-sensitivity-lineage` defines them, SHALL add the page's path and the paths of its scope children to the scope-set queue, so the queue check of the currency proof refuses the row until the scope-set pass re-derives it. The row SHALL record the page's lineage generation in `sensitivity_generation` for inspection only; no read SHALL probe it.
 
-#### Scenario: The terms keep the meaning that the sensitivity change gives them
+#### Scenario: An inherited class arrives with no byte change
 
-- **WHEN** a reader applies the proof above
-- **THEN** a sensitivity selector is a scope selector over a page's effective sensitivity class, and the published generation is the page's generation in `page_sensitivity`, which rises whenever its effective value changes
-- **AND** the pending lineage set holds the pages that a commit marks pending under the requirement "A commit marks affected lineage pending" of the sensitivity propagation change
-
-#### Scenario: A sensitivity publication re-derives the row
-
-- **WHEN** a derivation publication changes a page's effective sensitivity under a policy that selects by sensitivity
-- **THEN** the same transaction re-derives that page's row with the new generation
-- **AND** no request reads the page's old scope set with its new sensitivity
+- **WHEN** a derivation gives a note a new inherited class and the note's bytes do not change
+- **THEN** the same transaction adds the note's path to the scope-set queue
+- **AND** a filtering caller finds the note absent until the scope-set pass re-derives its row with the new class
 
 #### Scenario: A parent's class rises with no byte change
 
-- **WHEN** a derivation publication raises a parent's effective class under a sensitivity policy and the parent's bytes do not change
+- **WHEN** a derivation raises a parent's effective classes and the parent's bytes do not change
 - **THEN** the same transaction adds the parent's scope children to the scope-set queue
 - **AND** a filtering caller finds a part absent until the scope-set pass re-derives its row
 
 ### Requirement: The stale route covers only a simple page whose epoch moved
 
-The stale route SHALL apply only to a simple page, one whose admission fact `simple` is 1, whose admission facts are current and whose row fails only the epoch check, under a policy with no sensitivity selector. It SHALL evaluate the stored subject through the membership evaluation and recompute no recall-exclusion flag. It SHALL read no page and run no SQL.
+The stale route SHALL apply only to a simple page, one whose admission fact `simple` is 1, whose admission facts are current and whose row fails only the epoch check. Under a class policy it SHALL take the page's stored effective classes. It SHALL evaluate the stored subject through the membership evaluation and recompute no recall-exclusion flag. It SHALL read no page and run no SQL.
 
 #### Scenario: A policy-document edit starts a background pass
 
@@ -1074,9 +1078,9 @@ The stale route SHALL apply only to a simple page, one whose admission fact `sim
 - **THEN** the parent's derivation adds the child's path to the scope-set queue
 - **AND** the scope-set pass derives the row that the membership evaluation gives the child
 
-#### Scenario: A page in pending lineage is absent on every route
+#### Scenario: A page with unproven lineage is absent on every route
 
-- **WHEN** a page is in the pending lineage set
+- **WHEN** under a class policy a page's effective classes are unproven
 - **THEN** it is absent for a filtering caller
 - **AND** the stale route never evaluates it
 
@@ -1092,7 +1096,7 @@ A page that the stale route does not cover SHALL be a named exception, decided b
 
 #### Scenario: Three cases are absent until derived
 
-- **WHEN** a filtering caller reads a page with a pending derivation intent, a page in the pending lineage set, or a part, frame or inheriting page whose row fails its proof
+- **WHEN** a filtering caller reads a page with a pending derivation intent, a page with unproven lineage under a class policy, or a part, frame or inheriting page whose row fails its proof
 - **THEN** the page is absent until the store derives its row
 - **AND** a RAW-marked page is absent for a caller that is not the owner, unless it has RAW authority or a release grant that names the path
 

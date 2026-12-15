@@ -254,8 +254,10 @@ STORE_FIGURES = (
     "name_changes_failed",
     "unit_anchors",
     "case_twins",
+    "sensitivity_lineage",
     "wal",
     "collection_import",
+    "listing_cache",
 )
 
 #: The case twins that a status, the doctor or the migration preflight names; the count says how many more there are.
@@ -295,6 +297,9 @@ def status(vault_root: Path) -> dict:
     one. A store thread that starts after a stop that left frames waiting writes the clear record on its
     first turns. A null ``oldest_pin`` beside waiting frames means a reader outside the service holds
     them, or a records query reader of the service, which the registry of read snapshots does not name.
+    ``listing_cache`` is this process's listing cache (``listing_cache.status``): a server process's state,
+    probe, lease and counts, each "unknown" before its first measurement, or a statement that this process's
+    reads take no cache; and the vault's mismatch record, which every process shows.
     ``collection_import`` is the service's import of file collections (``served_import.status``): the
     ``pending`` import that has not finished, with the code and reason it waits on, and the ``gaps``, the
     held files that an import did not take, until the owner acknowledges them.
@@ -337,8 +342,9 @@ def _reason(error: Exception) -> str:
 
 
 def _store_figures(vault_root: Path) -> dict:
+    from .. import listing_cache
     from ..collection_store import served_import
-    from . import derivation, read, rederive, unit_anchors, wal_record
+    from . import derivation, read, rederive, sensitivity_lineage, unit_anchors, wal_record
 
     reader, _ = connection._open_read_only(
         connection.store_path(vault_root), connection.BUSY_TIMEOUT_MS
@@ -376,6 +382,7 @@ def _store_figures(vault_root: Path) -> dict:
             reader.execute("SELECT kind, COUNT(*) FROM store_held GROUP BY kind").fetchall()
         )
         unowned = read.unowned_sweep(reader)
+        mismatch = listing_cache.record_from(read.listing_mismatch_value(reader))
         wal = wal_record.read(reader)
         anchors = (
             unit_anchors.figures(vault_root, reader)
@@ -383,6 +390,7 @@ def _store_figures(vault_root: Path) -> dict:
         )
         # Counted at this call, from the stored case keys, as of their last refresh (``case_twin_figure``).
         twins = case_twin_figure(reader) if "store_path_keys" in present else UNKNOWN
+        lineage = sensitivity_lineage.figures(reader)
     return {
         "revision": revision,
         "release": release,
@@ -408,8 +416,12 @@ def _store_figures(vault_root: Path) -> dict:
         "unowned_rows_as_of": unowned.get("at"),
         "unit_anchors": anchors,
         "case_twins": twins,
+        # Whether the store can prove each item's sensitivity classes, and what it cannot prove, by cause.
+        "sensitivity_lineage": lineage,
         "wal": wal,
         "collection_import": served_import.status(vault_root),
+        # This process's own listing cache, and the vault's mismatch record that every server process honours.
+        "listing_cache": listing_cache.status(vault_root, mismatch),
     }
 
 
@@ -443,8 +455,8 @@ def case_twin_figure(reader: sqlite3.Connection) -> dict:
         "shown": [list(twin.spellings) for twin in twins[:CASE_TWINS_SHOWN]],
         "as_of": "the last key refresh",
         "fix": (
-            "Preview and apply the path-variants merge for folders, and rename files by hand; "
-            "a governed write adds no new twin."
+            "Preview and apply the path-variants merge for folders. Rename files by hand. "
+            "A partial merge can leave more matching subfolders until it finishes."
             if twins else None
         ),
     }

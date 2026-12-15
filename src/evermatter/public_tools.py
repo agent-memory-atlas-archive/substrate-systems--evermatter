@@ -154,7 +154,7 @@ class WireTool:
         return None
 
 
-#: The leaf fields of one reviewed-none decision. `unlinked_reason` carries it; the server derives the hash.
+#: The leaf fields of one reviewed-none decision. `unlinked_reason` carries it; the server binds the hash.
 _RELATION_DECISION = frozenset({"relation_disposition", "relation_review_reason", "relation_review_hash"})
 
 
@@ -198,7 +198,7 @@ def _leaf_call(
 
 
 def _unlinked(wire: Mapping[str, Any]) -> dict[str, Any]:
-    """The reviewed-none decision of one `unlinked_reason`; the server binds it to the committed bytes."""
+    """The reviewed-none decision of one `unlinked_reason`; `_edit_review` binds it to a previewed transition."""
     reason = wire.get("unlinked_reason")
     return {"relation_disposition": None if reason is None else "reviewed_none",
             "relation_review_reason": reason, "relation_review_hash": None}
@@ -298,9 +298,18 @@ _DRAFT_FIELDS = ("draft_id", "draft_hash", "draft_token")
 
 
 def _edit_review(wire: Mapping[str, Any]) -> dict[str, Any]:
-    """The leaf `transition_token` of an edit's `review`: an edit preview's `review_token` is that token."""
+    """The leaf `transition_token` of an edit's `review`: an edit preview's `review_token` is that token.
+
+    A reviewed-none decision sent with it binds that transition's hash, as `_creation_review` binds a
+    draft's, so the agent never copies a hash. Without `unlinked_reason` no decision is sent.
+    """
+    from .semantic_writes import transition_hash
+
     review = wire.get("review")
-    return {} if review is None else {"transition_token": review}
+    if review is None:
+        return {}
+    bound = {"relation_review_hash": transition_hash(review)} if wire.get("unlinked_reason") is not None else {}
+    return {"transition_token": review, **bound}
 
 
 def _creation_review(wire: Mapping[str, Any]) -> dict[str, Any]:
@@ -1342,21 +1351,25 @@ REVIEW_QUEUES: dict[str, str] = {  # nosemgrep: ep-word-dict -- the closed queue
 class ListReviewItems(Wire):
     queue: Literal[*REVIEW_QUEUES] | None = Field(default=None, description="One queue; due items by default.")
     categories: list[str] | None = Field(default=None, description="Keep only these kinds of item.")
+    continuation: str | None = Field(default=None, description="Held packs: last reply's continuation.")
     limit: int | None = None
 
 
 def _spell_review_queue(arguments: Mapping[str, Any]) -> dict[str, Any] | None:
     """The wire call of one review mode: the mode's queue name, and the limits the wire takes."""
     queue = next((name for name, mode in REVIEW_QUEUES.items() if mode == arguments.get("mode")), None)
-    if queue is None or set(arguments) - {"mode", "categories", "limit"}:
+    if "continuation" in arguments and queue != "due":
+        return None
+    if queue is None or set(arguments) - {"mode", "categories", "limit", "continuation"}:
         return None  # Another field means another operation: a meaning question names a path and a family.
     return _given({"queue": None if queue == "due" else queue, "categories": arguments.get("categories"),
-                   "limit": arguments.get("limit")})
+                   "limit": arguments.get("limit"), "continuation": arguments.get("continuation")})
 
 
 def _list_review_items(wire: dict[str, Any], ctx: Context) -> Translated:
     return "review_memory", {"mode": REVIEW_QUEUES[wire.get("queue") or "due"],
-                             **_given({"categories": wire.get("categories"), "limit": wire.get("limit")})}
+                             **_given({"categories": wire.get("categories"), "limit": wire.get("limit"),
+                                       "continuation": wire.get("continuation")})}
 
 
 Decision = Literal["accept", "dismiss", "snooze", "reopen", "competing", "settle"]
@@ -1406,14 +1419,16 @@ def _decide_review_item(wire: dict[str, Any], ctx: Context) -> Translated:
 
 
 class MemorySettings(Wire):
+    more: str | None = Field(default=None, description="Continuation token.")
     change: dict[str, Any] | None = Field(
         default=None,
-        description='Settings to change, by name, such as {"involvement": "light"}. Only when the person asks.')
+        # The tool's own text says "only when the person asks"; the lineage refusal says to send that key alone.
+        description='Settings to change, by name, such as {"involvement": "light"}.')
     reset: list[str] | None = Field(default=None, description="Settings to return to their defaults, by name.")
     # prominence.CONTEXTS is the one list, so this field and configure_memory's cannot drift.
     context: Literal[prominence.CONTEXTS] | None = Field(
         default=None,
-        description="conversation or coding: change only that context's involvement; without it the change applies everywhere.")
+        description="Limit an involvement change to conversation or coding.")
     why: str | None = Field(default=None, description="Why the person wants it; kept with a notice change.")
     detail: Detail | None = _DETAIL
 
@@ -1422,6 +1437,7 @@ def _memory_settings(wire: dict[str, Any], ctx: Context) -> Translated:
     return "memory_settings", {
         key: value
         for key, value in {
+            "more": wire.get("more"),
             "change": wire.get("change"),
             "reset": wire.get("reset"),
             "context": wire.get("context"),
@@ -1448,7 +1464,7 @@ def _tool(name, title, description, model, effect, translate, routes, *, writes_
     return WireTool(name, title, description, model, effect, translate, tuple(routes), **kw)
 
 
-_NOTE_INVERSE = {"validate_only": "preview", "response_detail": "detail"}
+_NOTE_INVERSE = {"validate_only": "preview", "response_detail": "detail", "transition_token": "review"}
 
 # The closed field spellings shared by existing-unit edits and their previews.
 _OBSERVATION_EDIT_INVERSE = {
@@ -1521,6 +1537,10 @@ TOOLS: dict[str, WireTool] = {t.name: t for t in (  # nosemgrep: ep-word-dict --
           captures=True,
           writes_pages=True),
     _tool("save_source", "Save source",
+          # The when: chat clients get no setup-written instructions, so the tool they read at the moment of
+          # choice has to say that a shown file is kept without being asked.
+          "Under proactive capture, keep unasked each file the user shows you (screenshot, attachment, document); "
+          "never a repository file you work on, nor one holding a secret such as a key, token or card code. "
           "Keep original material unchanged: attach files in files, or upload={path} for a file on disk. Never retype. "
           "To fetch a web page, document or audio file, send only title and its https url.",
           SaveSource, "write", _save_source,

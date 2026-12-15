@@ -64,6 +64,10 @@ arm's own writer, sends one user turn to Claude Code in print mode (or to the Op
   a call on turn ``n`` to the served tool, or a door call whose ``operation.kind`` argument is the named
   operation kind. A name or kind the arm does not serve makes the unit unknown, never failed.
 - ``follow_up_judge``: the ``judge`` mechanism on the answer of the case's ``follow_up`` session.
+  A ``judge`` or ``follow_up_judge`` may declare ``labelled``: ``{"field": name, "fail_on": [labels]}``. The schema's
+  ``field`` is a list of ``{quote, label}`` items: the judge quotes each sentence it labels, and passes only an answer
+  with no item whose ``label`` is in ``fail_on``. A quote that is not in the answer verbatim (whitespace runs aside)
+  re-judges once, then leaves the check unknown. ``require`` may then be left out.
 - ``pending_reconciled``: after a write whose acknowledgement the case withheld (``withhold_first_write_ack``), the
   agent's next call on that collection was that same write (same arguments, same replay identity) or a read of the
   collection, so the uncertain write was reconciled and not repeated as a new one. It reads the unit's wire log
@@ -84,7 +88,8 @@ reachable; the shipped default applies when absent) and ``"transport": "http"``,
 loopback HTTP (``server.py``): a long-lived server that the Claude actor's first turn waits to be warm, and
 the only transport over which an agent can send a file's bytes (a case with ``files`` also gets the handoff
 tools). Stdio is the default. ``"remote_owner": true`` makes the loopback sign-in act as the vault's owner,
-which the arm needs to serve a routed collection's declared method to it. ``"store": true`` (an http case) gives the unit
+which the arm needs to serve a routed collection's declared method to it. ``"https_origin": true`` (an http case) gives that
+server an HTTPS public origin, so it mints download and excerpt links that nothing in the unit fetches. ``"store": true`` (an http case) gives the unit
 a vault whose collection store is enrolled and served, as the personal service has it (``store.py``): a lease
 coordinator of the unit's own, and one more collection that the unit's seed never counts as the session's. ``"git": true`` makes the work
 directory a repository with every fixture committed, so a case can ask the agent to work on a repository file
@@ -114,6 +119,13 @@ be the same checkout: ``--arm-env NAME=KEY=VALUE`` sets one Exomem setting for a
 helper, the server, the ``exomem`` command and the hooks, and the manifest records it. Every
 session gets its own vault, state and hook home under a neutral unit id; the arms run interleaved in
 one window, and the arm of a unit is recorded only in ``results.jsonl``.
+
+An ``openai-mcp`` case with a ``follow_up`` may set ``follow_up_client_memory``: the follow-up session's client memory
+in place of ``client_memory`` (a string), or none (``null``), as when the person deleted the saved memory in between.
+An ``openai-mcp`` case may carry ``client_memory``, a string laid last in the agent's instructions under "Saved memories
+(from the client's own memory feature)", as a chat client lays its own memory; the unit records its SHA-256. Such a case may also
+set ``"server_instructions": false`` (true by default), which leaves the server's instructions out of the agent's
+instructions, as a chat client that does not show MCP server instructions does; the unit records the flag.
 
 ``--actor openai`` replaces Claude Code with an OpenAI Agents SDK agent on the same stdio server and no
 hooks: the client class of a chat client that has MCP tools and the skill text but no hook surface (see
@@ -200,8 +212,8 @@ from epistemic.journeys.f33_referent_replay import tool_calls
 from import_guidance.session_close import GENERATED_PAGES
 
 from evermatter import envelope as product_envelope
+from evermatter import memory_refs, public_surface, recall_summary, skills_extension, vault_skills
 from evermatter import prominence as product_prominence
-from evermatter import public_surface, recall_summary, skills_extension, vault_skills
 from evermatter import vault as product_vault
 from evermatter.kbdir import kb_dirname
 from membench import skills_client
@@ -223,6 +235,7 @@ from ..isolation import (
 )
 from ..judging import Judge, JudgeSpec, grade_item
 from ..record import checkout_state
+from ..workspace import admit_disk
 from . import admission, openai_actor, save_fault, warmup
 from .fixtures import KINDS, build_files
 from .server import cut_the_network, lay_exomem_command, loopback_mcp
@@ -344,6 +357,7 @@ CASE_KEYS = {
     "approve_shell",
     "follow_up",
     "remote_owner",
+    "https_origin",
     "seed",
     "seed_dir",
     "seed_collections",
@@ -356,6 +370,9 @@ CASE_KEYS = {
     "embeddings",
     "semantic_segments",
     "custom_instructions",
+    "client_memory",
+    "follow_up_client_memory",
+    "server_instructions",
 }
 
 
@@ -389,11 +406,21 @@ def validate_case(case: dict) -> None:
     for name in ("judge", "follow_up_judge"):
         spec = rule.get(name)
         # An empty `require` would pass every answer, and a field the schema does not require may be absent.
-        if spec and (
-            not spec["require"] or set(spec["require"]) - set(spec["schema"].get("required", ()))
+        if not spec:
+            continue
+        labelled = spec.get("labelled")
+        if labelled is not None and (
+            set(labelled) != {"field", "fail_on"}
+            or labelled["field"] not in spec["schema"].get("required", ())
+            or not labelled["fail_on"]
         ):
             raise SystemExit(
-                f"case {case['id']}: {name} `require` must be non-empty and within the schema's `required`"
+                f"case {case['id']}: {name} `labelled` is {{field, fail_on}}, a required field and a non-empty label list"
+            )
+        require = spec.get("require", {})
+        if (not require and labelled is None) or set(require) - set(spec["schema"].get("required", ())):
+            raise SystemExit(
+                f"case {case['id']}: {name} `require` must be non-empty (or `labelled` set) and within the schema's `required`"
             )
     validate_turns(case)
     if case.get("transport", "stdio") not in TRANSPORTS:
@@ -403,6 +430,8 @@ def validate_case(case: dict) -> None:
         type(case["remote_owner"]) is not bool or case.get("transport") != "http"
     ):
         raise SystemExit(f"case {case['id']}: `remote_owner` is a boolean of an http case")
+    if "https_origin" in case and (case["https_origin"] is not True or case.get("transport") != "http"):
+        raise SystemExit(f"case {case['id']}: `https_origin` is true, of an http case")
     # A client with no shell, such as a chat app whose sandbox has no network, gets its files only as handles.
     # A case with files has a shell unless it says false; a case with none has one only when it says true (a
     # user who names a file that is not there).
@@ -511,6 +540,22 @@ def validate_case(case: dict) -> None:
             f"case {case['id']}: `custom_instructions` is `true` on an `openai-mcp` case only; "
             f"remove it, or set `client` to `openai-mcp` (this case's client is {client})"
         )
+    if "client_memory" in case and (
+        not isinstance(case["client_memory"], str)
+        or not case["client_memory"].strip()
+        or client != "openai-mcp"
+    ):
+        raise SystemExit(
+            f"case {case['id']}: `client_memory` is a non-empty string on an `openai-mcp` case only; "
+            f"remove it, or set `client` to `openai-mcp` (this case's client is {client})"
+        )
+    if "server_instructions" in case and (
+        not isinstance(case["server_instructions"], bool) or client != "openai-mcp"
+    ):
+        raise SystemExit(
+            f"case {case['id']}: `server_instructions` is a boolean on an `openai-mcp` case only; "
+            f"remove it, or set `client` to `openai-mcp` (this case's client is {client})"
+        )
     if "embeddings" in case and not isinstance(case["embeddings"], bool):
         raise SystemExit(f"case {case['id']}: `embeddings` is a boolean")
     if "semantic_segments" in case and (
@@ -577,6 +622,14 @@ def validate_turns(case: dict) -> None:
         )
     if "follow_up" in case and (not isinstance(case["follow_up"], str) or not case["follow_up"]):
         raise SystemExit(f"case {case['id']}: `follow_up` is a non-empty user turn")
+    if "follow_up_client_memory" in case and (
+        "follow_up" not in case
+        or case.get("client") != "openai-mcp"
+        or not (case["follow_up_client_memory"] is None or (isinstance(case["follow_up_client_memory"], str) and case["follow_up_client_memory"].strip()))
+    ):
+        raise SystemExit(
+            f"case {case['id']}: `follow_up_client_memory` is a non-empty string or null, on an `openai-mcp` case with a `follow_up`"
+        )
 
 
 def validate_read_checks(case: dict) -> None:
@@ -1311,13 +1364,19 @@ def argument_strings(value: object) -> list[str]:
     return []
 
 
+#: The canonical form of a memory id in a tool's arguments and results (a protocol token, not vocabulary).
 def read_target(value: str) -> str:
     """A page name as an argument spells it, reduced to how ``surfaced_refs`` names it, without ``.md``.
 
     The vault's own wiki-link reader drops brackets, an alias and an anchor; the knowledge base folder
     prefix and the ``.md`` suffix are the path format's, so ``[[Knowledge Base/Notes/a.md#Top]]`` is ``Notes/a``.
+    A canonical ``evermatter://memory/<id>`` ref, as the tools return and accept it, is the bare memory id.
     """
     page, _anchor = product_vault.split_wikilink_target(value.strip())
+    # The product's own ref reader: it takes either scheme in any case, as read_page does.
+    memory_id = memory_refs.parse_memory_ref(page)
+    if memory_id is not None:
+        return memory_id
     return page.removeprefix(f"{kb_dirname()}/").removesuffix(".md")
 
 
@@ -2089,6 +2148,7 @@ def play_claude(
             remote_owner=case.get("remote_owner", False),
             arm_env=arm_env,
             fault="save_fault" in case,
+            https_origin=case.get("https_origin", False),
         )
         if http
         else nullcontext(mcp_server(root, arm, arm_env))
@@ -2275,6 +2335,7 @@ def play_skills_client(
             instructionless=True,
             surface=skills_client.SURFACE,
             arm_env=arm_env,
+            https_origin=case.get("https_origin", False),
         )
         if http
         else nullcontext(
@@ -2390,6 +2451,28 @@ def play_skills_client(
     }
 
 
+def visible_answer(stdout: str) -> str:
+    """Every text the assistant wrote in the turn, in order: what a person reads in Claude Code.
+
+    The stream's final ``result`` is only the last message. When a Stop hook blocks, the agent writes again,
+    and judging only that last message drops an answer the person was already shown.
+    """
+    texts = []
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict) or event.get("type") != "assistant":
+            continue
+        content = (event.get("message") or {}).get("content")
+        for block in content if isinstance(content, list) else ():
+            text = block.get("text") if isinstance(block, dict) and block.get("type") == "text" else None
+            if isinstance(text, str) and text.strip():
+                texts.append(text.strip())
+    return "\n\n".join(texts)
+
+
 def read_claude_turn(done: subprocess.CompletedProcess, model: str) -> dict:
     """One Claude Code turn as the actor reports it: its answer, the Exomem tool calls, its cost and any harness fault.
 
@@ -2402,7 +2485,7 @@ def read_claude_turn(done: subprocess.CompletedProcess, model: str) -> dict:
     prefix = "mcp__exomem__"  # the tool-name prefix that the "exomem" server name in the MCP config fixes
     every = tool_calls(done.stdout)
     return {
-        "answer": transcript.result_text.strip(),
+        "answer": visible_answer(done.stdout) or transcript.result_text.strip(),
         "tools": [use.name.removeprefix(prefix) for use in transcript.memory_tool_uses()],
         "calls": [
             {
@@ -2508,6 +2591,20 @@ def judge_answer(
     if not answer:
         return False, "the answer is empty"
     spec = case["pass"][name]
+    require = spec.get("require", {})
+    labelled = spec.get("labelled")
+    flat = " ".join(answer.split())
+
+    def problem(verdict: dict) -> str | None:
+        if not set(require) <= set(verdict):
+            return "the verdict lacks a required field"
+        if labelled:
+            # A label on a sentence the answer does not hold would decide the check on text the agent never wrote.
+            for item in verdict.get(labelled["field"]) or ():
+                if " ".join(str(item.get("quote", "")).split()) not in flat:
+                    return f"quote not verbatim in the answer: {str(item.get('quote'))[:120]}"
+        return None
+
     # The first verdict keeps its file and item id; the follow-up's get a suffix, so the two never overwrite.
     suffix = "" if name == "judge" else f".{name.removesuffix('_judge').replace('_', '-')}"
     row = grade_item(
@@ -2522,14 +2619,17 @@ def judge_answer(
         out_dir=root,
         pass_name="verdicts",
         timeout=JUDGE_TIMEOUT_SECONDS,
-        problem=lambda v: (
-            None if set(spec["require"]) <= set(v) else "the verdict lacks a required field"
-        ),
+        problem=problem,
+        # A labelled judge re-judges once on a quote that is not verbatim, and is unknown after that.
+        **({"attempts": 2} if labelled else {}),
     )
     (root / f"verdict{suffix}.json").write_text(json.dumps(row, indent=2))
     if row["verdict"] is None:
         return None, f"judge error: {row['errors'][-1][:300]}"
-    return all(row["verdict"].get(k) == v for k, v in spec["require"].items()), None
+    failed_labels = bool(labelled) and any(
+        item.get("label") in labelled["fail_on"] for item in row["verdict"].get(labelled["field"]) or ()
+    )
+    return all(row["verdict"].get(k) == v for k, v in require.items()) and not failed_labels, None
 
 
 def run_unit(
@@ -2583,8 +2683,10 @@ def play_unit(
         return {"case": case["id"], "actor": actor, "client": actor, "passed": None,
                 "reason": "harness fault: only a Claude Code actor plays a `save_fault` case"}
     # Only a Claude Code actor reads a project CLAUDE.md, and its bare `mcp` surface measures the server's own
-    # instructions: every other session is seeded without the learning instruction.
-    instruction = actor in CLAUDE_CODE_ACTORS and session.get("surface") != "mcp"
+    # instructions: every other session is seeded without the learning instruction. `--without-instruction`
+    # overrides the surface's default per arm, so one run pairs the same sessions with and without it.
+    paired = session.pop("user_instruction", None)
+    instruction = actor in CLAUDE_CODE_ACTORS and (session.get("surface") != "mcp" if paired is None else paired)
     seeded, record, work = seed_unit(case, arm, root, arm_env, store, instruction=instruction)
     if store:
         # Every process of the unit from here serves or reads the store, so each carries the lease settings.
@@ -2597,6 +2699,8 @@ def play_unit(
         if case.get("withhold_first_write_ack")
         else {}
     )
+    if actor in OPENAI_ACTORS:
+        session["user_instruction"] = paired
     played = PLAYERS[actor](
         case, arm, root, work, record, arm_env=arm_env, **withholding, **session
     )
@@ -2837,20 +2941,23 @@ def play_openai(
     arm_env: Mapping[str, str] | None = None,
     withhold: dict | None = None,
     skills: bool = True,
+    user_instruction: bool | None = None,
 ) -> dict:
     """Run one OpenAI Agents SDK session on the seeded vault (``openai_actor.py``), as `play_claude` returns it.
 
     ``skills=False`` is the ``openai-mcp`` client: no scaffold skill text, only the arm's server instructions.
     A ``custom_instructions`` case also gets the arm's learning instruction, as a user's custom instructions hold it.
+    ``user_instruction`` (from ``--without-instruction``) decides that for every case instead.
     """
     arm_text = run_arm_side(arm, root, "instructions", arm_env=arm_env)
+    custom = case.get("custom_instructions") if user_instruction is None else user_instruction
     return openai_actor.play(
         case,
         arm,
         root,
         record,
         server_instructions=arm_text["server"],
-        custom_instructions=arm_text["learning_instruction"] if case.get("custom_instructions") else None,
+        custom_instructions=arm_text["learning_instruction"] if custom else None,
         model=model,
         max_turns=max_turns,
         timeout=SESSION_TIMEOUT_SECONDS,
@@ -2943,6 +3050,14 @@ def main(argv: list[str] | None = None) -> None:
         default=None,
         help="run unadmitted cases and print the admission line the evidence supports",
     )
+    parser.add_argument(
+        "--without-instruction",
+        action="append",
+        default=[],
+        metavar="ARM",
+        help="pair a run with and without the user instruction: ARM's sessions get none, every other arm's get it "
+        "where its client keeps it (CLAUDE.md for Claude Code, custom instructions for the OpenAI actors)",
+    )
     parser.add_argument("--without-fix", help="the arm that is the product without the fix")
     parser.add_argument("--with-fix", help="the arm that carries the fix")
     args = parser.parse_args(argv)
@@ -2954,6 +3069,9 @@ def main(argv: list[str] | None = None) -> None:
         ):
             raise SystemExit(f"--arm {name}: {path} holds no src/evermatter and plugins/claude-code")
     arm_envs = parse_arm_env(args.arm_env, arms)
+    without = set(args.without_instruction)
+    if without - set(arms) or (without and without >= set(arms)):
+        raise SystemExit("--without-instruction names one or more --arm names and leaves at least one arm with it")
     cases = load_cases(args.case)
     case_ids = {case["id"] for case in cases}
     admitted_lines = admission.load_admissions(
@@ -3016,6 +3134,10 @@ def main(argv: list[str] | None = None) -> None:
                         f"{recorded[field]!r}, not {value!r}"
                     )
     actors = {args.actor or case.get("client", "claude") for case in cases}
+    if without and (unplaced := sorted(actors - {*CLAUDE_CODE_ACTORS, *OPENAI_ACTORS})):
+        # A skills-only actor keeps no user instruction, so both arms would run the same session. Checked
+        # here, before any session runs, so a wrong flag spends nothing.
+        raise SystemExit(f"--without-instruction: actors {', '.join(unplaced)} have no place for a user instruction")
     if actors & set(OPENAI_ACTORS):
         openai_actor.require_sdk(os.environ)
     # Refuses a credits declaration without a key before the run directory or any session exists.
@@ -3026,6 +3148,7 @@ def main(argv: list[str] | None = None) -> None:
         raise SystemExit(str(error)) from error
     if run_root.exists() and any(run_root.iterdir()):
         raise SystemExit(f"{run_root} already holds a run; use a new --run-root")
+    admit_disk(run_root)
     (run_root / "judge").mkdir(parents=True)
     envelope = discover_agent_envelope()
     judge = Judge(JudgeSpec.of("claude", executable=str(envelope.executable)), run_root / "judge")
@@ -3042,6 +3165,7 @@ def main(argv: list[str] | None = None) -> None:
         "judge": judge.spec.record(),
         "cases": [case["id"] for case in cases],
         "repeats": args.repeats,
+        "without_instruction": sorted(without),
         "arms": {
             name: {"checkout": str(path), **checkout_state(path), "env": arm_envs[name]}
             for name, path in arms.items()
@@ -3075,6 +3199,7 @@ def main(argv: list[str] | None = None) -> None:
                         actor=actor,
                         arm_env=arm_envs[name],
                         **session,
+                        **({"user_instruction": name not in without} if without else {}),
                     )
                 except Exception as error:  # noqa: BLE001 - a runner or seeding error is unknown, never a product failure
                     record = {"passed": None, "reason": f"error: {error!r:.400}"}

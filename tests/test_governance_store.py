@@ -316,6 +316,43 @@ def test_a_write_open_after_a_cache_miss_does_not_wait_for_a_writer_it_does_not_
         locker.close()
 
 
+def test_a_store_left_in_rollback_mode_returns_to_wal_once_its_reader_leaves(vault: Path) -> None:
+    # A forward-migration restore leaves DELETE mode. A reopen that a reader's shared lock keeps from switching to WAL
+    # must not make DELETE stick for the process, where reads and writes block each other again.
+    store.open_connection(vault).close()
+    with closing(sqlite3.connect(store.sidecar_path(vault), isolation_level=None)) as restore:
+        assert restore.execute("PRAGMA journal_mode=DELETE").fetchone()[0] == "delete"
+    store._INITIALIZED_SIDECARS.clear()
+    reader = sqlite3.connect(store.sidecar_path(vault), isolation_level=None)
+    try:
+        reader.execute("BEGIN")
+        reader.execute("SELECT count(*) FROM sqlite_master").fetchone()  # holds a shared lock
+        store.open_connection(vault).close()
+    finally:
+        reader.close()
+    with closing(store.open_connection(vault)) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+
+
+def test_a_store_its_creator_has_not_migrated_yet_reads_as_absent(vault: Path) -> None:
+    # `open_connection` creates the file before it migrates it, and a read holds no lock against it: in that window
+    # the store must read as not there yet, never as unreadable, which the store-mode start would refuse.
+    path = store.sidecar_path(vault)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    sqlite3.connect(path).close()
+    assert store.authorization_session_schema_version(vault) is None
+
+
+def test_a_read_only_open_that_may_create_the_store_still_needs_coordination(vault: Path) -> None:
+    # The coordination relaxation is for reads that never create the file; a creating open keeps the domain.
+    with reserved_paths._subsystem_authority_scope("governance.store"):
+        with pytest.raises(RuntimeError, match="lacks coordination"):
+            with reserved_paths._sqlite_owner_target_scope(
+                vault, store.sidecar_path(vault), "governance-store", create=True, read_only=True,
+            ):
+                pytest.fail("a creating open reached the leaf without coordination")
+
+
 def test_v3_session_grant_rows_are_non_authoritative(vault: Path) -> None:
     conn = store.open_connection(vault)
     try:
@@ -662,3 +699,43 @@ def test_write_snapshot_refuses_blocked_policy(vault: Path) -> None:
     with pytest.raises(ValueError):
         governance_compile.write_snapshot(vault, pol)
     assert not store.sidecar_path(vault).exists()
+
+
+def _legacy_guard_store(*tables: str) -> sqlite3.Connection:
+    """A v3 store's tables, as the guard reads them: the journal with its phase index, and each table in `tables`."""
+    conn = sqlite3.connect(":memory:")
+    conn.execute(
+        "CREATE TABLE governance_operation_journals(event_id TEXT, operation TEXT, prior_digest TEXT, "
+        "prepared_digest TEXT, final_digest TEXT, affected_ids TEXT, required_child_intents TEXT, "
+        "required_child_terminals TEXT, marker_required INTEGER, updated_at TEXT, phase TEXT)"
+    )
+    conn.execute("CREATE INDEX governance_journals_phase ON governance_operation_journals(phase)")
+    for table in tables:
+        quoted = table.replace('"', '""')
+        conn.execute(f'CREATE TABLE "{quoted}"(x)')
+    return conn
+
+
+def test_the_guard_reads_each_table_name_whole_and_bounds_a_clear_read_to_64_tables() -> None:
+    """Defect: a one-step read of the store's tables that splits a name at a separator, or that drops the bound of
+    64 tables on a read that requires clear."""
+    missing, *present = sorted(store._V3_GUARD_TABLES - {"governance_operation_journals"})
+    # Each name holds a separator, a quote or a backslash; the first one ends in the missing table's name.
+    odd = [f"x,{missing}", 'café "quoted" \\ name']
+
+    def observe(conn: sqlite3.Connection, require_clear: bool) -> dict[str, object]:
+        return store._guard_generation_observation(conn, store.SCHEMA_USER_VERSION, require_clear=require_clear)
+
+    with closing(_legacy_guard_store(*present, *odd)) as conn:
+        for require_clear in (False, True):
+            assert observe(conn, require_clear)["generation"] == "structurally-unknown"
+        conn.execute(f'CREATE TABLE "{missing}"(x)')
+        for require_clear in (False, True):
+            assert observe(conn, require_clear)["state"] == "clear"
+        (count,) = conn.execute("SELECT count(*) FROM sqlite_master WHERE type = 'table'").fetchone()
+        for index in range(64 - count):
+            conn.execute(f'CREATE TABLE "filler {index}"(x)')
+        assert observe(conn, True)["state"] == "clear"
+        conn.execute('CREATE TABLE "the sixty-fifth"(x)')
+        assert observe(conn, True)["generation"] == "structurally-unknown"
+        assert observe(conn, False)["state"] == "clear"

@@ -50,6 +50,10 @@ PROFILES = {
     # target is a filtered page over 100,000 rows within 1 s, which a 200 ms budget cannot scan.
     "records": {"timeout_ms": 1000, "max_row_visits": 100_000, "max_temp_bytes": 64 * _MIB,
                 "max_groups": 1000, "max_state_bytes": 8 * _MIB},
+    # The agenda census (agenda_census), never a caller's choice: the records bounds with five times the CPU,
+    # which also sets the wall bound, so a read near its row cap titles its slices on a loaded host.
+    "census": {"timeout_ms": 5000, "max_row_visits": 100_000, "max_temp_bytes": 64 * _MIB,
+               "max_groups": 1000, "max_state_bytes": 8 * _MIB},
 }
 #: The wall-clock bound on any query deadline. The budget counts the request thread's CPU, so time
 #: spent waiting for the GIL behind in-process background threads is not the query's cost; this
@@ -642,8 +646,7 @@ class ReadSession:
     def _manifest(self, collection_id, *, visit_rows=True):
         operation = self._authorization
         try:
-            with closing(governance.iter_subjects(self.connection, collection_id,
-                         operation.logical_vault_id, include_held=False, query_order=True,
+            with closing(operation.iter_subjects(collection_id, include_held=False, query_order=True,
                          batch_size=min(self.limits.fetch_size, 16))) as subjects:
                 subject = next(subjects)
                 operation._load_grants()

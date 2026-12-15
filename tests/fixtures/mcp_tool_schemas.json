@@ -736,6 +736,7 @@
             "media.video",
             "media.image",
             "media.preview",
+            "media.audio",
             "media.status",
             "review.item_context",
             "review.item",
@@ -760,6 +761,8 @@
             "files.move",
             "files.classify",
             "faces.status",
+            "pack.list",
+            "pack.preview",
             "episodes.material",
             "episodes.inspect",
             "episodes.candidates",
@@ -845,6 +848,10 @@
           "type": "array",
           "description": "Keep only these kinds of item."
         },
+        "continuation": {
+          "type": "string",
+          "description": "Held packs: last reply's continuation."
+        },
         "limit": {
           "type": "integer"
         }
@@ -889,6 +896,7 @@
             "media.replicate",
             "media.attach_speech",
             "media.rename_speakers",
+            "media.attach_readings",
             "review.decide_vocabulary",
             "review.redeem_save",
             "review.question",
@@ -910,6 +918,11 @@
             "faces.set",
             "faces.name",
             "faces.delete",
+            "pack.install",
+            "pack.upgrade",
+            "pack.disable",
+            "pack.enable",
+            "pack.export",
             "episodes.input",
             "episodes.prepare",
             "episodes.disposition",
@@ -987,9 +1000,13 @@
     "description": "See and change how Evermatter works for the person, and what it is doing for them now. Call it with nothing to show the settings and the current state; change or reset a setting only when the person asks.",
     "inputSchema": {
       "properties": {
+        "more": {
+          "type": "string",
+          "description": "Continuation token."
+        },
         "change": {
           "type": "object",
-          "description": "Settings to change, by name, such as {\"involvement\": \"light\"}. Only when the person asks."
+          "description": "Settings to change, by name, such as {\"involvement\": \"light\"}."
         },
         "reset": {
           "items": {
@@ -1004,7 +1021,7 @@
             "conversation"
           ],
           "type": "string",
-          "description": "conversation or coding: change only that context's involvement; without it the change applies everywhere."
+          "description": "Limit an involvement change to conversation or coding."
         },
         "why": {
           "type": "string",
@@ -1549,7 +1566,7 @@
     }
   },
   "save_source": {
-    "description": "Keep original material unchanged: attach files in files, or upload={path} for a file on disk. Never retype. To fetch a web page, document or audio file, send only title and its https url. Confirm a save with read_page, not the file, a search or a hash.",
+    "description": "Under proactive capture, keep unasked each file the user shows you (screenshot, attachment, document); never a repository file you work on, nor one holding a secret such as a key, token or card code. Keep original material unchanged: attach files in files, or upload={path} for a file on disk. Never retype. To fetch a web page, document or audio file, send only title and its https url. Confirm a save with read_page, not the file, a search or a hash.",
     "inputSchema": {
       "properties": {
         "title": {

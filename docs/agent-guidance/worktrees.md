@@ -69,9 +69,11 @@ All hand-authored scaffold skill files under `src/evermatter/_scaffold/` carry o
 3. Run every generator: `scripts/refresh-skill-contract.py`, `scripts/dump-tool-schemas.py`, `scripts/cloud-plugin.py build`, `evermatter package-skills --plugin-root plugins/claude-code` and `scripts/generate-capabilities.py`.
 4. Stage every file the generators changed, then commit the merge.
 5. With `git status --porcelain` empty, run the generator checks and `tests/test_connector_guardrails.py`.
-6. Run `git show --remerge-diff HEAD -- src docs openspec tests`, and confirm that each removed line was meant to go.
+6. Run `git show --remerge-diff HEAD -- . ':!plugins' ':!*.zip'`, and confirm that each removed line was meant to go.
 
 Step 5 needs a clean tree because a check reads the working tree, not the commit. Step 6 is the only check that sees text dropped outside a conflict.
+
+Bring such a branch up to date with a merge, not a rebase: a rebase leaves no merge commit for step 6 to read.
 
 
 ## Merging through the merge queue

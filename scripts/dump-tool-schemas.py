@@ -193,8 +193,9 @@ def main() -> None:
         print(
             f"{CHATGPT_PLUGIN_CONTRACT_PATH.relative_to(REPO_ROOT)} awaits no refresh to this digest, so it is unchanged. "
             "If the digest above differs from its registered digest, record it as pending before "
-            "release. After deployment and a verified connector refresh, promote only that verified "
-            "digest to registered acceptance."
+            "release. If it equals the registered digest while a refresh is still marked as due, "
+            "record the registered state instead. After deployment and a verified connector refresh, "
+            "promote only that verified digest to registered acceptance."
         )
 
 

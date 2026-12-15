@@ -423,6 +423,7 @@ def play(
                         remote_owner=case.get("remote_owner", False),
                         arm_env=arm_env,
                         fault=fault is not None,
+                        https_origin=case.get("https_origin", False),
                     )
                 )
                 if withhold:

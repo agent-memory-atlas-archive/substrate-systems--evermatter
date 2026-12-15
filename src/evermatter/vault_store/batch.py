@@ -20,11 +20,10 @@ import os
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .. import call_spans, mode, vault
 from ..cli_ops import OpError
-from ..collection_store.writer import CollectionWriter
 from . import ownership, read, relationships, unit_anchors
 from . import write as store_write
 from .unit_anchors import AnchorLanding
@@ -40,6 +39,10 @@ from .write import (
     StoreChange,
     StoreConflict,
 )
+
+if TYPE_CHECKING:
+    # The offline writer imports this module through semantic write admission.
+    from ..collection_store.writer import CollectionWriter
 
 log = logging.getLogger(__name__)
 

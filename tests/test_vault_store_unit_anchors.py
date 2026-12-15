@@ -1952,9 +1952,9 @@ def test_a_move_out_of_a_profile_keeps_the_unit_and_refuses_a_preview_its_pages_
         move = {"operation": "move", "unit_ref": old, "reason": "Keep rules in the log."}
         preview = commands.op_observe_memory(served, _GAMES_LOG, **move, validate_only=True)
         assert ALPHA in {page["path"] for page in preview["pages"]}
-        # The referrer changes after the owner saw the preview, so that preview's token commits nothing.
+        # The added space changes the removed line even though the rewritten link stays identical.
         write.commit(writer, write.StoreChange(write.Origin.GOVERNED, "Edit the referrer.", puts=(
-            write.PagePut(ALPHA, b"# Alpha\n\nPlay [[Games#^coop|the co-op rule]] and [[Games log#^coop]].\n"),
+            write.PagePut(ALPHA, b"# Alpha\n\nSee [[ Games#^coop|the co-op rule]] and [[Games log#^coop]].\n"),
         )))
         with pytest.raises(Exception, match="LIFECYCLE_TRANSITION_MISMATCH"):
             commands.op_observe_memory(served, _GAMES_LOG, **move, transition_token=preview["transition_token"])

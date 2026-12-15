@@ -370,10 +370,12 @@ def move(
         all_old_refs = {semantic_units._anchored_unit_ref(located.state.document.parent_ref, name) for name in names}
         landings = (first, *(replace(first, old_ref=ref, previous=None, legacy_ref=None)
                              for ref in sorted(all_old_refs - {old_ref})))
-        # Every page the move writes is in the key, so a preview's token commits only the pages that preview showed.
-        writes = sorted((change.path.relative_to(root).as_posix(), vault.content_hash(str(change.content)))
-                        for change in planned)
-        key = hashlib.sha256(json.dumps([old_ref, destination, target.raw_hash, anchor, writes]).encode()).hexdigest()
+        # Two spellings of a link can rewrite to the same bytes but remove different lines.
+        writes = []
+        for change in planned:
+            path_key = change.path.relative_to(root).as_posix()
+            writes.append((path_key, expect[path_key].sha256, vault.content_hash(str(change.content))))
+        key = hashlib.sha256(json.dumps([old_ref, destination, anchor, sorted(writes)]).encode()).hexdigest()
         plan = StoredPlan(key, writes=tuple(planned), anchor_landings=landings, moved_unit_refs=(old_ref,))
     from .observe_memory import profile_preview_step
 

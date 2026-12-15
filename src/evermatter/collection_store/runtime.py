@@ -1088,7 +1088,7 @@ class CollectionStoreRuntime:
         """Coalesced publication (A9): verify outside exclusion and revalidate before effects.
 
         Each boundary step is brief and runs between two turns of the store thread, which it
-        holds meanwhile (`StoreServer.publication_turn`). Each step with patience first
+        holds meanwhile (`StoreServer.publication_turn`). Each resumed step first
         renews the lease with the coordinator, so a host that lost it while copying
         abandons the swap. Returns the published head (possibly older than the live one),
         or None when the store is busy or a verification-only attempt needs a retry.
@@ -1097,16 +1097,20 @@ class CollectionStoreRuntime:
         from ..writer_lease import CollectionStoreHead
 
         manager = self.manager
+        resumed = False
 
         @contextmanager
         def step(patience, cancelled):
-            if patience:
+            nonlocal resumed
+            # Not on the first step: its renewal would report the live head before any copy, on every tick attempt.
+            if resumed:
                 try:
                     manager._renew_collection_store(token)
                 except OpError as error:
                     raise connection.CollectionStoreError(
                         "COLLECTION_STORE_LEASE_REQUIRED", "the writer lease was lost during the copy"
                     ) from error
+            resumed = True
             server = self._store_thread_server()
             with (nullcontext() if server is None
                   else server.publication_turn(until=deadline, cancelled=cancelled or (lambda: False))):

@@ -162,11 +162,13 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 # (keep-originals-exact-to-the-agent), 18 B. The total rounds the merged wire, 39,703 bytes, up to 10.
 # save_source says when to keep a file unasked on 2026-12-15, because clients that see only the MCP tools get no
 # setup-written instruction (keep-shown-files-unasked), 200 B. The total and the save_source ceiling round it up to 10.
-TOTAL_BUDGET = 39_910
+# add_observation sends a correction to supersede_observation on 2026-12-15, because agents correcting a standing rule
+# picked add_observation and left the old rule current (correct-a-standing-rule), 130 B. Both round up to 10.
+TOTAL_BUDGET = 40_040
 
 #: Per-tool ceilings for the tools that discovery lists.
 TOOL_CEILINGS: dict[str, int] = {
-    "add_observation": 2040,
+    "add_observation": 2170,
     "add_plan_item": 550,
     # Plain wording (speak-plainly-to-agents): ceilings follow measured size; the total stays fixed.
     # `held` names the full held id, 1,577 B (2026-12-05, save-path-answers).

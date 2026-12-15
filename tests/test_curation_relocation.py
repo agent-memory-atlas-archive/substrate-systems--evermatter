@@ -240,6 +240,29 @@ def test_a_move_its_contract_would_refuse_is_refused_at_proposal(vault: Path) ->
     assert (vault / NOTES[0]).is_file() and (vault / NOTES[1]).is_file()
 
 
+def test_a_move_step_the_leaf_refuses_keeps_the_refusals_diagnostics_in_a_field(
+    vault: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect: the curation error rebuilt the leaf's refusal from its code and reason alone, so the
+    support code behind it never reached the caller."""
+    from evermatter import cli_ops
+
+    _with_identity(vault, NOTES[0])
+    proposed = _propose(vault, _move_step(NOTES[0]))
+
+    def refuse(*_args: object, **_kwargs: object) -> None:
+        raise move_file.MoveFileError(
+            "MOVE_FAILED", "the capture note could not be read; make it one ordinary file", diagnostics="UNSAFE_PATH"
+        )
+
+    monkeypatch.setattr(move_file, "move_file", refuse)
+    with pytest.raises(curation.CurationError) as refused:
+        _run(vault, proposed)
+
+    served = cli_ops.error_dict(refused.value)
+    assert served["diagnostics"] == "UNSAFE_PATH" and "UNSAFE_PATH" not in served["message"]
+
+
 def test_two_moved_pages_that_link_to_each_other_propose_and_land_both_rewrites(
     vault: Path,
 ) -> None:

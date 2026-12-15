@@ -356,13 +356,13 @@ def _named_half(half: str, vault_root: Path, rel: str) -> str:
 def _unreadable_half(
     error: reserved_paths.ReservedPathLeafError, half: str, vault_root: Path, rel: str
 ) -> MoveFileError:
-    """The refusal for a capture half that exists but cannot be read through the vault's file guard."""
+    """The refusal for a capture half that exists but that the vault cannot read as one ordinary file."""
     if error.code in reserved_paths.CHANGE_CODES:
         return MoveFileError("SOURCE_CHANGED", f"the {half} changed while the move read it; retry the move")
     return MoveFileError(
         "MOVE_FAILED",
-        f"the vault refused to read the {_named_half(half, vault_root, rel)}. Make it one ordinary file, "
-        "not a link, then retry the move",
+        f"the {_named_half(half, vault_root, rel)} could not be read safely. "
+        "Make it one ordinary file, not a link, then retry the move",
         diagnostics=error.code,
     )
 

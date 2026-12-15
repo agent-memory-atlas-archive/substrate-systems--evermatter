@@ -270,10 +270,14 @@ def _scrubbed(text: str) -> tuple[str, bool]:
 def bound(raw: Any) -> Conversation:
     """The bounded conversation for a caller's raw `conversation` argument.
 
-    Never raises. A value that is not a mapping, or whose every field is empty
+    Never raises. A plain string is the caller's subject note, so it bounds as
+    `focus`. Any other value that is not a mapping, or whose every field is empty
     after bounding, is `absent`. Deduplicating refs is normalisation, not loss,
     so it does not by itself report `truncated`.
     """
+    if isinstance(raw, str):
+        # Agents send their subject note as plain text; dropping it would lose the turn's context.
+        raw = {"focus": raw}
     if not isinstance(raw, Mapping):
         return NONE
     cut = False

@@ -1005,11 +1005,12 @@ def _published_parameters(
     if command is not None and command.name == "activate_context":
         from .working_set_conversation import public_input_schema
 
-        # Discovery describes existing bounds; validation still uses the permissive dict.
+        # Discovery describes the object; validation also takes a plain string, which bounds as `focus`, so a model
+        # that sends its subject note as text keeps its recall instead of a type error.
         visible = [
             parameter.replace(
                 annotation=typing.Annotated[
-                    dict[str, typing.Any] | None,
+                    dict[str, typing.Any] | str | None,
                     WithJsonSchema({"anyOf": [public_input_schema(), {"type": "null"}]}),
                     Field(description=help_text["conversation"]),
                 ],

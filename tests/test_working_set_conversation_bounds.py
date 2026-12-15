@@ -35,7 +35,7 @@ def _words(count: int, word: str = "lantern") -> str:
 
 
 def test_an_absent_or_malformed_conversation_is_absent() -> None:
-    for raw in (None, "a string", 7, [], {}, {"focus": ""}, {"recent": "x"}, {"recent": [{"role": "robot", "text": "hi"}]}):
+    for raw in (None, "   ", 7, [], {}, {"focus": ""}, {"recent": "x"}, {"recent": [{"role": "robot", "text": "hi"}]}):
         assert bound(raw).state == "absent", raw
     assert bound({"recent": [{"role": "robot", "text": "hi"}, {"role": "user", "text": "   "}]}).state == "absent"
 
@@ -264,6 +264,24 @@ def test_the_conversation_reaches_every_door_over_one_leaf(
     )
     assert response.status_code == 200, response.text
     assert _shape(response.json()["data"]) == _shape(direct)
+
+
+def test_a_plain_string_conversation_reaches_recall_as_its_subject_note(
+    cvault: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Defect: an MCP client that sent `conversation` as text got a raw type error instead of its recall."""
+    from test_consolidated_tools import _build, _tool
+
+    from evermatter.governance import principal
+
+    monkeypatch.setenv("EVERMATTER_VAULT_PATH", str(cvault))
+    mcp = _build(monkeypatch)
+    with principal.request_scope(principal.owner_principal(surface="mcp")):
+        answer = _tool(mcp, "recall_context", {"turn": TURN, "conversation": CONVERSATION["focus"]})
+    assert "error" not in answer and "abstained" in answer, answer
+    # The public reply leaves out `generation`; the leaf shows the string served as the focus.
+    direct = commands.op_activate_context(cvault, turn=TURN, conversation=CONVERSATION["focus"])
+    assert direct["generation"]["conversation"] == "applied"
 
 
 def test_the_tool_parameter_is_optional_and_last_of_its_group() -> None:

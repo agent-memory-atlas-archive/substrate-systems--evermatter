@@ -7818,7 +7818,7 @@ def op_activate_context(
     client: str | None = None,
     session: str | None = None,
     workspace: str | None = None,
-    conversation: dict[str, Any] | None = None,
+    conversation: dict[str, Any] | str | None = None,
     trigger: Literal["user_turn", "task_refresh"] = "user_turn",
     initiator: str | None = None,
     native_skills: list[str] | None = None,

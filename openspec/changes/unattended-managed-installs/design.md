@@ -120,16 +120,23 @@ A freeze loses the wheel source. Even an exact pin from the original index can s
 1. Check that the launcher has a dedicated virtual environment and a stable base interpreter.
 2. Exclude the worker, vault, state, service configuration and runtime from that directory.
 3. Prove atomic directory exchange on the same filesystem with two disposable directories.
-4. Copy the environment into the private runtime. Use copy-on-write where available and independent copies otherwise.
-5. Compare the original and copied trees by relative path, type, permissions, link target and file content.
-6. Verify the copied interpreter, complete freeze and launcher version offline.
-7. Save the tree digest, directory identity, version and freeze before recording the stop.
+4. Check free blocks and inodes for the copy, the forward install and live writes.
+5. Copy the environment into private scratch. Use copy-on-write where available and independent copies otherwise.
+6. Compare the original and copied trees by relative path, type, permissions, link target and file content.
+7. Verify the copied interpreter, complete freeze and launcher version offline.
+8. Flush each copied file and its directories from the leaves up.
+9. Publish the copy, tree digest, directory identity, version and freeze in the private runtime.
+10. Flush the record and both parent directories before recording the stop.
+
+Estimate an independent copy by rounding each entry up to filesystem blocks and counting its inode. Reserve another environment for the forward install and one for ongoing writes. Use the larger of the serving and launcher environments for each reserve. Recheck space after copying. Clean up incomplete copies on failure. This estimate cannot bound concurrent writes by other processes.
 
 Preserve internal links and the base interpreter binding. Refuse unsupported external package links, special files and nested mounts. Never share writable file inodes with the launcher or uv. Keep the copy until the transition closes. Insufficient space, unsupported layouts and failed checks leave the service running. The cost is a sequential read and up to one extra environment on disk during a refresh.
 
-After a failed install, verify the saved identity and digest. Exchange the stopped launcher with the copy in one Linux rename operation. The original path keeps its interpreter, entry points and absolute references. Verify the restored tree, complete freeze and version before recording rollback and starting the service.
+After a failed install, verify the saved identity and digest. Exchange the stopped launcher with the copy in one Linux rename operation. The original path keeps its interpreter, entry points and absolute references. Flush both parent directories after the exchange, including on resume. Verify the restored tree, complete freeze and version before recording rollback and starting the service.
 
 Use the same recovery in the script and in the operator's explicit resume. If an interruption left the saved directory at the launcher path, finish verification there. Never exchange it back or retry the forward install over that copy. Keep the unit stopped and report any failed verification. Older transitions with only a freeze retain their existing offline recovery.
+
+Update the failed-refresh requirement, task 4.4 and the managed upgrade runbook together. Direct the operator to explicit resume for a private copy. Reserve offline uv commands for older freeze-only transitions.
 
 Prove the restore with real packages from different sources. Include an extra package and a changed profile. Remove the shared cache and indexes, replace a wheel with another build of the same version and leave an extra file. Verify the original contents and absence of the extra file. Interrupt recovery after exchange and resume it. A damaged copy must prevent startup.
 

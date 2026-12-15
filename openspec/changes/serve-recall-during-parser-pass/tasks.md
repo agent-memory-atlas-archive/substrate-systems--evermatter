@@ -1,22 +1,22 @@
 ## 1. Serve answer reads during a parser pass
 
-- [ ] 1.1 Classify every parser check as an answer read or a decision read, with a one-line comment at each site. Mark the read entry points as answer reads.
-- [ ] 1.2 Record parser-stale parents apart from other incompleteness. Leave out their units, keep page hits and mark the answer partial.
-- [ ] 1.3 Report unit filters, unit lookups, unit-edge totals and semantic counts as partial or unknown during a pass.
-- [ ] 1.4 Add the pass's progress to the registry notice figures and the `parser_pass` degraded marker.
+- [x] 1.1 Classify every parser check as an answer read or a decision read, with a one-line comment at each site. Mark the read entry points as answer reads.
+- [x] 1.2 Record parser-stale parents apart from other incompleteness. Leave out their units, keep page hits and mark the answer partial.
+- [x] 1.3 Report unit filters, unit lookups, unit-edge totals and semantic counts as partial or unknown during a pass.
+- [x] 1.4 Add the pass's progress to the registry notice figures and the `parser_pass` degraded marker.
 
 ## 2. Readiness
 
-- [ ] 2.1 Add `retrieval.parser_pass` to `/health/ready` and the progress figures to store-mode status.
-- [ ] 2.2 Make the unattended upgrade print a running pass and finish.
+- [x] 2.1 Add `retrieval.parser_pass` to `/health/ready` and the progress figures to store-mode status.
+- [x] 2.2 Make the unattended upgrade print a running pass and finish.
 
 ## 3. Pass cost
 
-- [ ] 3.1 Reuse the resident resolver across registry-pass batches. Count resolver builds across a multi-batch pass, and prove that a commit between two batches is not missed.
+- [x] 3.1 Reuse the resident resolver across registry-pass batches. Count resolver builds across a multi-batch pass, and prove that a commit between two batches is not missed.
 
 ## 4. Proof and delivery
 
-- [ ] 4.1 Outcome test on a real store with a pass halfway and a stale unit row that differs from the current parse. Cover search, recall, filters, counts, a restricted caller, decision reads and readiness, then the finished pass.
-- [ ] 4.2 Update the existing tests that asserted the refusal.
+- [x] 4.1 Outcome test on a real store with a pass halfway and a stale unit row that differs from the current parse. Cover search, recall, filters, counts, a restricted caller, decision reads and readiness, then the finished pass.
+- [x] 4.2 Update the existing tests that asserted the refusal.
 - [ ] 4.3 Real-model check: recall turns against a store halfway through a pass.
 - [ ] 4.4 Live: after the release installs, readiness shows the pass as current and recall answers. Observe a running pass at the next parser bump.

@@ -2175,6 +2175,28 @@ def test_a_serving_release_without_the_matrix_warm_field_settles_and_records_unk
     assert world.report()["warm_state"] == "unknown"
 
 
+def test_a_running_parser_pass_is_reported_and_the_run_finishes_without_waiting_for_it(tmp_path: Path) -> None:
+    """Recall answers while stored pages are re-read for a newer parser, so the upgrade has nothing to wait for.
+    Fails when the run waits for the pass, or finishes without telling the operator that pages are being re-read."""
+    require_posix_executable_scripts()
+    world = _world(tmp_path)
+    world.set(
+        ready={
+            "retrieval": {
+                "state": "ready",
+                "repair": {"phase": "idle"},
+                "parser_pass": {"state": "running", "pages_done": 3, "pages_total": 8},
+            },
+            "matrix_warm": {"state": "finished"},
+        }
+    )
+    result = world.run("--unattended")
+
+    assert result.returncode == 0, result.stderr + result.stdout
+    assert "recall is answering; stored pages are being re-read (3 of 8)" in result.stdout
+    assert world.report()["outcome"] == "completed"
+
+
 def test_a_warm_that_outlasts_the_budget_reports_without_a_handoff(tmp_path: Path) -> None:
     """The refreshed unit serves, but it never finished warming. Fails when the run stages the target anyway, or
     waits without bound."""

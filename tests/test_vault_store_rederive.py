@@ -1136,7 +1136,8 @@ def test_an_overlay_revision_that_is_not_a_number_reads_unknown_until_a_pass_set
 def test_parser_upgrade_rederives_stored_units_before_reporting_current(
     stored, tmp_path, monkeypatch, legacy_cursor,  # noqa: F811
 ):
-    """A future parser upgrade must not turn valid stored units or a cached miss into an exact empty answer."""
+    """A future parser upgrade must not turn valid stored units or a cached miss into an exact empty answer: reads
+    answer meanwhile, as partial, and a decision that rests on the stored rows still refuses."""
     previous = semantic_index.PARSER_VERSION
     future = previous + 1
     before_cursor = "Knowledge Base/Notes/Aardvark.md"
@@ -1174,10 +1175,10 @@ def test_parser_upgrade_rederives_stored_units_before_reporting_current(
         assert ask("no matching words")["hits"] == []  # Cache a legitimate miss before the upgrade.
         monkeypatch.setattr(semantic_index, "PARSER_VERSION", future)
 
-        with pytest.raises(find_module.RetrievalIndexWarming):
-            ask("no matching words")
-        with pytest.raises(find_module.RetrievalIndexWarming):
-            ask()
+        for query in ("no matching words", ""):
+            during = ask(query)
+            assert during["hits"] == [] and during["user_summary"] == "Found no matches so far."
+            assert "re-reading stored pages" in during["notice"]
         assert initial["parser_version"] == initial["required_parser_version"] == previous
         assert rederive.pending(upgrading.connection, stored) == rederive.READY
         assert read.owned_bytes(stored, ALPHA) == text
@@ -1196,8 +1197,8 @@ def test_parser_upgrade_rederives_stored_units_before_reporting_current(
         assert status["owner_schema"] == "current"
         assert status["parser_version"] == previous
         assert status["required_parser_version"] == future
-        with pytest.raises(find_module.RetrievalIndexWarming):
-            ask()
+        reached = ask()
+        assert len(reached["hits"]) == 2 and "re-reading stored pages" in reached["notice"]
         first = json.loads(rows(stored, "SELECT value FROM store_meta WHERE key = ?", rederive.PASS)[0][0])
         assert first["after"] == ALPHA
         assert first["parser_version"] == future

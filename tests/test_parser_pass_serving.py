@@ -1,0 +1,208 @@
+"""Search and recall keep answering while a registry pass records a newer parser.
+
+OpenSpec serve-recall-during-parser-pass. A store whose parser record differs from this build's
+re-derives its pages in a background pass. These cases run on a real store halfway through that
+pass: the pass has re-derived the pages up to a cursor, and a page after it still holds the rows of
+the earlier parser, one of which differs from what the current parser would derive. Reads go through
+the real commands. The pass is driven one batch at a time, as the store thread's tick drives it.
+"""
+
+from __future__ import annotations
+
+import time
+from types import SimpleNamespace
+
+import pytest
+from test_managed_collections_migration import coordinator_url  # noqa: F401
+from test_vault_store_migration import ALPHA, BETA, vault  # noqa: F401
+from test_vault_store_read_write import stored, writer  # noqa: F401
+from test_vault_store_readers import EXTERNAL, restrict_external
+from test_vault_store_rederive import project, rows, settle_to_the_end, store_writer
+
+from evermatter import (
+    commands,
+    lexstore,
+    runtime_readiness,
+    semantic_index,
+    semantic_language_registry,
+    semantic_writes,
+)
+from evermatter.cli_ops import OpError
+from evermatter.governance import principal
+from evermatter.governance.principal import request_scope
+from evermatter.vault_store import mode, read, rederive, write
+from evermatter.vocabulary import registry as vocabulary_registry
+from evermatter.vocabulary import usage
+
+#: Sorts after the pass's cursor, so the pass has not reached it.
+LATE = "Knowledge Base/Notes/Zulu.md"
+#: Also after the cursor, and withheld from the external audience by the policy below.
+SECRET = "Knowledge Base/Notes/Secret/Quiet.md"
+ALPHA_BODY = b"# Alpha\n\n## Claim\n- id: first\n\nThe beacon is lit.\n"
+BETA_BODY = b"# Beta\n\nSee [[Alpha#first]].\n"
+#: The only page that uses the `constraint` category, so a count that skips it reads zero.
+LATE_BODY = b"# Zulu\n\n## Claim\n- id: signal\n\nThe harbour signal is steady.\n\n## Rules\n\n- [constraint] Keep the lamp lit. ^lamp\n"
+SECRET_BODY = b"# Quiet\n\n## Claim\n\nThe harbour signal code is hidden.\n"
+#: What the earlier parser stored for the late page's unit: a key, a kind and a text that the current parse never yields.
+DROPPED_UNIT = ALPHA_BODY.replace(b"- id: first\n", b"").decode()
+STALE_UNIT = "obsolete-unit"
+STALE_TEXT = "obsolete lantern wording"
+STALE_KIND = "decision"
+
+
+def envelope(found):
+    """`op_find` answers a bare list of hits when it has nothing to add."""
+    return found if isinstance(found, dict) else {"hits": found}
+
+
+def search(root, query="harbour signal"):
+    return envelope(commands.op_find(root, query=query, limit=15, graph=False, rerank=False))
+
+
+def ask(root, query="harbour signal", *, filters=None, result_level="auto"):
+    return commands.op_ask_memory(
+        root, query=query, mode="keyword", scope="kb-only", result_level=result_level,
+        filters=filters, limit=15, graph=False, detail="full",
+    )
+
+
+@pytest.fixture
+def pass_halfway(stored, monkeypatch):  # noqa: F811
+    """A store in store mode whose registry pass has re-derived the pages up to ``ALPHA`` for a newer parser."""
+    restrict_external(stored, 'paths: ["Knowledge Base/Notes/Secret/**"]')
+    previous = semantic_index.PARSER_VERSION
+    with store_writer(stored) as bound:
+        write.commit(bound, write.StoreChange(write.Origin.GOVERNED, "notes", puts=(
+            write.PagePut(ALPHA, ALPHA_BODY), write.PagePut(BETA, BETA_BODY),
+            write.PagePut(LATE, LATE_BODY), write.PagePut(SECRET, SECRET_BODY),
+        )))
+        project(bound, stored)
+        snapshot = vocabulary_registry.load(semantic_language_registry.CATEGORY_SPEC, stored)
+        with principal.library_scope(), pytest.raises(OpError) as refused:
+            semantic_writes.preflight_existing(stored, path=ALPHA, after_source=DROPPED_UNIT, operation="edit")
+        before = SimpleNamespace(
+            found={hit["path"] for hit in search(stored)["hits"]}, edit_refusal=refused.value.code,
+            constraints=usage.categories(stored, snapshot).count("constraint"),
+        )
+        with bound.handle.transaction() as tx:
+            through_alpha = tx.execute("SELECT COUNT(*) FROM store_pages WHERE path <= ?", (ALPHA,)).fetchone()[0]
+        monkeypatch.setattr(rederive, "BATCH_PAGES", through_alpha)
+        monkeypatch.setattr(semantic_index, "PARSER_VERSION", previous + 1)
+        assert rederive.settle(stored, bound) == rederive.ADVANCED
+        assert mode.status(stored)["parser_pass"]["state"] == "running"
+        with bound.handle.transaction() as tx:
+            tx.execute(
+                "UPDATE semantic_units SET unit_ref = ?, content = ?, kind = ? WHERE parent_path = ? AND kind = 'claim'",
+                (STALE_UNIT, STALE_TEXT, STALE_KIND, LATE),
+            )
+        yield SimpleNamespace(root=stored, bound=bound, previous=previous, before=before)
+
+
+def finish_the_pass(scene, monkeypatch):
+    monkeypatch.setattr(rederive, "BATCH_PAGES", 32)
+    settle_to_the_end(scene.root, scene.bound, limit=200)
+    assert mode.status(scene.root)["parser_pass"] == {"state": "current", "pages_done": None, "pages_total": None}
+
+
+def test_the_owner_searches_and_recalls_through_a_pass_and_the_notice_ends_with_it(
+    pass_halfway, monkeypatch, capsys,
+):
+    """A page the pass has not reached must answer as a page hit, never through the unit rows of the earlier
+    parser, and the answer must say that it may be incomplete, until the pass records the parser."""
+    scene = pass_halfway
+    root = scene.root
+    started = time.perf_counter()
+    during = search(root)
+    serving_seconds = time.perf_counter() - started
+
+    assert {hit["path"] for hit in during["hits"]} == scene.before.found == {LATE, SECRET}, "the stale page still answers, as a page hit"
+    assert during["degraded"] == [read.PARSER_PASS_LANE]
+    assert "re-reading stored pages" in during["notice"]
+    lag = during["lag"]
+    assert 0 < lag["pages_done"] < lag["pages_total"]
+    assert (lag["required_parser"], lag["recorded_parser"]) == (scene.previous + 1, scene.previous)
+
+    # The earlier parser's unit: found by the words it was indexed under, and by the kind it carried.
+    by_words = ask(root, result_level="unit")
+    assert STALE_UNIT not in str(by_words["hits"]) and STALE_TEXT not in str(by_words["hits"])
+    by_kind = ask(root, query="", result_level="unit", filters={"unit.kind": {"$eq": STALE_KIND}})
+    assert by_kind["hits"] == [] and by_kind["user_summary"] == "Found no matches so far."
+    assert "re-reading stored pages" in by_kind["notice"]
+    # A page the pass did reach serves its units under the current parse.
+    reached = ask(root, query="", result_level="unit", filters={"unit.kind": {"$eq": "claim"}})
+    assert {hit["parent_path"] for hit in reached["hits"]} == {ALPHA}
+
+    with read.request_snapshot(root), read.serving_answers():
+        assert lexstore.get_store(root).heading_unit_counts(["claim"]) is None, "a count over unreached pages is unknown"
+
+    recalled = commands.op_activate_context(root, turn="the harbour signal")
+    assert recalled["abstained"] is False
+    assert "re-reading stored pages" in recalled["notice"]
+    assert recalled["lag"]["pages_done"] == lag["pages_done"]
+    assert recalled["generation"]["store_registry"] == "unknown", "recall names the pass in its own diagnostics"
+
+    monkeypatch.setenv("EVERMATTER_VAULT_PATH", str(root))
+    snapshot = runtime_readiness.runtime_readiness(mcp_tool_surface_sha256="a" * 64)
+    assert snapshot["retrieval"]["parser_pass"] == {
+        "state": "running", "pages_done": lag["pages_done"], "pages_total": lag["pages_total"],
+        "required_parser": scene.previous + 1, "recorded_parser": scene.previous,
+    }
+    assert mode.status(root)["parser_pass"] == {
+        "state": "running", "pages_done": lag["pages_done"], "pages_total": lag["pages_total"],
+    }
+
+    finish_the_pass(scene, monkeypatch)
+    started = time.perf_counter()
+    after = search(root)
+    settled_seconds = time.perf_counter() - started
+    with capsys.disabled():
+        print(f"\nparser pass serving: search answered in {serving_seconds:.3f}s during the pass, {settled_seconds:.3f}s after")
+
+    assert not {"degraded", "notice", "lag"} & set(after)
+    assert "notice" not in commands.op_activate_context(root, turn="the harbour signal")
+    assert {hit["path"] for hit in after["hits"]} == {LATE, SECRET}
+    settled_units = ask(root, query="", result_level="unit", filters={"unit.kind": {"$eq": "claim"}})["hits"]
+    assert {hit["parent_path"] for hit in settled_units} >= {ALPHA, LATE}
+    assert rows(root, "SELECT unit_ref FROM semantic_units WHERE parent_path = ? AND unit_ref = ?", LATE, STALE_UNIT) == []
+    settled = runtime_readiness.runtime_readiness(mcp_tool_surface_sha256="a" * 64)
+    assert settled["retrieval"]["parser_pass"]["state"] == "current"
+    for figure in ("status", "reasons"):
+        assert settled[figure] == snapshot[figure], "a running pass changes no readiness verdict"
+    for figure in ("state", "admitted"):
+        assert settled["retrieval"][figure] == snapshot["retrieval"][figure]
+
+
+def test_a_restricted_caller_is_served_through_a_pass_without_the_pages_its_policy_withholds(pass_halfway):
+    """Serving through the pass must not widen what a restricted caller sees: the policy still withholds its pages,
+    and the notice reaches the caller without the vault's page counts or parser versions."""
+    root = pass_halfway.root
+    with request_scope(EXTERNAL):
+        found = search(root)
+        asked = ask(root)
+        recalled = commands.op_activate_context(root, turn="the harbour signal")
+
+    assert {hit["path"] for hit in found["hits"]} == {LATE}
+    assert SECRET not in str(asked["hits"]) and SECRET not in str(recalled)
+    assert found["degraded"] == [read.PARSER_PASS_LANE]
+    for answer in (found, asked, recalled):
+        assert "re-reading stored pages" in answer["notice"]
+        assert "lag" not in answer, "a restricted caller is shown no figure of the vault's writes or pages"
+
+
+def test_a_decision_is_refused_while_a_pass_runs_though_answers_are_served(pass_halfway):
+    """An edit that drops a unit that another page links to, and the removal of a category on a zero count, must
+    never read the rows of the earlier parser: they would clear an edit that breaks a link, or remove a category
+    that stored pages still use."""
+    scene = pass_halfway
+    root = scene.root
+    assert scene.before.edit_refusal == "REFERENCED_UNIT_CHANGED" and scene.before.constraints == 1
+    snapshot = vocabulary_registry.load(semantic_language_registry.CATEGORY_SPEC, root)
+
+    # Inside a request that answers, as a copied context of one would run it.
+    with principal.library_scope(), read.serving_answers():
+        with pytest.raises(OpError) as refused:
+            semantic_writes.preflight_existing(root, path=ALPHA, after_source=DROPPED_UNIT, operation="edit")
+        counted = usage.categories(root, snapshot)
+
+    assert refused.value.code == read.DERIVED_BEHIND
+    assert counted.count("constraint") is None, "a count over pages the pass has not reached is not zero"

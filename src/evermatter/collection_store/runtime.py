@@ -1102,8 +1102,9 @@ class CollectionStoreRuntime:
         @contextmanager
         def step(patience, cancelled):
             nonlocal resumed
-            # Not on the first step: its renewal would report the live head before any copy, on every tick attempt.
-            if resumed:
+            # Not on the first step, which the tick has just authorised: renewing there would cost one coordinator
+            # round trip and head read per tick attempt. A zero patience never waits, so it needs no renewal.
+            if resumed and patience > 0:
                 try:
                     manager._renew_collection_store(token)
                 except OpError as error:

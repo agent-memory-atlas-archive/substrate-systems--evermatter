@@ -68,11 +68,7 @@ During a parser pass, release decisions SHALL keep reading admission facts only 
 
 ### Requirement: A registry pass reuses the link resolver across batches
 
-The registry pass SHALL reuse the resident link resolver while it matches the transaction's vault triple. A batch with a matching resolver SHALL NOT reread every page's path and title. If a commit changes the triple without updating the resolver, the next batch SHALL rebuild the resolver before it derives links.
-
-A refresh that preserves the catalogue's paths and titles SHALL reuse the resolver maps without copying the entire catalogue.
-
-A batch with a matching resolver SHALL use its page count without scanning the vault index to check catalogue identity.
+When the resolver matches the transaction's vault triple, the batch SHALL reuse it and its page count without scanning the catalogue. Otherwise it SHALL rebuild the resolver before deriving links. A refresh with unchanged paths and titles SHALL share the maps without copying them.
 
 #### Scenario: A multi-batch pass builds the resolver once
 

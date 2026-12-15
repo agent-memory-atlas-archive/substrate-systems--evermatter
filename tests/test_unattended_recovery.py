@@ -224,6 +224,13 @@ def test_live_resume_rechecks_worker_generation_after_verification(tmp_path: Pat
     world.set(kill_before_receipt_phase="accepted")
     assert world.run("--refresh-launcher").returncode != 0
     receipt = world.receipt()
+    record = world.runtime / "active.json"
+    saved = record.read_bytes()
+    record.unlink()
+    assert world.run("--refresh-launcher", "--resume-stopped-transition").returncode != 0
+    assert not world.stopped() and world.receipt() == receipt
+    assert world.report()["unit_state"] == "unknown" and RESUME_COMMAND in world.report()["next_step"]
+    record.write_bytes(saved)
     # Reuse the same PID with different start ticks while resume verifies its endpoints.
     world.set(kill_before_receipt_phase=None, replace_worker_during_probe=[world.config["status"]["worker_pid"], 11])
 
@@ -501,6 +508,7 @@ def test_same_boot_resume_retires_the_ordinary_stop_only_for_a_verified_replacem
     assert resumed.returncode == 0, resumed.stderr + resumed.stdout
     assert not intent_path.exists() and world.receipt() is None
     assert world.report()["step"] == "maintenance:stop_superseded"
+    assert not (world.runtime / "launcher-rollback").exists()
     assert world.state()["service"]["pid"] == supervisor and world.state()["starts"] == 0
     assert len(world.lines("protected stop dispatch")) == 1 and world.lines("systemctl --user stop") == []
     assert world.lines("managed operator") == [] and _launcher_installs(world) == []
@@ -711,6 +719,11 @@ def test_resume_starts_a_proven_install_without_the_index(tmp_path: Path) -> Non
     assert world.receipt() == receipt and world.stopped() and world.state()["starts"] == 0
 
     launcher_module.write_bytes(original)
+    world.set(cgroup_not_empty=True)
+    assert world.run(*resume).returncode != 0
+    assert world.receipt() == receipt and world.state()["starts"] == 0
+    assert world.report()["unit_state"] == "unknown"
+    world.set(cgroup_not_empty=False)
     resumed = world.run(*resume, env=alternate_receipt_root)
 
     assert resumed.returncode == 0, resumed.stderr + resumed.stdout
@@ -759,6 +772,8 @@ def test_a_rejected_systemd_transaction_withdraws_its_protected_stop(tmp_path: P
     assert world.state()["service"]["state"] == "active"
     assert world.report()["unit_state"] == "unchanged"
     assert "conflicting systemd job" in world.report()["next_step"]
+    assert not (world.runtime / "launcher-rollback").exists()
+    assert not (world.runtime / "unattended-rollback.txt").exists()
     assert len(world.lines("protected stop dispatch")) == 1
     assert not (world.runtime / "stop-intent.json").exists()
     assert world.receipt() is None
@@ -787,3 +802,25 @@ def test_a_resume_with_no_recorded_stop_is_refused(tmp_path: Path) -> None:
     assert result.returncode != 0
     assert world.lines("uv pip install") == []
     assert world.state()["starts"] == 0
+
+
+def test_resume_preserves_an_unrelated_file_at_the_reserve_path(tmp_path: Path) -> None:
+    require_posix_executable_scripts()
+    world = _world(tmp_path)
+    blocks = world.runtime / "launcher-recovery-space/blocks"
+    blocks.parent.mkdir()
+    blocks.write_text("unrelated")
+    assert world.run("--refresh-launcher", "--resume-stopped-transition").returncode != 0
+    assert blocks.read_text() == "unrelated" and world.state()["starts"] == 0
+
+
+def test_resume_after_exchange_needs_an_empty_group_before_install_or_start(tmp_path: Path) -> None:
+    require_posix_executable_scripts()
+    world = _world(tmp_path, install_fails=True, kill_before_receipt_phase="installed")
+    assert world.run("--refresh-launcher").returncode != 0 and world.stopped()
+    receipt, installs = world.receipt(), world.lines("uv pip install")
+    assert receipt and "rollback_install" not in receipt
+    world.set(kill_before_receipt_phase=None, cgroup_not_empty=True)
+    assert world.run("--refresh-launcher", "--resume-stopped-transition").returncode != 0
+    assert world.stopped() and world.state()["starts"] == 0 and world.receipt() == receipt
+    assert world.lines("uv pip install") == installs and world.report()["unit_state"] == "unknown"

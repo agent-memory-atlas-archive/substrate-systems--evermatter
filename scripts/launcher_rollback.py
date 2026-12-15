@@ -145,8 +145,9 @@ def snapshot(root: Path, image: Path) -> str:
     size = capacity(root, image.parent)
     check_space(image.parent, size, 2)
     subprocess.run(["cp", "-a", "--reflink=auto", "--", root, image], check=True)
-    # Run site initialization in the copy. A wheel can add external import roots through .pth.
-    subprocess.run([image / "bin/python", "-I", "-B", "-S", __file__, "imports"], check=True)
+    # A relative .pth entry can disappear when relocated. Python silently skips a missing path.
+    for directory in (root, image):
+        subprocess.run([directory / "bin/python", "-I", "-B", "-S", __file__, "imports"], check=True)
     check_space(image.parent, size, 1)
     original = digest(root)
     require(digest(image, sync=True) == original, "launcher changed during the copy")

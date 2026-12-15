@@ -224,6 +224,8 @@ def systemd_run(args):
         print("Failed to start transient service unit: Unit already exists.", file=sys.stderr)
         return 1
     environment = {"WORLD_DIR": os.environ["WORLD_DIR"], "TRACE_FILE": os.environ["TRACE_FILE"]}
+    if CONFIG.get("stale_cache"):
+        environment["PYTHONPATH"] = str(Path(CONFIG["stale_cache"]).parents[1])
     cwd = None
     for argument in args[: args.index("--")]:
         if argument.startswith("--setenv="):
@@ -246,6 +248,9 @@ def systemd_run(args):
 
 def launcher_or_active(which, args):
     state = load()
+    if which == "active" and CONFIG.get("stale_cache"):
+        if str(Path(CONFIG["stale_cache"]).parents[1]) in sys.path:
+            trace("stale launcher startup through the worker")
     if which == "launcher" and CONFIG.get("stale_cache") and "-S" not in args:
         if Path(CONFIG["stale_cache"]).exists():
             trace("stale launcher startup")
@@ -589,7 +594,14 @@ def _world(tmp_path: Path, *, backup_configured: bool = True, **options: object)
         _executable(bin_dir / name, f'#!/bin/sh\nexec "{world}" {name} "$@"\n')
     _executable(launcher, f'#!/bin/sh\nexec "{world}" launcher "$@"\n')
     (launcher.parents[1] / "pyvenv.cfg").write_text("home = /usr/bin\n")
-    _executable(active, f'#!/bin/sh\nexec "{world}" active "$@"\n')
+    # Give the fixture interpreter the worker's actual isolation setting.
+    _executable(active, f'''#!/bin/sh
+if [ "$1" = -I ]; then
+    if [ "$2" = -B ]; then shift 2; fi
+    exec "{sys.executable}" -I "{world}" active "$@"
+fi
+exec "{world}" active "$@"
+''')
 
     service_env = root / "config" / "exomem" / "service.env"
     lines = [

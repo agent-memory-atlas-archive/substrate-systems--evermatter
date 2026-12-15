@@ -1112,12 +1112,14 @@ def test_mirror_install_uses_the_hashed_export_instead_of_direct_downloads(tmp_p
     )
 
 
-@pytest.mark.parametrize("kind", ["path", "namespace", "finder"])
+@pytest.mark.parametrize("kind", ["path", "relative", "namespace", "finder"])
 def test_rollback_refuses_a_wheel_that_imports_from_outside_the_copy(tmp_path: Path, kind: str) -> None:
     source = tmp_path / "source"
     source.mkdir()
     (source / "dependency.py").write_text("value = 1")
     files = {"external.pth": os.fsencode(source) + b"\n"}
+    if kind == "relative":
+        files = {"external.pth": b"../../../../source\n"}
     if kind == "finder":
         files = {
             "external.pth": b"import bridge\n",

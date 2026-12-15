@@ -103,6 +103,11 @@ unattended_bootstrap_python() {
     "$VENV_PYTHON" -I -S -B "$@"
 }
 
+unattended_worker_python() {
+    # The user manager can pass the launcher's import paths to the independent worker.
+    "$ACTIVE_PYTHON" -I -B "$@"
+}
+
 # Read one value out of a JSON document with a python expression over `s`. The expressions are this
 # script's own literals.
 json_get() {
@@ -277,6 +282,8 @@ unattended_report() {
         next="read the journal with: journalctl --user -u $(unattended_unit_name) -u $SERVICE_ID; then "
         if [[ "$UNATT_UNIT_STATE" == "stopped" ]]; then
             next+="$(unattended_resume_next)"
+        elif [[ "$RESUME_STOPPED_TRANSITION" == 1 && "$UNATT_UNIT_STATE" == unknown ]]; then
+            next+="retry the interrupted refresh with: $(unattended_resume_command)"
         else
             next+="run bash scripts/upgrade.sh --unattended again"
         fi
@@ -373,10 +380,9 @@ unattended_defer() {
 unattended_die() {
     UNATT_UNIT_STATE="$1"
     UNATT_NEXT="$2"
-    # A resume starts from a stopped unit, so a check that changed nothing leaves it stopped, and the resume
-    # is still the command that finishes the refresh.
+    # An interrupted start can leave a replacement serving even when we cannot read the active record.
     if [[ "$1" == "unchanged" && "$RESUME_STOPPED_TRANSITION" == 1 ]]; then
-        UNATT_UNIT_STATE="stopped"
+        UNATT_UNIT_STATE="unknown"
         [[ -z "$UNATT_NEXT" ]] || UNATT_NEXT+="; then run: $(unattended_resume_command)"
     fi
     shift 2
@@ -685,19 +691,34 @@ unattended_prepare_rollback() {
 }
 
 # Reserve blocks and inodes for the small receipt and report replacements even if uv fills the volume.
+unattended_reserve_identity() {
+    local reserve="$RUNTIME_DIR/$UNATT_RESERVE_NAME" ids proof
+    [[ -d "$reserve" && ! -L "$reserve" && -f "$reserve/blocks" && ! -L "$reserve/blocks" ]] || return 1
+    ids="$(stat -c %i -- "$reserve" "$reserve/blocks")" || return 1
+    proof="$(unattended_image_proof "$RUNTIME_DIR/$UNATT_RECORD_NAME")" && [[ -n "$proof" ]] || return 1
+    printf '%s%s %s' "$UNATT_IMAGE_HEADER" "$proof" "${ids//$'\n'/ }"
+}
+
 unattended_reserve_recovery() {
-    local reserve="$RUNTIME_DIR/$UNATT_RESERVE_NAME"
+    local reserve="$RUNTIME_DIR/$UNATT_RESERVE_NAME" identity
     mkdir -m 700 -- "$reserve" || return 1
+    # The directory and file reserve two inodes. Bind the allocation to both and the published copy.
+    if ! (set -C; : >"$reserve/blocks"); then
+        rmdir -- "$reserve"
+        return 1
+    fi
     UNATT_OWNS_RESERVE=1
-    fallocate -l 1M "$reserve/blocks" &&
-        touch "$reserve/receipt" "$reserve/report" && sync "$reserve/blocks" "$reserve" "$RUNTIME_DIR"
+    identity="$(unattended_reserve_identity)" && printf '%s\n' "$identity" >"$reserve/blocks" &&
+        fallocate -l 1M "$reserve/blocks" && sync "$reserve/blocks" "$reserve" "$RUNTIME_DIR"
 }
 
 unattended_release_reserve() {
-    local reserve="$RUNTIME_DIR/$UNATT_RESERVE_NAME"
+    local reserve="$RUNTIME_DIR/$UNATT_RESERVE_NAME" identity recorded
     [[ ! -L "$reserve" ]] || return 1
-    if [[ -d "$reserve" ]]; then
-        rm -f -- "$reserve/blocks" "$reserve/receipt" "$reserve/report" && rmdir -- "$reserve" || return 1
+    if [[ -e "$reserve" ]]; then
+        identity="$(unattended_reserve_identity)" && IFS= read -r -n 512 recorded <"$reserve/blocks" &&
+            [[ "$recorded" == "$identity" ]] || return 1
+        rm -f -- "$reserve/blocks" && rmdir -- "$reserve" || return 1
     fi
     UNATT_OWNS_RESERVE=0
 }
@@ -927,6 +948,7 @@ unattended_withdraw_unit_stop() {
             evermatter_clear_transition_receipt "$UNATT_HELPER" "$TRANSITION_RECEIPT" "$SERVICE_ID" "$BINDING_PATH" \
                 "$MANAGED_STATE_ROOT" "$VAULT" "$PORT" || return 1
             UNATT_RECEIPT_OPEN=0
+            unattended_clear_rollback || return 1
         fi
     fi
     unattended_clear_unit_stop || return 1
@@ -975,6 +997,7 @@ unattended_finish_superseded_stop() {
     fi
     evermatter_clear_transition_receipt "$UNATT_HELPER" "$TRANSITION_RECEIPT" "$SERVICE_ID" "$BINDING_PATH" \
         "$MANAGED_STATE_ROOT" "$VAULT" "$PORT" || return 1
+    unattended_clear_rollback || return 1
     UNATT_STOP_SUPERSEDED=1
     UNATT_NEXT=""
     unattended_report completed || return 1
@@ -993,10 +1016,16 @@ unattended_post_stop_phase() {
 }
 
 unattended_clear_rollback() {
+    local version
+    if [[ -e "$ROLLBACK_SET" || -L "$ROLLBACK_SET" ]]; then
+        [[ -f "$ROLLBACK_SET" && ! -L "$ROLLBACK_SET" ]] || return 1
+        version="$(sed -n "1s/^$UNATT_VERSION_HEADER//p" "$ROLLBACK_SET")" && [[ -n "$version" ]] || return 1
+    fi
+    unattended_release_reserve || return 1
     if [[ -e "$RUNTIME_DIR/$UNATT_IMAGE_NAME" || -L "$RUNTIME_DIR/$UNATT_IMAGE_NAME" ]]; then
         unattended_image clear "$RUNTIME_DIR" || return 1
     fi
-    unattended_release_reserve && rm -f -- "$ROLLBACK_SET"
+    rm -f -- "$ROLLBACK_SET"
 }
 
 unattended_finish_installed_refresh() {
@@ -1062,15 +1091,24 @@ unattended_record_launcher_install() {
         --clear-cleanup-stop "$proof" "$VENV_PYTHON" "$ACTIVE_PYTHON" "$version" "$digest" "${active_version[@]}"
 }
 
-unattended_assert_incomplete_start_stopped() {
-    local receipt="$1" group="${2:-}" loaded captured
+unattended_check_recorded_group() {
+    local receipt="$1" group="${2:-}" loaded
     if [[ -z "$group" ]]; then
         group="$(json_get "$receipt" 'print(s.get("stopped_control_group") or "")')" || return 1
     fi
-    [[ -n "$group" ]] || return 1
+    if [[ -z "$group" ]]; then
+        # A freeze-only receipt from before stop reservation has no recorded group.
+        [[ "${3:-}" == legacy ]] && json_get "$receipt" 'sys.exit(1 if "stop_attempt" in s else 0)'
+        return
+    fi
     loaded="$(systemctl --user show "$SERVICE_ID" --property ControlGroup --value)" || return 1
     [[ -z "$loaded" || "$loaded" == "$group" ]] || return 1
-    evermatter_assert_cgroup_empty "$group" "$UNATT_HELPER" || return 1
+    evermatter_assert_cgroup_empty "$group" "$UNATT_HELPER"
+}
+
+unattended_prove_stopped_group() {
+    local receipt="$1" captured
+    unattended_check_recorded_group "$receipt" "${2:-}" || return 1
     captured="$(json_get "$receipt" 'print(*s["proof_pids"], sep="\n")')" || return 1
     if [[ -n "$captured" ]]; then
         evermatter_assert_service_stopped "$captured" "$PORT" "$SERVICE_ID"
@@ -1083,7 +1121,7 @@ unattended_assert_incomplete_start_stopped() {
 unattended_publish_proved_start_failure() {
     local receipt
     receipt="$(unattended_read_receipt)" || return 1
-    unattended_assert_incomplete_start_stopped "$receipt" "$UNATT_STOP_GROUP" || return 1
+    unattended_prove_stopped_group "$receipt" "$UNATT_STOP_GROUP" || return 1
     unattended_verify_unit_binding || return 1
     UNATT_UNIT_STATE=stopped
     evermatter_publish_failed_transition_receipt "$UNATT_HELPER" "$TRANSITION_RECEIPT" "$SERVICE_ID" "$BINDING_PATH" \
@@ -1158,13 +1196,14 @@ unattended_resume_launcher_install() {
     fi
     if [[ "$unit_state" == stopped ]]; then
         if [[ "$install_proof" == rollback_install || "$phase" == starting || "$phase" == started ]]; then
-            unattended_assert_incomplete_start_stopped "$receipt" \
+            unattended_prove_stopped_group "$receipt" \
                 || unattended_die unknown "inspect the unit and retry: $(unattended_resume_command)" \
                     "the installed launcher could not be proven safe to start"
         else
             evermatter_assert_stopped_resume_authority "$UNATT_HELPER" "$TRANSITION_RECEIPT" "$SERVICE_ID" "$BINDING_PATH" \
                 "$MANAGED_STATE_ROOT" "$VAULT" "$PORT" \
-                || unattended_die stopped "inspect the unit and retry: $(unattended_resume_command)" \
+                && unattended_check_recorded_group "$receipt" "" legacy \
+                || unattended_die unknown "inspect the unit and retry: $(unattended_resume_command)" \
                     "the installed launcher could not be proven safe to start"
         fi
         unattended_verify_unit_binding \
@@ -1373,7 +1412,7 @@ sys.exit(0 if ready and same else 1)' "$ACTIVE_PYTHON" "$SERVING_VERSION" \
         # Kept beside the runtime records, not in the scratch directory, so a resume can still roll back. Its
         # first line records the launcher's release, which the resume reads back below.
         unattended_clear_rollback || unattended_die unchanged "" "could not clear the previous rollback set"
-        unattended_reserve_recovery && unattended_image publish "$UNATT_SCRATCH" "$RUNTIME_DIR" \
+        unattended_image publish "$UNATT_SCRATCH" "$RUNTIME_DIR" && unattended_reserve_recovery \
             || unattended_die unchanged "check space in the managed runtime and retry" "could not save the launcher rollback set"
         evermatter_create_transition_receipt "$VENV_PYTHON" "$TRANSITION_RECEIPT" "$SERVICE_ID" "$BINDING_PATH" \
             "$MANAGED_STATE_ROOT" "$VAULT" "$PORT" "$PORT" "$UNATT_MAIN_PID" "$LISTENER_PIDS_BEFORE" \
@@ -1430,11 +1469,15 @@ print(s.get("phase", "missing"), proof, s.get("captured_boot", ""))')
             [[ "$retired" == 2 ]] || unattended_die unknown "retry: $(unattended_resume_command)" \
                 "the replacement worker could not be verified"
         fi
-        UNATT_UNIT_STATE="stopped"
+        UNATT_UNIT_STATE="unknown"
         evermatter_assert_stopped_resume_authority "$UNATT_HELPER" "$TRANSITION_RECEIPT" "$SERVICE_ID" "$BINDING_PATH" \
             "$MANAGED_STATE_ROOT" "$VAULT" "$PORT" \
-            || unattended_die stopped "inspect the receipt at $TRANSITION_RECEIPT and the unit; once the unit and its listeners are stopped, run: $(unattended_resume_command)" \
+            || unattended_die unknown "inspect the receipt at $TRANSITION_RECEIPT and the unit; once the unit and its listeners are stopped, run: $(unattended_resume_command)" \
                 "the stopped transition could not be proven safe to resume"
+        unattended_check_recorded_group "$receipt" "" legacy \
+            || unattended_die unknown "inspect the unit and retry: $(unattended_resume_command)" \
+                "the stopped transition could not be proven safe to resume"
+        UNATT_UNIT_STATE="stopped"
         unattended_verify_unit_binding \
             || unattended_die stopped "restore the loaded unit's recorded vault and state root, then resume" \
                 "the stopped unit no longer matches the recorded vault binding"
@@ -1489,7 +1532,7 @@ print(s.get("phase", "missing"), proof, s.get("captured_boot", ""))')
 unattended_run() {
     UNATT_ACTIVE=1
     UNATT_STEP="start"; UNATT_UNIT_STATE="unchanged"; UNATT_NEXT=""; UNATT_TRIGGERS=""
-    [[ "$RESUME_STOPPED_TRANSITION" == 0 ]] || UNATT_UNIT_STATE="stopped"
+    [[ "$RESUME_STOPPED_TRANSITION" == 0 ]] || UNATT_UNIT_STATE="unknown"
     UNATT_REFRESHED=0; UNATT_IMAGE=""; UNATT_ROLLBACK_VERSION=""; UNATT_ROLLBACK_CACHE=""; UNATT_RESTORED_VERSION=""; UNATT_WARM=""
     UNATT_SCRATCH=""; UNATT_BACKUP_SCRATCH=""; UNATT_MAIN_PID=0; UNATT_RECEIPT_OPEN=0; UNATT_LAUNCHER_LOCK=""; UNATT_LAUNCHER_LOCK_READ=0
     UNATT_STARTED_MAIN=0; UNATT_VERIFIED_WORKER=""
@@ -1519,14 +1562,14 @@ unattended_run() {
         active_record="$(cat "$RUNTIME_DIR/active.json" 2>/dev/null || echo '{}')"
         SERVING_VERSION="$(json_get "$active_record" 'print(s.get("version") or "")')" || SERVING_VERSION=""
         ACTIVE_PYTHON="$(json_get "$active_record" 'print(s.get("python") or "")')" || ACTIVE_PYTHON=""
-        [[ -n "$SERVING_VERSION" ]] || unattended_die stopped "" "the serving release is not recorded in $RUNTIME_DIR/active.json"
+        [[ -n "$SERVING_VERSION" ]] || unattended_die unknown "" "the serving release is not recorded in $RUNTIME_DIR/active.json"
         [[ -x "$ACTIVE_PYTHON" ]] \
-            || unattended_die stopped "" "the serving release's interpreter in $RUNTIME_DIR/active.json is missing: $ACTIVE_PYTHON"
+            || unattended_die unknown "" "the serving release's interpreter in $RUNTIME_DIR/active.json is missing: $ACTIVE_PYTHON"
         # Both environments can symlink the same base interpreter. Compare their directories.
         [[ -f "${ACTIVE_PYTHON%/bin/*}/pyvenv.cfg" && ! "${ACTIVE_PYTHON%/bin/*}" -ef "${VENV_PYTHON%/bin/*}" ]] \
             || unattended_die unknown "restore the active release record and retry" \
                 "the recorded worker needs its own environment to inspect the launcher"
-        UNATT_HELPER="$ACTIVE_PYTHON"
+        UNATT_HELPER=unattended_worker_python
     fi
     VAULT="$(evermatter_unit_env_value "$UNIT_FILE" EVERMATTER_VAULT_PATH "$UNATT_HELPER")" || VAULT=""
     BINDING_PATH="$(evermatter_service_binding_path "$UNIT_FILE" "$UNATT_HELPER")" || BINDING_PATH=""

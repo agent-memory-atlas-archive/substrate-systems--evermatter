@@ -43,6 +43,7 @@ from test_governed_workspace_claims import (  # noqa: F401 - the fixtures that t
 from test_workspace_members import (  # noqa: F401 - fixtures that these tests build on
     ALICE,
     BOB,
+    SOLO,
     TENANT,
     _govern,
     _mcp,
@@ -120,34 +121,28 @@ def _destination_policy(vault_root: Path) -> None:
     _permit(vault_root)
 
 
-def _open_destination(vault, revision_key, store_cell, *, writes):  # noqa: F811
-    """The destination's cell on the canonical store, which a second member needs, at membership revision 5 for its tenant.
-
-    The policy is planted first. A cell that lands an item writes through the store, so it opens with `writes=True`:
-    that runs the store thread, which costs the real migration of the vault. A cell that lands none keeps the staged store.
-    """
+@pytest.fixture
+def receiving(vault, revision_key, proof_key, monkeypatch):
+    """A single-member destination that can settle import refusals without a store thread."""
     _destination_policy(vault)
-    app = store_cell(writes=writes)
-    workspace_members.apply(vault, _revision(revision_key, 5, tenant=DESTINATION))
-    return app
-
-
-@pytest.fixture
-def switched_cell(vault, revision_key, store_cell):  # noqa: F811
-    """A destination cell that lands no item."""
-    return _open_destination(vault, revision_key, store_cell, writes=False)
-
-
-@pytest.fixture
-def receiving(vault, switched_cell):
-    """A destination workspace on the staged store: its policy, and membership revision 5 for the destination's tenant."""
+    monkeypatch.setenv(cloud_origin.WORKSPACE_CLAIMS_ENV, "1")
+    workspace_members.apply(vault, _revision(revision_key, 5, SOLO, tenant=DESTINATION))
     return vault
+
+
+@pytest.fixture
+def switched_cell(receiving, cell_app):  # noqa: F811
+    """The HTTP app for the single-member destination."""
+    return cell_app
 
 
 @pytest.fixture
 def served_cell(vault, revision_key, store_cell):  # noqa: F811
     """A destination cell that lands an item through the store thread."""
-    return _open_destination(vault, revision_key, store_cell, writes=True)
+    _destination_policy(vault)
+    app = store_cell(writes=True)
+    workspace_members.apply(vault, _revision(revision_key, 5, tenant=DESTINATION))
+    return app
 
 
 @pytest.fixture
@@ -245,17 +240,18 @@ def test_a_release_travels_between_two_workspaces_and_lands_in_the_permitted_sco
 ):
     async def scenario(client):
         asked = await _ask(client, proof_key)
+        assert asked.status_code == 200, asked.text
         recipient = asked.json()["recipient"]
         release_transfer.accept_ticket(source_vault, TRANSFER, _ticket((recipient, None)))
         _owner_seal(source_vault)
         ciphertext = release_transfer.collect(source_vault, TRANSFER)
         delivered = await _post(client, proof_key, IMPORT_ROUTE, ciphertext)
+        assert delivered.status_code == 200, delivered.text
         release_transfer.report_outcome(source_vault, TRANSFER, json.dumps({"outcome": delivered.json()["outcome"]}).encode())
-        return asked, delivered
+        return delivered
 
-    asked, delivered = _run(served_cell, scenario)
+    delivered = _run(served_cell, scenario)
 
-    assert (asked.status_code, delivered.status_code) == (200, 200)
     assert delivered.json() == {"transfer_id": TRANSFER, "outcome": "imported"}
     assert _items(importing) == [ITEM]
     text = page_bytes(importing, ITEM).decode()
@@ -379,13 +375,16 @@ def test_two_permissions_for_one_source_and_purpose_refuse_the_recipient_instead
 
 @pytest.mark.timeout(SERVED_TIMEOUT)
 def test_a_delivery_from_another_source_than_the_one_that_asked_for_the_key_is_refused_and_keeps_the_transfer_open(importing):
-    recipient = _recipient(importing)
+    ciphertext = _sealed(_recipient(importing))
 
     with pytest.raises(release_transfer.ReleaseRefused) as refused:
-        _import(importing, _sealed(recipient), workspace=ANOTHER_WORKSPACE)
+        _import(importing, ciphertext, workspace=ANOTHER_WORKSPACE)
 
     assert refused.value.code == "RELEASE_SOURCE_MISMATCH"
-    assert _import(importing, _sealed(recipient)) == {"transfer_id": TRANSFER, "outcome": "imported"}
+    assert _import(importing, ciphertext) == {"transfer_id": TRANSFER, "outcome": "imported"}
+    with pytest.raises(release_transfer.ReleaseRefused) as closed_refused:
+        _import(importing, ciphertext, workspace=ANOTHER_WORKSPACE)
+    assert closed_refused.value.code == refused.value.code
 
 
 @pytest.mark.timeout(SERVED_TIMEOUT)
@@ -540,7 +539,8 @@ def test_a_retry_after_a_lost_answer_returns_the_first_outcome_and_writes_one_it
 
 
 @pytest.mark.timeout(SERVED_TIMEOUT)
-def test_a_cell_that_stopped_after_writing_the_item_records_it_as_imported_on_the_retry(importing, monkeypatch):
+@pytest.mark.parametrize("expired", [False, True], ids=["key-current", "key-expired"])
+def test_a_cell_that_stopped_after_writing_the_item_records_it_as_imported_on_the_retry(importing, monkeypatch, expired):
     recipient = _recipient(importing)
     ciphertext = _sealed(recipient)
     real = release_import._close
@@ -556,6 +556,9 @@ def test_a_cell_that_stopped_after_writing_the_item_records_it_as_imported_on_th
     # The permission is gone by the retry, but the page was admitted when it was written.
     (importing / GOVERNANCE / "grants" / f"{PERMISSION}.yaml").unlink()
     _reload()
+    if expired:
+        record = release_import.state_dir(importing) / f"transfer-{TRANSFER}.json"
+        record.write_text(json.dumps({**json.loads(record.read_text()), "expires_at": 0}))
 
     answer = _import(importing, ciphertext)
 

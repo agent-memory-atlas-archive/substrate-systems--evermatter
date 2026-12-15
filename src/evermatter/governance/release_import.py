@@ -202,7 +202,12 @@ def sweep(vault_root: Path) -> None:
         elif record["state"] != AWAITING:
             key.unlink(missing_ok=True)
         elif _expired(record):
-            _close(store, record, FAILED, code="RELEASE_EXPIRED", reason=_EXPIRED_REASON)
+            # The key can expire after the page committed but before the outcome was recorded.
+            landed = _landed(vault_root, record)
+            if landed is None:
+                _close(store, record, FAILED, code="RELEASE_EXPIRED", reason=_EXPIRED_REASON)
+            else:
+                _close(store, record, IMPORTED, **landed)
 
 
 def recipient(vault_root: Path, transfer_id: str, source_workspace: str, body: bytes) -> dict[str, str]:
@@ -400,13 +405,19 @@ def _landed(root: Path, record: dict[str, Any]) -> dict[str, str] | None:
     An attempt records where it will write, then writes. When it stopped between the write and the outcome, the page
     is already admitted, so the retry records it as imported and does not read the policy again.
     """
+    from ..collection_store.connection import CollectionStoreError
+
     landing = record.get("landing")
     if landing is None:
         return None
     try:
-        written, _body, _text = vault.parse_frontmatter((root / landing).read_text(encoding="utf-8"))
-    except (OSError, UnicodeError):
+        # A retry can reach the store before the committed page has a disk projection.
+        text, _guard = vault.read_guarded_text(root, root / landing)
+    except FileNotFoundError:
         return None
+    except (CollectionStoreError, vault.PathGuardError, UnicodeError) as error:
+        raise state_unreadable() from error
+    written, _body, _text = vault.parse_frontmatter(text)
     identity = _identity_of(record["transfer_id"])
     if written.get(memory_refs.ID_FIELD) != identity:
         return None
@@ -418,12 +429,15 @@ def import_release(vault_root: Path, transfer_id: str, source_workspace: str, ci
 
     A transfer that holds an outcome answers it again without reading the body.
     """
+    from ..vault_store import media as store_media
+    from ..vault_store import projector
     from ..writer_lease import get_manager
 
     root = Path(vault_root)
     transfer_id = checked_transfer_id(transfer_id)
     source_workspace = checked_workspace(source_workspace)
-    with get_manager().absorbing_mutation_guard(root, operation="release_import"):
+
+    def commit() -> dict[str, str]:
         sweep(root)
         store = state_dir(root)
         record = _held(store, transfer_id)
@@ -431,17 +445,29 @@ def import_release(vault_root: Path, transfer_id: str, source_workspace: str, ci
             raise ReleaseRefused(
                 "RELEASE_NO_RECIPIENT", "This workspace has no key for this transfer.",
                 "Ask for a recipient before delivering the release.")
-        if record["state"] != AWAITING:
-            return _answer(record)
         if record["source_workspace"] != source_workspace:
             raise ReleaseRefused(
                 "RELEASE_SOURCE_MISMATCH", "This transfer's key was made for another source workspace.",
                 "Deliver the release from the source workspace that asked for the key.")
+        if record["state"] != AWAITING:
+            return _answer(record)
         try:
             closed = _close(store, record, IMPORTED, **(_landed(root, record) or _import(root, store, record, ciphertext)))
         except _ImportFailed as failure:
             closed = _close(store, record, FAILED, code=failure.code, reason=failure.reason)
-    return _answer(closed)
+        return _answer(closed)
+
+    # The policy check, landing write and outcome share the store thread's mutation boundary.
+    operation = "release_import"
+    try:
+        return store_media.holding_boundary(
+            root, operation, commit, lambda: get_manager().absorbing_mutation_guard(root, operation=operation),
+        )
+    except (projector.BoundaryBusy, projector.StoreNotServed) as error:
+        raise ReleaseRefused(
+            "RELEASE_IMPORT_UNAVAILABLE", "This workspace cannot import the release right now.",
+            "Send the same delivery again when the vault is ready.", status=503, retry_after=5,
+        ) from error
 
 
 def _import(root: Path, store: Path, record: dict[str, Any], ciphertext: bytes) -> dict[str, str]:

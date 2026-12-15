@@ -127,6 +127,11 @@ def native_max_bytes() -> int:
     return max(0, int(os.environ.get("EVERMATTER_RECOVERY_NATIVE_MAX_BYTES", str(4 * 1024 * 1024))))
 
 
+def _seconds_left(expires: float) -> int:
+    """How long a link stays valid from now; an agent that sees only an epoch number guesses and calls a fresh link expired."""
+    return max(0, int(expires - time.time()))
+
+
 def _companion(root: Path, path: str) -> tuple[str, dict]:
     try:
         found = originals.bound_companion(root, path)
@@ -542,6 +547,7 @@ def prepare(root: Path, selected: str, *, expected_sha256: str | None = None) ->
             deliveries["https"] = {
                 "url": f"{base}/download?grant={quote(link, safe='')}",
                 "expires_at": expires,
+                "valid_for_seconds": _seconds_left(expires),
             }
         if who.surface == "mcp" and copied.size <= native_max_bytes():
             token, expires = upload_tokens.mint_artifact(
@@ -554,6 +560,7 @@ def prepare(root: Path, selected: str, *, expected_sha256: str | None = None) ->
             deliveries["native_resource"] = {
                 "uri": RESOURCE_PREFIX + token,
                 "expires_at": expires,
+                "valid_for_seconds": _seconds_left(expires),
                 "interface": "MCP resources/read blob; client support is required",
             }
         if not deliveries:

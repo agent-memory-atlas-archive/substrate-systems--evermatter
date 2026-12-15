@@ -151,7 +151,7 @@ def test_exact_grants_refuse_cross_delivery_expiry_and_path_override(vault, monk
         )
     url = handoff["deliveries"]["https"]["url"]
     # A link says how long it stays valid, so an agent never reads a bare epoch number as already past.
-    assert 0 < handoff["deliveries"]["https"]["valid_for_seconds"] <= handoff["deliveries"]["https"]["expires_at"]
+    assert 0 < handoff["deliveries"]["https"]["valid_for_seconds"] <= handoff["ttl_seconds"]
     assert client.get(url + "&path=" + stored["path"]).status_code == 404
     native = handoff["deliveries"]["native_resource"]["uri"].removeprefix("exomem://original/")
     assert client.get("/download", params={"grant": native}).status_code == 404

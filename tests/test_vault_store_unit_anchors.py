@@ -2010,7 +2010,7 @@ def test_a_move_refuses_colliding_referrers_before_issuing_a_token(served, write
     assert all(stored_body(served, path) == incoming for path in twins)
 
 
-def test_an_incomplete_same_page_embed_asks_for_approval_of_the_operation(served, writer):  # noqa: F811
+def test_an_incomplete_same_page_profile_embed_requires_an_explicit_request(served, writer):  # noqa: F811
     source = b"---\ntitle: Games\ntype: profile\nstatus: draft\n---\n\n# Games\n\n"
     source += b"- [rule] Use a timer.\n\nTake a break between matches.\n"
     write.commit(writer, write.StoreChange(
@@ -2023,8 +2023,10 @@ def test_an_incomplete_same_page_embed_asks_for_approval_of_the_operation(served
             reason="Quote the rule at the end of the page.", validate_only=True,
         )
     assert preview["pages"] == [] and preview["pages_complete"] is False
-    assert "when `pages_complete` is false" in preview["semantic"]["next_action"]
-    assert "approves the operation" in preview["semantic"]["next_action"]
+    guidance = preview["semantic"]["next_action"]
+    assert "When `pages_complete` is false, say that some changes are missing" in guidance
+    assert "only when the owner's latest message explicitly requests this exact change" in guidance
+    assert "the owner confirms the resulting lines from a complete preview" in guidance
     assert preview["transition_token"] and stored_body(served, _RULES_PAGE) == source
 
 
@@ -2192,7 +2194,7 @@ def test_public_embed_preview_releases_only_admitted_changes(stored, monkeypatch
         assert not {"transition_token", "semantic", "unit_ref", "embed"}.intersection(preview)
     else:
         assert home in {page["path"] for page in preview["pages"]}
-        assert "when `pages_complete` is false" in preview["semantic"]["next_action"]
+        assert "When `pages_complete` is false, say that some changes are missing" in preview["semantic"]["next_action"]
         assert preview["transition_token"]
 
 

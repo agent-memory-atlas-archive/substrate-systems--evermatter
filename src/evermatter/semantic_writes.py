@@ -1952,15 +1952,18 @@ def profile_preview_next_action(
     relocation: bool = False,
 ) -> str:
     """What a profile preview tells the agent; `call` names the call that commits and `proof` the argument it takes."""
-    show = "Show the owner the resulting lines."
-    confirmation = "the owner confirms these exact lines"
     if relocation:
         # The terminal release check can still reduce the preview after this instruction is built.
-        show = "Show the owner the preview. Say that some changes are missing when `pages_complete` is false."
-        confirmation = ("the owner confirms the shown lines when `pages_complete` is true, or approves the operation "
-                        "with that limitation when it is false")
+        return (
+            "This changes a profile page. When `pages_complete` is true, show the owner the resulting lines. "
+            "When `pages_complete` is false, say that some changes are missing. "
+            f"Send {call} with {proof} only when the owner's latest message explicitly requests this exact change, "
+            "or after the owner confirms the resulting lines from a complete preview. "
+            "If the owner only states a preference, use it in your answer and offer the line."
+        )
     return (
-        f"This changes a profile page. {show} Send {call} with {proof} only after {confirmation}, "
+        f"This changes a profile page. Show the owner the resulting lines. Send {call} with {proof} only after the owner "
+        "confirms these exact lines, "
         "or when the owner's latest message asked for this profile change. A "
         "preference the owner only states is not that request: use it in your answer and offer the line."
     )

@@ -119,6 +119,12 @@ def test_resume_starts_a_proven_offline_rollback_without_reinstalling(tmp_path: 
 
     world.set(cgroup_not_empty=False)
     if phase == "installed":
+        world.set(state_unavailable=True)
+        assert world.run(*resume).returncode != 0
+        assert world.report()["unit_state"] == "unknown" and world.receipt() == receipt
+        assert cache.exists() and not world.lines("stale launcher startup")
+        assert world.lines("systemctl --user start") == start_calls
+        world.set(state_unavailable=False)
         extra = tmp_path / "launcher/bin/forward-extra"
         extra.touch()
         assert world.run(*resume).returncode != 0

@@ -95,7 +95,7 @@ unattended_unit_names_across_move() {
 }
 
 managed_status() {
-    "$VENV_PYTHON" -m exomem.service_upgrade --runtime-dir "$RUNTIME_DIR" --status
+    "$UNATT_HELPER" -m exomem.service_upgrade --runtime-dir "$RUNTIME_DIR" --status
 }
 
 unattended_bootstrap_python() {
@@ -1030,7 +1030,6 @@ sys.exit(0 if same and s.get("launcher_python") == sys.argv[3] else 1)' \
         "$ACTIVE_PYTHON" "$SERVING_VERSION" "$VENV_PYTHON" || return 1
     supervisor="$(evermatter_service_worker_pid "$SERVICE_ID")" || return 1
     [[ "$supervisor" =~ ^[1-9][0-9]*$ ]] || return 1
-    unattended_verify_unit_launcher "$supervisor" || return 1
     generation="$(unattended_verify_unit_binding "$supervisor" "$current" "" --worker-generation)" || return 1
     evermatter_assert_listener_owned_by_worker "$PORT" "$supervisor" 1 || return 1
     health="$(curl -fsS --max-time 10 "http://127.0.0.1:$PORT/health" 2>/dev/null)" || return 1
@@ -1040,8 +1039,10 @@ sys.exit(0 if same and s.get("launcher_python") == sys.argv[3] else 1)' \
     [[ "$(unattended_mcp_status)" == 401 ]] || return 1
     unattended_stop_tool verify-unit-replacement "$RUNTIME_DIR" "$SERVICE_ID" "$UNIT_FILE" "$VENV_PYTHON" "$replacement" \
         || return 1
-    [[ -n "$generation" && "$(unattended_observe_worker_generation "$supervisor")" == "$generation" ]] \
-        && unattended_verify_unit_launcher "$supervisor"
+    [[ -n "$generation" && "$(unattended_observe_worker_generation "$supervisor")" == "$generation" ]] || return 1
+    unattended_verify_unit_launcher "$supervisor" || return 1
+    UNATT_VERIFIED_WORKER="$generation"
+    UNATT_VERIFIED_SUPERVISOR="$supervisor"
 }
 
 unattended_supersede_ready_replacement() {
@@ -1175,6 +1176,9 @@ unattended_resume_launcher_install() {
                 unattended_die stopped "restore the recorded launcher and resume" \
                     "the restored launcher no longer matches the original copy and package set"
         fi
+    else
+        unattended_verify_ready_replacement \
+            || unattended_die unknown "retry: $(unattended_resume_command)" "the replacement worker could not be verified"
     fi
     if ! version="$(evermatter_installed_version "$VENV_PYTHON" -I)" \
         || ! digest="$(evermatter_supervisor_revision "$VENV_PYTHON")" \
@@ -1193,8 +1197,9 @@ sys.exit(0 if same and proof["digest"] == sys.argv[5] else 1)' \
         UNATT_RECEIPT_OPEN=1
         unattended_start_and_verify
     else
-        unattended_verify_ready_replacement \
-            || unattended_die unknown "retry: $(unattended_resume_command)" "the replacement worker could not be verified"
+        [[ "$(unattended_observe_worker_generation "$UNATT_VERIFIED_SUPERVISOR")" == "$UNATT_VERIFIED_WORKER" ]] \
+            && unattended_verify_unit_launcher "$UNATT_VERIFIED_SUPERVISOR" \
+            || unattended_die unknown "retry: $(unattended_resume_command)" "the replacement changed during verification"
     fi
     if [[ "$install_proof" == rollback_install ]]; then
         UNATT_RESTORED_VERSION="$version"
@@ -1517,7 +1522,10 @@ unattended_run() {
         [[ -n "$SERVING_VERSION" ]] || unattended_die stopped "" "the serving release is not recorded in $RUNTIME_DIR/active.json"
         [[ -x "$ACTIVE_PYTHON" ]] \
             || unattended_die stopped "" "the serving release's interpreter in $RUNTIME_DIR/active.json is missing: $ACTIVE_PYTHON"
-        # A partial forward install may have removed the launcher modules needed for these settings.
+        # Both environments can symlink the same base interpreter. Compare their directories.
+        [[ -f "${ACTIVE_PYTHON%/bin/*}/pyvenv.cfg" && ! "${ACTIVE_PYTHON%/bin/*}" -ef "${VENV_PYTHON%/bin/*}" ]] \
+            || unattended_die unknown "restore the active release record and retry" \
+                "the recorded worker needs its own environment to inspect the launcher"
         UNATT_HELPER="$ACTIVE_PYTHON"
     fi
     VAULT="$(evermatter_unit_env_value "$UNIT_FILE" EVERMATTER_VAULT_PATH "$UNATT_HELPER")" || VAULT=""

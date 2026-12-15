@@ -1305,11 +1305,11 @@ def verify_unit_binding(
     for hosted_root in hosted_roots:
         if not hosted_root:
             continue
-        # A stopped launcher may still need recovery. Use the same worker that checked placement.
+        # A PID alone cannot prove that the launcher is ready. Keep placement on the independent worker.
         # Release boundary: D5 retires the installed release's exomem import.
         result = subprocess.run(
             [
-                str(python) if main_pid else sys.executable, "-I", "-c",
+                sys.executable, "-I", "-c",
                 "from exomem.state_paths import _hosted_state_root_for, state_store_root; "
                 "_hosted_state_root_for(state_store_root() / 'vault-leaf')",
             ],

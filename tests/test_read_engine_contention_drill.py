@@ -853,9 +853,11 @@ class AdmissionProbe:
             }
 
         def _page_signatures(conn, col):
-            if probe.signature_read == "aggregate" and probe.check_signatures:
+            if probe.signature_read == "aggregate":
                 with probe.lock:
-                    first, probe.signature_check = probe.signature_check is None, probe.signature_check or {}
+                    first = probe.check_signatures and probe.signature_check is None
+                    if first:
+                        probe.signature_check = {}
                 if first:
                     check = check_aggregate(conn, col)
                     with probe.lock:

@@ -1,6 +1,6 @@
 {
   "add_observation": {
-    "description": "Add one line (an observation) to an existing note. When it replaces a line already there, use edit_note's supersede_observation on that line instead, so the old one stays readable. Confirm a save with read_page, not the file, a search or a hash.",
+    "description": "Add one line (an observation) to an existing note. Confirm a save with read_page, not the file, a search or a hash.",
     "inputSchema": {
       "properties": {
         "note": {

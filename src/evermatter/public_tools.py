@@ -1495,9 +1495,7 @@ TOOLS: dict[str, WireTool] = {t.name: t for t in (  # nosemgrep: ep-word-dict --
           captures=True,
           writes_pages=True),
     _tool("add_observation", "Add observation",
-          # The agent picks this tool for a correction too; edit_note's supersede pointer is never read at that moment.
-          "Add one line (an observation) to an existing note. When it replaces a line already there, use edit_note's "
-          "supersede_observation on that line instead, so the old one stays readable.",
+          "Add one line (an observation) to an existing note.",
           AddObservation, "write", _add_observation,
           [Route("observe_memory", when={"operation": "add"},
                  inverse={"path": "note", "content": "text", "id": "anchor", "relations": "links", **_NOTE_INVERSE}),

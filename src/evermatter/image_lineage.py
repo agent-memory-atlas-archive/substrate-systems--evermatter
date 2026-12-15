@@ -15,7 +15,7 @@ from . import request_budget
 _MAX_RENDERS = 4096
 _RENDERS: dict[bytes, tuple[str, str]] = {}
 _LOCK = threading.Lock()
-# An optional read must leave most of the sub-second save budget for the attachment itself.
+# Preparation and both publication checks share a quarter of the one-second save target.
 _VERIFY_SECONDS = 0.1
 _READERS = threading.BoundedSemaphore(2)
 
@@ -109,18 +109,29 @@ class LineageCheck:
             raise ParentChanged
 
     def _bounded_read(self, operation):
-        from . import artifact_recovery, reserved_paths, vault
+        from . import artifact_recovery, cloud_origin, reserved_paths, vault
         from .collection_store.connection import CollectionStoreError
 
         if (not self.who.resolved or self.remaining <= 0
                 or not request_budget.can_afford(request_budget.DELIVERY_RESERVE_SECONDS + self.remaining)):
             return None
         started = time.monotonic()
+        request_origin = cloud_origin.current()
+        origin = cloud_origin.RequestOrigin(request_origin.origin, None) if request_origin is not None else None
         try:
             with request_budget.bound_to(self.remaining) as budget:
+                def read():
+                    # The read needs the verified login and actual deadline, without the caller's writer authority.
+                    token = request_budget.set_current(budget)
+                    try:
+                        with cloud_origin.bound(origin):
+                            return operation()
+                    finally:
+                        request_budget.reset_current(token)
+
                 # The worker may finish late, but it never writes a citation or verdict.
                 return request_budget.bounded_blocking_call(
-                    operation, remaining=budget.remaining, slots=_READERS, wait_for_slot=False,
+                    read, remaining=budget.remaining, slots=_READERS, wait_for_slot=False,
                     thread_name="image-lineage",
                 )
         except (artifact_recovery.RecoveryUnavailable, reserved_paths.ReservedPathLeafError, vault.FrontmatterError,

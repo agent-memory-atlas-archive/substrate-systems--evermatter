@@ -1219,10 +1219,17 @@ async def _send_derivative(vault_root: Path, capability: str, found: tuple, scop
     Nothing is filed and the original's bytes never leave. A busy download slot or decode slot answers 503 with
     `Retry-After`; a box that cannot be cut answers 422; every other refusal is the whole-file route's 404.
     """
-    from . import image_lineage, image_view, media_restore, media_store, request_budget
+    from . import disk_report, image_lineage, image_view, media_restore, media_store, request_budget
 
     descriptor, who, _, derivative = found
-    deadline = request_budget.delivery_deadline()
+    delivery_deadline = artifact_recovery.request_deadline()
+    deadline = delivery_deadline - request_budget.DELIVERY_RESERVE_SECONDS
+    started = False
+
+    def possible() -> bool:
+        with principal_module.request_scope(who):
+            return egress.release_allows_download(vault_root, descriptor["path"], principal=who)
+
     try:
         if time.monotonic() >= deadline:
             raise artifact_recovery.RecoveryBusy
@@ -1230,7 +1237,7 @@ async def _send_derivative(vault_root: Path, capability: str, found: tuple, scop
         if not await auth_sessions.origin_session_active(who):
             raise artifact_recovery.RecoveryUnavailable
         async with artifact_recovery.staged(
-            vault_root, descriptor["path"], who, expected=descriptor,
+            vault_root, descriptor["path"], who, expected=descriptor, preflight=possible,
             restore=media_store.RESTORE_BACKGROUND, delivery_deadline=deadline,
         ) as (held, _, proofs):
             part, decoder, digest = await run_in_threadpool(
@@ -1249,9 +1256,23 @@ async def _send_derivative(vault_root: Path, capability: str, found: tuple, scop
                 raise artifact_recovery.RecoveryUnavailable
             if time.monotonic() >= deadline:
                 raise artifact_recovery.RecoveryBusy
+            image_lineage.rendered(vault_root, descriptor["path"], descriptor["sha256"], derivative, part, decoder,
+                                   digest=digest)
+            rotation = derivative.get("rotation") or 0
+            response = Response(part.data, media_type="image/png",
+                                headers=_derivative_headers(descriptor, part, decoder, rotation, digest))
+            # The response retains the PNG until the transport accepts it. Keep the download slot for that lifetime.
+            started = True
+            with anyio.fail_after(max(0.0, delivery_deadline - time.monotonic())):
+                await response(scope, receive, send)
+            return
     except (artifact_recovery.RecoveryBusy, media_restore.MediaRestoring):
+        if started:
+            raise
         response = _original_busy()
     except (artifact_recovery.RecoveryUnavailable, reserved_paths.ReservedPathLeafError):
+        if started:
+            raise
         if time.monotonic() >= deadline:
             response = _original_busy()
         else:
@@ -1269,12 +1290,13 @@ async def _send_derivative(vault_root: Path, capability: str, found: tuple, scop
                 {"code": error.code, "reason": "this box of the original cannot be cut as a PNG here; download the "
                  "whole original instead"},
                 status_code=422, headers=_RECOVERY_HEADERS)
-    else:
-        image_lineage.rendered(vault_root, descriptor["path"], descriptor["sha256"], derivative, part, decoder,
-                               digest=digest)
-        rotation = derivative.get("rotation") or 0
-        response = Response(part.data, media_type="image/png",
-                            headers=_derivative_headers(descriptor, part, decoder, rotation, digest))
+    except disk_report.SpaceRefusal as error:
+        if started:
+            raise
+        with principal_module.request_scope(who):
+            answer = error.renewed().as_public_dict()
+        response = JSONResponse({"code": answer["code"], "reason": answer["message"]},
+                                status_code=503, headers=_RECOVERY_HEADERS)
     await response(scope, receive, send)
 
 

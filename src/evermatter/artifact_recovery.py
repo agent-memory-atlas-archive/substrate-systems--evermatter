@@ -12,7 +12,7 @@ import time
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack, asynccontextmanager, contextmanager, nullcontext
 from contextvars import Context, ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from urllib.parse import parse_qsl, quote, urlsplit, urlunsplit
@@ -324,6 +324,8 @@ def require_current(root: Path, copied: reserved_paths.GenericFileCopy, who, *, 
 
 def require_retained_binding(root: Path, copied: reserved_paths.GenericFileCopy, who, descriptor: dict) -> tuple:
     """Recheck an exact, previously hashed binding without holding or restoring its original between checks."""
+    # Commit gets its own bounded read of the same version after the writer prepares the new file.
+    copied = replace(copied, deadline=request_deadline())
     return _release(root, copied, who, byte_proofs={}, allow_capture=True, selected=descriptor["path"],
                     revalidate_closed=True, expected_descriptor=descriptor)
 
@@ -583,8 +585,6 @@ def complete_native_grant(grant: str) -> None:
 
 def delegated_principal():
     """The caller's principal for reading an original: administrative ingress never carries over."""
-    from dataclasses import replace
-
     return replace(effective_principal(), administrative_ingress=False)
 
 

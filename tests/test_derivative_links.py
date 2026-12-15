@@ -6,6 +6,7 @@ Every test reads a generated image through the served `media.image` call and fet
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import io
@@ -194,7 +195,9 @@ def test_a_box_link_deadline_releases_capacity(served, monkeypatch, expired):
 
     with monkeypatch.context() as limited:
         limited.setattr(image_view, "_decode_in_child", wait_in_child)
-        limited.setattr(request_budget, "delivery_deadline", lambda: time.monotonic() + (-1 if expired else 2))
+        limited.setattr(artifact_recovery, "request_deadline", lambda: (
+            time.monotonic() + request_budget.DELIVERY_RESERVE_SECONDS + (-1 if expired else 2)
+        ))
         response = _fetch(client, entry["box_link"])
 
     assert response.status_code == 503 and response.headers["retry-after"] == "5"
@@ -205,6 +208,66 @@ def test_a_box_link_deadline_releases_capacity(served, monkeypatch, expired):
         [child] = children
         child.wait(timeout=2)
     assert _fetch(client, entry["box_link"]).status_code == 200
+
+
+def test_a_box_link_holds_capacity_until_delivery_is_interrupted(served, vault):
+    from starlette.requests import ClientDisconnect
+
+    from evermatter import server_transfer
+
+    mcp, client = served
+    _, _, entry = _region_view(mcp, client)
+    grant = parse_qs(urlsplit(entry["box_link"]).query)["grant"][0]
+    slots = artifact_recovery._SLOTS
+
+    async def interrupted():
+        async def receive():
+            return {"type": "http.disconnect"}
+
+        async def send(message):
+            if message["type"] == "http.response.body":
+                available = slots.acquire(blocking=False)
+                if available:
+                    slots.release()
+                assert not available
+                raise ClientDisconnect
+
+        await server_transfer._OriginalDownloadResponse(vault, grant)(
+            {"type": "http", "method": "GET", "headers": [], "extensions": {}}, receive, send,
+        )
+
+    assert slots.acquire(blocking=False)
+    try:
+        with pytest.raises(ClientDisconnect):
+            asyncio.run(interrupted())
+        assert slots.acquire(blocking=False)
+        slots.release()
+    finally:
+        slots.release()
+
+
+@pytest.mark.parametrize("revoked", [True, False], ids=["revoked", "disk-full"])
+def test_a_box_link_refuses_when_restore_is_unavailable(served, monkeypatch, revoked):
+    from evermatter import disk_report, media_store
+    from evermatter.governance import egress
+
+    mcp, client = served
+    _, path, entry = _region_view(mcp, client)
+    allowed = egress.release_allows_download
+
+    def restore(*_args, **_kwargs):
+        assert not revoked, "a revoked link reached the media store"
+        raise disk_report.SpaceRefusal(None, free=3, floor=10, size=6, needed=6, reserved=0, hydration=True)
+
+    monkeypatch.setattr(egress, "release_allows_download", lambda root, selected, **kwargs: (
+        (not revoked or path != selected) and allowed(root, selected, **kwargs)
+    ))
+    monkeypatch.setattr(media_store, "open_original", restore)
+    response = _fetch(client, entry["box_link"])
+
+    assert response.status_code == (404 if revoked else 503)
+    assert response.json()["code"] == ("ORIGINAL_UNAVAILABLE" if revoked else "MEDIA_SPACE_BUSY")
+    assert response.json()["reason"]
 
 
 def _tampered_box(grant: str) -> str:

@@ -2874,14 +2874,15 @@ def _store_registry_lag(vault_root: Path, restricted: bool | None = None) -> dic
 def _reads_one_store_snapshot(operation: _Tool) -> _Tool:
     """Run a recall tool in one store snapshot: its search and its release decisions then read one
     revision, and open one snapshot for the call instead of one per page. A vault that is not in
-    store mode binds nothing. The call starts on a fresh frame-stack chunk (see `frame_stack`)."""
+    store mode binds nothing. The call starts on a fresh frame-stack chunk (see `frame_stack`).
+    Each such tool answers a person, so its reads serve through a parser pass (`serving_answers`)."""
 
     @wraps(operation)
     def run(vault_root: Path, *arguments: Any, **keywords: Any) -> Any:
         from .frame_stack import call_on_fresh_frame_stack
         from .vault_store import read as store_read
 
-        with store_read.request_snapshot(Path(vault_root)):
+        with store_read.request_snapshot(Path(vault_root)), store_read.serving_answers():
             return call_on_fresh_frame_stack(lambda: operation(vault_root, *arguments, **keywords))
 
     return cast(_Tool, run)
@@ -3596,6 +3597,11 @@ def op_find(
     if restricted:
         # Whether any lane matched is decided over the whole corpus.
         failed = [component for component in failed if component != "keyword"]
+    from .vault_store import read as store_read
+
+    if store_read.request_parser_pass(vault_root) is not None:
+        # The answer reads the rows of a pass that has not reached every page: it names that, as it names a lane that failed.
+        failed = [*failed, store_read.PARSER_PASS_LANE]
     degraded_marker: list[str] | None = sorted(set(failed)) if failed else None
     # Advisory, and present only when the budget actually cost the caller
     # something: a block that always appeared would be a response-shape change
@@ -7623,6 +7629,8 @@ _SEARCH_HIT_DROPPED = ("scope", "parent_ref")
 
 def _search_notice(envelope: Mapping[str, Any]) -> str | None:
     """The one sentence that says these results may be incomplete, or None when they are not."""
+    from .vault_store.read import PARSER_PASS_LANE
+
     warming = envelope.get("warming")
     components = warming.get("components") if isinstance(warming, Mapping) else None
     if components:
@@ -7638,7 +7646,8 @@ def _search_notice(envelope: Mapping[str, Any]) -> str | None:
     # failed, though time ran out, and retrying is the remedy.
     if envelope.get("budget"):
         return _SEARCH_NOTICE_BUDGET
-    if envelope.get("degraded"):
+    # A parser pass is no failed lane: its own registry notice says it (`envelope["notice"]`).
+    if any(lane != PARSER_PASS_LANE for lane in envelope.get("degraded") or ()):
         return _SEARCH_NOTICE_DEGRADED
     if envelope.get("dimension_check") or envelope.get("partial_coverage"):
         return _SEARCH_NOTICE_DIMENSION
@@ -7711,6 +7720,8 @@ def _agent_search_reply(result: list | dict, *, internals: bool) -> dict:
     for timings or an explanation asked to see retrieval internals, so those raw blocks stay
     beside them.
     """
+    from .vault_store.read import PARSER_PASS_LANE
+
     envelope = {"hits": result} if isinstance(result, list) else dict(result)
     hits = [
         {key: value for key, value in hit.items() if key not in _SEARCH_HIT_DROPPED}
@@ -7723,6 +7734,8 @@ def _agent_search_reply(result: list | dict, *, internals: bool) -> dict:
         sentence for sentence in (_search_notice(envelope), envelope.pop("notice", None)) if sentence
     ) or None
     dimension_check = envelope.get("dimension_check")
+    # Read before the internals leave the envelope: stored pages are still being re-read during a parser pass.
+    during_parser_pass = PARSER_PASS_LANE in (envelope.get("degraded") or ())
     for internal in ("warming", "degraded", "budget", "dimension_check", "partial_coverage", "lag"):
         if internals:
             continue
@@ -7737,6 +7750,9 @@ def _agent_search_reply(result: list | dict, *, internals: bool) -> dict:
         )
     elif hits:
         summary = f"Found {len(hits)} {'match' if len(hits) == 1 else 'matches'}."
+    elif during_parser_pass:
+        # An empty list is no proof that nothing matches while pages are still being re-read.
+        summary = "Found no matches so far."
     else:
         summary = "Found no matches."
     groups = envelope.get("dimension_groups")
@@ -7944,6 +7960,8 @@ def op_activate_context(
                         call_spans_module.entered(
                             "activation.request_snapshot", store_read_module.request_snapshot(Path(vault_root)),
                         ),
+                        # Recall answers a person: its lanes serve through a parser pass and say so (the registry notice).
+                        store_read_module.serving_answers(),
                     ):
                         if readiness_module.runtime_managed() and request_budget_module.current() is None:
                             bound_token = request_budget_module.set_current(

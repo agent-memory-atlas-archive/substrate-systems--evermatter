@@ -11109,9 +11109,11 @@ class EpistemicGraphIndex:
                         conn, required_version=rederive.UNIT_LINKS_OWNER_VERSION,
                     ):
                         return None
-                    store_read.require_current_parser(conn)
+                    # Decision read: `first_unit_referrer` decides whether an edit drops a referenced unit, and
+                    # the display page sharing this reader reports lag (`UnitLinkPage`) instead of a partial list.
+                    store_read.require_current_parser(conn, exact=True)
                     view = GraphView(
-                        self.vault_root, conn, keep=keep, resolver=resolver, check=check,
+                        self.vault_root, conn, keep=keep, resolver=resolver, check=check, exact=True,
                     )
                     return read(view)
                 except GraphSnapshotUnavailable:
@@ -11978,6 +11980,7 @@ class EpistemicGraphIndex:
                     from .vault_store import read as store_read
 
                     registry = store_read.derived_registry(conn)
+                    # Answer read that reads as exact (a total, a membership): during a pass it reports its own unknown.
                     if registry is not None and registry.parser_behind:
                         return UnitEdgeResult(status="warming", reason=store_read.DERIVED_BEHIND)
                 if expected_meta is not None:
@@ -13396,7 +13399,8 @@ def stored_family_edges(
 
     if conn is None:
         raise find_module.RetrievalIndexWarming(site="relation_graph")
-    store_read.require_current_parser(conn)
+    # Reads as exact (a dimension's membership, its counts): its callers report the edges unknown during a pass.
+    store_read.require_current_parser(conn, exact=True)
     generation = store_read.derived_registry(conn)
     # A partial projection can turn a negative predicate into a false complete
     # answer; only its dependent read waits.
@@ -17285,6 +17289,9 @@ def _current_unit_status(
     if len(paths) > 1:
         return "ambiguous", paths, seeds, drift_counts, False
     if not paths:
+        if view.parents.parser_pass:
+            # A page the pass has not re-derived may hold the unit: its stored parent reference is the old parser's.
+            return "stale", [], [], {**drift_counts, "parser_pass": 1}, False
         return "missing", [], [], drift_counts, False
     return "found", paths, seeds, drift_counts, False
 
@@ -17754,9 +17761,14 @@ class GraphView:
         preparation_limit: int | None = None,
         parent_records: semantic_index.StoredParentRecords | None = None,
         governed: bool = False,
+        exact: bool = False,
     ) -> None:
+        from .vault_store import read as store_read
+
         self.vault_root = Path(vault_root)
         self.conn = conn
+        #: A view whose result decides a write: it refuses while a parser pass runs, even in a request that answers.
+        self.exact = exact
         self.parent_records = parent_records
         self.keep = keep
         self.seed_keep = seed_keep if seed_keep is not None else keep
@@ -17785,6 +17797,7 @@ class GraphView:
             allowed_many=admitted_many,
             interpretations=self.interpretations,
             admitted=admitted,
+            parser_pass=not exact and store_read.parser_pass_serving(conn),
         )
         self._nodes: dict[str, dict[str, Any] | None] = {}
         self.reads_placeholders = reads_placeholders
@@ -17805,12 +17818,13 @@ class GraphView:
         self._family_target_proofs: dict[tuple[str, str], vault_module.WikilinkMatches] = {}
 
     def _require_current_parser(self) -> None:
+        """Every reader of this view calls it: an answer read serves through a pass, an `exact` view refuses."""
         from .vault_store import read as store_read
 
-        store_read.require_current_parser(self.conn)
+        store_read.require_current_parser(self.conn, exact=self.exact)
 
     def _summaries(self, paths: list[str]) -> dict[str, Mapping[str, Any]]:
-        self._require_current_parser()
+        self._require_current_parser()  # answer read in a serving request (a decision view is `exact`)
         if self.source_limit is not None:
             return self._bounded_summaries(paths)
         summaries: dict[str, Mapping[str, Any]] = {}
@@ -17936,7 +17950,7 @@ class GraphView:
 
     def parent(self, rel_path: str) -> semantic_index.SelectedParent | None:
         """The admitted page's selected interpretation, or None when unavailable."""
-        self._require_current_parser()
+        self._require_current_parser()  # answer read in a serving request; a stale parent answers None
         self.preflight([rel_path])
         if rel_path in self.interrupted:
             return None
@@ -18074,7 +18088,7 @@ class GraphView:
 
     def unit_parent_candidates(self, unit_ref: str) -> tuple[list[str], bool]:
         """Admit indexed parents before interpretation, diagnostics, or the cap."""
-        self._require_current_parser()
+        self._require_current_parser()  # answer read in a serving request; a lookup that finds nothing is unknown
         parent_ref, separator, _fragment = str(unit_ref or "").rpartition("#")
         if not separator or not parent_ref:
             return [], False
@@ -18279,7 +18293,11 @@ class GraphView:
         `exomem_edge_behaves(EDGE_COLUMNS, behaviour)` returns 1 or 0 for whether the served
         relation has that behaviour, and NULL on the same candidates.
         """
-        self._require_current_parser()
+        # Reads as exact: its aggregates count edges and `proven_empty_for_write` decides a write, so the
+        # candidates that a page the pass has not reached would add must not read as absent.
+        from .vault_store import read as store_read
+
+        store_read.require_current_parser(self.conn, exact=True)
         # SQLite asks for a row's relation and status back to back; keeping only
         # the last row serves both without holding one object per edge.
         last: list[Any] = [None, None]
@@ -18311,7 +18329,7 @@ class GraphView:
     def node(self, key: str) -> dict[str, Any] | None:
         # These prefixes are the graph's closed node-key protocol for semantic occurrences.
         if key.startswith(("unit:", "block:")):
-            self._require_current_parser()
+            self._require_current_parser()  # answer read in a serving request (a decision view is `exact`)
         if key not in self._nodes:
             path = self.node_path(key) if self.source_limit is not None else None
             if path is not None:
@@ -18424,7 +18442,7 @@ class GraphView:
 
     def _land(self, row: dict[str, Any]) -> dict[str, Any]:
         """Land a fragment on the unit the target page's own interpretation names."""
-        self._require_current_parser()
+        self._require_current_parser()  # answer read in a serving request; a stale target lands on no unit
         metadata = dict(row.get("metadata") or {})
         if "alias_anchor" in metadata:
             return self._land_alias(row, metadata)

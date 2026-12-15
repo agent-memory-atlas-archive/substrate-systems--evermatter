@@ -31,7 +31,15 @@ from sqlite3 import Connection
 from .. import access, epistemic_graph, lexstore, registry_history, semantic_index, vault
 from ..governance import scope_sets
 from ..kbdir import managed_join
-from . import block_names, derive, mode, name_mention_pass, referrer_review, resident_catalogue, sensitivity_lineage
+from . import (
+    block_names,
+    derive,
+    mode,
+    name_mention_pass,
+    referrer_review,
+    resident_catalogue,
+    sensitivity_lineage,
+)
 from .read import vault_triple
 
 _log = logging.getLogger(__name__)
@@ -403,11 +411,7 @@ def settle(root: Path, writer) -> str:
         paths = [
             row[0]
             for row in tx.execute(
-                # Published unowned rows need the same generation; the importer still discovers unseen files.
-                "SELECT path FROM store_pages WHERE path > ?1 "
-                f"UNION SELECT path FROM {lexstore.lexical_source(tx, 'pages')} WHERE path > ?1 "
-                "UNION SELECT path FROM identities WHERE path > ?1 ORDER BY path LIMIT ?2",
-                (found, BATCH_PAGES),
+                f"{_page_domain(tx, 'WHERE path > ?1')} ORDER BY path LIMIT ?2", (found, BATCH_PAGES)
             )
         ]
         revision = tx.execute("SELECT revision FROM store_mode WHERE id = 1").fetchone()[0]
@@ -451,6 +455,40 @@ def settle(root: Path, writer) -> str:
     else:
         resident_catalogue.remember(root, after, delta.catalogue)
     return outcome
+
+
+def _page_domain(conn: Connection, where: str = "") -> str:
+    """The pages a pass derives, as one statement over ``path`` that ``settle`` and ``progress`` both read.
+
+    Published unowned rows need the same generation, and the importer still discovers unseen files.
+    ``where`` filters each source, so a batch reads only the paths after its cursor.
+    """
+    sources = ("store_pages", lexstore.lexical_source(conn, "pages"), "identities")
+    return " UNION ".join(f"SELECT path FROM {source} {where}".rstrip() for source in sources)
+
+
+def progress(conn: Connection) -> tuple[int, int]:
+    """How many of the pass's pages it has derived, and how many it derives in all, at this snapshot.
+
+    Pages at or before the saved cursor were derived under this generation; a missing, unreadable or
+    older cursor counts none, as ``_resume`` restarts the pass. The total covers the pages that a
+    page commit adds meanwhile, so it can grow. A pass that has ended has no cursor: read this only
+    while a pass is owed (``Registry.parser_behind``).
+    """
+    row = conn.execute("SELECT value FROM store_meta WHERE key = ?", (PASS,)).fetchone()
+    cursor = None
+    if row is not None:
+        try:
+            recorded = json.loads(row[0])
+            if all(recorded.get(key) == value for key, value in _generation().items()):
+                cursor = str(recorded["after"])
+        except (ValueError, KeyError, TypeError, AttributeError):
+            pass  # an unreadable cursor counts as none done, as ``_resume`` starts such a pass over
+    done, total = conn.execute(
+        # Paths sort as the batch's ORDER BY sorts them (the default BINARY collation), so ``<=`` is "at or before".
+        f"SELECT COALESCE(SUM(path <= ?1), 0), COUNT(*) FROM ({_page_domain(conn)})", (cursor,)
+    ).fetchone()
+    return int(done), int(total)
 
 
 def _create_owner_objects(tx: Connection, root: Path) -> None:

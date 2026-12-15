@@ -818,7 +818,10 @@ class AdmittedParents:
     `{path: summary}` for each stored page, so serving rows from many pages
     never costs one query per page. A page `allowed` refuses is never read or
     interpreted for this operation. `unavailable` holds the admitted pages
-    whose selected coverage is incomplete here.
+    whose selected coverage is incomplete here. While a registry pass records
+    the running parser (`parser_pass`), a page whose complete summary predates
+    that parser is no incompleteness: it goes in `parser_stale`, is never
+    interpreted, and answers only as a page hit.
     """
 
     def __init__(
@@ -829,9 +832,13 @@ class AdmittedParents:
         interpretations: Interpretations,
         admitted: dict[str, bool] | None = None,
         allowed_many: Callable[[list[str]], Mapping[str, bool]] | None = None,
+        parser_pass: bool = False,
     ) -> None:
         self.interpretations = interpretations
         self.unavailable: set[str] = set()
+        self.parser_stale: set[str] = set()
+        #: Whether a registry pass is still recording the running parser, which this operation serves through.
+        self.parser_pass = parser_pass
         self._load = load
         self._allowed = allowed
         #: ``allowed`` for many pages in one pass, so a prefetch decides them with one store read.
@@ -889,13 +896,21 @@ class AdmittedParents:
         if self.allowed(path):
             self.prefetch([path])
             summary = self._stored.pop(path, None)
-            try:
-                if summary is not None:
-                    selected = self.interpretations.parent(path, summary)
-            except (ValueError, KeyError, TypeError):
-                selected = None
-            if selected is None or not selected.structure.complete:
-                self.unavailable.add(path)
+            # The pass has not re-derived this page: its units belong to an earlier parser and its identity
+            # may differ from the current parse, so no unit of it is returned and none is re-parsed here.
+            if (
+                self.parser_pass and summary is not None and summary.get("structural_complete")
+                and summary.get("parser_version") != PARSER_VERSION
+            ):
+                self.parser_stale.add(path)
+            else:
+                try:
+                    if summary is not None:
+                        selected = self.interpretations.parent(path, summary)
+                except (ValueError, KeyError, TypeError):
+                    selected = None
+                if selected is None or not selected.structure.complete:
+                    self.unavailable.add(path)
         self._parents[path] = selected
         return selected
 

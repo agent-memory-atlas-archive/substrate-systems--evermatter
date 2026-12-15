@@ -1953,11 +1953,15 @@ def _unit_hit(row: tuple, unit: Any, score: float | None) -> SemanticUnitLexical
     )
 
 
-def _require_current_parser(conn: sqlite3.Connection) -> None:
+def _require_current_parser(conn: sqlite3.Connection, *, exact: bool = False) -> None:
+    """Refuse while a pass records the running parser, unless this is an answer read (`serving_answers`).
+
+    An `exact` read reports a count that a page the pass has not reached could change, so it refuses
+    and its caller reports unknown. Every other call site is an answer read and says so.
+    """
     from .vault_store import read as store_read
 
-    registry = store_read.derived_registry(conn)
-    if registry is not None and registry.parser_behind:
+    if store_read.parser_withheld(conn, exact=exact):
         raise CatalogUnavailable(CatalogReadiness("stale", False, backend()))
 
 
@@ -1978,7 +1982,10 @@ class _SelectedUnits:
     touched parent once, from its page row's stored summary, with the page's
     selected instance; a page the caller may not see is never interpreted.
     An admitted page whose selected coverage is incomplete makes the dependent
-    answer unavailable (`require_complete`), never exact-empty.
+    answer unavailable (`require_complete`), never exact-empty. While a registry
+    pass records a newer parser, a page whose stored summary is complete but of the
+    earlier parser is not unavailable: it answers as a page hit and its units are
+    left out (`AdmittedParents.parser_stale`).
     """
 
     def __init__(
@@ -1989,7 +1996,7 @@ class _SelectedUnits:
         from .governance import egress
         from .vault_store import read as store_read
 
-        _require_current_parser(conn)
+        _require_current_parser(conn)  # answer read: a stale parent answers as a page hit (`AdmittedParents`)
         # Decided on the first parent touched: a query that proposes no row
         # pays no release decision.
         decided: dict[str, Any] = {}
@@ -2020,7 +2027,7 @@ class _SelectedUnits:
         self.interpretations = semantic_index.Interpretations(vault_root)
         self.parents = semantic_index.AdmittedParents(
             self._summaries, allowed=lambda path: allowed_many([path])[path], allowed_many=allowed_many,
-            interpretations=self.interpretations,
+            interpretations=self.interpretations, parser_pass=store_read.parser_pass_serving(conn),
         )
 
     def _summaries(self, paths: list[str]) -> dict[str, Any]:
@@ -13208,7 +13215,7 @@ class LexicalStore:
             from .vault_store import read as store_read
             from .vault_store import rederive
 
-            _require_current_parser(conn)
+            _require_current_parser(conn)  # answer read: page-level title lookup
             registry = store_read.derived_registry(conn)
             if registry is not None and (
                 registry.owner_schema_version is None
@@ -13277,7 +13284,7 @@ class LexicalStore:
         """
         def query(conn: sqlite3.Connection):
             context = query_context or RequestQueryContext(self.vault_root, visible, status_basis)
-            _require_current_parser(conn)
+            _require_current_parser(conn)  # answer read: term statistics only rank the hits
             if context.visible is not visible or context.status_basis is not status_basis:
                 raise ValueError("query context belongs to another reader or lifecycle basis")
             admitted = self._request_admitted_paths(conn, context)
@@ -13397,7 +13404,7 @@ class LexicalStore:
         exclude_statuses: tuple[str, ...] = (),
     ) -> CatalogQueryResult[dict[str, tuple[str, ...]]]:
         def query(conn: sqlite3.Connection) -> dict[str, tuple[str, ...]]:
-            _require_current_parser(conn)
+            _require_current_parser(conn)  # answer read: page-level term lookup
             col = "in_vault" if scope == "vault" else "in_kb"
             clause, params = _excluded_rows_clause(
                 navigation=exclude_navigation,
@@ -13536,7 +13543,7 @@ class LexicalStore:
         """The pinned snapshot's revision, recall checkpoints and catalogue identity."""
         from . import semantic_index
 
-        _require_current_parser(conn)
+        _require_current_parser(conn)  # answer read: the snapshot's identity, which every answer keys on
         return (
             self._frequency_revision(conn),
             ("parser_version", semantic_index.PARSER_VERSION),
@@ -14126,7 +14133,7 @@ class LexicalStore:
         term_selection: dict[str, int] | None = None,
         retained_query_units: list | None = None,
     ) -> list[tuple[str, float]]:
-        _require_current_parser(conn)
+        _require_current_parser(conn)  # answer read: ranking over the snapshot's rows
         if query_context is not None:
             # Configuration decides: a request whose admission can withhold
             # nothing ranks on the catalogue, and every other request filters
@@ -15199,7 +15206,8 @@ class LexicalStore:
         encoded = json.dumps(wanted, ensure_ascii=False)
 
         def read(conn: sqlite3.Connection) -> dict[str, HeadingUnitCount]:
-            _require_current_parser(conn)
+            # Counts read as exact: a page the pass has not reached could change them, so they report unknown.
+            _require_current_parser(conn, exact=True)
             selection = (
                 f"FROM {lexical_source(conn, 'semantic_units')} r WHERE r.form = 'rich' AND r.in_vault = 1 "
                 "AND r.kind IN (SELECT value FROM json_each(?)) "
@@ -16390,7 +16398,7 @@ class LexicalStore:
         """
         self._require_row_key_projection(conn, eligibility)
         if eligibility.has_unit_axis:
-            _require_current_parser(conn)
+            _require_current_parser(conn)  # answer read: a unit filter serves partial, never exact (`parser_pass`)
         col = "in_vault" if scope == "vault" else "in_kb"
         predicate, params = _eligibility_predicate(
             conn, eligibility, col, _selected_axis_labels(self.vault_root, conn)
@@ -16451,7 +16459,7 @@ class LexicalStore:
         """
         self._require_row_key_projection(conn, eligibility)
         if eligibility.has_unit_axis:
-            _require_current_parser(conn)
+            _require_current_parser(conn)  # answer read: a unit filter serves partial, never exact (`parser_pass`)
         col = "in_vault" if scope == "vault" else "in_kb"
         predicate, params = _eligibility_predicate(
             conn, eligibility, col, _selected_axis_labels(self.vault_root, conn)

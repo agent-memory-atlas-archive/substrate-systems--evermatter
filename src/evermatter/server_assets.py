@@ -250,6 +250,9 @@ def register_health_routes(
             and retrieval.get("state") == runtime_readiness_module.RETRIEVAL_STATE_LAGGING
         ):
             return False
+        # A running parser pass moves its progress with every batch, which no generation the token watches sees.
+        if isinstance(retrieval, dict) and (retrieval.get("parser_pass") or {}).get("state") == "running":
+            return False
         # A standby is polled every 0.1 s for its `cutover` block, which moves
         # while its serving status stays ready.
         cutover = snapshot.get("cutover")

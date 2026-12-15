@@ -47,7 +47,10 @@ def _referrers(
         # The move holds the request's snapshot, which this joins: a restricted caller's referrers are read
         # from the pages it is released, so a withheld referrer spends none of the move limit.
         with governed_reads(root) as governed:
-            view = epistemic_graph.GraphView(root, conn, keep=scope, check=request_budget.checkpoint, governed=governed)
+            # Decision read: the referrers decide whether the move proceeds, so the view refuses during a parser pass.
+            view = epistemic_graph.GraphView(
+                root, conn, keep=scope, check=request_budget.checkpoint, governed=governed, exact=True,
+            )
             links = view.visible_unit_links(
                 home, incoming=True, bindings={epistemic_graph._unit_candidate_key(home, unit): None},
             )

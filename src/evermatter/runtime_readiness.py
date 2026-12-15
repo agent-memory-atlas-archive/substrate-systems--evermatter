@@ -429,6 +429,26 @@ def _public_lexical_repair(value: object) -> dict[str, object] | None:
     }
 
 
+def _public_parser_pass(value: Mapping[str, Any] | None) -> dict[str, object]:
+    """Project the store's parser pass into fixed, content-free fields: a state, two page counts and two parser versions.
+
+    A missing or unreadable measurement reads ``unknown`` with no counts, never ``current`` or zero.
+    """
+    state = value.get("state") if isinstance(value, Mapping) else None
+
+    def count(name: str) -> int | None:
+        raw = value.get(name) if isinstance(value, Mapping) else None
+        return raw if type(raw) is int and raw >= 0 else None
+
+    return {
+        "state": state if state in {"running", "current", "unknown"} else "unknown",
+        "pages_done": count("pages_done"),
+        "pages_total": count("pages_total"),
+        "required_parser": count("required_parser"),
+        "recorded_parser": count("recorded_parser"),
+    }
+
+
 def _public_catalogue_lag(retrieval: Mapping[str, Any]) -> dict[str, object]:
     """Project a served catalogue lag into fixed, content-free fields."""
     raw_scopes = retrieval.get("lagging_scopes")
@@ -466,8 +486,13 @@ def build_runtime_readiness(
     original_storage: Mapping[str, Any] | None = None,
     matrix_warm: str | None = None,
     vault_store: Mapping[str, str | None] | None = None,
+    parser_pass: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build the public readiness payload from already-measured coordination state.
+
+    ``parser_pass`` is the store's registry pass that records the running parser (`running`, `current` or
+    `unknown`, with its pages done and in total). It sits under ``retrieval`` and gates nothing: no
+    ``status``, ``retrieval.state``, ``admitted`` or reason follows it, because recall serves while it runs.
 
     ``originals`` is the fixity count (`verify-stored-originals` D9). It never gates
     ``status``: cellctl alerts on it, and one damaged file must not take a cell out.
@@ -527,6 +552,8 @@ def build_runtime_readiness(
         repair = _public_lexical_repair(retrieval.get("repair"))
         if repair is not None:
             retrieval_payload["repair"] = repair
+        if parser_pass is not None:
+            retrieval_payload["parser_pass"] = _public_parser_pass(parser_pass)
         if not retrieval_serving:
             # A served lag adds no reason: `reasons` says why this process is
             # not ready, and takeover eligibility follows it.
@@ -900,7 +927,24 @@ def runtime_readiness(
         original_storage=original_pool.held_activation(),
         matrix_warm=readiness.matrix_warm_state(),
         vault_store=_vault_store_at_start,
+        parser_pass=_measure_parser_pass(configured_vault),
     )
+
+
+def _measure_parser_pass(vault: Path | None) -> dict[str, Any] | None:
+    """The store's parser pass, read on the readiness worker (never the event loop); None when the vault has no store.
+
+    A read that fails is ``unknown``: readiness must answer, and a guess of ``current`` would hide a pass.
+    """
+    if vault is None:
+        return None
+    try:
+        from .vault_store import read
+
+        found = read.parser_pass_now(vault)
+    except Exception:  # noqa: BLE001 - readiness must answer; an unknown pass is still an answer
+        return {"state": "unknown"}
+    return None if found is None else found.figures()
 
 
 # Read once at start, not per probe: only cell-init changes the mode and the outcome, and it runs before this

@@ -130,7 +130,9 @@ def relationship_page(
                 identity = relationships.identities_at(conn, {locator}).get(locator)
                 if identity is None:
                     return RelationshipPage(total=0)
-                read.require_current_parser(conn)
+                # Answer read that reads as exact (a total, or a zero for a unit it cannot place): the page
+                # reports unavailable while a parser pass runs, as it does for a failed read.
+                read.require_current_parser(conn, exact=True)
                 keep = egress.reader_view(root)
                 restricted = egress.caller_restricted(root)
 

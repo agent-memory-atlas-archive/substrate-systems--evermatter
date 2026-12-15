@@ -192,6 +192,7 @@ from . import sensitivity_classes as sensitivity_classes_module
 from . import set_frontmatter_field as set_frontmatter_field_module
 from . import set_take as set_take_module
 from . import skill_block as skill_block_module
+from . import source_closure as source_closure_module
 from . import source_coverage as source_coverage_module
 from . import speech_attach_schema as speech_attach_schema_module
 from . import state_paths as state_paths_module
@@ -18058,20 +18059,64 @@ def _preview_edit_memory(vault_root: Path, arguments: Mapping[str, Any]) -> None
     op_edit_memory(vault_root, **{**arguments, "validate_only": True})
 
 
+def _preview_observe_memory(vault_root: Path, arguments: Mapping[str, Any]) -> None:
+    """Run the preview of an `observe_memory` add or update: the same call as `operation="validate"`.
+
+    A supersede or an assess previews with `validate_only` and a transition token, and the commit of either
+    reads more than the relations, so those saves are left to their replay.
+    """
+    if observe_memory_module.previews_as_validate(arguments.get("operation", "add")):
+        op_observe_memory(vault_root, **{**arguments, "operation": "validate"})
+
+
+def _refusal_stands_ahead_of_the_queue(
+    error: Exception, vault_root: Path, marker: int, budget: Any,
+) -> bool:
+    """Whether no save that is queued or open ahead of this one can undo the preview's refusal `error`.
+
+    The caller has already ruled out a queued or in-flight save that sets a frontmatter field. Three refusals
+    are certain on that ground, each by what it reads:
+
+    - the barrier's refusal of a generic relation or a plain link, which reads the page's status and the
+      target's kind (`relation_barrier.is_untyped_refusal`);
+    - an observation's relation that the registry makes unavailable for the page's project and type and the
+      unit's kind, which reads no target unit: a queued observation can change a target unit's kind, so a
+      refusal that read one is left to the replay (`ObserveMemoryError.reads_target_unit`);
+    - a cited source that resolves to no captured material, which a save that adds a page may supply, so it
+      stands only while none is open, accepted since the mark, or in flight (`Command.creates_no_page`).
+    """
+    from . import save_answer, write_intake
+
+    codes = [(getattr(cause, "code", None), cause) for cause in relation_barrier_module.causes(error)]
+    if relation_barrier_module.is_untyped_refusal(error):
+        return True
+    if any(code == source_closure_module.UNRESOLVED_CODE for code, _ in codes):
+        if any(entry.creates_page for entry in save_answer.others_in_flight()):
+            return False
+        return write_intake.page_created_since(vault_root, marker, seconds=budget.remaining()) is False
+    return any(
+        isinstance(cause, observe_memory_module.ObserveMemoryError)
+        and code == "INVALID_SEMANTIC_RELATION" and not cause.reads_target_unit
+        for code, cause in codes
+    )
+
+
 def _added_relation_refusal(
     preview: Callable[[Path, Mapping[str, Any]], None],
     vault_root: Path,
     arguments: Mapping[str, Any],
     budget: Any,
 ) -> Exception | None:
-    """The refusal the relation barrier gives a save for the generic relation or plain link it adds, or None.
+    """The refusal the save's own preview gives for its relations or its cited sources, or None.
 
     The save's own preview runs the barrier, so the refusal has the commit's code, reason and options, and an
     edit is judged only on the edges it adds. The preview runs only over a corpus and a link resolver that are
     both resident and current: a preview that had to build either would hold the request thread for the whole
     vault, and the budget is spent before that build ends. A link to a page that does not resolve is allowed by
     the barrier, so the save queues. A preview that fails any other way, or runs out of `budget`, leaves the
-    save to its replay.
+    save to its replay. So does a contract refusal such as a missing relation disposition: the preview of a
+    note returns a review for it and refuses only at the commit, and what satisfies it (a link into the page,
+    the vault's bootstrap state) is written by other saves.
 
     The barrier judges the page's status and the target's kind, and a queued or in-flight save that sets a
     frontmatter field (`Command.sets_any_frontmatter_field`, whichever page it names) can change either before
@@ -18081,6 +18126,7 @@ def _added_relation_refusal(
     a refusal stands only while no such save was open at the mark or has been accepted since
     (`write_intake.declaration_mark`), and none is in flight (`save_answer.others_in_flight`). Otherwise the
     save queues and its replay judges the link against the page the earlier save left.
+    `_refusal_stands_ahead_of_the_queue` adds what each other refusal reads.
     """
     from . import save_answer, write_intake
 
@@ -18099,10 +18145,10 @@ def _added_relation_refusal(
             preview(vault_root, arguments)
     except request_budget_module.ReadBudgetExhausted:
         return None
-    except Exception as error:  # noqa: BLE001 - only the barrier's refusal is certain; the replay judges any other
-        if not relation_barrier_module.is_untyped_refusal(error) or budget.remaining() <= 0:
+    except Exception as error:  # noqa: BLE001 - only a refusal that no earlier save can undo is certain; the replay judges any other
+        if budget.remaining() <= 0 or _frontmatter_save_in_flight(save_answer):
             return None
-        if _frontmatter_save_in_flight(save_answer):
+        if not _refusal_stands_ahead_of_the_queue(error, vault_root, marker, budget):
             return None
         changed = write_intake.declaration_changed_since(vault_root, marker, seconds=budget.remaining())
         return error if changed is False else None
@@ -18505,7 +18551,10 @@ def _unknown_target_page_refusal(
     raises an error whose `code` is `NOT_FOUND` or `OLD_NOT_FOUND` for a missing page); this runs those same two
     steps against the resident title index, which it never builds. A save that may make the page appear
     (`Command.creates_no_page` unset), open now or accepted before this one queues, leaves the check to the
-    replay; a queue of observations does not. The refusal names the nearest titles (`page_names.near_titles`),
+    replay; a queue of observations does not. For a name that is no path, a save that adds its page under
+    its own different title (`operation_entries.titles_the_page_it_creates`) does not either: it cannot make
+    that name resolve. A name with a separator may spell a file that such a save writes, so it waits for
+    every page-adding save. The refusal names the nearest titles (`page_names.near_titles`),
     so the caller can send the right one: `refusal_for` builds the commit's own error from the missing page's
     error and that remediation.
     """
@@ -18514,7 +18563,19 @@ def _unknown_target_page_refusal(
     if not raw or memory_refs_module.names_reference(raw) or page_names_module.names_file(vault_root, raw):
         return None
     marker = write_intake.declaration_mark(vault_root, seconds=budget.remaining())
-    if marker is None or any(entry.creates_page for entry in save_answer.others_in_flight()):
+    if marker is None:
+        return None
+    # A title-shaped name cannot be a file in a folder, where the saves that add a page write theirs.
+    title_key = None if any(separator in raw for separator in "/\\") else vault.title_key(raw)
+
+    def may_appear_in_flight() -> bool:
+        return any(
+            entry.creates_page
+            and (title_key is None or entry.named is None or vault.title_key(entry.named) == title_key)
+            for entry in save_answer.others_in_flight()
+        )
+
+    if may_appear_in_flight():
         return None
     missing = None
     near: list[tuple[str, str]] = []
@@ -18542,9 +18603,9 @@ def _unknown_target_page_refusal(
         return None
     if missing is None:
         return None
-    if budget.remaining() <= 0 or any(entry.creates_page for entry in save_answer.others_in_flight()):
+    if budget.remaining() <= 0 or may_appear_in_flight():
         return None
-    if write_intake.page_created_since(vault_root, marker, seconds=budget.remaining()) is not False:
+    if write_intake.page_created_since(vault_root, marker, seconds=budget.remaining(), title_key=title_key) is not False:
         return None
     if near:
         # The public tool shape names a page by its title everywhere, so a storage path would be the one place it leaks.
@@ -18609,6 +18670,12 @@ _TARGET_REFUSALS = MappingProxyType({
 _RELATION_PREVIEWS = MappingProxyType({
     "remember": _preview_remember,  # nosemgrep: ep-word-dict -- a registered command name.
     "edit_memory": _preview_edit_memory,  # nosemgrep: ep-word-dict -- a registered command name.
+    "observe_memory": _preview_observe_memory,  # nosemgrep: ep-word-dict -- a registered command name.
+})
+#: For a command whose save names no relation in most calls: the call's own test of whether its preview can refuse
+#: anything, so that the usual save costs no read of the queue or the vault.
+_RELATION_PREVIEW_NEEDS = MappingProxyType({
+    "observe_memory": lambda arguments: bool(arguments.get("relations")),  # nosemgrep: ep-word-dict -- a registered command name.
 })
 
 
@@ -18621,8 +18688,9 @@ def declared_refusal_before_queueing(
     that is about to queue. Every read shares one budget, and an answer after it queues the save. It checks
     the target that the commit refuses first (`_TARGET_REFUSALS`), then what a collection or the note types
     declare (`_declared_value_refusal`), then the generic relation that a `remember` or an `observe_memory` save
-    names in its own lines (`_generic_line_refusal`), then the generic relation or plain link that a `remember` or
-    an `edit_memory` save adds (`_added_relation_refusal`).
+    names in its own lines (`_generic_line_refusal`), then what the save's own preview refuses (`_added_relation_refusal`):
+    the generic relation or plain link that a `remember` or an `edit_memory` save adds, a cited source that
+    resolves to nothing, and a relation that an `observe_memory` save names and the registry makes unavailable.
     """
     from . import request_budget
 
@@ -18636,6 +18704,8 @@ def declared_refusal_before_queueing(
     if (refusal := _generic_line_refusal(command, vault_root, leaf_arguments, budget)) is not None:
         return refusal
     if (preview := _RELATION_PREVIEWS.get(command.name)) is None:
+        return None
+    if not _RELATION_PREVIEW_NEEDS.get(command.name, lambda _arguments: True)(leaf_arguments):
         return None
     return _added_relation_refusal(preview, vault_root, leaf_arguments, budget)
 
@@ -18657,18 +18727,22 @@ def _declared_value_refusal(
     between the two reads queues this one too. A declaration change made outside the queue and not committed at
     this check, such as a direct revise that holds the boundary or a saved Planning value, is not seen: the check
     refuses a value that the change adds, and the refusal tells the caller to send it again once that change
-    has committed. A Records update, and any edit by `item_id`, also depends on its current row, so
-    any open or newly accepted save leaves that check to replay. A save in flight in this process
-    counts as open too (`_changed_in_flight`).
+    has committed. A Records update, and any edit by `item_id`, also depends on its current row. A
+    refusal that the declaration and the values alone decide (`collection_refs.DeclaredValueError`)
+    holds whatever the row is, so an unrelated open save does not hide it; any other refusal of such an
+    edit, a stale or missing row or a required field the row may hold, is left to replay while a save is
+    open or newly accepted. A save in flight in this process counts as open too (`_changed_in_flight`).
     """
-    from . import write_intake
+    from . import collection_refs, write_intake
 
     value_refusal = _DECLARED_VALUE_REFUSALS.get(command.name)
     if value_refusal is None:
         return None
-    guard_sensitive = leaf_arguments.get("item_id") is not None or (
+    row_dependent = leaf_arguments.get("item_id") is not None or (
         command.name == operation_entries.RECORDS.command and leaf_arguments.get("action") == "update")
-    marker = write_intake.declaration_mark(vault_root, seconds=budget.remaining(), guard_sensitive=guard_sensitive)
+    # The plain mark: whether the refusal reads the row is known only once it exists, and the guarded
+    # changed-check below then answers "changed" for a row refusal while any save is open.
+    marker = write_intake.declaration_mark(vault_root, seconds=budget.remaining())
     if marker is None:
         return None
     refusal = value_refusal(vault_root, leaf_arguments, budget)
@@ -18676,6 +18750,7 @@ def _declared_value_refusal(
         return None
     if _changed_in_flight(command, leaf_arguments, refusal):
         return None
+    guard_sensitive = row_dependent and not isinstance(refusal, collection_refs.DeclaredValueError)
     changed = write_intake.declaration_changed_since(
         vault_root, marker, seconds=budget.remaining(), guard_sensitive=guard_sensitive,
     )

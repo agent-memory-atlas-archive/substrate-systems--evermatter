@@ -3183,6 +3183,107 @@ def test_an_observation_of_a_page_that_a_queued_note_creates_is_queued_not_refus
     assert "Keep each step small" in (vault / created).read_text(encoding="utf-8")
 
 
+def _queue_a_note_and_hold_the_replay(vault: Path, holder, monkeypatch: pytest.MonkeyPatch, number: int):
+    """Queue a `remember` of "Queued save <number>" and keep its replay from running until the event is set."""
+    paused = threading.Event()
+    real_claim = write_intake._claim_head
+    monkeypatch.setattr(write_intake, "_claim_head", lambda root: 0.05 if not paused.is_set() else real_claim(root))
+    with _Hold(holder, vault):
+        note = _send(_command("remember"), vault, _remember_kwargs(vault, number))
+    assert note["state"] == "queued"
+    return note["queued_write"]["ref"], paused
+
+
+def test_an_observation_of_an_unknown_note_is_refused_behind_a_queued_note_that_cannot_create_it(
+    vault: Path, corpus_cache_on, managers, drainer, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect: any queued note kept an observation of a mistyped title queued, because the save might create that page,
+    so the typo failed NOT_FOUND only at its replay. A queued note creates the page its own title names and no
+    other, so a title that it does not name is refused at once with the commit's refusal."""
+    _writer, holder = managers
+    call = {**_ADD_TO_THE_FLAG_PAGE, "path": "Zebra migration ledger"}
+    _warm_the_corpus(vault)
+    with pytest.raises((ValueError, OpError)) as committed:
+        _send(_command("observe_memory"), vault, call)
+    note, paused = _queue_a_note_and_hold_the_replay(vault, holder, monkeypatch, 8)
+    try:
+        with pytest.raises((ValueError, OpError)) as refused:
+            _send(_command("observe_memory"), vault, call, scope="principal:session-b")
+        assert _code_and_message(refused.value)[0] == _code_and_message(committed.value)[0] == "NOT_FOUND"
+        assert [item["ref"] for item in _queue_listing(vault)] == [note]
+    finally:
+        paused.set()
+    _wait_for_state(vault, note, "applied")
+
+
+def test_an_observation_of_the_title_a_queued_note_gives_its_page_is_queued_and_applies(
+    vault: Path, corpus_cache_on, managers, drainer, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The observation names the page by the queued note's title, written in another case: the page does not exist
+    yet, so the observation waits for the note and then lands on it."""
+    _writer, holder = managers
+    _warm_the_corpus(vault)
+    note, paused = _queue_a_note_and_hold_the_replay(vault, holder, monkeypatch, 8)
+    try:
+        observation = _send(_command("observe_memory"), vault, {**_ADD_TO_THE_FLAG_PAGE, "path": "queued SAVE 8"},
+                            scope="principal:session-b")
+        assert observation["state"] == "queued"
+    finally:
+        paused.set()
+    _wait_for_state(vault, note, "applied")
+    _wait_for_state(vault, observation["queued_write"]["ref"], "applied")
+    created = vault / "Knowledge Base/Notes/Insights/queued-save-8.md"
+    assert "Keep each step small" in created.read_text(encoding="utf-8")
+
+
+def _note_citing_a_missing_source() -> dict:
+    return {
+        "content": "# Cites a source\n\n## Observations\n\n- [operating constraint] A cited source must exist #reliability\n",
+        "title": "Cites a source", "slug": "cites-a-source", "suggestions": False,
+        "sources": ["Knowledge Base/Sources/Nothing/missing.md"],
+    }
+
+
+def test_a_note_citing_a_source_that_does_not_exist_is_refused_behind_an_unrelated_save(
+    vault: Path, corpus_cache_on, managers, drainer, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Defect: the check before queueing dropped the unresolved-source refusal, so a note citing a source the vault
+    does not hold came back queued and failed only at its replay, though no open observation can add a source."""
+    _writer, holder = managers
+    call = _note_citing_a_missing_source()
+    _warm_the_corpus(vault)
+    with pytest.raises((ValueError, OpError)) as committed:
+        _send(_command("remember"), vault, call)
+    assert _code_and_message(committed.value)[0] == "UNRESOLVED_SOURCE_CITATION"
+    first, paused = _queue_one_save_and_hold_the_replay(vault, holder, monkeypatch)
+    try:
+        with pytest.raises((ValueError, OpError)) as refused:
+            _send(_command("remember"), vault, call, scope="principal:session-b")
+        assert _code_and_message(refused.value) == _code_and_message(committed.value)
+        assert [item["ref"] for item in _queue_listing(vault)] == [first]
+    finally:
+        paused.set()
+    _wait_for_state(vault, first, "applied")
+
+
+def test_a_note_citing_a_source_waits_for_a_queued_note_that_may_add_it(
+    vault: Path, corpus_cache_on, managers, drainer, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A queued note adds a page, which may be the source that the later note cites, so the citing note queues and its
+    replay judges the citation against what the vault then holds."""
+    _writer, holder = managers
+    _warm_the_corpus(vault)
+    note, paused = _queue_a_note_and_hold_the_replay(vault, holder, monkeypatch, 8)
+    try:
+        citing = _send(_command("remember"), vault, _note_citing_a_missing_source(), scope="principal:session-b")
+        assert citing["state"] == "queued"
+    finally:
+        paused.set()
+    _wait_for_state(vault, note, "applied")
+    failed = _wait_for_state(vault, citing["queued_write"]["ref"], "failed")
+    assert failed["error"]["code"] == "UNRESOLVED_SOURCE_CITATION"
+
+
 def test_the_intake_command_without_a_vault_says_what_to_set_and_exits_1(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path,
 ) -> None:

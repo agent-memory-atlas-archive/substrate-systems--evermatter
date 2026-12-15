@@ -1078,6 +1078,44 @@ def test_an_observation_links_a_page_named_by_its_memory_ref_and_a_hidden_ref_re
     assert str(hidden.value) == str(missing.value)
 
 
+def test_an_observation_relation_the_registry_does_not_know_is_refused_before_it_queues(
+    served, writer, corpus_cache_on,  # noqa: F811
+):
+    """Defect: an observation that named a relation type the registry does not know came back queued and failed only
+    at its replay with INVALID_SEMANTIC_RELATION, because no check before queueing ran the relation's registry
+    resolution. The check gives the commit's own refusal."""
+    source_path = "Knowledge Base/Notes/Observations/Tide.md"
+    photo_path = "Knowledge Base/Sources/Photograph/Harbour/2026-12-06 tide table.jpg.md"
+    photo_id = "5f0c6a52-9d3e-4c1b-8a7f-2e6d4b9c1a30"
+    write.commit(writer, write.StoreChange(
+        write.Origin.GOVERNED, "Record the pages.",
+        puts=(
+            write.PagePut(source_path, b"---\ntitle: Tide\ntype: insight\nstatus: active\n---\n\n# Tide\n"),
+            write.PagePut(photo_path, f"---\ntype: source\ntitle: Tide table\nexomem_id: {photo_id}\n---\n\n# Tide table\n".encode()),
+        ),
+    ))
+    observe = dict(
+        path=source_path, operation="add", category="finding", content="The table lists two high tides.",
+        relations=[{"kind": "no_such_relation_kind", "target": f"exomem://memory/{photo_id}"}],
+    )
+    with pytest.raises(ValueError, match="INVALID_SEMANTIC_RELATION") as committed:
+        commands.op_observe_memory(served, **observe)
+    # The serving process keeps the semantic corpus and the link resolver resident; the check reads only those.
+    commands.op_remember(
+        served, validate_only=True, content="# Warm\n\n## Observations\n\n- [rule] Keep it warm #cache\n",
+        title="Warm", slug="warm", suggestions=False,
+    )
+    find.shared_resolver(served)
+    command = next(c for c in commands.product_commands_for("mcp") if c.name == "observe_memory")
+
+    refusal = commands.declared_refusal_before_queueing(command, observe, served)
+
+    assert refusal is not None and str(refusal) == str(committed.value)
+    assert commands.declared_refusal_before_queueing(
+        command, {**observe, "relations": [{"kind": "evidenced_by", "target": f"exomem://memory/{photo_id}"}]}, served,
+    ) is None
+
+
 def test_relationships_can_read_endpoints_on_a_read_only_reference(served, writer):  # noqa: F811
     from evermatter import audit
 

@@ -329,6 +329,16 @@ def snapshot_row_refusal(
     return None, bound
 
 
+class DeclaredValueError(OpError):
+    """A busy save's value refusal that the declaration and the supplied values decide, whatever row the save edits.
+
+    No queued save can change a value this refuses except by changing the declaration, so the busy intake gives it once
+    no queued save may change the declaration, whether or not other saves are open
+    (`commands._declared_value_refusal`). A refusal of the row itself, a stale version, a missing row or a required
+    field that the row may hold, is a plain `OpError` and waits for every earlier save.
+    """
+
+
 #: The remediation of a busy save's refusal for a value its collection does not declare. The save is kept, so the
 #: reply's kept reference and redeem call follow it; at a kept cap, the reply names a resend instead.
 RESEND_WITH_A_DECLARED_VALUE = (

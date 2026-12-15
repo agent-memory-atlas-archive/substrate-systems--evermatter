@@ -84,6 +84,9 @@ class InFlight:
     row: tuple[Any, ...]
     #: Whether it may make a page appear (`Command.creates_no_page` unset); True when that was not decided.
     creates_page: bool = True
+    #: The title that it gives the page it adds, where its command titles that page by its own `title` argument
+    #: (`operation_entries.titles_the_page_it_creates`); None where it does not, or the save carries no title.
+    named: str | None = None
 
 
 @dataclass(eq=False)
@@ -185,7 +188,7 @@ def entry_for(command: Any, leaf: Mapping[str, Any]) -> InFlight | None:
     """The in-flight entry of a call of `command` with the `leaf` arguments; None where it is no
     covered save. Reading the custody and the declaration fields costs no lookup outside the
     registry."""
-    from . import write_intake
+    from . import operation_entries, write_intake
     from .commands import save_custody
 
     try:
@@ -193,7 +196,9 @@ def entry_for(command: Any, leaf: Mapping[str, Any]) -> InFlight | None:
         if custody is None:
             return None
         declares = write_intake.may_change_declaration(command, leaf)
-        return InFlight(declares, custody.target_values(leaf), not command.creates_no_page)
+        title = leaf.get("title") if operation_entries.titles_the_page_it_creates(command.name) else None
+        named = title.strip() if isinstance(title, str) and title.strip() else None
+        return InFlight(declares, custody.target_values(leaf), not command.creates_no_page, named)
     except Exception:  # noqa: BLE001 - unreadable arguments may change anything
         return InFlight(True, ())
 

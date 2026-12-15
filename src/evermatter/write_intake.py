@@ -4992,17 +4992,27 @@ def declaration_mark(vault_root: Path, *, seconds: float, guard_sensitive: bool 
     return None if guard_sensitive and marker <= last else marker
 
 
-def page_created_since(vault_root: Path, marker: int, *, seconds: float) -> bool | None:
+def page_created_since(
+    vault_root: Path, marker: int, *, seconds: float, title_key: str | None = None,
+) -> bool | None:
     """Whether a save at or after `marker`, in whatever state it is now, may have made a page appear; None where unknown.
 
     `marker` is `declaration_mark`'s. The saves from it to the last one assigned are read, at most
     `_DECLARATION_SCAN_ROWS`, and one counts unless its command declares `creates_no_page`. A missing `seq` in
     that run is a save that was withdrawn, pruned or moved, so the answer is unknown, as for
     `declaration_pages_changed_since`.
+
+    A caller that looks for one page by a title that names no path passes that title's key (`vault.title_key`). A
+    save whose command titles its page by its own argument (`operation_entries.titles_the_page_it_creates`) and
+    that still holds a different title cannot make that page appear, so it no longer counts. A save that has
+    ended keeps no arguments, so it counts.
     """
+    from . import operation_entries, vault
+
     rows = _declaration_query(
         vault_root, seconds,
-        "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'intake'), 0), i.seq, i.command "
+        "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'intake'), 0), i.seq, i.command, "
+        "json_extract(i.arguments, '$.title') "
         "FROM (SELECT 1) LEFT JOIN intake i ON i.seq >= ? ORDER BY i.seq LIMIT ?",
         (marker, _DECLARATION_SCAN_ROWS + 1), empty=(), all_rows=True,
     )
@@ -5011,12 +5021,20 @@ def page_created_since(vault_root: Path, marker: int, *, seconds: float) -> bool
     if not rows:  # no store was ever written, so nothing was accepted
         return False
     last = rows[0][0]
-    saves = [(seq, name) for _last, seq, name in rows if seq is not None]
-    if len(saves) > _DECLARATION_SCAN_ROWS or [seq for seq, _name in saves] != list(range(marker, last + 1)):
+    saves = [(seq, name, title) for _last, seq, name, title in rows if seq is not None]
+    if len(saves) > _DECLARATION_SCAN_ROWS or [seq for seq, _name, _title in saves] != list(range(marker, last + 1)):
         return None
-    return any(
-        (command := command_named(name)) is None or not command.creates_no_page for _seq, name in saves
-    )
+
+    def may_create(name: str, title: Any) -> bool:
+        if (command := command_named(name)) is None:
+            return True
+        if command.creates_no_page:
+            return False
+        if title_key is None or not operation_entries.titles_the_page_it_creates(name):
+            return True
+        return not (isinstance(title, str) and title.strip() and vault.title_key(title) != title_key)
+
+    return any(may_create(name, title) for _seq, name, title in saves)
 
 
 def declaration_changed_since(

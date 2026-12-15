@@ -1,4 +1,4 @@
 ---
-title: Recall no longer fails on a note sent as text
+title: Recall keeps working with a plain text note
 ---
-When an assistant sends its note about the subject as plain text, Evermatter now uses it for recall instead of failing the first lookup of the chat.
+When your assistant sends a plain text note where Evermatter expects a conversation, Evermatter ignores the note and looks up your question.

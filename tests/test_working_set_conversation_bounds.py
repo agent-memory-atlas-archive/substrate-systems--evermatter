@@ -35,7 +35,7 @@ def _words(count: int, word: str = "lantern") -> str:
 
 
 def test_an_absent_or_malformed_conversation_is_absent() -> None:
-    for raw in (None, "   ", 7, [], {}, {"focus": ""}, {"recent": "x"}, {"recent": [{"role": "robot", "text": "hi"}]}):
+    for raw in (None, "a string", 7, [], {}, {"focus": ""}, {"recent": "x"}, {"recent": [{"role": "robot", "text": "hi"}]}):
         assert bound(raw).state == "absent", raw
     assert bound({"recent": [{"role": "robot", "text": "hi"}, {"role": "user", "text": "   "}]}).state == "absent"
 
@@ -266,22 +266,28 @@ def test_the_conversation_reaches_every_door_over_one_leaf(
     assert _shape(response.json()["data"]) == _shape(direct)
 
 
-def test_a_plain_string_conversation_reaches_recall_as_its_subject_note(
-    cvault: Path, monkeypatch: pytest.MonkeyPatch
+def test_mcp_ignores_plain_text_but_keeps_refs_in_an_encoded_conversation(
+    cvault: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Defect: an MCP client that sent `conversation` as text got a raw type error instead of its recall."""
     from test_consolidated_tools import _build, _tool
 
+    from evermatter import query_log
     from evermatter.governance import principal
 
-    monkeypatch.setenv("EVERMATTER_VAULT_PATH", str(cvault))
+    monkeypatch.setenv("EVERMATTER_LOG_DIR", str(tmp_path))
+    monkeypatch.setattr(query_log, "_disabled", lambda: False)
     mcp = _build(monkeypatch)
     with principal.request_scope(principal.owner_principal(surface="mcp")):
-        answer = _tool(mcp, "recall_context", {"turn": TURN, "conversation": CONVERSATION["focus"]})
-    assert "error" not in answer and "abstained" in answer, answer
-    # The public reply leaves out `generation`; the leaf shows the string served as the focus.
-    direct = commands.op_activate_context(cvault, turn=TURN, conversation=CONVERSATION["focus"])
-    assert direct["generation"]["conversation"] == "applied"
+        for value in (CONVERSATION["focus"], json.dumps(CONVERSATION)):
+            reply = _tool(mcp, "recall_context", {"turn": TURN, "conversation": value})
+            assert "abstained" in reply and "error" not in reply, reply
+
+    # The compact reply omits generation details. The activation log reports what recall actually used.
+    calls = (tmp_path / "activations.jsonl").read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line)["conversation"] for line in calls] == [
+        {"state": "absent", "recent": 0, "refs": 0},
+        {"state": "applied", "recent": 2, "refs": 1},
+    ]
 
 
 def test_the_tool_parameter_is_optional_and_last_of_its_group() -> None:

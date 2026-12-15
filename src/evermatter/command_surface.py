@@ -1005,8 +1005,7 @@ def _published_parameters(
     if command is not None and command.name == "activate_context":
         from .working_set_conversation import public_input_schema
 
-        # Discovery describes the object; validation also takes a plain string, which bounds as `focus`, so a model
-        # that sends its subject note as text keeps its recall instead of a type error.
+        # Advertise the object, but let the leaf handle connectors that send it as text.
         visible = [
             parameter.replace(
                 annotation=typing.Annotated[
